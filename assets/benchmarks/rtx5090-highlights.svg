@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="404" viewBox="0 0 960 404" role="img" aria-labelledby="title desc">
+  <title id="title">Ferrum RTX 5090 Paired Benchmarks</title>
+  <desc id="desc">Paired same-GPU RTX 5090 benchmarks comparing Ferrum against llama.cpp, vLLM, and FastVideo across text serving and FastH3 audio-video generation.</desc>
+  <defs>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .title { font-size: 17px; font-weight: 700; fill: #0b0d0f; }
+      .section { font-size: 13px; font-weight: 700; fill: #111827; }
+      .label { font-size: 11.5px; font-weight: 600; fill: #374151; }
+      .val-f { font-size: 11.5px; font-weight: 700; fill: #0b0d0f; }
+      .val-b { font-size: 11px; font-weight: 500; fill: #6b7280; }
+      .delta { font-size: 11px; font-weight: 700; fill: #15803d; }
+      .legend { font-size: 11.5px; font-weight: 500; fill: #4b5563; }
+      .box-title { font-size: 11.5px; font-weight: 700; fill: #111827; }
+      .box-text { font-size: 11px; font-weight: 500; fill: #4b5563; }
+      .foot { font-size: 10.5px; font-weight: 400; fill: #6b7280; }
+    </style>
+  </defs>
+
+  <!-- Card background (readable on both GitHub light & dark themes) -->
+  <rect x="4" y="4" width="952" height="396" rx="14" fill="#ffffff" stroke="#e5e7eb" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="34" class="font title">RTX 5090 Paired Benchmarks</text>
+
+  <!-- Legend -->
+  <rect x="598" y="23" width="12" height="12" rx="3" fill="#f0682f"/>
+  <text x="616" y="33" class="font legend">Ferrum</text>
+  <rect x="676" y="23" width="12" height="12" rx="3" fill="#cbd5e1"/>
+  <text x="694" y="33" class="font legend">Baseline (llama.cpp / vLLM / FastVideo)</text>
+
+  <line x1="28" y1="50" x2="932" y2="50" stroke="#e5e7eb" stroke-width="1"/>
+
+  <!-- LEFT PANEL: Text Serving -->
+  <text x="28" y="74" class="font section">Text Serving · Output Throughput (tok/s · higher ↑)</text>
+
+  <!-- Group 1: Qwen3.5-4B Q4_K_M C8 -->
+  <text x="28" y="100" class="font label">Qwen3.5-4B Q4_K_M · C8 (vs llama.cpp)</text>
+  <rect x="28" y="108" width="176.3" height="14" rx="3" fill="#f0682f"/>
+  <text x="212" y="119" class="font val-f">1,045</text>
+  <text x="251" y="119" class="font delta">1.46×</text>
+  <rect x="28" y="125" width="120.4" height="12" rx="3" fill="#cbd5e1"/>
+  <text x="156" y="135" class="font val-b">714</text>
+
+  <!-- Group 2: Qwen3.5-4B Q4_K_M C16 -->
+  <text x="28" y="162" class="font label">Qwen3.5-4B Q4_K_M · C16 (vs llama.cpp)</text>
+  <rect x="28" y="170" width="257.3" height="14" rx="3" fill="#f0682f"/>
+  <text x="293" y="181" class="font val-f">1,525</text>
+  <text x="332" y="181" class="font delta">1.85×</text>
+  <rect x="28" y="187" width="139.2" height="12" rx="3" fill="#cbd5e1"/>
+  <text x="175" y="197" class="font val-b">825</text>
+
+  <!-- Group 3: Qwen3.5-4B BF16 C16 -->
+  <text x="28" y="224" class="font label">Qwen3.5-4B BF16 · C16 (vs vLLM)</text>
+  <rect x="28" y="232" width="220.5" height="14" rx="3" fill="#f0682f"/>
+  <text x="256" y="243" class="font val-f">1,307</text>
+  <text x="295" y="243" class="font delta">1.13×</text>
+  <rect x="28" y="249" width="194.7" height="12" rx="3" fill="#cbd5e1"/>
+  <text x="230" y="259" class="font val-b">1,154</text>
+
+  <!-- Group 4: GPT-OSS-20B MXFP4 C8 -->
+  <text x="28" y="286" class="font label">GPT-OSS-20B MXFP4 · C8 (vs vLLM)</text>
+  <rect x="28" y="294" width="150.5" height="14" rx="3" fill="#f0682f"/>
+  <text x="186" y="305" class="font val-f">892</text>
+  <text x="216" y="305" class="font delta">1.09×</text>
+  <rect x="28" y="311" width="138.3" height="12" rx="3" fill="#cbd5e1"/>
+  <text x="174" y="321" class="font val-b">820</text>
+
+  <!-- Panel Divider -->
+  <line x1="480" y1="64" x2="480" y2="338" stroke="#e5e7eb" stroke-width="1"/>
+
+  <!-- RIGHT PANEL: Video & Image -->
+  <text x="504" y="74" class="font section">FastH3 Video DiT · 480p 5s (vs FastVideo)</text>
+
+  <!-- Video C1 Latency -->
+  <text x="504" y="102" class="font label">C1 Median Latency (seconds · lower ↓)</text>
+  <rect x="504" y="110" width="141.6" height="15" rx="3" fill="#f0682f"/>
+  <text x="654" y="122" class="font val-f">55.4 s</text>
+  <text x="696" y="122" class="font delta">-32.3%</text>
+  <rect x="504" y="129" width="209.3" height="13" rx="3" fill="#cbd5e1"/>
+  <text x="721" y="140" class="font val-b">81.9 s</text>
+
+  <!-- Video C2 Throughput -->
+  <text x="504" y="176" class="font label">C2 Continuous Batching (clips/min · higher ↑)</text>
+  <rect x="504" y="184" width="200.7" height="15" rx="3" fill="#f0682f"/>
+  <text x="713" y="196" class="font val-f">1.05</text>
+  <text x="746" y="196" class="font delta">+43.7%</text>
+  <rect x="504" y="203" width="139.7" height="13" rx="3" fill="#cbd5e1"/>
+  <text x="652" y="214" class="font val-b">0.73</text>
+
+  <!-- Image Summary Callout -->
+  <rect x="504" y="246" width="428" height="84" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="520" y="270" class="font box-title">Native Image Serving &amp; Multi-Reference Editing</text>
+  <text x="520" y="292" class="font box-text">• P-H3-Image (2720×1536, C8): 4.04 img/min · 8/8 ≤ 120 s</text>
+  <text x="520" y="313" class="font box-text">• Qwen-Image-2.1-Turbo: 10-ref CUDA FP8 &amp; 16 GiB M4 Metal</text>
+
+  <!-- Footer -->
+  <line x1="28" y1="348" x2="932" y2="348" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="28" y="367" class="font foot">Paired same-GPU measurements on RTX 5090 using identical source weights and pinned workloads.</text>
+  <text x="28" y="384" class="font foot">See Performance below for versions, SLOs, and cases where baselines lead (Qwen3-30B GPTQ, GPT-OSS C16).</text>
+</svg>
