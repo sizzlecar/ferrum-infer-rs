@@ -1,32 +1,32 @@
 <p align="center">
   <a href="https://ferrum.pandaailabs.com/zh/">
-    <img src="assets/brand/ferrum-lockup.svg" alt="Ferrum — Rust 原生大模型服务" width="520">
+    <img src="assets/brand/ferrum-lockup.svg" alt="Ferrum — Rust 原生大模型服务" width="480">
   </a>
 </p>
 
-[English](README.md) · [发布版本](https://github.com/sizzlecar/ferrum-infer-rs/releases) · [性能对比](#性能) · [MIT](LICENSE)
+<p align="center">
+  <a href="README.md">English</a> ·
+  <a href="#安装">安装</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#性能">性能</a> ·
+  <a href="https://github.com/sizzlecar/ferrum-infer-rs/releases">发布版本</a> ·
+  <a href="LICENSE">MIT</a>
+</p>
 
 # Ferrum
 
-Rust 文本与图像推理引擎，一个二进制提供 CLI 和 OpenAI 兼容 API，支持 Metal、CUDA 和 CPU。
+**一个 Rust 二进制完成文本、图像与视频推理，无 Python 运行时依赖。**
 
-目标：满足首 token 延迟（TTFT）、单 token 耗时（TPOT）和输出间隔（ITL）要求，最大化输出吞吐。
+Ferrum 支持 Apple Silicon（Metal）、NVIDIA CUDA（SM89/SM120）和 CPU，提供 CLI、OpenAI 兼容 HTTP API 以及内置 `/playground` 页面；面向延迟 SLO 约束下的高吞吐服务，覆盖文本 LLM、多参考图编辑与音视频 DiT 的连续批处理，目前已在 NVIDIA L20 承担线上兜底生图流量。
 
-固定硬件、模型和输出策略，优化执行策略 $\pi\in\Pi$：
+- **单二进制、零 Python**：macOS / Linux / Windows 一行命令安装；纯文本场景不需要 cuDNN 或 FFmpeg。
+- **高并发文本服务**：RTX 5090 上 Qwen3.5-4B Q4_K_M 在 C16 达到 **1,525 tok/s（1.85× llama.cpp）**；GPT-OSS-20B MXFP4 在 C8 达到 **892 tok/s（vLLM 的 108.8%）**。
+- **原生图像生成与多图编辑**：支持 **Qwen-Image-2.1-Turbo**（最多 10 张有序参考图，Linux CUDA FP8 及 **16 GiB M4 Mac Metal** 1024×1024）和 **P-H3-Image**（最多 8 张参考图，2720×1536 连续批处理）。
+- **原生音视频生成与步边界连续批处理**：**FastH3-Omni-NVFP4** 在 RTX 5090 同机配对实测中，C1 中位延迟比 FastVideo 低 **32.3%**，C2 吞吐高 **43.7%**。
 
-$$
-\begin{gathered}
-\max_{\pi\in\Pi}\;\frac{N_{\mathrm{out}}(\pi;W,T)}{T} \\
-\text{s.t.} \\
-Q_{p_k}\!\left(L_k(\pi;W,T)\right)\le S_k \\
-\forall k\in\{\mathrm{TTFT},\mathrm{TPOT},\mathrm{ITL}\} \\
-C(\pi;W,T)\ge\rho
-\end{gathered}
-$$
-
-- $W$：固定请求集与到达时序；$T>0$：固定窗口，结束即共同截止点。$N_{\mathrm{out}}$：截止前成功完成请求的有效输出 token 数。
-- $L_k$：延迟样本；$Q_{p_k}$：分位数；$S_k$：SLO 上限。TTFT 包含排队时间，缺失延迟证据不算达标。
-- $C$：$W$ 中截止前成功完成的比例，分母包含拒绝、失败、超时和未完成请求。测量前确定 $p_k$、$S_k$ 和最低完成率 $0<\rho\le1$。[采样口径](docs/performance-rtx5090-gpt-oss-20261102.zh.md)。
+<p align="center">
+  <img src="assets/benchmarks/rtx5090-highlights.svg" alt="Ferrum RTX 5090 同机配对基准对比：对比 llama.cpp、vLLM 与 FastVideo" width="880">
+</p>
 
 ## 安装
 
@@ -36,13 +36,13 @@ macOS Apple Silicon / Linux x86_64：
 curl -fsSL https://ferrum.pandaailabs.com/install.sh | sh
 ```
 
-Windows x64，在 PowerShell 中执行：
+Windows x64（PowerShell）：
 
 ```powershell
 irm https://ferrum.pandaailabs.com/install.ps1 | iex
 ```
 
-安装脚本校验发布包。安装后打开新终端，再次执行即可升级。
+安装脚本会校验发布包哈希。安装后打开新终端，再次执行即可升级。
 
 | 平台 | 后端 |
 |---|---|
@@ -50,77 +50,99 @@ irm https://ferrum.pandaailabs.com/install.ps1 | iex
 | Linux / WSL x86_64 | CUDA SM89 或 SM120；CPU 回退 |
 | Windows x64 | CUDA SM89；CPU 回退 |
 
-自动安装在 GPU 架构不受支持或混合时回退 CPU。CUDA 需要匹配的 NVIDIA 驱动，详见[运行环境要求](docs/release-regression.md#prepare-the-candidate)。
+遇到不支持或混合 GPU 架构时自动回退 CPU。CUDA 需要匹配的 NVIDIA 驱动，详见[运行环境要求](docs/release-regression.md#prepare-the-candidate)。
 
-## 文本生成
+## 快速开始
+
+### 文本生成（LLM）
 
 ```sh
-# 终端对话
+# 终端对话（首次运行自动下载权重）
 ferrum run qwen3.5:4b-q4_k_m --disable-thinking
 
-# OpenAI 兼容服务
+# OpenAI 兼容 HTTP 服务
 ferrum serve --model qwen3.5:4b-q4_k_m \
   --served-model-name ferrum --disable-thinking --port 8000
 ```
 
-首次运行自动下载权重。客户端 API 地址填 **`http://127.0.0.1:8000/v1`**，模型名填 **`ferrum`**。删除 `--disable-thinking` 可恢复模型模板默认行为。
+将客户端 API 地址设为 `http://127.0.0.1:8000/v1`，模型名填 `ferrum`。执行策略与容量按可用硬件内存自动适配，显式参数优先。支持 Chat Completions、无状态 Responses、SSE 流式输出、工具调用和严格 JSON Schema（[API 兼容说明](docs/openai-api-compatibility.md)）。
 
-执行策略和容量按硬件、可用内存自动选择，显式设置优先。支持 Chat Completions、无状态 Responses、SSE、工具调用和结构化输出，字段范围见 [API 兼容说明](docs/openai-api-compatibility.md)。
+可选鉴权：支持 `--api-key KEY`、`FERRUM_API_KEY` 环境变量或 `[server] api_key = "KEY"`，统一覆盖文本、图像和视频接口；`/health` 与 `/playground` 静态资源保持公开。
 
-## 图像生成与编辑
+### 图像生成与编辑
 
-支持 **Qwen-Image-2.1-Turbo** 和 **P-H3-Image**。P-H3 在 Linux CUDA SM89/SM120 上支持有序多参考图编辑和连续批处理。
-
-使用本地 [Qwen-Image-2.1-Turbo](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo) 模型目录。Linux CUDA 示例，文本编码器和 DiT 使用 FP8：
+支持 **Qwen-Image-2.1-Turbo**（Linux CUDA 与 Apple Silicon Metal，最多 10 张有序 PNG 参考图）及 **P-H3-Image**（Linux CUDA SM89/SM120，最多 8 张有序参考图与连续批处理）。启动图像服务后可直接访问 `http://127.0.0.1:8000/playground`。
 
 ```sh
+# Qwen-Image-2.1-Turbo（Linux CUDA FP8 文本编码器与 DiT，需 cuDNN 9）
 ferrum serve /path/to/Qwen-Image-2.1-Turbo --backend cuda \
   --image-precision fp8_linear_experimental_v1 \
   --served-model-name qwen-image --port 8000
-```
 
-| API | 输入 |
-|---|---|
-| `POST /v1/images/generations` | JSON 文本提示词 |
-| `POST /v1/images/edits` | Multipart 提示词 + PNG：Qwen 单参考图，P-H3 最多八张有序参考图 |
-
-均返回 PNG 的 `b64_json`。CUDA 在容量允许时自动合批，已验证 L20（SM89）和 RTX 5090（SM120），需要 cuDNN 9。Qwen 还支持 Metal，使用 GGUF DiT，已在 M4 Mac mini、16 GiB 内存上验证 1024×1024 生图与编辑。
-
-P-H3 使用独立配置。安装[图像运行库](docs/image-generation.md#p-h3-setup)，复制 [CUDA 配置](crates/ferrum-cli/examples/config/p-h3-image-cuda.json)，设置模型路径后启动：
-
-```sh
+# P-H3-Image（Comfy W4A8 + INT8 VAE + 原生提示词扩写）
 ferrum serve --image-config p-h3-image-cuda.json --served-model-name P-H3-Image --port 8000
 ```
 
-P-H3 使用 Comfy W4A8 文本编码器/DiT、INT8 VAE 和原生提示词扩写。重复传入 `image[]` 字段可提供人物图、姿势图等有序参考图；`size=2720x1536` 可设置横向画布。配置、参考图顺序、容量限制、Metal 和 Qwen CUDA LoRA 见[图像使用指南](docs/image-generation.md)。
-
-## 支持范围
-
-| 范围 | 模型、格式与后端限制 |
+| 接口 | 输入 |
 |---|---|
-| 文本架构 | Llama、Mistral、Qwen2、Qwen3 dense/MoE、Qwen3.5 hybrid dense/MoE、Gemma 3 文本 |
-| 权重格式 | GGUF，含 Q4_K/Q5_K/Q6_K/Q8_0；SafeTensors |
-| CUDA 量化 | 部分模型路径支持 GPTQ INT4、compressed-tensors INT4、block-FP8 |
-| CUDA 专用模型 | Gemma 4 compressed-tensors W4A16；GPT-OSS MXFP4 |
-| PQ2_0 | Metal 已验证完整模型；CUDA 仅有算子覆盖 |
-| 图像 | Qwen-Image-2.1-Turbo 生图/单 PNG 编辑：Linux CUDA、Metal；P-H3-Image 生图/多参考图编辑：Linux CUDA SM89/SM120。P-H3 暂不支持 Metal |
+| `POST /v1/images/generations` | JSON 文本提示词（返回 `b64_json` PNG） |
+| `POST /v1/images/edits` | Multipart 提示词 + 按顺序重复传入的 `image[]` PNG 参考图（如人物图、姿势图） |
 
-支持范围取决于架构、格式和后端组合；文本支持不代表视觉支持。CPU 为兼容后端。已验证组合与覆盖范围见[回归目录](docs/release-regression-catalog.md)。
+[P-H3 运行库安装](docs/image-generation.md#p-h3-setup)、[CUDA 配置示例](crates/ferrum-cli/examples/config/p-h3-image-cuda.json)、16 GiB M4 Mac Metal GGUF 配置及 Qwen CUDA LoRA 见[图像使用指南](docs/image-generation.md)。
 
-Embedding、ASR、TTS 入口和旧执行 API 已退役，见[迁移说明](https://github.com/sizzlecar/ferrum-infer-rs/pull/441)。
+### 视频生成（FastH3-Omni）
+
+在 Linux CUDA（RTX 5090）上原生运行 `FastVideo/FastH3-Omni-NVFP4-QAD` 音视频联合生成，支持图片/视频/音频有序参考、异步 `/v1/videos` 作业与去噪步边界连续批处理：
+
+```sh
+# CLI 生成（5 秒 / 480p / 24 fps 含同步音频）
+ferrum run --video-config fast-h3-rtx5090-ref2va.json \
+  --reference image=reference.png \
+  --prompt 'The person in <Picture 1> turns toward the lake.' \
+  --width 832 --height 480 --num-frames 124 --fps 24 --seed 1101 \
+  --output clip.mp4
+
+# 异步 HTTP 服务（/v1/videos）
+ferrum serve --video-config fast-h3-rtx5090-ref2va.json --port 8000
+```
+
+[系统依赖](docs/video-generation.md#setup)、[RTX 5090 预设配置](crates/ferrum-cli/examples/config/fast-h3-rtx5090-ref2va.json)与实测边界见[视频使用指南](docs/video-generation.md)。直接传模型目录启动 P-H3 / FastH3 的支持由 [#528](https://github.com/sizzlecar/ferrum-infer-rs/issues/528) 跟踪。
 
 ## 性能
 
-**P-H3-Image · RTX 5090 · 2720×1536 编辑：**
+以下对照均在同一张 RTX 5090、相同源权重和固定工作负载下完成。
+
+### 文本 · Qwen3.5-4B Q4_K_M 对比 llama.cpp
+
+同场 ShareGPT 对照（Ferrum v0.19.1 候选版，自动启用 Q6 prefill 加速，对比 llama.cpp b12069；每格 64 请求 × 2 轮，服务容量 32，F16 KV；双方均满足 P99 门限 TTFT ≤500 ms、TPOT ≤50 ms、可见 SSE ITL ≤100 ms；[完整记录](https://github.com/sizzlecar/ferrum-infer-rs/pull/514)）：
+
+| 并发 | TTFT P50（Ferrum / llama.cpp） | TTFT P99（Ferrum / llama.cpp） | 输出吞吐 tok/s（Ferrum / llama.cpp） |
+|---:|---:|---:|---:|
+| C8 | 47.23 / 56.70 ms | 153.78 / 196.50 ms | **1,044.50** / 713.66 (**1.46×**) |
+| C16 | 50.31 / 71.05 ms | 217.37 / 378.88 ms | **1,524.61** / 824.84 (**1.85×**) |
+
+### 视频 · FastH3-Omni NVFP4 对比 FastVideo
+
+同机 RTX 5090、29 GiB 预算下 480p 5 秒（124 帧、24 fps、36 层解码器 + 同步音频）三轮配对实测（24/24 有效产物，Ferrum 全部六格满足 P99 ≤120 秒；[证据与限制](docs/goal-fast-h3-video-5090.zh.md#9-当前进度与下一步)）：
+
+| 指标 | Ferrum（三轮范围） | FastVideo（三轮范围） | 配对比值（95% 置信区间） |
+|---|---:|---:|---:|
+| C1 中位耗时 | **55.02–55.88 秒** | 80.39–83.18 秒 | **0.677×**（`[0.651, 0.703]`，**-32.3%**） |
+| C2 有效吞吐（连续批处理） | **1.043–1.050 视频/分钟** | 0.714–0.740 视频/分钟 | **1.437×**（`[1.367, 1.511]`，**+43.7%**） |
+
+### 图像 · P-H3-Image 2720×1536 编辑
+
+RTX 5090（W4A8 DiT/文本编码器、INT8 VAE、F16 提示词扩写、8 步、容量 8；两轮 8/8 成功且 P99 ≤120 秒；[详细证据](docs/performance-rtx5090-p-h3-20261111.md)）：
 
 | 负载 | 两轮端到端耗时 | 输出吞吐 | 请求延迟 P50 / P99 |
 |---|---:|---:|---:|
-| 单参考图，C1 | 26.94 / 23.65 秒 | — | 等于请求耗时（每轮一个样本） |
-| 八个不同参考图任务，C8 | 119.13 / 118.40 秒 | 4.03 / 4.05 张/分钟 | 87.24 / 118.76 秒；86.38 / 118.08 秒 |
+| C1（单参考图） | 26.94 / 23.65 秒 | — | 26.94 / 23.65 秒 |
+| C8（8 个不同参考图任务） | 119.13 / 118.40 秒 | **4.03 / 4.05 张/分钟** | 87.24 / 118.76 秒；86.38 / 118.08 秒 |
 
-Linux/WSL，系统内存上限 48 GB；W4A8 DiT/文本编码器、INT8 VAE、F16 提示词扩写开启、8 步、服务容量固定为 8。两轮均成功 8/8、零错误，实测 P99 ≤120 秒；小样本不能证明生产环境长期达标。数据来自最终安装包发布前的候选版本。C8 采样峰值 RSS 为 38.71 / 39.33 GiB，未采集显存峰值。[配置、负载与证据](docs/performance-rtx5090-p-h3-20261111.md)。
+<details>
+<summary><strong>完整 RTX 5090 热门模型对照表、GPT-OSS 细项与 SLO 评测口径</strong></summary>
 
-**RTX 5090：所有已测热门模型的最新记录。** 吞吐单位 tok/s，每格为 **Ferrum / 对照**；C8、C16 表示客户端并发。版本逐行标注，未将旧版本数据冒充新版复测。
+#### 历史 RTX 5090 文本对照（每格为 Ferrum / 对照）
 
 | 模型 / 源权重 | 实测版本 | 对照 | C8 tok/s | C16 tok/s | SLO：C8 / C16 |
 |---|---|---|---:|---:|---|
@@ -134,18 +156,11 @@ Linux/WSL，系统内存上限 48 GB；W4A8 DiT/文本编码器、INT8 VAE、F16
 | Qwen3.8-27B · UD-Q4_K_M | 0.13 候选 | llama.cpp | 356.42 / 291.60 | 535.51 / 377.41 | 双方未达标 / 双方未达标 |
 | Qwen3.8-27B · CT INT4 | 0.13 候选 | vLLM | 374.32 / 447.06 | 654.04 / 733.86 | Ferrum 未达标 / 双方未达标 |
 
-“通过”表示双方两轮均达标；ITL 超限发生在该档第一轮。4B/9B/30B/35B 每引擎每档 64 请求×2 轮，全部成功、零错误/拒绝；GPT-OSS 为 32 请求×2 独立进程，对照保留一轮。27B 为 200 请求×2 轮、零错误，使用更严格的独立 SLO，不能与其他行直接排名。
+说明：4B/9B/30B/35B/GPT-OSS 的 P99 门限为 TTFT 2000 ms、TPOT 50 ms、可见 SSE ITL 100 ms（64 请求 × 2 轮；GPT-OSS 为 32 请求 × 2 独立进程；27B 为 200 请求 × 2 轮并采用更严格 SLO）。BF16 源权重与 35B 组中 Ferrum 使用 F16 激活/KV，vLLM 使用 BF16。Qwen3-30B GPTQ 仍落后于 vLLM；9B BF16 和 35B 的小幅领先在轮次间会反转，不宣称稳定优势。完整证据：[4B / 9B / 30B / 35B](docs/performance-rtx5090-popular-models-20261101.zh.md) · [GPT-OSS](docs/performance-rtx5090-gpt-oss-20261102.zh.md) · [27B](docs/performance-popular-models-p0.zh.md)。
 
-4B/9B/30B/35B/GPT-OSS 的 P99 上限为 TTFT 2000 ms、TPOT 50 ms、可见 SSE ITL 100 ms。同一行使用同源权重和相同负载；BF16 源权重组及 35B 的 Ferrum 激活/KV 为 F16，vLLM 为 BF16。30B 仍明显落后；9B BF16 和 35B 的小幅吞吐领先在不同轮次中会反转，不宣称稳定优势。
+#### GPT-OSS-20B MXFP4 延迟与资源明细（v0.18.4 R11 对比 vLLM 0.31.0）
 
-完整 TTFT/TPOT/ITL P50/P99、显存/RSS、命令与采样口径：[4B / 9B / 30B / 35B](docs/performance-rtx5090-popular-models-20261101.zh.md) · [GPT-OSS](docs/performance-rtx5090-gpt-oss-20261102.zh.md) · [27B](docs/performance-popular-models-p0.zh.md)。
-
-<details>
-<summary>GPT-OSS 最新优化：延迟和资源明细</summary>
-
-**RTX 5090 · GPT-OSS 20B · MXFP4：** **0.18.4** 合入的优化在 C8 达到 vLLM 吞吐的 **108.7–108.9%**，C16 达到 **96.8–96.9%**，均满足预设延迟 SLO。数据来自该优化的 R11 候选版本，未对最终发布包重新压测。
-
-同 GPU、源权重与固定 ShareGPT 样本；自然 EOS，最多输出 512 token。Ferrum 使用 F16 外层激活/KV、BF16 专家路径，vLLM 使用 BF16 激活/KV。延迟为 **P50 / P99，单位毫秒**；ITL 按客户端非空可见 SSE 文本事件计算。
+延迟为 **P50 / P99（ms）**，自然 EOS、最多输出 512 token，每格 32/32 成功：
 
 | 并发 | 引擎 / 独立进程 | 输出 tok/s | TTFT | TPOT | SSE ITL |
 |---:|---|---:|---:|---:|---:|
@@ -156,21 +171,44 @@ Linux/WSL，系统内存上限 48 GB；W4A8 DiT/文本编码器、INT8 VAE、F16
 | 16 | Ferrum R11 #2 | 1385.86 | 340.35 / 444.62 | 10.10 / 10.39 | 9.89 / 12.27 |
 | 16 | vLLM 0.31.0 | 1429.75 | 174.08 / 183.29 | 10.14 / 10.38 | 9.47 / 34.24 |
 
-所有行均满足 P99 TTFT ≤2000 ms、TPOT ≤50 ms、SSE ITL ≤100 ms；每格成功 32/32，错误和拒绝均为 0。Ferrum 用两个独立进程各跑一轮 C8→C16，共成功 128/128；vLLM 复用既有基线。C16 首字延迟仍高于 vLLM。
+整轮峰值显存 / 进程 RSS：Ferrum 为 **15.98–16.17 / 1.18–1.19 GiB**，vLLM 为 **29.94 / 3.15 GiB**（vLLM 预分配 KV 且仅统计 EngineCore RSS，不能直接推导内存效率倍数）。C16 首字延迟仍高于 vLLM。
 
-整轮峰值设备显存 / 窗口进程 RSS：Ferrum #1 为 **15.978 / 1.177 GiB**，#2 为 **16.165 / 1.192 GiB**；vLLM 为 **29.937 / 3.145 GiB**。不是逐并发峰值；vLLM 预分配 KV，且其 RSS 仅统计 EngineCore，不能据此推导内存效率倍数。
+#### 优化目标与采样口径
 
-[负载、命令、输出有效性与完整证据](docs/performance-rtx5090-gpt-oss-20261102.zh.md)。结论仅覆盖该模型与配置。
+固定硬件、模型和输出策略，优化执行策略 $\pi\in\Pi$：
+
+$$
+\max_{\pi\in\Pi}\;\frac{N_{\mathrm{out}}(\pi;W,T)}{T}
+\quad\text{s.t.}\quad
+Q_{p_k}\!\left(L_k(\pi;W,T)\right)\le S_k\;\;(\forall k\in\{\mathrm{TTFT},\mathrm{TPOT},\mathrm{ITL}\}),\quad
+C(\pi;W,T)\ge\rho
+$$
+
+$W$ 为固定请求集与到达时序，$T$ 为固定窗口，$N_{\mathrm{out}}$ 为截止前成功完成请求的有效输出 token 数；TTFT 含排队时间，缺失延迟样本不算达标；拒绝、失败、超时和未完成请求保留在完成率分母 $C$ 中。小样本工程测量不代表长期生产尾延迟承诺，候选版实测早于最终发行包构建。详见[采样口径](docs/performance-rtx5090-gpt-oss-20261102.zh.md)。
 
 </details>
 
+## 支持范围
+
+| 范围 | 模型、格式与后端限制 |
+|---|---|
+| 文本架构 | Llama、Mistral、Qwen2、Qwen3 dense/MoE、Qwen3.5 hybrid dense/MoE、Gemma 3 文本 |
+| 权重格式 | GGUF（`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`）、SafeTensors |
+| CUDA 量化 | 部分模型路径支持 GPTQ INT4、compressed-tensors INT4、block-FP8；Gemma 4 CT W4A16；GPT-OSS MXFP4 |
+| PQ2_0 | Metal 已验证完整模型；CUDA 仅有算子覆盖 |
+| 图像 | Qwen-Image-2.1-Turbo（CUDA 与 Metal，最多 10 参考图）；P-H3-Image（Linux CUDA SM89/SM120，最多 8 参考图） |
+| 视频 | FastH3-Omni-NVFP4-QAD（Linux CUDA RTX 5090；支持图/视/音参考，H.264/AAC MP4） |
+
+支持范围取决于架构、格式与后端组合；文本支持不代表视觉支持，CPU 为兼容后端。已验证组合见[回归目录](docs/release-regression-catalog.md)。Embedding、ASR、TTS 与旧执行 API 已退役（[迁移说明](https://github.com/sizzlecar/ferrum-infer-rs/pull/441)）。
+
 ## 文档
 
-- [API 兼容说明](docs/openai-api-compatibility.md) · [Agent 服务](docs/agent-serving.md)
-- [数值执行策略](docs/numerical-execution.zh.md) · [缓存说明](docs/cache-product.md)
+- [OpenAI API 兼容说明](docs/openai-api-compatibility.md) · [Agent 服务（工具调用与结构化输出）](docs/agent-serving.md)
+- [图像生成与编辑指南](docs/image-generation.md) · [FastH3 视频生成指南](docs/video-generation.md)
+- [缓存说明](docs/cache-product.md) · [数值执行策略](docs/numerical-execution.zh.md) · [发布回归目录](docs/release-regression-catalog.md)
 
 ## 项目
 
-Ferrum 使用 AI 辅助开发，仍在迭代，内部 API 可能变化。欢迎贡献代码和提供硬件测试。
+Ferrum 重度采用 AI 辅助开发，通过 8,600+ 项 Rust 测试、逐字节/ULP 数值校验、同机配对基准和 NVIDIA L20 线上生图流量保障交付质量。内部 Rust API 仍在演进，欢迎附带硬件环境与可复现负载提交 Issue 或贡献代码。
 
-感谢 [vLLM](https://github.com/vllm-project/vllm) 与 [llama.cpp](https://github.com/ggml-org/llama.cpp) 的代码和实现参考，相关组件许可证随分发保留。
+感谢 [vLLM](https://github.com/vllm-project/vllm) 与 [llama.cpp](https://github.com/ggml-org/llama.cpp) 的实现参考与启发，相关组件许可证随分发保留。
