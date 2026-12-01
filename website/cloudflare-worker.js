@@ -5,7 +5,6 @@ const SITE_ORIGIN = "https://ferrum.pandaailabs.com";
 const REPOSITORY = "https://github.com/sizzlecar/ferrum-infer-rs";
 const RELEASE_VERSION = "0.20.1";
 const RELEASE_URL = `${REPOSITORY}/releases/tag/v${RELEASE_VERSION}`;
-const VALIDATION_URL = `${REPOSITORY}/releases/download/v0.19.0/release-validation.json`;
 const IMAGE_GUIDE_URL = `${REPOSITORY}/blob/v${RELEASE_VERSION}/docs/image-generation.md`;
 const VIDEO_GUIDE_URL = `${REPOSITORY}/blob/v${RELEASE_VERSION}/docs/video-generation.md`;
 const IMAGE_PERFORMANCE_URL = `${REPOSITORY}/releases/tag/v0.15.0#qwen-image-performance`;
@@ -22,6 +21,7 @@ const css = String.raw`
   --rust: #f0682f;
   --rust-light: #ff9b69;
   --green: #81d8a7;
+  --bar-base: #47525e;
   --max: 1120px;
 }
 * { box-sizing: border-box; }
@@ -43,79 +43,114 @@ nav {
   top: 0;
   z-index: 10;
   border-bottom: 1px solid rgba(255,255,255,.08);
-  background: rgba(11,13,15,.8);
+  background: rgba(11,13,15,.84);
   backdrop-filter: blur(18px);
 }
 .nav-inner { min-height: 68px; display: flex; align-items: center; justify-content: space-between; gap: 24px; }
 .brand { display: inline-flex; align-items: center; gap: 11px; text-decoration: none; }
 .brand span { font-size: .95rem; font-weight: 800; letter-spacing: .16em; }
 .mark { width: 34px; height: 34px; flex: 0 0 auto; }
-.nav-links { display: flex; align-items: center; gap: 22px; color: var(--muted); font-size: .94rem; }
+.nav-links { display: flex; align-items: center; gap: 20px; color: var(--muted); font-size: .92rem; }
 .nav-links a { text-decoration: none; }
 .nav-links a:hover { color: var(--text); }
 .lang { border: 1px solid var(--line); border-radius: 999px; padding: 5px 11px; }
-header { padding: 92px 0 68px; }
-.eyebrow { color: var(--rust-light); font-size: .8rem; font-weight: 750; letter-spacing: .13em; text-transform: uppercase; }
-h1 { max-width: 900px; margin: 14px 0 22px; font-size: clamp(3.1rem, 8vw, 6.9rem); line-height: .96; letter-spacing: -.065em; }
-.hero-copy { max-width: 760px; color: #c8cdd1; font-size: clamp(1.12rem, 2vw, 1.35rem); }
-.objective { max-width: 760px; margin-top: 28px; padding: 20px; border: 1px solid var(--line); border-radius: 16px; background: var(--panel); }
-.objective p { margin: 0 0 12px; }
-.objective math { margin: 20px 0 4px; font-size: clamp(.95rem, 2vw, 1.15rem); }
-.objective-definitions { margin: 20px 0 0; padding-left: 18px; color: var(--muted); font-size: .88rem; }
-.objective-definitions li + li { margin-top: 8px; }
-p code { overflow-wrap: anywhere; }
-.actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 34px; }
-.button { display: inline-flex; align-items: center; justify-content: center; min-height: 46px; padding: 0 19px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); text-decoration: none; font-weight: 700; }
+header { padding: 84px 0 56px; }
+.eyebrow { color: var(--rust-light); font-size: .8rem; font-weight: 750; letter-spacing: .13em; text-transform: uppercase; text-decoration: none; }
+.eyebrow:hover { text-decoration: underline; }
+h1 { max-width: 900px; margin: 14px 0 20px; font-size: clamp(2.9rem, 7.5vw, 6.2rem); line-height: .98; letter-spacing: -.06em; }
+.hero-copy { max-width: 780px; color: #c8cdd1; font-size: clamp(1.08rem, 1.9vw, 1.28rem); margin: 0; }
+.hero-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-top: 32px; }
+.metric-card { padding: 18px 18px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
+.metric-value { font-size: clamp(1.55rem, 2.8vw, 2.05rem); font-weight: 800; letter-spacing: -.03em; line-height: 1.1; color: var(--text); font-variant-numeric: tabular-nums; }
+.metric-value.accent { color: var(--rust-light); }
+.metric-value.ok { color: var(--green); }
+.metric-label { margin-top: 6px; font-size: .88rem; font-weight: 600; color: #e2e6ea; }
+.metric-sub { margin-top: 3px; font-size: .78rem; color: var(--muted); }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
+.button { display: inline-flex; align-items: center; justify-content: center; min-height: 46px; padding: 0 19px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); text-decoration: none; font-weight: 700; transition: transform .12s ease, border-color .12s ease, background .12s ease; }
 .button.primary { border-color: var(--rust); background: var(--rust); color: #180b06; }
 .button:hover { transform: translateY(-1px); border-color: #59636c; }
 .button.primary:hover { border-color: var(--rust-light); background: var(--rust-light); }
-section { padding: 68px 0; scroll-margin-top: 68px; }
-.section-head { max-width: 760px; margin-bottom: 30px; }
-h2 { margin: 0 0 10px; font-size: clamp(2rem, 5vw, 3.25rem); line-height: 1.05; letter-spacing: -.045em; }
+section { padding: 64px 0; scroll-margin-top: 68px; border-top: 1px solid rgba(255,255,255,.05); }
+.section-head { max-width: 780px; margin-bottom: 26px; }
+h2 { margin: 0 0 10px; font-size: clamp(1.9rem, 4.5vw, 3rem); line-height: 1.08; letter-spacing: -.04em; }
+h3 { margin: 28px 0 10px; font-size: 1.2rem; letter-spacing: -.02em; }
 .section-head p, .muted { color: var(--muted); }
-.code-shell { overflow: hidden; border: 1px solid #303840; border-radius: 16px; background: #080a0b; box-shadow: 0 26px 80px rgba(0,0,0,.28); }
-.code-top { display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 0 18px; border-bottom: 1px solid #20262b; color: var(--muted); font-size: .82rem; }
-.install-commands { display: grid; gap: 16px; }
-.copy-button { margin: 8px 0 8px 12px; padding: 7px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel-2); color: var(--text); font: inherit; cursor: pointer; flex-shrink: 0; }
+p code { overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: .88em; background: rgba(255,255,255,.06); padding: 1px 6px; border-radius: 5px; }
+.code-shell { overflow: hidden; border: 1px solid #303840; border-radius: 14px; background: #080a0b; box-shadow: 0 20px 60px rgba(0,0,0,.24); }
+.code-top { display: flex; align-items: center; justify-content: space-between; min-height: 44px; padding: 0 16px; border-bottom: 1px solid #20262b; color: var(--muted); font-size: .82rem; }
+.install-commands { display: grid; gap: 14px; margin-top: 16px; }
+.copy-button { margin: 6px 0 6px 12px; padding: 6px 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel-2); color: var(--text); font: inherit; cursor: pointer; flex-shrink: 0; }
 .copy-button:hover { border-color: var(--rust); }
 .copy-button:focus-visible { outline: 2px solid var(--rust-light); outline-offset: 3px; }
-.copy-status { color: var(--muted); font-size: .9rem; }
+.copy-status { color: var(--muted); font-size: .88rem; min-height: 0; }
 .copy-status:empty { display: none; }
-pre { margin: 0; padding: 24px; overflow-x: auto; color: #e6e3dc; font: 500 .92rem/1.75 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+pre { margin: 0; padding: 20px 22px; overflow-x: auto; color: #e6e3dc; font: 500 .9rem/1.7 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
 .code-shell pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .command { color: #ffad80; }
-.note { margin-top: 18px; padding: 15px 18px; border-left: 3px solid var(--rust); background: rgba(240,104,47,.07); color: #cdd1d4; }
-details { margin-top: 24px; }
+.note { margin-top: 18px; padding: 14px 18px; border-left: 3px solid var(--rust); background: rgba(240,104,47,.07); color: #cdd1d4; border-radius: 0 10px 10px 0; }
+.chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; margin-bottom: 26px; }
+.chart-card { padding: 22px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
+.chart-card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
+.chart-card-title { font-size: 1rem; font-weight: 700; margin: 0; }
+.chart-legend { display: flex; gap: 14px; font-size: .78rem; color: var(--muted); }
+.legend-dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.legend-dot.f { background: var(--rust); }
+.legend-dot.b { background: var(--bar-base); }
+.bar-group + .bar-group { margin-top: 15px; }
+.bar-group-label { font-size: .83rem; font-weight: 600; color: #d5dae0; margin-bottom: 6px; display: flex; justify-content: space-between; gap: 8px; }
+.bar-delta { color: var(--green); font-weight: 700; font-variant-numeric: tabular-nums; }
+.bar-row { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 10px; margin-top: 4px; }
+.bar-track { height: 12px; border-radius: 4px; background: rgba(255,255,255,.05); overflow: hidden; }
+.bar-fill { height: 100%; border-radius: 4px; }
+.bar-fill.f { background: var(--rust); }
+.bar-fill.b { background: var(--bar-base); }
+.bar-val { font-size: .8rem; font-variant-numeric: tabular-nums; min-width: 78px; text-align: right; color: var(--muted); }
+.bar-val.f { color: var(--text); font-weight: 700; }
+.chart-callout { margin-top: 18px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); font-size: .84rem; color: #cdd1d4; }
+.chart-callout strong { display: block; color: var(--text); margin-bottom: 6px; }
+.chart-callout div + div { margin-top: 4px; }
+.objective { max-width: 780px; margin-top: 18px; padding: 20px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
+.objective p { margin: 0 0 10px; }
+.objective math { margin: 16px 0 4px; font-size: clamp(.95rem, 2vw, 1.12rem); }
+.objective-definitions { margin: 16px 0 0; padding-left: 18px; color: var(--muted); font-size: .86rem; }
+.objective-definitions li + li { margin-top: 8px; }
+details { margin-top: 22px; padding: 16px 18px; border: 1px solid var(--line); border-radius: 14px; background: rgba(18,22,26,.6); }
 summary { cursor: pointer; color: var(--rust-light); font-weight: 700; }
-details .section-head { margin-top: 24px; }
+details > :not(summary) { margin-top: 16px; }
 .support-list { margin: 0; }
-.support-list > div { display: grid; grid-template-columns: 180px 1fr; gap: 18px; padding: 18px 0; border-bottom: 1px solid var(--line); }
+.support-list > div { display: grid; grid-template-columns: 190px 1fr; gap: 18px; padding: 16px 0; border-bottom: 1px solid var(--line); }
 .support-list dt { font-weight: 700; }
 .support-list dd { margin: 0; color: var(--muted); }
-.benchmark-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px; }
+.benchmark-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
 .table-wrap { min-width: 0; max-width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-caption { padding: 18px 14px; text-align: left; font-weight: 700; }
-caption span { display: block; color: var(--muted); font-size: .8rem; font-weight: 400; }
-th, td { padding: 11px 10px; border-top: 1px solid var(--line); text-align: right; }
-thead th { color: var(--muted); font-size: .82rem; font-weight: 500; }
-th:first-child { text-align: left; }
-tbody th { font-weight: 500; }
-tbody td:last-child { color: var(--green); }
-footer { margin-top: 52px; padding: 34px 0 48px; border-top: 1px solid var(--line); color: var(--muted); font-size: .9rem; }
+.table-wrap + .table-wrap { margin-top: 18px; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: .9rem; }
+caption { padding: 16px 16px 12px; text-align: left; font-weight: 700; }
+caption span { display: block; color: var(--muted); font-size: .8rem; font-weight: 400; margin-top: 2px; }
+th, td { padding: 11px 12px; border-top: 1px solid var(--line); text-align: right; }
+thead th { color: var(--muted); font-size: .8rem; font-weight: 500; }
+th:first-child, td:first-child { text-align: left; }
+tbody th { font-weight: 600; }
+.pos { color: var(--green); font-weight: 700; }
+.warn { color: var(--rust-light); }
+footer { margin-top: 40px; padding: 34px 0 48px; border-top: 1px solid var(--line); color: var(--muted); font-size: .9rem; }
 .footer-inner { display: flex; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+@media (max-width: 900px) {
+  .hero-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .chart-grid, .benchmark-grid { grid-template-columns: 1fr; }
+}
 @media (max-width: 820px) {
-  header { padding-top: 72px; }
-  .benchmark-grid { grid-template-columns: 1fr; }
+  header { padding-top: 64px; }
   .support-list > div { grid-template-columns: 1fr; gap: 6px; }
   .nav-links a:not(.lang) { display: none; }
 }
-@media (max-width: 400px) {
+@media (max-width: 480px) {
   .wrap { width: calc(100% - 28px); }
-  .objective { padding: 16px 12px; }
+  .hero-metrics { grid-template-columns: 1fr; }
   .code-top { padding-inline: 12px; }
-  .code-shell pre { padding: 18px 12px; }
-  th, td { padding: 10px 7px; font-size: .83rem; }
+  .code-shell pre { padding: 16px 12px; }
+  th, td { padding: 9px 7px; font-size: .82rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
@@ -127,20 +162,38 @@ const logoShapes = `<rect x="4" y="4" width="56" height="56" rx="13" fill="#0b0d
 const mark = `<svg class="mark" viewBox="0 0 64 64" aria-hidden="true">${logoShapes}</svg>`;
 const logoSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Ferrum">${logoShapes}</svg>`;
 
-const throughput = {
-  gguf: [
-    [4, "179.25", "170.13", "105.36%"],
-    [8, "356.42", "291.60", "122.23%"],
-    [16, "535.51", "377.41", "141.89%"],
-    [32, "666.24", "435.57", "152.96%"],
-  ],
-  ct: [
-    [4, "210.32", "233.45", "90.09%"],
-    [8, "374.32", "447.06", "83.73%"],
-    [16, "654.04", "733.86", "89.12%"],
-    [32, "836.79", "1035.09", "80.84%"],
-  ],
-};
+const pairedTextBars = [
+  { label: "Qwen3.5-4B Q4_K_M · C8", base: "llama.cpp", f: 1044.5, b: 713.66, fText: "1,045 tok/s", bText: "714 tok/s", delta: "1.46×", max: 1600 },
+  { label: "Qwen3.5-4B Q4_K_M · C16", base: "llama.cpp", f: 1524.61, b: 824.84, fText: "1,525 tok/s", bText: "825 tok/s", delta: "1.85×", max: 1600 },
+  { label: "Qwen3.5-4B BF16 · C16", base: "vLLM", f: 1306.8, b: 1153.9, fText: "1,307 tok/s", bText: "1,154 tok/s", delta: "1.13×", max: 1600 },
+  { label: "GPT-OSS-20B MXFP4 · C8", base: "vLLM", f: 891.6, b: 819.8, fText: "892 tok/s", bText: "820 tok/s", delta: "1.09×", max: 1600 },
+];
+
+const qwen4bQ6Table = [
+  ["C8", "47.23 / 56.70 ms", "153.78 / 196.50 ms", "1,044.50 / 713.66", "1.46×"],
+  ["C16", "50.31 / 71.05 ms", "217.37 / 378.88 ms", "1,524.61 / 824.84", "1.85×"],
+];
+
+const earlierMatrix = [
+  ["Qwen3.5-4B · Q4_K_M", "0.18.3", "llama.cpp", "960.8 / 634.7", "1,294.8 / 729.4", "pass / Ferrum ITL fail"],
+  ["Qwen3.5-9B · Q4_K_M", "0.18.3", "llama.cpp", "731.6 / 550.5", "942.0 / 654.7", "pass / Ferrum ITL fail"],
+  ["Qwen3.5-4B · BF16", "0.18.3", "vLLM", "840.0 / 684.6", "1,306.8 / 1,153.9", "pass / pass"],
+  ["Qwen3.5-9B · BF16", "0.18.3", "vLLM", "563.4 / 508.2", "875.0 / 864.3", "pass / pass"],
+  ["Qwen3-30B-A3B · GPTQ INT4", "0.18.3", "vLLM", "630.5 / 824.0", "848.8 / 1,263.7", "pass / pass"],
+  ["Qwen3.5-35B-A3B · GPTQ INT4", "0.18.3", "vLLM", "717.6 / 625.6", "978.3 / 947.4", "pass / vLLM ITL fail"],
+  ["GPT-OSS-20B · MXFP4", "0.18.4 R11", "vLLM", "890.9–892.3 / 819.8", "1,383.5–1,385.9 / 1,429.8", "pass / pass"],
+  ["Qwen3.8-27B · UD-Q4_K_M", "0.13 cand.", "llama.cpp", "356.42 / 291.60", "535.51 / 377.41", "both fail / both fail"],
+  ["Qwen3.8-27B · CT INT4", "0.13 cand.", "vLLM", "374.32 / 447.06", "654.04 / 733.86", "Ferrum fails / both fail"],
+];
+
+const gptOssDetails = [
+  ["C8", "Ferrum R11 #1", "890.93", "155.70 / 227.27", "8.17 / 8.62", "8.00 / 14.38"],
+  ["C8", "Ferrum R11 #2", "892.30", "157.81 / 226.31", "8.21 / 8.61", "7.95 / 13.02"],
+  ["C8", "vLLM 0.31.0", "819.77", "94.75 / 387.13", "8.71 / 8.96", "8.16 / 33.00"],
+  ["C16", "Ferrum R11 #1", "1,383.53", "346.93 / 462.27", "10.00 / 10.29", "9.88 / 11.73"],
+  ["C16", "Ferrum R11 #2", "1,385.86", "340.35 / 444.62", "10.10 / 10.39", "9.89 / 12.27"],
+  ["C16", "vLLM 0.31.0", "1,429.75", "174.08 / 183.29", "10.14 / 10.38", "9.47 / 34.24"],
+];
 
 const imageThroughput = [
   ["generation", "1024²", 8, "0.5193", "0.4428", "1.173×"],
@@ -149,101 +202,128 @@ const imageThroughput = [
   ["editing", "2048²", 2, "0.0686", "0.0685", "≈1.00×*"],
 ];
 
-// v0.19.0 final archive, RTX 5090: pooled throughput and per-repeat percentile ranges.
-const releaseTextThroughput = [
-  [8, "1051.67", "45.59–46.67 / 173.61–232.13", "6.68–7.27 / 7.46–8.56", "5.42–5.48 / 41.20–51.69"],
-  [16, "1427.57", "48.34–48.90 / 264.71–470.17", "9.02–10.32 / 10.18–12.38", "6.55–6.62 / 46.48–60.06"],
-];
-
 const pages = {
   en: {
     lang: "en",
     path: "/",
     alternatePath: "/zh/",
     alternateLabel: "中文",
-    title: "Ferrum — Text, image and video inference in Rust",
-    description: "Local text inference, image generation and editing, and FastH3 video generation through CLI and HTTP APIs in one Rust binary.",
-    nav: [["Quick start", "#quick-start"], ["Images", "#images"], ["Supported scope", "#support"], ["Throughput", "#performance"], ["Project", "#project"]],
-    eyebrow: `v${RELEASE_VERSION} · Released`,
+    title: "Ferrum — Text, image and video inference in one Rust binary",
+    description: "Text, image, and video inference in one Rust binary with no Python runtime. Runs on Metal, CUDA (SM89/SM120), and CPU with OpenAI-compatible APIs and continuous batching.",
+    nav: [
+      ["Install", "#quick-start"],
+      ["Images", "#images"],
+      ["Video", "#video"],
+      ["Performance", "#performance"],
+      ["Scope", "#support"],
+      ["Project", "#project"],
+    ],
+    eyebrow: `v${RELEASE_VERSION} · MIT · Single Rust Binary`,
     h1: "Text, images and video.<br>One Rust binary.",
-    lead: "Run LLMs, P-H3, Qwen-Image and FastH3 locally, with CLI and HTTP APIs. Text and image serving support OpenAI-compatible endpoints.",
-    goal: "Goal: maximize output throughput while meeting TTFT, TPOT and ITL SLOs.",
-    goalContext: "Fix hardware, model and output policy; choose execution policy π from eligible policies Π under predeclared SLOs.",
-    goalMathLabel: "Maximize valid output tokens from requests completed within fixed window T, divided by T, over eligible execution policies pi; require each latency percentile limit and completion fraction at least rho.",
-    goalDefinitions: [
-      "W fixes the request set and arrival times; T > 0 fixes the measurement window and common cutoff. N_out counts only valid output tokens from requests successfully completed within that window.",
-      'L_k is the latency sample distribution, Q_p_k its chosen quantile, and S_k its upper limit. TTFT includes queueing; missing latency does not count as meeting its SLO. <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/performance-popular-models-p0.zh.md">Sampling rules</a>.',
-      "C is the fraction of W successfully completed by the cutoff; its denominator includes rejected, failed, timed-out and unfinished requests. Declare p_k, S_k and 0 < ρ ≤ 1 before measuring.",
+    lead: "High-concurrency LLM, image editing, and audio-video DiT inference with zero Python runtime. Runs on Apple Silicon (Metal), NVIDIA CUDA (SM89/SM120), and CPU with OpenAI-compatible APIs, continuous batching, and a built-in <code>/playground</code> UI. Production-tested for fallback image serving on NVIDIA L20.",
+    heroMetrics: [
+      { value: "1.85×", cls: "accent", label: "Qwen3.5-4B vs llama.cpp", sub: "1,525 tok/s · RTX 5090 C16" },
+      { value: "108.8%", cls: "accent", label: "GPT-OSS-20B vs vLLM", sub: "892 tok/s · RTX 5090 C8" },
+      { value: "+43.7%", cls: "ok", label: "FastH3 Video vs FastVideo", sub: "-32.3% C1 latency · NVFP4" },
+      { value: "0", cls: "", label: "Python dependencies", sub: "CUDA · Metal · CPU" },
     ],
     primary: `Install ${RELEASE_VERSION}`,
+    perfCta: "Benchmarks",
     secondary: "View on GitHub",
     quickTitle: "Install and run",
+    quickLead: "One self-contained binary verified by SHA-256. Text serving needs no cuDNN or FFmpeg.",
     installTitle: "Installation commands",
     copyLabel: "Copy",
     copiedLabel: "Copied!",
     copyFailedLabel: "Copy was blocked. Select the command and copy it manually.",
-    installNote: "Installers verify checksums and configure PATH. Open a new terminal on macOS/Linux; PowerShell is ready immediately. Repeat the command to upgrade; models and configuration are preserved.",
-    runtimeNote: 'macOS uses Metal. Linux/WSL selects sm89 (CUDA 12.4) or sm120 (CUDA 12.8) when all visible GPUs report the matching compute capability. Compatible NVIDIA driver and CUDA/NCCL runtimes are required. Windows and Homebrew CUDA target sm89; Windows bundles CUDA/VC runtimes. Unsupported or mixed GPUs select CPU automatically, as does a CUDA load failure. Explicit CUDA fails when unavailable; missing matching assets also fail. <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/release-regression.md#prepare-the-candidate">Runtime requirements</a>.',
+    installNote: "Installers verify checksums and configure PATH. Open a new terminal on macOS/Linux; PowerShell is ready immediately. Rerun the same command to upgrade.",
+    runtimeNote: 'macOS selects Metal. Linux/WSL selects SM89 (CUDA 12.4) or SM120 (CUDA 12.8) when visible GPUs match; Windows targets SM89 and bundles CUDA/VC runtimes. Unsupported or mixed GPUs fall back to CPU automatically. <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/release-regression.md#prepare-the-candidate">Runtime requirements</a>.',
     runLabel: "Terminal chat",
-    serveLabel: "API server",
-    runNote: "Weights download on first use. Omit --disable-thinking to preserve the model template's default reasoning behavior.",
-    apiNote: 'API URL: <code>http://127.0.0.1:8000/v1</code>, model <code>ferrum</code>. API key authentication is off by default; enable it with <code>--api-key</code>, <code>FERRUM_API_KEY</code> or the <code>[server]</code> config field <code>api_key</code>. Clients send <code>Authorization: Bearer &lt;key&gt;</code>. <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/openai-api-compatibility.md">Streaming, tools and structured output</a>.',
-    defaultsNote: 'Defaults adapt execution and capacity to capabilities, hardware and memory; explicit settings prevail. v0.19.1 automatically enables faster Q6 prefill for compatible Qwen3.5 GGUF CUDA paths. <a href="https://github.com/sizzlecar/ferrum-infer-rs/pull/514">RTX 5090 paired latency comparison and limits</a>. Qualified SM120 GGUF paths can use 8-bit activation quantization and integer dot products. <code>--numerical-profile qwen3_5.f32-master</code> retains the original mixed-precision reference. Batch layouts can change output. <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/numerical-execution.zh.md">Numerical profiles</a> · <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/cache-product.md">Caching</a>.',
-    imageTitle: "Generate and edit images",
-    imageLead: 'P-H3-Image supports generation and ordered multi-reference editing on Linux CUDA SM89/SM120. <a href="https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo">Qwen-Image-2.1-Turbo</a> supports generation and editing with up to ten ordered references. Compatible requests batch automatically within the configured capacity. The v0.19.1 Qwen pose-transfer sample did not follow the second reference; <a href="https://github.com/sizzlecar/ferrum-infer-rs/releases/tag/v0.19.1">validation scope and image-quality limits</a>.',
-    ph3Setup: `Copy the <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/p-h3-image-cuda.json">P-H3 CUDA configuration</a> and set the model paths. On RTX 5090, install CUDA 12.8 runtime libraries and cuDNN 9.20 for CUDA 12. Ferrum finds cuDNN automatically. PNG generation and editing need no media tools. <a href="${IMAGE_GUIDE_URL}">Setup and capacity requirements</a>.`,
-    ph3ServeLabel: "P-H3: image API server",
-    ph3EditLabel: "P-H3: character and pose references",
-    imageMetalNote: 'Metal supports Qwen-Image generation and editing with a Q4_K_M GGUF DiT, FP8 text encoder and BF16 vision/VAE. Validated at 1024×1024 on an M4 Mac mini with 16 GiB unified memory. Use <code>--image-config</code> to select the backend, assets and memory budget.',
-    imageMetalSetup: 'Metal: <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/README.md#image-generation-and-editing">configuration and commands</a>.',
-    imageRunLabel: "CUDA: text to image",
-    imageEditLabel: "CUDA: edit one PNG",
-    imageServeLabel: "CUDA: image API server",
-    imageApi: 'HTTP: <code>POST /v1/images/generations</code> (JSON), <code>POST /v1/images/edits</code> (multipart). Qwen accepts up to ten ordered static 8-bit RGB/RGBA PNG references; P-H3 accepts up to eight ordered references through repeated <code>image[]</code> fields. For example, use a character as Picture 1 and a pose as Picture 2. PNG output is returned as <code>b64_json</code>; masks are unsupported.',
-    imageConfigNote: 'P-H3 requires <code>--image-config</code> and supports landscape output such as 2720×1536. Qwen’s directory preset supports up to 2048×2048, subject to capacity checks. P-H3 Metal is not supported.',
-    videoTitle: "Generate video with sound",
-    videoLead: 'FastH3-Omni-NVFP4-QAD runs on Linux CUDA SM120 (RTX 5090), with image, video and audio references. At least one image or video reference is required. Compatible requests share continuous denoising batches; capacity pressure can defer admission or reduce the active batch.',
-    videoSetup: `Set the model and output directories in the <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/fast-h3-rtx5090-ref2va.json">RTX 5090 preset</a>. It uses 29 GiB of managed GPU memory and shares the P-H3 CUDA and cuDNN libraries. MP4 output uses FFmpeg with libx264 and AAC on PATH. Only video references need ffprobe. Starting either H3 server from its model directory alone is tracked in <a href="${REPOSITORY}/issues/528">#528</a>. <a href="${VIDEO_GUIDE_URL}">Setup, reference formats and HTTP jobs</a>.`,
-    videoRunLabel: "Image reference to video",
-    videoServeLabel: "Video job API",
-    videoLimits: 'The qualified workload is 480p at 24 FPS with generated audio. 768p has limited functional evidence; long-reference workloads have not met their latency target. HTTP uses <code>POST /v1/videos</code>, status polling and a separate content download.',
-    releasePerformanceTitle: "v0.19.0 · RTX 5090 measurements",
-    releasePerformanceLead: "Qwen3.5-4B Q4_K_M · fixed server capacity 32, context/batch 2048 · pinned ShareGPT, 128–256 output tokens, ignore EOS · 64 requests × 2 repeats at each concurrency, plus 10 warmups per repeat. All 256 requests completed with zero errors; all repeats met P99 limits: TTFT 2000 ms, TPOT 50 ms, visible SSE text-event ITL 100 ms.",
-    releaseTextCaption: "Qwen3.5-4B · output tok/s; latency in ms",
-    releaseLatencyNote: "Throughput pools both repeats. Latency cells show the range of per-repeat P50 / P99, not pooled percentiles. TPOT uses the last visible text event; ITL measures successive nonempty SSE text events. Strict single-token ITL is unavailable; event/usage mismatches are retained.",
-    releaseResourceNote: "Sampled peaks across the whole text sweep, including startup/warmups: 7.07 GiB device-total VRAM and 3.55 GiB process RSS. All 377 GPU and 379 host samples succeeded. Device totals include driver/other processes; sampled peaks are lower bounds.",
-    releaseImageRows: [
-      ["P-H3 · 2720×1536", "Single edit: 24.04 s. C8: eight distinct references, 8/8 completed, zero request errors, 116.73 s total (0.06853 images/s). E2E P50/P99: 82.49/116.42 s; measured P99 met the 120 s limit. Capacity 8; W4A8 text/DiT, INT8 VAE, F16 prompt expansion."],
-      ["Image correctness", "P-H3 two-reference character-and-pose editing passed CLI/API checks with identical PNG bytes. Qwen-Image-2.1-Turbo passed CLI/API generation and four concurrent edits with distinct references at 512×512, FP8 Linear; all four edits retained the subject and applied the requested change."],
+    serveLabel: "OpenAI-compatible server",
+    runNote: "Weights download on first use. Omit <code>--disable-thinking</code> to keep the model template's default reasoning behavior.",
+    apiNote: 'Base URL: <code>http://127.0.0.1:8000/v1</code>, model <code>ferrum</code>. Supports Chat Completions, stateless Responses, SSE streaming, tool calling, and strict JSON Schema. Optional bearer auth via <code>--api-key</code>, <code>FERRUM_API_KEY</code>, or <code>[server] api_key</code>. <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/openai-api-compatibility.md">API compatibility</a> · <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/agent-serving.md">Agent serving</a>.',
+    defaultsNote: 'Execution and capacity defaults adapt to available hardware memory; explicit flags take precedence. Compatible Qwen3.5 GGUF CUDA paths automatically use Q6 prefill acceleration. <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/numerical-execution.zh.md">Numerical profiles</a> · <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/cache-product.md">Caching</a>.',
+    imageTitle: "Image generation and editing",
+    imageLead: 'Native <a href="https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo">Qwen-Image-2.1-Turbo</a> (up to 10 ordered PNG references on Linux CUDA and Apple Silicon Metal) and <strong>P-H3-Image</strong> (up to 8 ordered references with continuous batching on Linux CUDA SM89/SM120). Open <code>/playground</code> on any running image server for browser generation and editing.',
+    ph3Setup: `P-H3 uses the Comfy W4A8 text encoder/DiT, INT8 VAE, and native prompt expansion. Copy the <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/p-h3-image-cuda.json">P-H3 CUDA config</a> and install CUDA 12.8 + cuDNN 9.20 for CUDA 12 (no FFmpeg needed for PNG). <a href="${IMAGE_GUIDE_URL}#p-h3-setup">P-H3 setup</a>.`,
+    ph3ServeLabel: "P-H3: image API server (continuous batching)",
+    ph3EditLabel: "P-H3: character + pose ordered edit (2720×1536)",
+    imageMetalNote: `Metal runs Qwen-Image-2.1-Turbo with a Q4_K_M GGUF DiT, FP8 text encoder, and BF16 vision/VAE — validated at 1024×1024 on a 16 GiB M4 Mac mini. <a href="${IMAGE_GUIDE_URL}#metal">Metal setup &amp; commands</a>.`,
+    imageRunLabel: "Qwen-Image CUDA: text to image (FP8)",
+    imageEditLabel: "Qwen-Image CUDA: edit PNG reference",
+    imageServeLabel: "Qwen-Image CUDA: image API server",
+    imageApi: 'Endpoints: <code>POST /v1/images/generations</code> (JSON) and <code>POST /v1/images/edits</code> (multipart with repeated ordered <code>image[]</code> PNGs). Returns PNG in <code>b64_json</code>; masks are unsupported. P-H3 Metal is not supported.',
+    videoTitle: "Audio-video generation (FastH3-Omni)",
+    videoLead: "Native <code>FastVideo/FastH3-Omni-NVFP4-QAD</code> audio-video generation on Linux CUDA (RTX 5090), accepting image, video, and audio references with step-boundary continuous batching and asynchronous <code>/v1/videos</code> jobs.",
+    videoSetup: `Configure model and output directories in the <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/fast-h3-rtx5090-ref2va.json">RTX 5090 preset</a> (29 GiB managed GPU budget; shares P-H3 CUDA/cuDNN libraries; uses system FFmpeg for H.264/AAC MP4). Direct directory startup without JSON is tracked in <a href="${REPOSITORY}/issues/528">#528</a>. <a href="${VIDEO_GUIDE_URL}">Video guide</a>.`,
+    videoRunLabel: "CLI: 5 s 480p video + audio from PNG reference",
+    videoServeLabel: "HTTP: async /v1/videos server",
+    videoLimits: "Qualified workload: 832×480, 24 FPS, 124 frames (5 s) with synchronized audio. Capacity pressure can defer admission or reduce active batch size cleanly without failing accepted requests; long-reference runs complete but exceed the latency target, and 768p has single-run functional evidence only.",
+    perfTitle: "Performance",
+    perfLead: "Paired same-GPU measurements on RTX 5090 using identical source weights and pinned workloads. Both wins and gaps (such as Qwen3-30B GPTQ and GPT-OSS C16 vs vLLM) are reported below.",
+    chartTextTitle: "Text Serving · Output tok/s (higher ↑)",
+    chartVideoTitle: "FastH3 Video DiT · 480p 5s (vs FastVideo)",
+    legendFerrum: "Ferrum",
+    legendBase: "Baseline",
+    videoBarC1: "C1 Median Latency (lower ↓)",
+    videoBarC2: "C2 Continuous Batching (higher ↑)",
+    chartCalloutTitle: "Native Image Serving & Multi-Reference Editing",
+    chartCalloutLine1: "P-H3-Image (2720×1536, C8): 4.03–4.05 images/min · 8/8 ≤ 120 s",
+    chartCalloutLine2: "Qwen-Image-2.1-Turbo: up to 10 refs on CUDA FP8 & 16 GiB M4 Metal",
+    textTableCaption: "Text · Qwen3.5-4B Q4_K_M vs llama.cpp b12069",
+    textTableSub: "RTX 5090 · v0.19.1 candidate · 64 req × 2 repeats · capacity 32 · both pass P99 limits (TTFT ≤500 ms, TPOT ≤50 ms, ITL ≤100 ms)",
+    textTableHeaders: ["C", "TTFT P50 (F / ref)", "TTFT P99 (F / ref)", "Output tok/s (F / ref)", "Speedup"],
+    videoTableCaption: "Video · FastH3-Omni NVFP4 vs FastVideo",
+    videoTableSub: "RTX 5090 · 480p 5 s (124 frames, 24 fps, 36L decoder + audio) · 29 GiB cap · 3 paired repeats (24/24 valid; all Ferrum cells ≤120 s)",
+    videoTableHeaders: ["Measurement", "Ferrum (3-run range)", "FastVideo (3-run range)", "Paired ratio (95% CI)"],
+    videoRows: [
+      ["C1 median latency", "55.02–55.88 s", "80.39–83.18 s", "0.677× [0.651, 0.703] (-32.3%)"],
+      ["C2 throughput (continuous batching)", "1.043–1.050 clips/min", "0.714–0.740 clips/min", "1.437× [1.367, 1.511] (+43.7%)"],
     ],
-    releasePerformanceNote: `P-H3 is one C1/C8 repetition, not proof of stable production P99. Its RSS sampler lost one of 585 observations: observed peak 39.13 GiB is incomplete; VRAM was not sampled. Non-streaming images have no TTFT/TPOT/ITL. These are historical v0.19.0 measurements, not a controlled speedup over a different day or WSL memory configuration; no new llama.cpp/vLLM baseline was run. <a href="${VALIDATION_URL}">Exact configuration, results and limitations</a> · <a href="${REPOSITORY}/releases/tag/v0.19.0">v0.19.0 release notes</a>.`,
-    imagePerformanceTitle: "Historical Qwen-Image vs vLLM-Omni",
-    imagePerformanceLabel: "Historical image comparison · v0.15.0 candidate",
-    imagePerformanceLead: "v0.15.0 candidate measurements · RTX 5090 · 8 steps · FP8 text encoder/DiT, BF16 VAE. Four paired pre-release runs per workload; 640 measured requests, zero errors. Mean images/s; C is client concurrency.",
+    imageTableCaption: "Image · P-H3-Image 2720×1536 Editing",
+    imageTableSub: "RTX 5090 · W4A8 text/DiT, INT8 VAE, F16 prompt expansion · 8 steps · capacity 8 · 2 runs (8/8 ≤120 s)",
+    imageTableHeaders: ["Workload", "End-to-end time (2 runs)", "Throughput", "Latency P50 / P99"],
+    ph3Rows: [
+      ["C1 (1 reference)", "26.94 / 23.65 s", "—", "26.94 / 23.65 s"],
+      ["C8 (8 distinct references)", "119.13 / 118.40 s", "4.03 / 4.05 images/min", "87.24 / 118.76 s; 86.38 / 118.08 s"],
+    ],
+    evidenceLinks: `Full paired reports: <a href="${REPOSITORY}/pull/514">Qwen3.5-4B Q6 (#514)</a> · <a href="${REPOSITORY}/blob/main/docs/goal-fast-h3-video-5090.zh.md#9-%E5%BD%93%E5%89%8D%E8%BF%9B%E5%BA%A6%E4%B8%8E%E4%B8%8B%E4%B8%80%E6%AD%A5">FastH3 video</a> · <a href="${REPOSITORY}/blob/main/docs/performance-rtx5090-p-h3-20261111.md">P-H3 image</a> · <a href="${REPOSITORY}/blob/main/docs/performance-rtx5090-popular-models-20261101.md">4B/9B/30B/35B</a> · <a href="${REPOSITORY}/blob/main/docs/performance-rtx5090-gpt-oss-20261102.md">GPT-OSS</a>.`,
+    fullMatrixSummary: "Full RTX 5090 model matrix (9 weights) & GPT-OSS latency / VRAM details",
+    fullMatrixHeaders: ["Model / weights", "Version", "Ref", "C8 tok/s (F / ref)", "C16 tok/s (F / ref)", "SLO: C8 / C16"],
+    fullMatrixNote: "P99 limits for 4B/9B/30B/35B/GPT-OSS: TTFT 2000 ms, TPOT 50 ms, visible SSE ITL 100 ms. Ferrum uses F16 activations/KV on BF16-source and 35B runs while vLLM uses BF16. Qwen3-30B GPTQ remains behind vLLM; small pooled leads on 9B BF16 and 35B reverse across repeats.",
+    gptOssCaption: "GPT-OSS-20B MXFP4 · v0.18.4 R11 vs vLLM 0.31.0 (ms, P50 / P99)",
+    gptOssHeaders: ["C", "Engine", "tok/s", "TTFT", "TPOT", "SSE ITL"],
+    gptOssNote: "Whole-sweep peak VRAM / process RSS: Ferrum 15.98–16.17 / 1.18–1.19 GiB; vLLM 29.94 / 3.15 GiB (vLLM preallocates KV and reports EngineCore RSS only). C16 TTFT remains higher than vLLM.",
+    methodologySummary: "SLO optimization objective & sampling methodology",
+    goal: "Objective: maximize valid output throughput subject to TTFT, TPOT, and ITL quantile SLOs.",
+    goalContext: "Fix hardware, model, and output policy; optimize execution policy π ∈ Π under predeclared percentile limits and minimum completion rate ρ.",
+    goalMathLabel: "Maximize valid output tokens from requests completed within fixed window T, divided by T, over eligible execution policies pi; require each latency percentile limit and completion fraction at least rho.",
+    goalDefinitions: [
+      "W fixes requests and arrival schedule; T > 0 fixes the measurement window and cutoff. N_out counts only valid output tokens from requests completed by cutoff.",
+      'L_k is the latency distribution, Q_p_k its quantile, and S_k its SLO cap. TTFT includes queueing; missing samples never pass. <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/performance-rtx5090-gpt-oss-20261102.md">Sampling rules</a>.',
+      "C is the completion fraction of W; rejected, failed, timed-out, and unfinished requests remain in the denominator. Small engineering samples do not certify long-horizon production tail SLOs.",
+    ],
+    historicalSummary: "Historical v0.15.0 Qwen-Image vs vLLM-Omni comparison",
+    imagePerformanceLead: "v0.15.0 candidate · RTX 5090 · 8 steps · FP8 text/DiT, BF16 VAE · 640 measured requests, zero errors (mean images/s).",
     imageTasks: { generation: "generation", editing: "editing" },
     workloadLabel: "Workload",
-    imagePerformanceNote: `Both implementations met P99 limits of 20 / 5 / 30 / 30 seconds, in row order. *2K editing is approximately equal: its 95% ratio interval, 0.9976–1.0077, includes 1. Resident-service measurements do not represent cold CLI defaults. <a href="${IMAGE_PERFORMANCE_URL}">Configuration, latency and memory</a>.`,
-    textPerformanceLabel: "Historical text results · 0.13 candidate",
-    supportTitle: "Architectures and formats",
+    ratio: "Ferrum / ref",
+    imagePerformanceNote: `Both engines met P99 limits (20 / 5 / 30 / 30 s). *2048² editing is within noise (95% CI 0.9976–1.0077). <a href="${IMAGE_PERFORMANCE_URL}">Details</a>.`,
+    supportTitle: "Supported scope",
     supportRows: [
       ["Text architectures", "Llama, Mistral, Qwen2, Qwen3 dense/MoE, Qwen3.5 hybrid dense/MoE, Gemma 3 text."],
-      ["Weights", "GGUF, including Q4_K/Q5_K/Q6_K/Q8_0; SafeTensors. Selected CUDA paths: GPTQ INT4, compressed-tensors INT4, block-FP8."],
-      ["Specific paths", "Gemma 4 compressed-tensors W4A16 and GPT-OSS MXFP4: CUDA. PQ2_0: complete-model validation on Metal; CUDA operator coverage only."],
-      ["Images", "P-H3-Image generation and multi-reference editing on Linux CUDA SM89/SM120. Qwen-Image-2.1-Turbo generation and editing with up to ten ordered PNG references on Linux CUDA and Metal; M4 Metal validated at 1024×1024 with the configuration above."],
+      ["Weight formats", "GGUF (Q4_K / Q5_K / Q6_K / Q8_0) and SafeTensors."],
+      ["CUDA quantization", "Selected paths: GPTQ INT4, compressed-tensors INT4, block-FP8; Gemma 4 CT W4A16; GPT-OSS MXFP4."],
+      ["PQ2_0", "Complete-model validation on Metal; CUDA operator coverage only."],
+      ["Images", "Qwen-Image-2.1-Turbo (CUDA & Metal, up to 10 refs); P-H3-Image (Linux CUDA SM89/SM120, up to 8 refs)."],
+      ["Video", "FastH3-Omni-NVFP4-QAD on Linux CUDA RTX 5090 (image, video, and audio references; H.264/AAC MP4)."],
     ],
-    supportNote: 'Support varies by architecture, format and backend. CPU is a compatibility backend; text support does not imply vision support. Embedding, ASR and TTS APIs were removed in 0.14.0. <a href="https://github.com/sizzlecar/ferrum-infer-rs/releases/tag/v0.14.0">Release notes</a> · <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/release-regression-catalog.md">Validation scope</a>.',
-    performanceTitle: "Historical 27B throughput",
-    performanceLead: "RTX 5090 · Qwen3.8-27B · frozen ShareGPT workload. Accepted 0.13 candidate measurements: fixed 32 slots, context/batch 2048; 200 requests × 2 repeats per cell, 8 warmups per repeat, zero protocol errors. These tables fix the request count and use each repeat’s actual elapsed time, rather than a fixed window. Output tok/s = total output tokens / total measured time; C in the tables is client concurrency.",
-    ggufCaption: "GGUF Q4_K_M · same weights",
-    ctCaption: "Compressed-tensors INT4 · group size 32",
-    concurrency: "C",
-    ratio: "Ferrum / baseline",
-    performanceNote: 'Several historical cells fail latency SLOs. CT C32’s second repeat reached <strong>78.91%</strong>; 80% was not met in every repeat. CT uses FP16 activations/KV in Ferrum versus BF16 in vLLM (KV inferred from its auto setting). Same GGUF weights do not imply identical arithmetic. <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/performance-popular-models-p0.zh.md">Full historical results</a> include latency percentiles, memory and quality limits.',
-    projectTitle: "An evolving open-source project",
-    projectBody: "Ferrum uses AI-assisted development and iterates quickly. Internal APIs may change; model coverage and performance evolve. Quality remains a priority through correctness checks, model validation and honest reporting of failures. Personal GPU resources are limited; hardware access and contributions are welcome.",
-    attribution: 'Thanks to <a href="https://github.com/vllm-project/vllm">vLLM</a> and <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a> for code and implementation references. Component licenses and notices are preserved.',
-    docsLabel: "Documentation",
-    releaseLabel: `${RELEASE_VERSION} release`,
+    supportNote: 'Support depends on architecture, format, and backend; text support does not imply vision support, and CPU is a compatibility backend. Embedding, ASR, TTS, and legacy APIs were retired in v0.14.0. <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/release-regression-catalog.md">Validation catalog</a>.',
+    projectTitle: "Engineering & transparency",
+    projectBody: "Ferrum is built with heavy AI-assisted development, enforced by 8,600+ Rust tests, byte-level and ULP numerical checks, paired same-hardware benchmarks, and production fallback image-serving traffic on NVIDIA L20. Internal Rust APIs are still evolving; bug reports with hardware details and reproducible workloads are welcome.",
+    attribution: 'Thanks to <a href="https://github.com/vllm-project/vllm">vLLM</a> and <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a> for reference implementations and inspiration. Component licenses and notices are preserved.',
+    docsLabel: "Read the README",
+    releaseLabel: `v${RELEASE_VERSION} release`,
     footer: "Ferrum · MIT licensed",
   },
   zh: {
@@ -251,89 +331,122 @@ const pages = {
     path: "/zh/",
     alternatePath: "/",
     alternateLabel: "English",
-    title: "Ferrum — Rust 文本、图像与视频推理",
-    description: "一个 Rust 二进制提供本地大模型推理、图像生成和编辑、FastH3 视频生成，以及 CLI 和 HTTP API。",
-    nav: [["快速开始", "#quick-start"], ["图像", "#images"], ["支持范围", "#support"], ["吞吐结果", "#performance"], ["项目说明", "#project"]],
-    eyebrow: `v${RELEASE_VERSION} · 已发布`,
-    h1: "对话、生图与视频，<br>一个 Rust 二进制。",
-    lead: "本地运行大模型、P-H3、Qwen-Image 与 FastH3，提供 CLI 和 HTTP API；文本与图像服务支持 OpenAI 兼容接口。",
-    goal: "目标：在满足 TTFT、TPOT、ITL SLO 的前提下，最大化输出吞吐。",
-    goalContext: "固定硬件、模型与输出策略，在预设 SLO 下从可用策略集合 Π 中选择执行策略 π。",
-    goalMathLabel: "在可用执行策略π中，最大化固定窗口T内成功完成请求的有效输出token数除以T，并满足各延迟分位上限及最低完成比例ρ。",
-    goalDefinitions: [
-      "W 固定请求集合与到达时序；T > 0 为固定测量窗口，结束即共同统计截止。N_out 只计窗口内成功完成请求的有效输出 token。",
-      'L_k 为延迟采样分布，Q_p_k 为指定分位数，S_k 为上限。TTFT 包含排队；缺失延迟不视为达标。<a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/performance-popular-models-p0.zh.md">采样规则</a>。',
-      "C 为同一 W 在截止前成功完成的比例，分母包含拒绝、失败、超时和未完成请求；p_k、S_k 与 0 < ρ ≤ 1 均须预先给定。",
+    title: "Ferrum — 单 Rust 二进制完成文本、图像与视频推理",
+    description: "一个 Rust 二进制完成文本 LLM、图像生成/编辑与 FastH3 音视频推理，无 Python 运行时依赖，支持 Metal、CUDA（SM89/SM120）与 CPU。",
+    nav: [
+      ["安装", "#quick-start"],
+      ["图像", "#images"],
+      ["视频", "#video"],
+      ["性能", "#performance"],
+      ["支持范围", "#support"],
+      ["项目", "#project"],
+    ],
+    eyebrow: `v${RELEASE_VERSION} · MIT · 单 Rust 二进制`,
+    h1: "文本、图像与视频，<br>一个 Rust 二进制。",
+    lead: "无 Python 运行时依赖的高并发 LLM、多参考图编辑与音视频 DiT 推理引擎。支持 Apple Silicon（Metal）、NVIDIA CUDA（SM89/SM120）和 CPU，提供 OpenAI 兼容 API、连续批处理与内置 <code>/playground</code> 页面；目前已在 NVIDIA L20 承担线上兜底生图流量。",
+    heroMetrics: [
+      { value: "1.85×", cls: "accent", label: "Qwen3.5-4B 对比 llama.cpp", sub: "1,525 tok/s · RTX 5090 C16" },
+      { value: "108.8%", cls: "accent", label: "GPT-OSS-20B 对比 vLLM", sub: "892 tok/s · RTX 5090 C8" },
+      { value: "+43.7%", cls: "ok", label: "FastH3 视频对比 FastVideo", sub: "C1 延迟 -32.3% · NVFP4" },
+      { value: "0", cls: "", label: "Python 运行时依赖", sub: "CUDA · Metal · CPU" },
     ],
     primary: `安装 ${RELEASE_VERSION}`,
+    perfCta: "性能实测",
     secondary: "查看 GitHub",
     quickTitle: "安装与使用",
+    quickLead: "单个自带 SHA-256 校验的可执行文件；纯文本场景不需要 cuDNN 或 FFmpeg。",
     installTitle: "安装命令",
     copyLabel: "复制",
     copiedLabel: "已复制",
     copyFailedLabel: "浏览器未允许复制，请选中命令后手动复制。",
-    installNote: "安装器校验发布包并配置 PATH。macOS/Linux 安装后打开新终端，PowerShell 当前会话即可使用。再次执行即可升级，模型与配置保留。",
-    runtimeNote: 'macOS 使用 Metal。Linux/WSL 在全部可见 GPU 计算能力匹配时选择 sm89（CUDA 12.4）或 sm120（CUDA 12.8），需兼容的 NVIDIA 驱动及 CUDA/NCCL 运行库。Windows 与 Homebrew CUDA 面向 sm89；Windows 包内含 CUDA/VC 运行库。自动模式在 GPU 不受支持、混合架构或 CUDA 无法启动时回退 CPU；显式 CUDA 不满足条件或缺少对应资产会报错。<a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/release-regression.md#prepare-the-candidate">运行环境要求</a>。',
+    installNote: "安装器校验发布包哈希并配置 PATH。macOS/Linux 安装后打开新终端，PowerShell 当前会话即可使用；再次执行即可升级。",
+    runtimeNote: 'macOS 自动选择 Metal；Linux/WSL 按显卡架构选择 SM89（CUDA 12.4）或 SM120（CUDA 12.8）；Windows 面向 SM89 并内置 CUDA/VC 运行库。不支持或混合架构时自动回退 CPU。<a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/release-regression.md#prepare-the-candidate">运行环境要求</a>。',
     runLabel: "终端对话",
-    serveLabel: "API 服务",
-    runNote: "首次运行自动下载权重；删除 --disable-thinking 即恢复模型模板默认的思考行为。",
-    apiNote: 'API 地址：<code>http://127.0.0.1:8000/v1</code>，模型名 <code>ferrum</code>。API Key 鉴权默认关闭，可用 <code>--api-key</code>、<code>FERRUM_API_KEY</code> 或配置 <code>[server]</code> 下的 <code>api_key</code> 开启；客户端发送 <code>Authorization: Bearer &lt;key&gt;</code>。<a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/openai-api-compatibility.md">流式输出、工具与结构化输出</a>。',
-    defaultsNote: '默认执行与容量按声明能力、硬件和内存选择，显式设置优先。v0.19.1 为兼容的 Qwen3.5 GGUF CUDA 路径自动启用 Q6 prefill 加速。<a href="https://github.com/sizzlecar/ferrum-infer-rs/pull/514">RTX 5090 同次对照延迟实测与限制</a>。合资格的 SM120 GGUF 路径可采用 8 位激活量化及整数点积。<code>--numerical-profile qwen3_5.f32-master</code> 保留原混合精度参考路径；批布局可能改变输出。<a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/numerical-execution.zh.md">数值策略</a> · <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/cache-product.md">缓存说明</a>。',
-    imageTitle: "图像生成与编辑",
-    imageLead: 'P-H3-Image 在 Linux CUDA SM89/SM120 上支持生图和有序多参考图编辑。<a href="https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo">Qwen-Image-2.1-Turbo</a> 支持生图和最多十张有序参考图编辑。兼容请求在配置容量内自动合批。v0.19.1 的 Qwen 姿势迁移样例未遵循第二张参考图；<a href="https://github.com/sizzlecar/ferrum-infer-rs/releases/tag/v0.19.1">查看验收范围与画质限制</a>。',
-    ph3Setup: `复制 <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/p-h3-image-cuda.json">P-H3 CUDA 配置</a>，填入模型路径。RTX 5090 使用 CUDA 12.8 运行库和 CUDA 12 版 cuDNN 9.20。Ferrum 会自动找到 cuDNN，生成和编辑 PNG 均无需安装媒体工具。<a href="${IMAGE_GUIDE_URL}">安装步骤和容量要求</a>。`,
-    ph3ServeLabel: "P-H3 图像 API 服务",
-    ph3EditLabel: "P-H3 人物与姿势双参考图",
-    imageMetalNote: 'Metal 支持 Qwen-Image 生图与编辑，使用 Q4_K_M GGUF DiT、FP8 文本编码器和 BF16 视觉编码器/VAE。已在 M4 Mac mini、16 GiB 统一内存上验证 1024×1024。通过 <code>--image-config</code> 配置后端、资产和内存预算。',
-    imageMetalSetup: 'Metal：<a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/README_zh.md#图像生成与编辑">配置与使用命令</a>。',
-    imageRunLabel: "CUDA 文生图",
-    imageEditLabel: "CUDA 编辑单张 PNG",
-    imageServeLabel: "CUDA 图像 API 服务",
-    imageApi: 'HTTP：<code>POST /v1/images/generations</code> 接收 JSON，<code>POST /v1/images/edits</code> 接收 multipart。Qwen 接受最多十张有序的静态 8 位 RGB/RGBA PNG 参考图；P-H3 通过重复 <code>image[]</code> 字段接受最多八张有序参考图，例如 Picture 1 为人物、Picture 2 为姿势。返回 PNG 的 <code>b64_json</code>；不支持 mask。',
-    imageConfigNote: 'P-H3 必须使用 <code>--image-config</code>，支持 2720×1536 等横向尺寸。Qwen 本地目录预设最高支持 2048×2048，仍须满足容量检查。P-H3 不支持 Metal。',
-    videoTitle: "生成带声音的视频",
-    videoLead: 'FastH3-Omni-NVFP4-QAD 在 Linux CUDA SM120（RTX 5090）上运行，支持图片、视频与音频参考，至少需要一个图片或视频参考。兼容请求共享连续去噪批次；容量不足时可以等待准入或缩小活动批次。',
-    videoSetup: `在 <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/fast-h3-rtx5090-ref2va.json">RTX 5090 预设</a>中填入模型目录和输出目录。预设使用 29 GiB 托管显存，与 P-H3 共用 CUDA 和 cuDNN。输出 MP4 使用系统 PATH 中支持 libx264 和 AAC 的 FFmpeg；只有输入参考视频才需要 ffprobe。从模型目录直接启动 P-H3 或 FastH3 的进展见 <a href="${REPOSITORY}/issues/528">#528</a>。<a href="${VIDEO_GUIDE_URL}">安装步骤、参考格式与 HTTP 任务</a>。`,
-    videoRunLabel: "图片参考生成视频",
-    videoServeLabel: "视频任务 API",
-    videoLimits: '已验证的主要负载为 480p、24 FPS，包含生成音频。768p 仅有有限功能证据，长参考视频尚未达到延迟目标。HTTP 使用 <code>POST /v1/videos</code> 提交，轮询状态后单独下载视频。',
-    releasePerformanceTitle: "v0.19.0 · RTX 5090 实测",
-    releasePerformanceLead: "Qwen3.5-4B Q4_K_M · 固定服务容量 32、上下文/批处理 2048 · 固定 ShareGPT，输出 128–256 token、忽略 EOS · 每档并发 64 请求 × 2 轮，每轮另预热 10 次。共 256 请求全部完成、零错误；各轮均满足 P99 上限：TTFT 2000 ms、TPOT 50 ms、可见 SSE 文本事件 ITL 100 ms。",
-    releaseTextCaption: "Qwen3.5-4B · 输出 token/s；延迟单位 ms",
-    releaseLatencyNote: "吞吐按两轮总量合并计算。延迟单元格列出各轮 P50 / P99 的范围，不是合并分位数。TPOT 截至最后可见文本事件；ITL 为相邻非空 SSE 文本事件间隔。严格单 token ITL 不可得；保留事件数与 usage 不一致的请求。",
-    releaseResourceNote: "整个文本测试（含启动与预热）的采样峰值：整卡显存 7.07 GiB、进程 RSS 3.55 GiB。377 次 GPU、379 次 Host 采样全部成功。整卡值包含驱动及其他进程；采样峰值是下界。",
-    releaseImageRows: [
-      ["P-H3 · 2720×1536", "单张编辑 24.04 秒。C8 使用八张不同参考图：8/8 完成、零请求错误，总耗时 116.73 秒（0.06853 张/秒）；E2E P50/P99 为 82.49/116.42 秒，实测 P99 满足 120 秒上限。容量固定 8；W4A8 文本/DiT、INT8 VAE、F16 扩写。"],
-      ["图像正确性", "P-H3 人物与姿势双参考图编辑通过 CLI/API 检查，相同输入得到相同 PNG。Qwen-Image-2.1-Turbo 在 512×512、FP8 Linear 下通过 CLI/API 生图及四张不同参考图的并发编辑；四张均保留主体并完成要求的修改。"],
+    serveLabel: "OpenAI 兼容 HTTP 服务",
+    runNote: "首次运行自动下载权重；去掉 <code>--disable-thinking</code> 即可恢复模型模板默认的思考行为。",
+    apiNote: 'API 地址：<code>http://127.0.0.1:8000/v1</code>，模型名 <code>ferrum</code>。支持 Chat Completions、无状态 Responses、SSE 流式输出、工具调用和严格 JSON Schema；可选通过 <code>--api-key</code>、<code>FERRUM_API_KEY</code> 或 <code>[server] api_key</code> 开启 Bearer 鉴权。<a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/openai-api-compatibility.md">API 兼容说明</a> · <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/agent-serving.md">Agent 服务</a>。',
+    defaultsNote: '执行策略与容量默认按硬件内存自动适配，显式参数优先。兼容的 Qwen3.5 GGUF CUDA 路径自动启用 Q6 prefill 加速。<a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/numerical-execution.zh.md">数值执行策略</a> · <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/cache-product.md">缓存说明</a>。',
+    imageTitle: "图像生成与多图编辑",
+    imageLead: '原生支持 <a href="https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo">Qwen-Image-2.1-Turbo</a>（Linux CUDA 与 Apple Silicon Metal，最多 10 张有序 PNG 参考图）及 <strong>P-H3-Image</strong>（Linux CUDA SM89/SM120，最多 8 张参考图与连续批处理）。启动图像服务后可直接访问内置 <code>/playground</code> 页面。',
+    ph3Setup: `P-H3 使用 Comfy W4A8 文本编码器/DiT、INT8 VAE 与原生提示词扩写。复制 <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/p-h3-image-cuda.json">P-H3 CUDA 配置</a>，安装 CUDA 12.8 与 CUDA 12 版 cuDNN 9.20（纯 PNG 无需 FFmpeg）。<a href="${IMAGE_GUIDE_URL}#p-h3-setup">P-H3 安装指南</a>。`,
+    ph3ServeLabel: "P-H3：图像 API 服务（连续批处理）",
+    ph3EditLabel: "P-H3：人物 + 姿势有序编辑（2720×1536）",
+    imageMetalNote: `Metal 支持 Qwen-Image-2.1-Turbo（Q4_K_M GGUF DiT + FP8 文本编码器 + BF16 视觉/VAE），已在 16 GiB M4 Mac mini 上验证 1024×1024 生图与编辑。<a href="${IMAGE_GUIDE_URL}#metal">Metal 配置与命令</a>。`,
+    imageRunLabel: "Qwen-Image CUDA：文生图（FP8）",
+    imageEditLabel: "Qwen-Image CUDA：编辑参考 PNG",
+    imageServeLabel: "Qwen-Image CUDA：图像 API 服务",
+    imageApi: 'HTTP 接口：<code>POST /v1/images/generations</code>（JSON）与 <code>POST /v1/images/edits</code>（multipart 重复 <code>image[]</code> 有序参考图）。返回 <code>b64_json</code> PNG，不支持 mask；P-H3 暂不支持 Metal。',
+    videoTitle: "音视频联合生成（FastH3-Omni）",
+    videoLead: "在 Linux CUDA（RTX 5090）上原生运行 <code>FastVideo/FastH3-Omni-NVFP4-QAD</code>，支持图片、视频与音频有序参考、去噪步边界连续批处理与异步 <code>/v1/videos</code> 作业。",
+    videoSetup: `在 <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/fast-h3-rtx5090-ref2va.json">RTX 5090 预设</a>中设置模型与输出目录（29 GiB 托管显存预算，与 P-H3 共用 CUDA/cuDNN，系统 FFmpeg 输出 H.264/AAC MP4）。直接传模型目录免 JSON 启动由 <a href="${REPOSITORY}/issues/528">#528</a> 跟踪。<a href="${VIDEO_GUIDE_URL}">视频指南</a>。`,
+    videoRunLabel: "CLI：单参考图生成 5 秒 480p 音视频",
+    videoServeLabel: "HTTP：异步 /v1/videos 服务",
+    videoLimits: "已验证主负载为 832×480、24 FPS、124 帧（5 秒）含同步音频。容量受压时可自动延迟准入或缩批，不直接让已接纳请求失败；长参考可完成但超出延迟目标，768p 仅有单次功能验证。",
+    perfTitle: "性能实测",
+    perfLead: "以下均在同一张 RTX 5090、相同源权重和固定工作负载下完成同机配对测量；领先项与落后项（如 Qwen3-30B GPTQ、GPT-OSS C16 对比 vLLM）均如实保留。",
+    chartTextTitle: "文本服务 · 输出吞吐 tok/s（越高越好 ↑）",
+    chartVideoTitle: "FastH3 视频 DiT · 480p 5 秒（对比 FastVideo）",
+    legendFerrum: "Ferrum",
+    legendBase: "对照组",
+    videoBarC1: "C1 中位耗时（越低越好 ↓）",
+    videoBarC2: "C2 连续批处理吞吐（越高越好 ↑）",
+    chartCalloutTitle: "原生图像服务与多参考图编辑",
+    chartCalloutLine1: "P-H3-Image（2720×1536，C8）：4.03–4.05 张/分钟 · 8/8 ≤ 120 秒",
+    chartCalloutLine2: "Qwen-Image-2.1-Turbo：CUDA FP8 最多 10 参考图 & 16 GiB M4 Metal",
+    textTableCaption: "文本 · Qwen3.5-4B Q4_K_M 对比 llama.cpp b12069",
+    textTableSub: "RTX 5090 · v0.19.1 候选版 · 每格 64 请求 × 2 轮 · 容量 32 · 双方均过 P99 门限（TTFT ≤500 ms / TPOT ≤50 ms / ITL ≤100 ms）",
+    textTableHeaders: ["并发", "TTFT P50（F / 对照）", "TTFT P99（F / 对照）", "吞吐 tok/s（F / 对照）", "倍率"],
+    videoTableCaption: "视频 · FastH3-Omni NVFP4 对比 FastVideo",
+    videoTableSub: "RTX 5090 · 480p 5 秒（124 帧、24 fps、36 层解码器 + 音频）· 29 GiB 预算 · 3 轮配对（24/24 有效，Ferrum 全部 ≤120 秒）",
+    videoTableHeaders: ["指标", "Ferrum（三轮范围）", "FastVideo（三轮范围）", "配对比值（95% 置信区间）"],
+    videoRows: [
+      ["C1 中位耗时", "55.02–55.88 秒", "80.39–83.18 秒", "0.677× [0.651, 0.703] (-32.3%)"],
+      ["C2 吞吐（连续批处理）", "1.043–1.050 视频/分钟", "0.714–0.740 视频/分钟", "1.437× [1.367, 1.511] (+43.7%)"],
     ],
-    releasePerformanceNote: `P-H3 仅一轮 C1/C8，不能证明稳定生产 P99。RSS 采样 585 次中缺失一次，观测峰值 39.13 GiB 不完整；未采集显存。非流式图像不适用 TTFT/TPOT/ITL。这是历史 v0.19.0 实测，未把跨日期或不同 WSL 内存配置的差值作为受控加速比；本轮未重测 llama.cpp/vLLM。<a href="${VALIDATION_URL}">精确配置、结果与限制</a> · <a href="${REPOSITORY}/releases/tag/v0.19.0">v0.19.0 发布说明</a>。`,
-    imagePerformanceTitle: "历史 Qwen-Image 对比 vLLM-Omni",
-    imagePerformanceLabel: "历史图像对比 · v0.15.0 候选",
-    imagePerformanceLead: "v0.15.0 候选版实测 · RTX 5090 · 8 步 · 文本编码器/DiT FP8、VAE BF16。每项 4 对发布候选配对测试，共 640 个正式请求，零错误。单位：张/秒；C 为客户端并发。",
+    imageTableCaption: "图像 · P-H3-Image 2720×1536 编辑",
+    imageTableSub: "RTX 5090 · W4A8 文本/DiT、INT8 VAE、F16 提示词扩写 · 8 步 · 容量 8 · 两轮（8/8 ≤120 秒）",
+    imageTableHeaders: ["负载", "两轮端到端耗时", "吞吐", "延迟 P50 / P99"],
+    ph3Rows: [
+      ["C1（单参考图）", "26.94 / 23.65 秒", "—", "26.94 / 23.65 秒"],
+      ["C8（8 个不同参考图任务）", "119.13 / 118.40 秒", "4.03 / 4.05 张/分钟", "87.24 / 118.76 秒；86.38 / 118.08 秒"],
+    ],
+    evidenceLinks: `完整原始证据：<a href="${REPOSITORY}/pull/514">Qwen3.5-4B Q6 (#514)</a> · <a href="${REPOSITORY}/blob/main/docs/goal-fast-h3-video-5090.zh.md#9-%E5%BD%93%E5%89%8D%E8%BF%9B%E5%BA%A6%E4%B8%8E%E4%B8%8B%E4%B8%80%E6%AD%A5">FastH3 视频</a> · <a href="${REPOSITORY}/blob/main/docs/performance-rtx5090-p-h3-20261111.md">P-H3 图像</a> · <a href="${REPOSITORY}/blob/main/docs/performance-rtx5090-popular-models-20261101.zh.md">4B/9B/30B/35B</a> · <a href="${REPOSITORY}/blob/main/docs/performance-rtx5090-gpt-oss-20261102.zh.md">GPT-OSS</a>。`,
+    fullMatrixSummary: "完整 RTX 5090 九模型对照表与 GPT-OSS 延迟 / 显存明细",
+    fullMatrixHeaders: ["模型 / 源权重", "版本", "对照", "C8 tok/s（F / 对照）", "C16 tok/s（F / 对照）", "SLO：C8 / C16"],
+    fullMatrixNote: "4B/9B/30B/35B/GPT-OSS 的 P99 门限为 TTFT 2000 ms、TPOT 50 ms、可见 SSE ITL 100 ms。BF16 源权重与 35B 中 Ferrum 使用 F16 激活/KV，vLLM 使用 BF16。Qwen3-30B GPTQ 仍落后于 vLLM；9B BF16 和 35B 的小幅领先在轮次间会反转。",
+    gptOssCaption: "GPT-OSS-20B MXFP4 · v0.18.4 R11 对比 vLLM 0.31.0（ms，P50 / P99）",
+    gptOssHeaders: ["并发", "引擎", "tok/s", "TTFT", "TPOT", "SSE ITL"],
+    gptOssNote: "整轮峰值显存 / 进程 RSS：Ferrum 15.98–16.17 / 1.18–1.19 GiB，vLLM 29.94 / 3.15 GiB（vLLM 预分配 KV 且仅统计 EngineCore RSS）。C16 首字延迟仍高于 vLLM。",
+    methodologySummary: "SLO 优化目标与采样评测口径",
+    goal: "目标：在满足 TTFT、TPOT、ITL 分位 SLO 约束下，最大化有效输出吞吐。",
+    goalContext: "固定硬件、模型与输出策略，在预先声明的分位上限与最低完成率 ρ 约束下优化执行策略 π ∈ Π。",
+    goalMathLabel: "在可用执行策略π中，最大化固定窗口T内成功完成请求的有效输出token数除以T，并满足各延迟分位上限及最低完成比例ρ。",
+    goalDefinitions: [
+      "W 固定请求集与到达时序；T > 0 为固定测量窗口。N_out 仅计截止前成功完成请求的有效输出 token。",
+      'L_k 为延迟分布，Q_p_k 为分位数，S_k 为上限；TTFT 包含排队，缺失样本不算达标。<a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/performance-rtx5090-gpt-oss-20261102.zh.md">采样口径</a>。',
+      "C 为截止前完成比例，拒绝、失败、超时和未完成请求均保留在分母中。小样本工程实测不代表长期生产尾延迟承诺。",
+    ],
+    historicalSummary: "历史 v0.15.0 Qwen-Image 对比 vLLM-Omni",
+    imagePerformanceLead: "v0.15.0 候选 · RTX 5090 · 8 步 · FP8 文本/DiT、BF16 VAE · 640 正式请求零错误（均值张/秒）。",
     imageTasks: { generation: "生成", editing: "编辑" },
     workloadLabel: "任务",
-    imagePerformanceNote: `两端均满足对应 P99 上限：20 / 5 / 30 / 30 秒。*2K 编辑约持平，比值 95% 区间为 0.9976–1.0077，差异尚不显著。表格采用常驻服务配置，不代表默认 CLI 冷启动性能。<a href="${IMAGE_PERFORMANCE_URL}">配置、延迟与内存</a>。`,
-    textPerformanceLabel: "历史文本结果 · 0.13 候选",
-    supportTitle: "架构与格式",
+    ratio: "Ferrum / 对照",
+    imagePerformanceNote: `双方均满足对应 P99 上限（20 / 5 / 30 / 30 秒）。*2048² 编辑在误差范围内（95% 区间 0.9976–1.0077）。<a href="${IMAGE_PERFORMANCE_URL}">详细数据</a>。`,
+    supportTitle: "支持范围",
     supportRows: [
       ["文本架构", "Llama、Mistral、Qwen2、Qwen3 dense/MoE、Qwen3.5 hybrid dense/MoE、Gemma 3 文本。"],
-      ["权重格式", "GGUF（含 Q4_K/Q5_K/Q6_K/Q8_0）、SafeTensors。部分 CUDA 路径支持 GPTQ INT4、compressed-tensors INT4、block-FP8。"],
-      ["专用路径", "Gemma 4 compressed-tensors W4A16、GPT-OSS MXFP4 为 CUDA 路径。PQ2_0 完整模型仅在 Metal 实测，CUDA 目前为算子级验证。"],
-      ["图像", "P-H3-Image 在 Linux CUDA SM89/SM120 上支持生成与多参考图编辑。Qwen-Image-2.1-Turbo 在 Linux CUDA 和 Metal 上支持生成与最多十张有序 PNG 参考图编辑；上述 M4 Metal 配置已验证 1024×1024。"],
+      ["权重格式", "GGUF（Q4_K / Q5_K / Q6_K / Q8_0）与 SafeTensors。"],
+      ["CUDA 量化", "部分路径支持 GPTQ INT4、compressed-tensors INT4、block-FP8；Gemma 4 CT W4A16；GPT-OSS MXFP4。"],
+      ["PQ2_0", "Metal 已验证完整模型；CUDA 仅有算子覆盖。"],
+      ["图像", "Qwen-Image-2.1-Turbo（CUDA 与 Metal，最多 10 参考图）；P-H3-Image（Linux CUDA SM89/SM120，最多 8 参考图）。"],
+      ["视频", "FastH3-Omni-NVFP4-QAD（Linux CUDA RTX 5090，支持图/视/音参考，H.264/AAC MP4）。"],
     ],
-    supportNote: '支持范围取决于架构、格式与后端组合。CPU 为兼容后端，文本支持不代表视觉支持。0.14.0 已移除 embedding、ASR 和 TTS API。<a href="https://github.com/sizzlecar/ferrum-infer-rs/releases/tag/v0.14.0">发布说明</a> · <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/release-regression-catalog.md">验证范围</a>。',
-    performanceTitle: "历史 27B 吞吐",
-    performanceLead: "RTX 5090 · Qwen3.8-27B · 冻结 ShareGPT 负载。已验收的 0.13 候选测量：固定 32 槽、上下文/批处理 2048；每格正式 200 请求 × 2 轮，每轮另有 8 次预热，零协议错误。本表固定请求数，以各轮实际耗时计算吞吐，不采用固定窗口。输出 token/s＝总输出 token / 总正式时长；表中 C 为客户端并发。",
-    ggufCaption: "GGUF Q4_K_M · 同权重",
-    ctCaption: "Compressed-tensors INT4 · group size 32",
-    concurrency: "C",
-    ratio: "Ferrum / 对照",
-    performanceNote: '这些历史结果中多档延迟 SLO 未通过。CT C32 第二轮仅 <strong>78.91%</strong>，未证明每轮稳定达到 80%。CT 对比中 Ferrum 激活/KV 为 FP16，vLLM 为 BF16（KV 由 auto 配置推导）。同 GGUF 权重不等于内部算术相同。<a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/performance-popular-models-p0.zh.md">完整历史结果</a>列出延迟分位、内存与质量边界。',
-    projectTitle: "持续迭代的开源项目",
-    projectBody: "Ferrum 使用 AI 辅助开发，仍在快速迭代。内部 API 暂不承诺稳定，模型支持与性能持续更新。质量始终重要：保留正确性检查、模型验证并如实报告失败。个人 GPU 资源有限，欢迎提供硬件测试支持和贡献。",
-    attribution: '感谢 <a href="https://github.com/vllm-project/vllm">vLLM</a> 与 <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a>，部分实现参考或复用了其代码；相关许可证与署名随组件保留。',
-    docsLabel: "文档",
-    releaseLabel: `${RELEASE_VERSION} 发布说明`,
+    supportNote: '支持范围取决于架构、格式与后端组合；文本支持不代表视觉支持，CPU 为兼容后端。Embedding、ASR、TTS 与旧 API 已于 v0.14.0 退役。<a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/release-regression-catalog.md">发布回归目录</a>。',
+    projectTitle: "工程实践与透明度",
+    projectBody: "Ferrum 重度采用 AI 辅助开发，通过 8,600+ 项 Rust 测试、逐字节与 ULP 数值校验、同机配对基准以及 NVIDIA L20 线上兜底生图流量保障交付质量。内部 Rust API 仍在演进，欢迎附带硬件环境与可复现负载提交 Issue 或贡献代码。",
+    attribution: '感谢 <a href="https://github.com/vllm-project/vllm">vLLM</a> 与 <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a> 的实现参考与启发，相关组件许可证随分发保留。',
+    docsLabel: "阅读 README",
+    releaseLabel: `v${RELEASE_VERSION} 发布说明`,
     footer: "Ferrum · MIT 开源",
   },
 };
@@ -365,8 +478,12 @@ function render(page) {
     isAccessibleForFree: true,
   }).replace(/</g, "\\u003c");
   const nav = page.nav.map(([label, href]) => `<a href="${href}">${label}</a>`).join("");
+  const metricsHtml = page.heroMetrics
+    .map((m) => `<div class="metric-card"><div class="metric-value ${m.cls}">${m.value}</div><div class="metric-label">${m.label}</div><div class="metric-sub">${m.sub}</div></div>`)
+    .join("");
   const support = page.supportRows.map(([title, body]) => `<div><dt>${title}</dt><dd>${body}</dd></div>`).join("");
-  const codeBlock = (label, command, id) => `<div class="code-shell"><div class="code-top"><span>${label}</span><button class="copy-button" type="button" data-copy="${id}" aria-label="${page.copyLabel}: ${label}" hidden>${page.copyLabel}</button></div><pre><code class="command" id="${id}">${escapeHtml(command)}</code></pre></div>`;
+  const codeBlock = (label, command, id) =>
+    `<div class="code-shell"><div class="code-top"><span>${label}</span><button class="copy-button" type="button" data-copy="${id}" aria-label="${page.copyLabel}: ${label}" hidden>${page.copyLabel}</button></div><pre><code class="command" id="${id}">${escapeHtml(command)}</code></pre></div>`;
   const installCommands = [
     ["macOS Apple Silicon / Linux x86_64", "curl -fsSL https://ferrum.pandaailabs.com/install.sh | sh"],
     ["Windows x64 · PowerShell", "irm https://ferrum.pandaailabs.com/install.ps1 | iex"],
@@ -375,23 +492,63 @@ function render(page) {
     [page.runLabel, "ferrum run qwen3.5:4b-q4_k_m --disable-thinking"],
     [page.serveLabel, "ferrum serve --model qwen3.5:4b-q4_k_m --served-model-name ferrum --disable-thinking --port 8000"],
   ].map(([label, command], index) => codeBlock(label, command, `run-command-${index}`)).join("");
-  const table = (caption, baseline, values) => `<div class="table-wrap"><table><caption>${caption}<span>output tok/s</span></caption><thead><tr><th scope="col">${page.concurrency}</th><th scope="col">Ferrum</th><th scope="col">${baseline}</th><th scope="col">${page.ratio}</th></tr></thead><tbody>${values.map(([c, ferrum, reference, ratio]) => `<tr><th scope="row">${c}</th><td>${ferrum}</td><td>${reference}</td><td>${ratio}</td></tr>`).join("")}</tbody></table></div>`;
-  const imageCommands = [
-    [page.imageRunLabel, 'ferrum run /path/to/Qwen-Image-2.1-Turbo --image-precision fp8_linear_experimental_v1 --prompt "A red fox in a snowy forest" --width 1024 --height 1024 --output fox.png'],
-    [page.imageEditLabel, 'ferrum run /path/to/Qwen-Image-2.1-Turbo --image fox.png --image-precision fp8_linear_experimental_v1 --prompt "Make the fox blue" --width 1024 --height 1024 --output edited.png'],
-    [page.imageServeLabel, "ferrum serve --model /path/to/Qwen-Image-2.1-Turbo --served-model-name qwen-image --image-precision fp8_linear_experimental_v1 --port 8000"],
-  ].map(([label, command], index) => codeBlock(label, command, `image-command-${index}`)).join("");
   const ph3Commands = [
     [page.ph3ServeLabel, "ferrum serve --image-config p-h3-image-cuda.json --served-model-name P-H3-Image --port 8000"],
     [page.ph3EditLabel, 'ferrum run --image-config p-h3-image-cuda.json --image person.png --image pose.png --prompt "Keep the person from Picture 1 and adopt the pose from Picture 2." --width 2720 --height 1536 --output edited.png'],
   ].map(([label, command], index) => codeBlock(label, command, `ph3-command-${index}`)).join("");
-  const releaseTable = `<div class="table-wrap"><table><caption>${page.releaseTextCaption}<span>P50 / P99</span></caption><thead><tr><th scope="col">C</th><th scope="col">token/s</th><th scope="col">TTFT</th><th scope="col">TPOT</th><th scope="col">ITL</th></tr></thead><tbody>${releaseTextThroughput.map(([c, rate, ttft, tpot, itl]) => `<tr><th scope="row">${c}</th><td>${rate}</td><td>${ttft}</td><td>${tpot}</td><td>${itl}</td></tr>`).join("")}</tbody></table></div>`;
+  const imageCommands = [
+    [page.imageRunLabel, 'ferrum run /path/to/Qwen-Image-2.1-Turbo --image-precision fp8_linear_experimental_v1 --prompt "A red fox in a snowy forest" --width 1024 --height 1024 --output fox.png'],
+    [page.imageEditLabel, 'ferrum run /path/to/Qwen-Image-2.1-Turbo --image fox.png --image-precision fp8_linear_experimental_v1 --prompt "Make the fox blue" --width 1024 --height 1024 --output edited.png'],
+    [page.imageServeLabel, "ferrum serve /path/to/Qwen-Image-2.1-Turbo --backend cuda --image-precision fp8_linear_experimental_v1 --served-model-name qwen-image --port 8000"],
+  ].map(([label, command], index) => codeBlock(label, command, `image-command-${index}`)).join("");
   const videoCommands = [
     [page.videoRunLabel, 'ferrum run --video-config fast-h3-rtx5090-ref2va.json --reference image=reference.png --prompt "The person in <Picture 1> turns toward the lake." --width 832 --height 480 --num-frames 124 --fps 24 --seed 1101 --output clip.mp4'],
     [page.videoServeLabel, "ferrum serve --video-config fast-h3-rtx5090-ref2va.json --host 127.0.0.1 --port 8000"],
   ].map(([label, command], index) => codeBlock(label, command, `video-command-${index}`)).join("");
-  const releaseImageResults = page.releaseImageRows.map(([title, body]) => `<div><dt>${title}</dt><dd>${body}</dd></div>`).join("");
-  const imageTable = `<div class="table-wrap"><table><caption>Qwen-Image-2.1-Turbo<span>images/s</span></caption><thead><tr><th scope="col">${page.workloadLabel}</th><th scope="col">C</th><th scope="col">Ferrum</th><th scope="col">vLLM-Omni</th><th scope="col">${page.ratio}</th></tr></thead><tbody>${imageThroughput.map(([task, size, c, ferrum, omni, ratio]) => `<tr><th scope="row">${size} ${page.imageTasks[task]}</th><td>${c}</td><td>${ferrum}</td><td>${omni}</td><td>${ratio}</td></tr>`).join("")}</tbody></table></div>`;
+
+  const textBarRows = pairedTextBars
+    .map((item) => {
+      const fPct = ((item.f / item.max) * 100).toFixed(1);
+      const bPct = ((item.b / item.max) * 100).toFixed(1);
+      return `<div class="bar-group"><div class="bar-group-label"><span>${item.label} (vs ${item.base})</span><span class="bar-delta">${item.delta}</span></div><div class="bar-row"><div class="bar-track"><div class="bar-fill f" style="width:${fPct}%"></div></div><span class="bar-val f">${item.fText}</span></div><div class="bar-row"><div class="bar-track"><div class="bar-fill b" style="width:${bPct}%"></div></div><span class="bar-val">${item.bText}</span></div></div>`;
+    })
+    .join("");
+
+  const videoChartHtml = `
+    <div class="bar-group">
+      <div class="bar-group-label"><span>${page.videoBarC1}</span><span class="bar-delta">-32.3%</span></div>
+      <div class="bar-row"><div class="bar-track"><div class="bar-fill f" style="width:61.6%"></div></div><span class="bar-val f">55.4 s</span></div>
+      <div class="bar-row"><div class="bar-track"><div class="bar-fill b" style="width:91.0%"></div></div><span class="bar-val">81.9 s</span></div>
+    </div>
+    <div class="bar-group">
+      <div class="bar-group-label"><span>${page.videoBarC2}</span><span class="bar-delta">+43.7%</span></div>
+      <div class="bar-row"><div class="bar-track"><div class="bar-fill f" style="width:87.3%"></div></div><span class="bar-val f">1.05 /min</span></div>
+      <div class="bar-row"><div class="bar-track"><div class="bar-fill b" style="width:60.8%"></div></div><span class="bar-val">0.73 /min</span></div>
+    </div>
+    <div class="chart-callout">
+      <strong>${page.chartCalloutTitle}</strong>
+      <div>• ${page.chartCalloutLine1}</div>
+      <div>• ${page.chartCalloutLine2}</div>
+    </div>`;
+
+  const renderTable = (caption, sub, headers, rows, highlightLast = false) =>
+    `<div class="table-wrap"><table><caption>${caption}<span>${sub}</span></caption><thead><tr>${headers.map((h) => `<th scope="col">${h}</th>`).join("")}</tr></thead><tbody>${rows
+      .map(
+        (r) =>
+          `<tr><th scope="row">${r[0]}</th>${r
+            .slice(1)
+            .map((cell, idx) => `<td${highlightLast && idx === r.length - 2 ? ' class="pos"' : ""}>${cell}</td>`)
+            .join("")}</tr>`,
+      )
+      .join("")}</tbody></table></div>`;
+
+  const textTable = renderTable(page.textTableCaption, page.textTableSub, page.textTableHeaders, qwen4bQ6Table, true);
+  const videoTable = renderTable(page.videoTableCaption, page.videoTableSub, page.videoTableHeaders, page.videoRows, true);
+  const ph3Table = renderTable(page.imageTableCaption, page.imageTableSub, page.imageTableHeaders, page.ph3Rows, false);
+  const fullMatrixTable = renderTable("RTX 5090 · 9-Weight Matrix", "ShareGPT C8 / C16", page.fullMatrixHeaders, earlierMatrix, false);
+  const gptOssTable = renderTable(page.gptOssCaption, "32 req × 2 fresh processes · natural EOS ≤512 tokens", page.gptOssHeaders, gptOssDetails, false);
+  const histImageTable = `<div class="table-wrap"><table><caption>Qwen-Image-2.1-Turbo<span>images/s</span></caption><thead><tr><th scope="col">${page.workloadLabel}</th><th scope="col">C</th><th scope="col">Ferrum</th><th scope="col">vLLM-Omni</th><th scope="col">${page.ratio}</th></tr></thead><tbody>${imageThroughput.map(([task, size, c, ferrum, omni, ratio]) => `<tr><th scope="row">${size} ${page.imageTasks[task]}</th><td>${c}</td><td>${ferrum}</td><td>${omni}</td><td class="pos">${ratio}</td></tr>`).join("")}</tbody></table></div>`;
+
   return `<!doctype html>
 <html lang="${page.lang}">
 <head>
@@ -426,24 +583,16 @@ function render(page) {
       <a class="eyebrow" href="${RELEASE_URL}">${page.eyebrow}</a>
       <h1>${page.h1}</h1>
       <p class="hero-copy">${page.lead}</p>
-      <div class="objective">
-        <p><strong>${page.goal}</strong></p>
-        <p class="muted">${page.goalContext}</p>
-        <math display="block" aria-label="${escapeHtml(page.goalMathLabel)}">
-          <mtable columnalign="center" rowspacing="0.5em">
-            <mtr><mtd><mrow><munder><mo>max</mo><mrow><mi>π</mi><mo>∈</mo><mi>Π</mi></mrow></munder><mspace width="0.4em"/><mfrac><mrow><msub><mi>N</mi><mtext>out</mtext></msub><mo>(</mo><mi>π</mi><mo>;</mo><mi>W</mi><mo>,</mo><mi>T</mi><mo>)</mo></mrow><mi>T</mi></mfrac></mrow></mtd></mtr>
-            <mtr><mtd><mtext>s.t.</mtext></mtd></mtr>
-            <mtr><mtd><mrow><msub><mi>Q</mi><msub><mi>p</mi><mi>k</mi></msub></msub><mo>(</mo><msub><mi>L</mi><mi>k</mi></msub><mo>(</mo><mi>π</mi><mo>;</mo><mi>W</mi><mo>,</mo><mi>T</mi><mo>)</mo><mo>)</mo><mo>≤</mo><msub><mi>S</mi><mi>k</mi></msub></mrow></mtd></mtr>
-            <mtr><mtd><mrow><mo>∀</mo><mi>k</mi><mo>∈</mo><mo>{</mo><mtext>TTFT</mtext><mo>,</mo><mtext>TPOT</mtext><mo>,</mo><mtext>ITL</mtext><mo>}</mo></mrow></mtd></mtr>
-            <mtr><mtd><mrow><mi>C</mi><mo>(</mo><mi>π</mi><mo>;</mo><mi>W</mi><mo>,</mo><mi>T</mi><mo>)</mo><mo>≥</mo><mi>ρ</mi></mrow></mtd></mtr>
-          </mtable>
-        </math>
-        <ul class="objective-definitions">${page.goalDefinitions.map((definition) => `<li>${definition}</li>`).join("")}</ul>
+      <div class="hero-metrics">${metricsHtml}</div>
+      <div class="actions">
+        <a class="button primary" href="#quick-start">${page.primary}</a>
+        <a class="button" href="#performance">${page.perfCta}</a>
+        <a class="button" href="${REPOSITORY}">${page.secondary}</a>
       </div>
-      <div class="actions"><a class="button primary" href="#quick-start">${page.primary}</a><a class="button" href="${REPOSITORY}">${page.secondary}</a></div>
     </div></header>
+
     <section id="quick-start"><div class="wrap">
-      <div class="section-head"><h2>${page.quickTitle}</h2></div>
+      <div class="section-head"><h2>${page.quickTitle}</h2><p>${page.quickLead}</p></div>
       <div class="install-commands" aria-label="${page.installTitle}">${installCommands}</div>
       <p class="muted">${page.installNote}</p>
       <p class="muted">${page.runtimeNote}</p>
@@ -453,46 +602,88 @@ function render(page) {
       <p>${page.apiNote}</p>
       <p class="note">${page.defaultsNote}</p>
     </div></section>
+
     <section id="images"><div class="wrap">
       <div class="section-head"><h2>${page.imageTitle}</h2><p>${page.imageLead}</p></div>
       <p>${page.ph3Setup}</p>
       <div class="install-commands">${ph3Commands}</div>
       <p class="note">${page.imageMetalNote}</p>
-      <p>${page.imageMetalSetup}</p>
       <div class="install-commands">${imageCommands}</div>
       <p class="copy-status" role="status" aria-live="polite"></p>
       <p>${page.imageApi}</p>
-      <p class="note">${page.imageConfigNote}</p>
     </div></section>
+
     <section id="video"><div class="wrap">
       <div class="section-head"><h2>${page.videoTitle}</h2><p>${page.videoLead}</p></div>
       <p>${page.videoSetup}</p>
       <div class="install-commands">${videoCommands}</div>
+      <p class="copy-status" role="status" aria-live="polite"></p>
       <p class="note">${page.videoLimits}</p>
     </div></section>
+
+    <section id="performance"><div class="wrap">
+      <div class="section-head"><h2>${page.perfTitle}</h2><p>${page.perfLead}</p></div>
+      <div class="chart-grid">
+        <div class="chart-card">
+          <div class="chart-card-head">
+            <h3 class="chart-card-title">${page.chartTextTitle}</h3>
+            <div class="chart-legend"><span><i class="legend-dot f"></i>${page.legendFerrum}</span><span><i class="legend-dot b"></i>${page.legendBase}</span></div>
+          </div>
+          ${textBarRows}
+        </div>
+        <div class="chart-card">
+          <div class="chart-card-head">
+            <h3 class="chart-card-title">${page.chartVideoTitle}</h3>
+            <div class="chart-legend"><span><i class="legend-dot f"></i>${page.legendFerrum}</span><span><i class="legend-dot b"></i>FastVideo</span></div>
+          </div>
+          ${videoChartHtml}
+        </div>
+      </div>
+      ${textTable}
+      ${videoTable}
+      ${ph3Table}
+      <p class="muted">${page.evidenceLinks}</p>
+
+      <details>
+        <summary>${page.fullMatrixSummary}</summary>
+        ${fullMatrixTable}
+        <p class="muted">${page.fullMatrixNote}</p>
+        ${gptOssTable}
+        <p class="muted">${page.gptOssNote}</p>
+      </details>
+
+      <details>
+        <summary>${page.methodologySummary}</summary>
+        <div class="objective">
+          <p><strong>${page.goal}</strong></p>
+          <p class="muted">${page.goalContext}</p>
+          <math display="block" aria-label="${escapeHtml(page.goalMathLabel)}">
+            <mtable columnalign="center" rowspacing="0.5em">
+              <mtr><mtd><mrow><munder><mo>max</mo><mrow><mi>π</mi><mo>∈</mo><mi>Π</mi></mrow></munder><mspace width="0.4em"/><mfrac><mrow><msub><mi>N</mi><mtext>out</mtext></msub><mo>(</mo><mi>π</mi><mo>;</mo><mi>W</mi><mo>,</mo><mi>T</mi><mo>)</mo></mrow><mi>T</mi></mfrac></mrow></mtd></mtr>
+              <mtr><mtd><mtext>s.t.</mtext></mtd></mtr>
+              <mtr><mtd><mrow><msub><mi>Q</mi><msub><mi>p</mi><mi>k</mi></msub></msub><mo>(</mo><msub><mi>L</mi><mi>k</mi></msub><mo>(</mo><mi>π</mi><mo>;</mo><mi>W</mi><mo>,</mo><mi>T</mi><mo>)</mo><mo>)</mo><mo>≤</mo><msub><mi>S</mi><mi>k</mi></msub></mrow></mtd></mtr>
+              <mtr><mtd><mrow><mo>∀</mo><mi>k</mi><mo>∈</mo><mo>{</mo><mtext>TTFT</mtext><mo>,</mo><mtext>TPOT</mtext><mo>,</mo><mtext>ITL</mtext><mo>}</mo></mrow></mtd></mtr>
+              <mtr><mtd><mrow><mi>C</mi><mo>(</mo><mi>π</mi><mo>;</mo><mi>W</mi><mo>,</mo><mi>T</mi><mo>)</mo><mo>≥</mo><mi>ρ</mi></mrow></mtd></mtr>
+            </mtable>
+          </math>
+          <ul class="objective-definitions">${page.goalDefinitions.map((definition) => `<li>${definition}</li>`).join("")}</ul>
+        </div>
+      </details>
+
+      <details>
+        <summary>${page.historicalSummary}</summary>
+        <p class="muted">${page.imagePerformanceLead}</p>
+        ${histImageTable}
+        <p class="note">${page.imagePerformanceNote}</p>
+      </details>
+    </div></section>
+
     <section id="support"><div class="wrap">
       <div class="section-head"><h2>${page.supportTitle}</h2></div>
       <dl class="support-list">${support}</dl>
       <p class="muted">${page.supportNote}</p>
     </div></section>
-    <section id="performance"><div class="wrap">
-      <div class="section-head"><h2>${page.releasePerformanceTitle}</h2><p>${page.releasePerformanceLead}</p></div>
-      ${releaseTable}
-      <p class="muted">${page.releaseLatencyNote}</p>
-      <p class="muted">${page.releaseResourceNote}</p>
-      <dl class="support-list">${releaseImageResults}</dl>
-      <p class="note">${page.releasePerformanceNote}</p>
-      <details><summary>${page.imagePerformanceLabel}</summary>
-        <div class="section-head"><h3>${page.imagePerformanceTitle}</h3><p>${page.imagePerformanceLead}</p></div>
-        ${imageTable}
-        <p class="note">${page.imagePerformanceNote}</p>
-      </details>
-      <details><summary>${page.textPerformanceLabel}</summary>
-        <div class="section-head"><h3>${page.performanceTitle}</h3><p>${page.performanceLead}</p></div>
-        <div class="benchmark-grid">${table(page.ggufCaption, "llama.cpp b11429", throughput.gguf)}${table(page.ctCaption, "vLLM 0.31", throughput.ct)}</div>
-        <p class="note">${page.performanceNote}</p>
-      </details>
-    </div></section>
+
     <section id="project"><div class="wrap">
       <div class="section-head"><h2>${page.projectTitle}</h2></div>
       <p>${page.projectBody}</p>
@@ -505,7 +696,7 @@ function render(page) {
     document.querySelectorAll('[data-copy]').forEach((button) => {
       button.hidden = false;
       button.addEventListener('click', async () => {
-        const status = button.closest('section').querySelector('.copy-status');
+        const status = button.closest('section')?.querySelector('.copy-status');
         const command = document.getElementById(button.dataset.copy).textContent;
         let copied = false;
         try {
@@ -523,7 +714,7 @@ function render(page) {
           field.remove();
           button.focus({ preventScroll: true });
         }
-        status.textContent = copied ? ${JSON.stringify(page.copiedLabel)} : ${JSON.stringify(page.copyFailedLabel)};
+        if (status) status.textContent = copied ? ${JSON.stringify(page.copiedLabel)} : ${JSON.stringify(page.copyFailedLabel)};
         button.textContent = copied ? ${JSON.stringify(page.copiedLabel)} : ${JSON.stringify(page.copyLabel)};
         clearTimeout(button.copyTimer);
         button.copyTimer = setTimeout(() => { button.textContent = ${JSON.stringify(page.copyLabel)}; }, 2000);
