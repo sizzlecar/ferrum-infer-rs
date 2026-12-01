@@ -232,6 +232,22 @@ fn classify(path: &str) -> Option<(Vec<ChangeArea>, &'static str)> {
         return Some((vec![Build, Validation],
             "source checkout and distribution entrypoints: retain build, installation, upgrade and publication contracts; inference executes in the separately built product"));
     }
+    if let Some(relative) = path.strip_prefix("assets/") {
+        let is_image = [".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif"]
+            .iter()
+            .any(|ext| relative.ends_with(ext));
+        if is_image
+            && !relative.is_empty()
+            && relative
+                .split('/')
+                .all(|part| !part.is_empty() && !part.starts_with('.'))
+        {
+            return Some((
+                Vec::new(),
+                "documentation image asset; no production component inferred",
+            ));
+        }
+    }
     if cuda_build_descriptor(path) {
         return Some((vec![Build, Kernel],
             "declared CUDA native source/package manifests and locked compiler inputs: retain artifact/ABI validation and CUDA operator coverage; model architecture is a separate source owner"));
@@ -844,6 +860,9 @@ mod tests {
         ] {
             assert_eq!(analyze_paths([unreviewed]).areas, ALL_AREAS, "{unreviewed}");
         }
+        let doc_asset = analyze_paths(["assets/benchmarks/rtx5090-highlights.svg"]);
+        assert!(doc_asset.areas.is_empty());
+        assert!(doc_asset.unknown_paths.is_empty());
     }
 
     #[test]

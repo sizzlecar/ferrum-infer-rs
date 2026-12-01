@@ -53,17 +53,27 @@ impl Outcome {
     }
 }
 
+fn has_safe_segments(relative: &str) -> bool {
+    !relative.is_empty()
+        && relative
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.'))
+}
+
 fn is_documentation(path: &str) -> bool {
     if matches!(path, "README.md" | "README_zh.md" | "CHANGELOG.md") {
         return true;
     }
-    let Some(relative) = path.strip_prefix("docs/") else {
-        return false;
-    };
-    relative.ends_with(".md")
-        && relative
-            .split('/')
-            .all(|part| !part.is_empty() && !part.starts_with('.'))
+    if let Some(relative) = path.strip_prefix("docs/") {
+        return relative.ends_with(".md") && has_safe_segments(relative);
+    }
+    if let Some(relative) = path.strip_prefix("assets/") {
+        let is_image = [".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif"]
+            .iter()
+            .any(|ext| relative.ends_with(ext));
+        return is_image && has_safe_segments(relative);
+    }
+    false
 }
 
 fn classify(input: &[u8]) -> Scope {
@@ -215,7 +225,10 @@ mod tests {
 
     #[test]
     fn public_docs_can_skip_code_checks() {
-        assert_eq!(classify(b"README.md\0README_zh.md\0CHANGELOG.md\0docs/guide.md\0docs/nested/guide with spaces.md\0"), Scope::Docs);
+        assert_eq!(
+            classify(b"README.md\0README_zh.md\0CHANGELOG.md\0docs/guide.md\0docs/nested/guide with spaces.md\0assets/benchmarks/rtx5090-highlights.svg\0assets/demo.png\0"),
+            Scope::Docs
+        );
     }
 
     #[test]
@@ -232,6 +245,11 @@ mod tests {
             "docs/../crates/fixture.md",
             "docs//guide.md",
             "/docs/guide.md",
+            "assets/brand/inference.js",
+            "assets/.hidden.svg",
+            "assets/../crates/chart.svg",
+            "assets//chart.svg",
+            "/assets/chart.svg",
         ] {
             let mut paths = b"README.md\0".to_vec();
             paths.extend_from_slice(path.as_bytes());
