@@ -7,8 +7,8 @@ use ferrum_models::fast_h3::{vsa::*, *};
 use ferrum_models::spatial_tiles::SpatialTileBatch;
 use ferrum_models::{
     fast_h3::{audio_vae::FastH3AudioDecoderLimits, video_vae::*},
+    image_input::ImageInputLimits,
     qwen3_vl_vision::Qwen3VLVisionProcessorLimits,
-    qwen_image21::image_input::ImageInputLimits,
 };
 
 /// Explicit admission/compilation limits for the ordered-image B1/B2

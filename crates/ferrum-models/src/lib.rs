@@ -21,6 +21,7 @@ mod fp8_linear;
 pub mod gguf_config;
 pub mod gguf_engine_loader;
 pub mod hf_download;
+pub mod image_input;
 pub mod image_pixels;
 pub mod legacy_capabilities;
 pub mod loader;

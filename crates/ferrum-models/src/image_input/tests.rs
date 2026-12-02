@@ -1,7 +1,7 @@
 use super::*;
 use ferrum_runtime::{HostMemoryClassLimits, HostMemoryLimits};
 
-pub(super) fn host(bytes: usize) -> HostMemoryAccount {
+pub(crate) fn host(bytes: usize) -> HostMemoryAccount {
     HostMemoryAccount::new(
         HostMemoryLimits::new(
             bytes,
@@ -16,11 +16,11 @@ pub(super) fn host(bytes: usize) -> HostMemoryAccount {
     )
 }
 
-pub(super) fn limits() -> ImageInputLimits {
+pub(crate) fn limits() -> ImageInputLimits {
     ImageInputLimits::new(1 << 20, 1 << 20, 4096, 4096, 1 << 20).unwrap()
 }
 
-pub(super) fn managed(host: &HostMemoryAccount, data: &[u8]) -> ManagedHostBytes {
+pub(crate) fn managed(host: &HostMemoryAccount, data: &[u8]) -> ManagedHostBytes {
     let mut buffer = host
         .allocate_zeroed(HostMemoryClass::InputPreprocess, data.len())
         .unwrap();

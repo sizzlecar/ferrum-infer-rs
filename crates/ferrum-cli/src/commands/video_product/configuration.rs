@@ -13,7 +13,7 @@ use ferrum_engine::{
         VideoRequestLimits, VideoServiceConfig,
     },
 };
-use ferrum_models::qwen_image21::image_input::ImageInputLimits;
+use ferrum_models::image_input::ImageInputLimits;
 use ferrum_models::spatial_tiles::SpatialTileBatch;
 use ferrum_output::{
     mp4::{H264AacFragmentedV1, H264SpeedPreset, Mp4EncoderConfig, Mp4Spool, Mp4SpoolLimits},

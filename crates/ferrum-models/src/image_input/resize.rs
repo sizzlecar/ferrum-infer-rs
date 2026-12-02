@@ -348,7 +348,7 @@ impl ImageLanczosResizePlan {
     }
 }
 
-pub(super) fn lanczos(
+pub(crate) fn lanczos(
     host: &HostMemoryAccount,
     source: &ManagedRgba8Image,
     width: u32,

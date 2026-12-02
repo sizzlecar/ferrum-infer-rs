@@ -1,5 +1,6 @@
 use super::*;
-use crate::qwen_image21::image_input::tests::{host, limits, managed};
+use crate::image_input::tests::{host, limits, managed};
+use ferrum_runtime::HostMemoryError;
 use serde_json::json;
 
 fn config() -> serde_json::Value {

@@ -5,8 +5,8 @@ use super::*;
 use anyhow::{ensure, Context};
 use ferrum_models::{
     fast_h3::{FastH3ReferenceImagePlan, FAST_H3_REFERENCE_IMAGE_SHORT_EDGE},
+    image_input::png_dimensions_hint,
     qwen3_vl_vision::Qwen3VLVisionImagePlan,
-    qwen_image21::image_input::png_dimensions_hint,
 };
 
 pub(crate) struct ImageConditioningPlan {

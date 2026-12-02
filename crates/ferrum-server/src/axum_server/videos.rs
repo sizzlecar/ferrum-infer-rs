@@ -31,7 +31,7 @@ use ferrum_engine::{
     },
 };
 use ferrum_models::audio_input::AudioInputLimits;
-use ferrum_models::qwen_image21::image_input::ImageInputLimits;
+use ferrum_models::image_input::ImageInputLimits;
 use std::sync::Arc;
 
 pub(super) mod content;

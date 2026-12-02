@@ -7,7 +7,7 @@ use ferrum_engine::video_generation::{
     },
     VideoGenerationRequest, VideoOutputPlan, VideoReference, VideoReferenceKind, VideoServiceRun,
 };
-use ferrum_models::qwen_image21::image_input::ImageInputLimits;
+use ferrum_models::image_input::ImageInputLimits;
 use ferrum_runtime::{HostMemoryAccount, HostMemoryClass};
 use std::{
     fs::{File, OpenOptions},
@@ -80,7 +80,7 @@ fn read_reference(
     let bytes = bytes.freeze();
     match kind {
         VideoReferenceKind::Image => {
-            ferrum_models::qwen_image21::image_input::ManagedRgba8Image::decode_png(
+            ferrum_models::image_input::ManagedRgba8Image::decode_png(
                 host,
                 &bytes,
                 ImageInputLimits::default(),

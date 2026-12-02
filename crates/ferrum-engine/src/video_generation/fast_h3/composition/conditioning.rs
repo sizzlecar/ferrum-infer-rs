@@ -25,6 +25,7 @@ use ferrum_models::{
         FastH3PresentationReference, FastH3Reference, FastH3ReferenceLatents,
         FastH3TextRefinerLimits, FastH3TextTagRun,
     },
+    image_input::ImageInputLimits,
     qwen3_vl_text::{
         Qwen3VLTextNvfp4Attention, Qwen3VLTextNvfp4Checkpoint, Qwen3VLTextNvfp4Family,
         Qwen3VLTextNvfp4Limits,
@@ -32,7 +33,6 @@ use ferrum_models::{
     qwen3_vl_vision::{
         PreparedQwen3VLVisionCheckpoint, Qwen3VLVisionCheckpointLimits, Qwen3VLVisionFamily,
     },
-    qwen_image21::image_input::ImageInputLimits,
 };
 use ferrum_runtime::*;
 use std::sync::{
@@ -354,7 +354,7 @@ impl PreparedConditioner {
                     ))
                 }
             };
-            let decoded = ferrum_models::qwen_image21::image_input::ManagedRgba8Image::decode_png(
+            let decoded = ferrum_models::image_input::ManagedRgba8Image::decode_png(
                 host,
                 encoded,
                 self.limits.image,

@@ -1,5 +1,5 @@
 use super::*;
-use crate::qwen_image21::image_input::tests::{host, limits, managed};
+use crate::image_input::tests::{host, limits, managed};
 
 #[test]
 fn identity_preserves_hidden_rgb_and_owner_without_allocating() {

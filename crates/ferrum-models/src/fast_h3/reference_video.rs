@@ -1,9 +1,7 @@
 //! Released Ref2VA reference timeline and shared RGB canvas. A codec supplies
 //! monotonic original frames; VAE and Qwen consumers receive the same admitted
 //! pixels, while their temporal selection rules remain explicit model policy.
-use crate::qwen_image21::image_input::{
-    ImageInputLimits, ImageLanczosResizePlan, ManagedRgba8Image,
-};
+use crate::image_input::{ImageInputLimits, ImageLanczosResizePlan, ManagedRgba8Image};
 use anyhow::{ensure, Context, Result};
 use ferrum_runtime::*;
 

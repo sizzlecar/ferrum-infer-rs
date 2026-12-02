@@ -1,7 +1,7 @@
 //! Bounded encoded-video input. Codec subprocesses are serialized per owner,
 //! staged files live only until reaping, and decoded frames use the caller's
 //! Host account. External codec RSS and OS pipe buffers are separate resources.
-use crate::qwen_image21::image_input::{ImageInputLimits, ManagedRgba8Image};
+use crate::image_input::{ImageInputLimits, ManagedRgba8Image};
 use anyhow::{ensure, Context, Result};
 use ferrum_runtime::*;
 use serde::Deserialize;
