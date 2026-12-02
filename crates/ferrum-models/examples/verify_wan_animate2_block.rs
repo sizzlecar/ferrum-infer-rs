@@ -28,6 +28,23 @@ fn open(path: &Path) -> Result<SafetensorsArchive> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(feature = "cuda")]
+    if args.first().is_some_and(|a| a == "--cache-velocity") {
+        let [_, model, cold, hot, cudnn] = args.as_slice() else {
+            anyhow::bail!("usage: verify_wan_animate2_block --cache-velocity DIT.safetensors COLD.safetensors HOT.safetensors CUDNN_LIBRARY")
+        };
+        let cp = WanAnimate2Checkpoint::new(Arc::new(open(Path::new(model))?))?;
+        println!(
+            "{}",
+            full::run_cache(
+                &cp,
+                &open(Path::new(cold))?,
+                &open(Path::new(hot))?,
+                Path::new(cudnn)
+            )?
+        );
+        return Ok(());
+    }
+    #[cfg(feature = "cuda")]
     if args
         .first()
         .is_some_and(|a| a == "--full" || a == "--from-inputs")
@@ -51,7 +68,7 @@ fn main() -> Result<()> {
     }
     ensure!(
         (1..=2).contains(&args.len()) || (args.len() == 5 && args[2] == "--cache-from"),
-        "usage: verify_wan_animate2_block DIT.safetensors [STEP.safetensors [--cache-from COLD.safetensors bf16|int8|gpu-bf16]]"
+        "usage: verify_wan_animate2_block DIT.safetensors [STEP.safetensors [--cache-from COLD.safetensors bf16|int8|gpu-bf16|gpu-int8]]"
     );
     let checkpoint = WanAnimate2Checkpoint::new(Arc::new(open(Path::new(&args[0]))?))?;
     let source = checkpoint.weight_source();

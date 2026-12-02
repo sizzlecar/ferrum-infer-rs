@@ -27,8 +27,11 @@ use ferrum_runtime::*;
 use half::bf16;
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
+#[path = "full_cache.rs"]
+mod full_cache;
 #[path = "full_inputs.rs"]
 mod full_inputs;
+pub(super) use full_cache::run as run_cache;
 struct Runner {
     runtime: Arc<CudaDeviceRuntime>,
     registry: OperationRuntimeRegistry<CudaDeviceRuntime>,

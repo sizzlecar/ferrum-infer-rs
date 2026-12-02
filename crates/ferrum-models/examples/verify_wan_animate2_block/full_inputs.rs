@@ -187,12 +187,6 @@ pub(super) fn velocity(
     g: ManagedHostBytes,
     e: &[bf16],
 ) -> Result<Value> {
-    let ports = io::head_inputs(grid, cp, host, g, e)?;
-    let out = r.projection(WanProjection::Head { grid }, cp, host, ports)?;
-    let data = read(&out, proj::HEAD_OUTPUT)?;
-    let rows = bf16_values(data.bytes());
-    let mut velocity = vec![0.; rows.len()];
-    io::unpack_velocity(grid, &rows, &mut velocity)?;
     let reference = a.tensor("velocity")?;
     ensure!(
         reference.shape()
@@ -206,6 +200,25 @@ pub(super) fn velocity(
             && reference.dtype() == safetensors::Dtype::BF16,
         "unexpected velocity dimensions or dtype"
     );
+    measure(
+        &velocity_output(r, cp, host, grid, g, e)?,
+        reference.bytes(),
+    )
+}
+pub(super) fn velocity_output(
+    r: &Runner,
+    cp: &WanAnimate2Checkpoint,
+    host: &HostMemoryAccount,
+    grid: WanPatchGrid,
+    g: ManagedHostBytes,
+    e: &[bf16],
+) -> Result<ManagedHostBytes> {
+    let ports = io::head_inputs(grid, cp, host, g, e)?;
+    let out = r.projection(WanProjection::Head { grid }, cp, host, ports)?;
+    let data = read(&out, proj::HEAD_OUTPUT)?;
+    let rows = bf16_values(data.bytes());
+    let mut velocity = vec![0.; rows.len()];
+    io::unpack_velocity(grid, &rows, &mut velocity)?;
     let mut result = host.allocate_zeroed(HostMemoryClass::InputPreprocess, rows.len() * 2)?;
     for (v, b) in velocity
         .into_iter()
@@ -213,5 +226,5 @@ pub(super) fn velocity(
     {
         b.copy_from_slice(&bf16::from_f32(v).to_le_bytes());
     }
-    measure(&result.freeze(), reference.bytes())
+    Ok(result.freeze())
 }
