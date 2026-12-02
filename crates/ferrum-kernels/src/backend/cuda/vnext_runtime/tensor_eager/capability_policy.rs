@@ -137,6 +137,7 @@ pub(crate) fn validate(capabilities: &BTreeSet<CapabilityId>) -> Result<(), Stri
                 | ferrum_runtime::STRUCTURED_GQA_ATTENTION_BF16_CAPABILITY_ID
                 | ferrum_runtime::STRUCTURED_GQA_ATTENTION_FUSED_BF16_CAPABILITY_ID
                 | ferrum_runtime::STRUCTURED_GQA_ATTENTION_F32_CAPABILITY_ID
+                | ferrum_runtime::RELATIVE_BIAS_GQA_F32_CAPABILITY_ID
                 | ferrum_runtime::STRUCTURED_GQA_ATTENTION_FUSED_F32_CAPABILITY_ID
                 | ferrum_runtime::CONV2D_BF16_CAPABILITY_ID
                 | ferrum_runtime::CHANNEL_L2_NORM_BF16_CAPABILITY_ID

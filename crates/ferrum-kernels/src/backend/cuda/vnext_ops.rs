@@ -566,6 +566,7 @@ pub fn cuda_tensor_runtime_config(
         CapabilityId::new(ferrum_runtime::STRUCTURED_GQA_ATTENTION_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::STRUCTURED_GQA_ATTENTION_FUSED_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::STRUCTURED_GQA_ATTENTION_F32_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::RELATIVE_BIAS_GQA_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::CONV2D_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::CHANNEL_L2_NORM_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::CHANNEL_L2_NORM_IMAGE_BF16_CAPABILITY_ID)?,

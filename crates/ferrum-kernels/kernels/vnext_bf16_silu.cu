@@ -1205,7 +1205,8 @@ __device__ __forceinline__ float ferrum_gqa_f32_pairwise(
 extern "C" __global__ void ferrum_vnext_structured_gqa_attention_f32(
     const float* query, const float* key, const float* value,
     float* output, uint64_t groups, uint64_t query_heads, uint64_t key_value_heads, uint32_t sequence,
-    uint32_t width, float scale, const FerrumStructuredAttentionMask mask) {
+    uint32_t width, float scale, const FerrumStructuredAttentionMask mask,
+    const float* relative_bias) {
     extern __shared__ float dot_values[];
     __shared__ uint32_t visible_end, seen, poisoned, first_key;
     __shared__ float maximum, denominator, correction, weight, inverse;
@@ -1252,7 +1253,11 @@ extern "C" __global__ void ferrum_vnext_structured_gqa_attention_f32(
             const float dot = ferrum_gqa_f32_pairwise(
                 __fmul_rn(q_scalar, key[kv_offset]), dot_values, width);
             if (threadIdx.x == 0) {
-                const float score = __fmul_rn(dot, scale);
+                float score = __fmul_rn(dot, scale);
+                if (relative_bias != nullptr) {
+                    const uint64_t distance = static_cast<uint64_t>(k) + sequence - 1 - q;
+                    score = __fadd_rn(score, relative_bias[distance * query_heads + head]);
+                }
                 if (!isfinite(score)) {
                     poisoned = 1;
                 } else if (!seen) {

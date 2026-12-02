@@ -6,6 +6,27 @@ pub const STRUCTURED_GQA_ATTENTION_F32_OPERATION_ID: &str =
     "operation.structured_gqa_attention.f32";
 pub const STRUCTURED_GQA_ATTENTION_F32_CAPABILITY_ID: &str =
     "capability.operation.structured_gqa_attention.f32";
+pub const RELATIVE_BIAS_GQA_F32_OPERATION_ID: &str = "operation.relative_bias_gqa.f32";
+pub const RELATIVE_BIAS_GQA_F32_CAPABILITY_ID: &str = "capability.operation.relative_bias_gqa.f32";
+
+/// Add B[key - query + sequence - 1, query_head] to the scaled F32 dot
+/// product before the structured softmax. The [2*S-1,Hq] table is shared by
+/// batches. It admits any one-dimensional additive relative position bias.
+pub fn relative_bias_gqa_f32_contract() -> Result<StandardOperationContract, VNextError> {
+    let mut d = structured_gqa_attention_f32_contract()?.descriptor;
+    d.id = OperationId::new(RELATIVE_BIAS_GQA_F32_OPERATION_ID)?;
+    d.provider = provider_requirement(
+        RELATIVE_BIAS_GQA_F32_CAPABILITY_ID,
+        ContractVersion::new(1, 0),
+    )?;
+    d.inputs.push(contiguous_tensor(
+        vec![symbol("distances"), symbol("heads")],
+        [ElementType::F32],
+        TensorAccess::Read,
+    )?);
+    d.validate()?;
+    Ok(StandardOperationContract { descriptor: d })
+}
 
 /// F32 Q/Y[B*S,Hq*D], K/V[B*S,Hkv*D]. Compact KV heads, explicit scale,
 /// causal/bidirectional segments and key-only padding retain the exact closed
@@ -65,6 +86,23 @@ impl StructuredGqaAttentionF32Geometry {
     }
     pub fn rows(&self) -> u64 {
         self.0.rows()
+    }
+    pub fn relative_bias_bytes(&self, bias: &ResolvedTensorSpec) -> Result<u64, VNextError> {
+        let distances = self
+            .sequence_length()
+            .checked_mul(2)
+            .and_then(|s| s.checked_sub(1));
+        if bias.element_type() != ElementType::F32
+            || bias.layout() != &crate::ResolvedTensorLayout::Contiguous
+            || distances.is_none_or(|d| bias.dimensions() != [d, self.query_heads()])
+        {
+            return Err(VNextError::InvalidExecutionPlan {
+                reason:
+                    "relative position bias requires contiguous F32 [2*sequence-1, query_heads]"
+                        .into(),
+            });
+        }
+        bias.minimum_storage_bytes()
     }
     pub fn query_columns(&self) -> u64 {
         self.0.query_columns()

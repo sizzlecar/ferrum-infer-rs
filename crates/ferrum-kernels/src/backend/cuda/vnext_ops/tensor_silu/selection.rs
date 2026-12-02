@@ -90,6 +90,7 @@ pub enum CudaTensorOperation {
     ComfyConvRotW8A8F32,
     ComfyConvRotInt8EmbeddingF32,
     StructuredGqaAttentionF32,
+    RelativeBiasGqaF32,
     /// Explicit external CUTLASS module; requires its independently admitted factory.
     StructuredGqaAttentionFusedF32,
     HeadRmsNormF32,
@@ -260,6 +261,7 @@ impl CudaTensorOperation {
         Self::SplitLeadingBatchView,
         Self::AffineLinearF32ToBf16,
         Self::IndexedHeadFp8RoundtripBf16,
+        Self::RelativeBiasGqaF32,
     ];
 
     fn primitive(self) -> Option<TensorPrimitiveBf16> {
@@ -426,7 +428,9 @@ impl CudaTensorOperation {
             Self::HalfSplitRope => half_split_rope::descriptor(device),
             Self::PartialHalfSplitRope => half_split_rope::partial_descriptor(device),
             Self::StructuredGqaAttention => gqa::descriptor(device),
-            Self::StructuredGqaAttentionF32 => gqa_f32::descriptor(device),
+            Self::StructuredGqaAttentionF32 | Self::RelativeBiasGqaF32 => {
+                gqa_f32::descriptor(device, self == Self::RelativeBiasGqaF32)
+            }
             Self::StructuredGqaAttentionFusedF32 => gqa_fused_f32::descriptor(device),
             Self::GroupedColumnSliceF32 => channelwise_f32::descriptor(
                 device,
@@ -684,7 +688,9 @@ impl CudaTensorOperation {
             Self::HalfSplitRope => half_split_rope::provider(descriptor, kernels),
             Self::PartialHalfSplitRope => half_split_rope::provider(descriptor, kernels),
             Self::StructuredGqaAttention => gqa::provider(descriptor, kernels),
-            Self::StructuredGqaAttentionF32 => gqa_f32::provider(descriptor, kernels),
+            Self::StructuredGqaAttentionF32 | Self::RelativeBiasGqaF32 => {
+                gqa_f32::provider(descriptor, kernels)
+            }
             Self::GroupedColumnSliceF32 => channelwise_f32::provider(
                 descriptor,
                 kernels,

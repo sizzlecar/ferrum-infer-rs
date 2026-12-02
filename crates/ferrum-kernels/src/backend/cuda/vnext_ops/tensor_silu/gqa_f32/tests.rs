@@ -2,6 +2,7 @@ use super::*;
 use ferrum_runtime::{
     CanonicalRational, DeviceClass, DeviceId, DynamicStorageAllocator, DynamicStorageProfile,
     DynamicStorageView, ResolvedTensorLayout,
+    STRUCTURED_GQA_ATTENTION_F32_OPERATION_ID,
 };
 fn spec(rows: u64, columns: u64, dtype: ElementType) -> ResolvedTensorSpec {
     ResolvedTensorSpec::new(vec![rows, columns], dtype, ResolvedTensorLayout::Contiguous).unwrap()
@@ -53,7 +54,7 @@ fn f32_descriptor_has_independent_identity_and_requires_real_capability() {
         )
         .unwrap()]),
     };
-    let d = descriptor(&device).unwrap();
+    let d = descriptor(&device, false).unwrap();
     assert_eq!(
         d.operation_id().as_str(),
         STRUCTURED_GQA_ATTENTION_F32_OPERATION_ID
@@ -72,7 +73,7 @@ fn f32_descriptor_has_independent_identity_and_requires_real_capability() {
         ferrum_runtime::STRUCTURED_GQA_ATTENTION_BF16_CAPABILITY_ID,
     )
     .unwrap()]);
-    assert!(descriptor(&device).is_err());
+    assert!(descriptor(&device, false).is_err());
 }
 #[test]
 fn original_f32_ranges_and_large_batch_mask_tiles_have_no_half_or_repeat_shortcut() {

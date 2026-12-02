@@ -3,8 +3,9 @@
 
 use super::*;
 use ferrum_runtime::{
-    structured_gqa_attention_f32_contract, ResolvedTensorSpec, StructuredGqaAttentionF32Geometry,
-    STRUCTURED_GQA_ATTENTION_F32_CAPABILITY_ID, STRUCTURED_GQA_ATTENTION_F32_OPERATION_ID,
+    relative_bias_gqa_f32_contract, structured_gqa_attention_f32_contract, ResolvedTensorSpec,
+    StructuredGqaAttentionF32Geometry, RELATIVE_BIAS_GQA_F32_CAPABILITY_ID,
+    RELATIVE_BIAS_GQA_F32_OPERATION_ID, STRUCTURED_GQA_ATTENTION_F32_CAPABILITY_ID,
 };
 
 pub const NUMERICAL_PROFILE_ID: &str = "cuda.ieee.structured_gqa_attention.f32.online_exp.v1";
@@ -28,26 +29,41 @@ use super::attention::{BatchMask, NativeMask};
 
 pub(super) fn descriptor(
     device: &DeviceDescriptor,
+    relative_bias: bool,
 ) -> Result<OperationProviderDescriptor, CudaDeviceRuntimeError> {
-    let capability =
-        CapabilityId::new(STRUCTURED_GQA_ATTENTION_F32_CAPABILITY_ID).map_err(contract_error)?;
+    let (capability, provider_id, estimator_id, contract) = if relative_bias {
+        (
+            RELATIVE_BIAS_GQA_F32_CAPABILITY_ID,
+            "provider.cuda.relative_bias_gqa.f32.online_exp",
+            "resource-estimator.cuda.relative_bias_gqa.f32.online_exp",
+            relative_bias_gqa_f32_contract(),
+        )
+    } else {
+        (
+            STRUCTURED_GQA_ATTENTION_F32_CAPABILITY_ID,
+            PROVIDER_ID,
+            ESTIMATOR_ID,
+            structured_gqa_attention_f32_contract(),
+        )
+    };
+    let capability = CapabilityId::new(capability).map_err(contract_error)?;
     if !device.capabilities.contains(&capability) {
         return Err(CudaDeviceRuntimeError::contract(
             "CUDA runtime lacks structured F32 GQA attention capability",
         ));
     }
-    let contract = structured_gqa_attention_f32_contract().map_err(contract_error)?;
+    let contract = contract.map_err(contract_error)?;
     let implementation = implementation_fingerprint(&[
         numerical_fingerprint().as_bytes(),
         include_bytes!("gqa_f32.rs"),
         NUMERICAL_PROFILE_ID.as_bytes(),
         NUMERICAL_IDENTITY.as_bytes(),
-        PROVIDER_ID.as_bytes(),
+        provider_id.as_bytes(),
     ]);
     let estimator =
-        implementation_fingerprint(&[ESTIMATOR_ID.as_bytes(), implementation.as_bytes()]);
+        implementation_fingerprint(&[estimator_id.as_bytes(), implementation.as_bytes()]);
     OperationProviderDescriptor::new(
-        ProviderId::new(PROVIDER_ID).map_err(contract_error)?,
+        ProviderId::new(provider_id).map_err(contract_error)?,
         contract.descriptor().id.clone(),
         contract
             .descriptor()
@@ -60,8 +76,8 @@ pub(super) fn descriptor(
         BTreeSet::from([capability]),
         BTreeSet::new(),
         BTreeSet::new(),
-        super::super::transformer::contiguous_bindings(3),
-        ESTIMATOR_ID,
+        super::super::transformer::contiguous_bindings(if relative_bias { 4 } else { 3 }),
+        estimator_id,
         ContractVersion::new(1, 0),
         estimator,
     )
@@ -99,7 +115,12 @@ impl OperationResourceEstimator for GqaAttentionProvider {
                 "CUDA GQA attention estimator received another operation",
             ));
         }
-        geometry(request.values(), request.attributes()).map_err(invalid_plan)?;
+        geometry(
+            request.values(),
+            request.attributes(),
+            request.operation().id.as_str() == RELATIVE_BIAS_GQA_F32_OPERATION_ID,
+        )
+        .map_err(invalid_plan)?;
         Ok(OperationResourceEstimate::new(
             self.descriptor.resource_estimator_id(),
             self.descriptor.resource_estimator_version(),
@@ -156,13 +177,19 @@ impl GqaAttentionProvider {
         let [participant] = invocation.participants() else {
             return Err("CUDA GQA attention requires one tensor participant".into());
         };
-        if invocation.operation().id.as_str() != STRUCTURED_GQA_ATTENTION_F32_OPERATION_ID
+        if invocation.operation().id != *self.descriptor.operation_id()
             || !matches!(participant.work(), NodeWorkContract::Fixed)
             || !invocation.resource_work_shape().resource_work().is_tensor()
         {
             return Err("CUDA GQA attention requires its fixed tensor contract".into());
         }
-        let shape = geometry(participant.bindings(), participant.attributes())?;
+        let relative_bias =
+            self.descriptor.operation_id().as_str() == RELATIVE_BIAS_GQA_F32_OPERATION_ID;
+        let shape = geometry(
+            participant.bindings(),
+            participant.attributes(),
+            relative_bias,
+        )?;
         let query = retained_typed_region(
             participant,
             binding(participant.bindings(), ResolvedValueRole::Input, 0)?,
@@ -187,7 +214,16 @@ impl GqaAttentionProvider {
             shape.query_bytes,
             ElementType::F32,
         )?;
-        for read in [&query, &key, &value] {
+        let mut regions = vec![query, key, value];
+        if let Some(bytes) = shape.relative_bias_bytes {
+            regions.push(retained_typed_region(
+                participant,
+                binding(participant.bindings(), ResolvedValueRole::Input, 3)?,
+                bytes,
+                ElementType::F32,
+            )?);
+        }
+        for read in &regions {
             nonoverlapping_ranges(
                 read.device_ptr(),
                 read.length_bytes(),
@@ -195,45 +231,45 @@ impl GqaAttentionProvider {
                 output.length_bytes(),
             )?;
         }
+        regions.push(output);
         let kernels = Arc::clone(&self.kernels);
         let work = (shape.elements, shape.operations, shape.masks.len() as u64);
-        CudaDeviceCommand::operation(
-            FUNCTION,
-            vec![query, key, value, output],
-            move |stream, regions| {
-                for tile in &shape.masks {
-                    let query_offset = tile.first_batch * (shape.query_bytes / shape.batch);
-                    let key_offset = tile.first_batch * (shape.key_value_bytes / shape.batch);
-                    let query = regions[0].device_ptr() + query_offset;
-                    let key = regions[1].device_ptr() + key_offset;
-                    let value = regions[2].device_ptr() + key_offset;
-                    let output = regions[3].device_ptr() + query_offset;
-                    let groups = (shape.groups / shape.batch) * tile.batches;
-                    let mut builder = stream.launch_builder(kernels.gqa_attention_f32_function());
-                    builder
-                        .arg(&query)
-                        .arg(&key)
-                        .arg(&value)
-                        .arg(&output)
-                        .arg(&groups)
-                        .arg(&shape.query_heads)
-                        .arg(&shape.key_value_heads)
-                        .arg(&shape.sequence)
-                        .arg(&shape.width)
-                        .arg(&shape.scale)
-                        .arg(&tile.mask);
-                    unsafe { builder.launch(shape.launch_config_for_groups(groups)) }.map_err(
-                        |error| {
-                            CudaDeviceRuntimeError::driver(
-                                "F32 structured GQA attention launch",
-                                error,
-                            )
-                        },
-                    )?;
-                }
-                Ok(())
-            },
-        )
+        CudaDeviceCommand::operation(FUNCTION, regions, move |stream, regions| {
+            for tile in &shape.masks {
+                let query_offset = tile.first_batch * (shape.query_bytes / shape.batch);
+                let key_offset = tile.first_batch * (shape.key_value_bytes / shape.batch);
+                let query = regions[0].device_ptr() + query_offset;
+                let key = regions[1].device_ptr() + key_offset;
+                let value = regions[2].device_ptr() + key_offset;
+                let output = regions[regions.len() - 1].device_ptr() + query_offset;
+                let bias = if relative_bias {
+                    regions[3].device_ptr()
+                } else {
+                    0
+                };
+                let groups = (shape.groups / shape.batch) * tile.batches;
+                let mut builder = stream.launch_builder(kernels.gqa_attention_f32_function());
+                builder
+                    .arg(&query)
+                    .arg(&key)
+                    .arg(&value)
+                    .arg(&output)
+                    .arg(&groups)
+                    .arg(&shape.query_heads)
+                    .arg(&shape.key_value_heads)
+                    .arg(&shape.sequence)
+                    .arg(&shape.width)
+                    .arg(&shape.scale)
+                    .arg(&tile.mask)
+                    .arg(&bias);
+                unsafe { builder.launch(shape.launch_config_for_groups(groups)) }.map_err(
+                    |error| {
+                        CudaDeviceRuntimeError::driver("F32 structured GQA attention launch", error)
+                    },
+                )?;
+            }
+            Ok(())
+        })
         .and_then(|command| command.with_tensor_work(work.0, work.1, work.2, 0))
         .map_err(|error| error.to_string())
     }
@@ -241,6 +277,7 @@ impl GqaAttentionProvider {
 
 #[derive(Clone, Debug)]
 struct Shape {
+    relative_bias_bytes: Option<u64>,
     groups: u64,
     query_heads: u64,
     key_value_heads: u64,
@@ -286,6 +323,7 @@ impl Shape {
             .checked_mul(checked.query_heads())
             .ok_or("CUDA GQA attention group count overflows")?;
         Ok(Self {
+            relative_bias_bytes: None,
             groups,
             query_heads: checked.query_heads(),
             key_value_heads: checked.key_value_heads(),
@@ -305,19 +343,46 @@ impl Shape {
 fn geometry(
     bindings: &[ResolvedValueBinding],
     attributes: &BTreeMap<AttributeId, SemanticValue>,
+    relative_bias: bool,
 ) -> Result<Shape, String> {
-    if bindings.len() != 4 {
-        return Err("CUDA GQA attention requires exactly Q/K/V and one output".into());
+    if bindings.len() != if relative_bias { 5 } else { 4 } {
+        return Err("CUDA GQA attention port count differs from selected contract".into());
     }
-    validate_specs(
+    let checked = StructuredGqaAttentionF32Geometry::new(
         binding(bindings, ResolvedValueRole::Input, 0)?.tensor(),
         binding(bindings, ResolvedValueRole::Input, 1)?.tensor(),
         binding(bindings, ResolvedValueRole::Input, 2)?.tensor(),
         binding(bindings, ResolvedValueRole::Output, 0)?.tensor(),
         attributes,
     )
+    .map_err(|e| e.to_string())?;
+    let bytes = if relative_bias {
+        Some(
+            checked
+                .relative_bias_bytes(binding(bindings, ResolvedValueRole::Input, 3)?.tensor())
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let extra_adds = if relative_bias {
+        checked
+            .visible_pairs()
+            .checked_mul(checked.query_heads())
+            .ok_or("relative bias work overflows")?
+    } else {
+        0
+    };
+    let mut shape = Shape::new(checked)?;
+    shape.relative_bias_bytes = bytes;
+    shape.operations = shape
+        .operations
+        .checked_add(extra_adds)
+        .ok_or("relative bias work overflows")?;
+    Ok(shape)
 }
 
+#[cfg(test)]
 fn validate_specs(
     q: &ResolvedTensorSpec,
     k: &ResolvedTensorSpec,
