@@ -195,15 +195,43 @@ impl Builder {
         label: &str,
         x: &Id,
         params: &Id,
-        ones: &Id,
-        zeros: &Id,
         offset: u64,
         rows: u64,
     ) -> Result<Id, VNextError> {
+        if use_fp32_modulation(rows) {
+            let (shift, factor) = MODULATION_PORTS[(offset / 3) as usize];
+            let shift = self.input(shift, &[WIDTH], ElementType::F32)?;
+            let factor = self.input(factor, &[WIDTH], ElementType::F32)?;
+            let x = self.emit_type(
+                &format!("{label}.float"),
+                CAST_BF16_TO_F32_OPERATION_ID,
+                vec![x.clone()],
+                &[rows, WIDTH],
+                vec![],
+                ElementType::F32,
+            )?;
+            let norm = self.emit_type(
+                &format!("{label}.norm"),
+                LAYER_NORM_F32_OPERATION_ID,
+                vec![x, factor, shift],
+                &[rows, WIDTH],
+                vec![epsilon()?],
+                ElementType::F32,
+            )?;
+            return self.emit(
+                label,
+                CAST_F32_TO_BF16_OPERATION_ID,
+                vec![norm],
+                &[rows, WIDTH],
+                vec![],
+            );
+        }
+        let ones = self.input(ONES, &[WIDTH], ElementType::Bf16)?;
+        let zeros = self.input(ZEROS, &[WIDTH], ElementType::Bf16)?;
         let norm = self.emit(
             &format!("{label}.norm"),
             AFFINE_LAYER_NORM_BF16_OPERATION_ID,
-            vec![x.clone(), ones.clone(), zeros.clone()],
+            vec![x.clone(), ones, zeros],
             &[rows, WIDTH],
             norm_attrs("hidden_size")?,
         )?;
@@ -272,11 +300,13 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
         weights: vec![],
     };
     let x = g.input(X, &[rows, WIDTH], ElementType::Bf16)?;
-    let p = g.input(PARAMS, &[6, WIDTH], ElementType::Bf16)?;
+    let p = if use_fp32_modulation(rows) && matches!(c.branch, Branch::Reproject) {
+        Id::new(PARAMS)?
+    } else {
+        g.input(PARAMS, &[6, WIDTH], ElementType::Bf16)?
+    };
     let f = g.input(ROPE, &[rows, HEAD_DIM / 2, 2], ElementType::F32)?;
-    let ones = g.input(ONES, &[WIDTH], ElementType::Bf16)?;
-    let zeros = g.input(ZEROS, &[WIDTH], ElementType::Bf16)?;
-    let z = g.modulate("self_input", &x, &p, &ones, &zeros, 0, rows)?;
+    let z = g.modulate("self_input", &x, &p, 0, rows)?;
     let raw = g.w8("raw_k", "self_attn.k", &z, rows, WIDTH, WIDTH)?;
     let nk = g.norm_rms("normalized_k", "self_attn.norm_k", raw, rows)?;
     let k = g.emit(
@@ -322,7 +352,7 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
             let a = g.w8("self_out", "self_attn.o", &self_attn, rows, WIDTH, WIDTH)?;
             let a = g.residual("self_residual", x, p.clone(), a, 2, rows)?;
             let cross = g.cross(a, ctx, context, rows)?;
-            let ff = g.modulate("ffn_input", &cross, &p, &ones, &zeros, 3, rows)?;
+            let ff = g.modulate("ffn_input", &cross, &p, 3, rows)?;
             let fc = g.w8("ffn_up", "ffn.0", &ff, rows, WIDTH, super::super::INNER)?;
             let width = super::super::INNER;
             let expanded = g.emit_type(

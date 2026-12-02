@@ -23,6 +23,15 @@ pub const OUTPUT: &str = "value.wan.block.output";
 pub const CONTEXT: &str = "value.wan.block.context";
 pub const POSE_K: &str = "value.wan.block.pose_k";
 pub const POSE_V: &str = "value.wan.block.pose_v";
+// Frozen CUDA modulation switches from torch.addcmul(norm(x), ...) to
+// comfy-kitchen AdaLN at 16 Mi elements, preserving FP32 until the output.
+fn use_fp32_modulation(rows: u64) -> bool {
+    rows >= (16_u64 * 1024 * 1024).div_ceil(WIDTH)
+}
+const MODULATION_PORTS: [(&str, &str); 2] = [
+    ("value.wan.block.self_shift", "value.wan.block.self_factor"),
+    ("value.wan.block.ffn_shift", "value.wan.block.ffn_factor"),
+];
 const REF_SCALE: &str = "value.wan.block.reference_scale";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -283,6 +292,49 @@ impl ModelFamilyProvider for Family {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cuda_adaln_threshold_preserves_fp32_affine_until_output() {
+        for (rows, fused) in [(3276, false), (3277, true)] {
+            let grid = WanPatchGrid {
+                frames: 1,
+                height: 1,
+                width: rows,
+            };
+            let p = kv_from_input(0, grid).unwrap();
+            let program = p.family().program();
+            let nodes = &program.blocks()[0].nodes;
+            assert_eq!(
+                nodes
+                    .iter()
+                    .any(|n| n.operation_id.as_str() == LAYER_NORM_F32_OPERATION_ID),
+                fused
+            );
+            assert_eq!(
+                nodes
+                    .iter()
+                    .any(|n| n.operation_id.as_str() == ADDCMUL_FMA_BF16_OPERATION_ID),
+                !fused
+            );
+            let inputs = program.inputs();
+            assert_eq!(
+                inputs.contains(&ProgramValueId::new(PARAMS).unwrap()),
+                !fused
+            );
+            assert_eq!(inputs.contains(&ProgramValueId::new(ONES).unwrap()), !fused);
+            for (site, (shift, factor)) in MODULATION_PORTS.iter().enumerate() {
+                for name in [shift, factor] {
+                    let id = ProgramValueId::new(*name).unwrap();
+                    assert_eq!(inputs.contains(&id), fused && site == 0);
+                    if inputs.contains(&id) {
+                        assert_eq!(
+                            p.compile_options().tensor_specs()[&id].element_type,
+                            ElementType::F32
+                        );
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn cache_reprojection_prepares_both_kv_ports_from_the_selected_original_layer() {
         let grid = WanPatchGrid {

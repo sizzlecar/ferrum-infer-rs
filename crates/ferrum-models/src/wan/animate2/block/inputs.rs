@@ -167,6 +167,7 @@ impl WanBlockPlan {
             time_projection.len() == 6 * WIDTH as usize,
             "Wan time projection requires six full-width vectors"
         );
+        let fp32_modulation = use_fp32_modulation(rows);
         let mut table =
             host.allocate_zeroed(HostMemoryClass::InputPreprocess, modulation.bytes().len())?;
         for (i, ((raw, t), target)) in modulation
@@ -178,30 +179,80 @@ impl WanBlockPlan {
         {
             let m = bf16::from_le_bytes(raw.try_into()?).to_f32();
             let mut value = bf16::from_f32(m + t.to_f32());
-            if matches!(i / WIDTH as usize, 1 | 4) {
+            if !fp32_modulation && matches!(i / WIDTH as usize, 1 | 4) {
                 value = bf16::from_f32(1.0 + value.to_f32());
             }
             target.copy_from_slice(&value.to_le_bytes());
         }
         let pose = !matches!(self.config.branch, Branch::Generation { .. });
         let f = grid.frequencies(host, u32::from(pose), if pose { grid.width } else { 0 })?;
-        let mut ones =
-            host.allocate_zeroed(HostMemoryClass::InputPreprocess, WIDTH as usize * 2)?;
-        for pair in ones.as_mut().chunks_exact_mut(2) {
-            pair.copy_from_slice(&bf16::ONE.to_le_bytes())
-        }
-        let zeros = host
-            .allocate_zeroed(HostMemoryClass::InputPreprocess, WIDTH as usize * 2)?
-            .freeze();
+        let table = table.freeze();
         let mut ports = Vec::new();
-        let x = x.map(|bytes| (X, vec![rows, WIDTH], ElementType::Bf16, bytes));
-        for (id, dims, ty, bytes) in x.into_iter().chain([
-            (PARAMS, vec![6, WIDTH], ElementType::Bf16, table.freeze()),
-            (ROPE, vec![rows, HEAD_DIM / 2, 2], ElementType::F32, f),
-            (ONES, vec![WIDTH], ElementType::Bf16, ones.freeze()),
-            (ZEROS, vec![WIDTH], ElementType::Bf16, zeros),
-        ]) {
-            ports.push(port(host, id, dims, ty, bytes)?);
+        if let Some(x) = x {
+            ports.push(port(host, X, vec![rows, WIDTH], ElementType::Bf16, x)?);
+        }
+        ports.push(port(
+            host,
+            ROPE,
+            vec![rows, HEAD_DIM / 2, 2],
+            ElementType::F32,
+            f,
+        )?);
+        let reproject = matches!(self.config.branch, Branch::Reproject);
+        if fp32_modulation {
+            for (site, (shift, factor)) in MODULATION_PORTS.into_iter().enumerate() {
+                if reproject && site != 0 {
+                    break;
+                }
+                for (offset, id) in [(0, shift), (1, factor)] {
+                    let width = WIDTH as usize;
+                    let row = 3 * site + offset;
+                    let source = &table.bytes()[row * width * 2..(row + 1) * width * 2];
+                    let mut values =
+                        host.allocate_zeroed(HostMemoryClass::InputPreprocess, width * 4)?;
+                    for (src, dst) in source
+                        .chunks_exact(2)
+                        .zip(values.as_mut().chunks_exact_mut(4))
+                    {
+                        let v = bf16::from_le_bytes([src[0], src[1]]).to_f32();
+                        let v = if offset == 1 { 1.0 + v } else { v };
+                        dst.copy_from_slice(&v.to_le_bytes());
+                    }
+                    ports.push(port(
+                        host,
+                        id,
+                        vec![WIDTH],
+                        ElementType::F32,
+                        values.freeze(),
+                    )?);
+                }
+            }
+        } else {
+            let mut ones =
+                host.allocate_zeroed(HostMemoryClass::InputPreprocess, WIDTH as usize * 2)?;
+            for pair in ones.as_mut().chunks_exact_mut(2) {
+                pair.copy_from_slice(&bf16::ONE.to_le_bytes());
+            }
+            let zeros = host
+                .allocate_zeroed(HostMemoryClass::InputPreprocess, WIDTH as usize * 2)?
+                .freeze();
+            ports.push(port(
+                host,
+                ONES,
+                vec![WIDTH],
+                ElementType::Bf16,
+                ones.freeze(),
+            )?);
+            ports.push(port(host, ZEROS, vec![WIDTH], ElementType::Bf16, zeros)?);
+        }
+        if !reproject || !fp32_modulation {
+            ports.push(port(
+                host,
+                PARAMS,
+                vec![6, WIDTH],
+                ElementType::Bf16,
+                table,
+            )?);
         }
         Ok(ports)
     }

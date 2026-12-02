@@ -74,6 +74,7 @@ impl Runner {
             &[CudaCudnnOperation::CrossAttentionBf16],
             &[
                 Op::AffineLayerNorm,
+                Op::LayerNormF32,
                 Op::RowGather,
                 Op::BatchedRowConcat,
                 Op::AddcmulFma,
@@ -95,6 +96,7 @@ impl Runner {
         let registry = OperationRuntimeRegistry::new(
             vec![
                 Box::new(affine_layer_norm_bf16_contract()?),
+                Box::new(layer_norm_f32_contract()?),
                 Box::new(row_gather_bf16_contract()?),
                 Box::new(batched_row_concat_bf16_contract()?),
                 Box::new(addcmul_fma_bf16_contract()?),
