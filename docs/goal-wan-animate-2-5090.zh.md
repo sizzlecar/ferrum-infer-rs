@@ -36,7 +36,7 @@
 | 组件 | 文件名 | 大小 | SHA-256 | 实测张量结构与存储格式 |
 |---|---|---:|---|---|
 | DiT 骨干 | `wan_animate_2_distill_int8_convrot.safetensors` | 16.65 GB | `d2e566ecac3f164cb1a6b63dc7d868d6678c9affa49fbceb3abe4f9458f89c8a` | `2,263` 张量；`__metadata__.config = {"transformer":{"model_type":"animate2"}}`；40 层（`blocks.0..39`），480 个量化线性层（每层 12 个：`self_attn.{q,k,v,o}`、`cross_attn.{q,k,v,o,k_img,v_img}`、`ffn.{0,2}`）全部为 `{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}`（`I8` 权重 + `[N,1]` `F32` `weight_scale` + `U8` `comfy_quant` JSON）；其余 `823` 个张量为 `BF16` |
-| 文本编码器 | `umt5_xxl_fp8_e4m3fn_scaled.safetensors` | 6.74 GB | `c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68` | `412` 张量；24 层 UMT5-XXL，169 个标量缩放 `F8_E4M3` 线性权重（`scale_weight` 为 `[]` 标量 `F32`）+ `F16` 词嵌入（`[256384, 4096]`）与 norm + 内嵌 SentencePiece 字节流 `spiece_model`（`[4548313]` `U8`） |
+| 文本编码器 | `umt5_xxl_fp8_e4m3fn_scaled.safetensors` | 6.74 GB | `c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68` | `412` 张量；24 层 UMT5-XXL，**168 个**带独立标量缩放（`scale_weight`，`[]` `F32`）的 `F8_E4M3` 线性权重，另有一个形状 `[0]`、数据长度为 0 的 `scaled_fp8` 格式标记（`F8_E4M3`）；其余为 `F16` 词嵌入（`[256384, 4096]`）与 norm + 内嵌 SentencePiece 字节流 `spiece_model`（`[4548313]` `U8`） |
 | 视觉编码器 | `clip_vision_h.safetensors` | 1.26 GB | `64a7ef761bfccbadbaa3da77366aac4185a6c58fa5de5f589b42a65bcc21f161` | `521` 张量；OpenCLIP ViT-H/14，主体 `F16`，`patch_embedding [1280,3,14,14]`、`position_embedding [257,1280]` |
 | 3D Causal VAE | `Wan2_1_VAE_bf16.safetensors` | 0.25 GB | `1ab9a32cc2c740f6e39d80d367ce5dcc28db8c71b79b28670546b8973e9d75f9` | `194` 张量；全 `BF16`，实际维度 `dim=96, z_dim=16, dim_mult=[1,2,4,4]`（`encoder.conv1 [96,3,3,3,3]`、`decoder.conv1 [384,16,3,3,3]`、`conv1 [32,32,1,1,1]`、`conv2 [16,16,1,1,1]`） |
 
@@ -63,7 +63,7 @@
      - `self_attn.{norm_q, norm_k}` 与 `cross_attn.{norm_q, norm_k, norm_k_img}` 为 RMSNorm（`eps=1e-6`）；
      - `ffn` 为 `Linear(5120→13824, bias) → GELU(approximate='tanh') → Linear(13824→5120, bias)`（**非 SwiGLU**）。
    - 逐帧交叉-自注意力（`forward_gen`）：设 `s = f_gen * hw`；生成帧 `0`（参考图槽位）仅对全部 `s` 个生成 token 做注意力（`reference_strength != 1.0` 时缩放 `v[:, :hw]`）；生成帧 `j ∈ 1..f_gen-1` 对 `s` 个生成 token 拼接动作帧 `j-1` 的 `hw` 个 token（共 `s + hw` 个 KV token）做注意力（`pose_strength != 1.0` 时缩放 `v_pose`）。在 `[pose_start_percent, pose_end_percent]` 窗外完全跳过动作分支与逐帧循环，退化为普通全序列自注意力。
-   - 量化边界：480 个线性层保持 `int8_tensorwise + convrot(group=256)` 物理存储与 `I8×I8→I32` 累加再乘 `[N,1]` F32 scale + BF16 bias；非量化层保持 `BF16`；**禁止静默全量反量化为 BF16**。
+   - 量化边界：480 个线性层保持 `int8_tensorwise + convrot(group=256)` 物理存储；输入激活先做 `group=256` ConvRot 旋转并按行动态量化为 `I8`（产生逐行激活尺度 `row_scales[row]`），经 `I8×I8→I32` 累加后按 `((acc as f32) * row_scales[row]) * weight_scale[out]` 反缩放（严格对齐 [a8_reference.rs](../crates/ferrum-quantization/src/comfy_convrot/a8_reference.rs#L205)）再加 `BF16` bias；非量化层保持 `BF16`；**禁止静默全量反量化为 BF16**。
 
 2. **两条独立注意力数值路线（必须分开建档，禁止混比）**：
    - **精确参考档（`bf16_sdpa`）**：非因果稠密 `BF16` QKV、`F32` softmax 累加、`BF16` 输出（cuDNN SDPA / FlashAttention），用于 Gate 1 数值对齐与默认安全基线。
@@ -71,7 +71,7 @@
 
 3. **UMT5-XXL FP8 精确合同（`umt5_config_xxl.json` + `comfy/text_encoders/wan.py`）**：
    - `d_model=4096`, `d_ff=10240`, `d_kv=64`, `num_heads=64`, `num_layers=24`, `vocab_size=256384`, `relative_attention_num_buckets=32`, `is_gated_act=true`, `dense_act_fn="gelu_pytorch_tanh"`, `layer_norm_epsilon=1e-6`。
-   - **关键易错点**：UMT5 每一层（`block.0..23`）都有**独立的** `relative_attention_bias.weight`（不同于 T5 v1.1 仅 block 0 持有）；分词器从归档内 `spiece_model` 加载，`eos_token_id=1`, `pad_token_id=0`, `pad_with_end=false`, `has_start_token=false`, `pad_to_max_length=false`；编码器启用 `enable_attention_masks=true` 与 **`zero_out_masked=true`**。
+   - **关键易错点**：UMT5 每一层（`block.0..23`）都有**独立的** `relative_attention_bias.weight`（不同于 T5 v1.1 仅 block 0 持有）；分词器从归档内 `spiece_model` 加载，`eos_token_id=1`, `pad_token_id=0`, `pad_with_end=false`, `has_start_token=false`, `pad_to_max_length=false`, **`min_length=512`**, `max_length=99999999`（普通短提示词在 EOS 后仍以 ID `0` 填充至至少 `512` token，超长提示词不按 512 截断）；编码器启用 `enable_attention_masks=true` 与 **`zero_out_masked=true`**。
 
 4. **CLIP-ViT-H/14 精确合同（`comfy/clip_vision.py`）**：
    - `F16` 权重，`224×224` 预处理（`crop="none"` 时整图缩放，不中心裁剪），输入 cast 到 `F32`；提取**倒数第二层隐藏状态**（`intermediate_output=-2`），输出 `[1, 257, 1280]` 经 DiT `img_emb` 投影至 5120 维并拼在文本 token 之前（`context_img_len=257`）。
@@ -83,8 +83,8 @@
 
 6. **LCM Flow-Matching 采样与静态时序分窗**：
    - `ModelSamplingSD3(shift=5.0)`（`CONST` 速度场参数化 `denoised = x - sigma * v_pred`）+ `simple` sigma 网格（10 步，`cfg=1.0`）。
-   - `sample_lcm` 每步得到 `denoised` 后，若 `sigmas[i + 1] > 0`，按 `(1 - sigmas[i + 1]) * denoised + sigmas[i + 1] * noise_i` 注入确定性噪声（RNG 绑定 `(request_seed, step_index)`）。
-   - `ContextWindows` 必须使用 **`standard_static`** 静态窗口（严禁 uniform 动态漂移窗口，否则 `PoseBranchCache` 每步失效）、`fuse_method=pyramid`、`cond_retain_index_list=[0]`（保留参考图帧 `0`）。
+   - `sample_lcm` 每步得到 `denoised` 后，若 `sigmas[i + 1] > 0`，按 `(1 - sigmas[i + 1]) * denoised + sigmas[i + 1] * noise_i` 注入噪声。**随机数流合同**：对齐上游 `default_noise_sampler`，每条请求以请求 `seed` 初始化**单个连续随机数流**并按步序连续取样（注意上游 CPU/GPU 种子偏移规则），**不得按 `(seed, step_index)` 每步重新播种**（否则会偏离参考噪声流）；`step_index` 仅用于步序追踪与校验。
+   - `ContextWindows` 必须完整对齐冻结工作流参数：`context_schedule="standard_static"`（严禁 uniform 动态漂移窗口）、`fuse_method="pyramid"`、`dim=2`、`context_stride=1`、`closed_loop=false`、`freenoise=true`、`split_conds_to_windows=false`、区分 **`cond_retain_index_list=[0]`**（conditioning 保留参考图帧 `0`）与 **`latent_retain_index_list=[]`**（生成 latent 不额外保留），并启用 **`causal_window_fix=true`**。在 `causal_window_fix=true` 下，非首窗口会在前向时前置 1 个因果锚点槽位执行并在 `pyramid` 融合前裁掉（例如档 B 第 2 个 9 槽窗口输出索引 `6..=14`，实际前向会前置索引 `5` 按 **10 槽**执行再去掉锚点），该规则同时影响数值输出、显存峰值与 `PoseBranchCache` 槽位形状。
 
 ### 2.4 前期探索观测与已踩边界（非正式基线）
 
@@ -130,7 +130,7 @@ Ferrum 主干已具备大部分底层抽象，以下模块直接复用，**不�
 | 所在层 | 应拥有的职责 | 必须守住的边界 |
 |---|---|---|
 | `ferrum-types` | Wan-Animate-2 类型化配置、分窗参数、`PoseBranchCache` 策略（`gpu`/`cpu` × `bf16`/`int8`）、注意力精度档（`bf16_sdpa` / `sage_dense_v1`）、`audio_policy`、进度与能力声明 | 不持有设备 handle、模型推导逻辑或调度算法 |
-| `ferrum-diffusion` | Checked LCM Flow-Matching Solver（`ModelSamplingSD3(shift=5.0)` + `simple` sigma 网格 + 确定性每请求噪声）；静态时序分窗与金字塔融合（`standard_static` + `retain_indices` + `pyramid`） | 不认识 Wan checkpoint 字段、HTTP 或 CUDA 内存策略 |
+| `ferrum-diffusion` | Checked LCM Flow-Matching Solver（`ModelSamplingSD3(shift=5.0)` + `simple` sigma 网格 + 连续单请求噪声流）；静态时序分窗与金字塔融合（`standard_static` + `dim=2` + `freenoise` + `causal_window_fix` + 分离 `cond/latent_retain_indices` + `pyramid`） | 不认识 Wan checkpoint 字段、HTTP 或 CUDA 内存策略 |
 | `ferrum-quantization` | 复用 `comfy_convrot` (`int8_tensorwise`, `convrot_groupsize=256`, `[N,1]` F32 scale)；校验 UMT5 标量缩放 `F8_E4M3` 归档与内嵌 `spiece_model` 视图 | 格式解析不等于设备分配授权；不反向依赖 kernels |
 | `ferrum-models` (`wan_animate2`) | 四归档包一致性与 fail-closed 校验；UMT5-XXL FP8（纯 Rust SentencePiece）；CLIP-ViT-H/14；Wan2.1 3D Causal VAE（空间/时间分块）；40 层双分支 DiT；受管 `PoseBranchCache` 逻辑契约与组件执行计划 | 不签发物理执行授权，不私建分配器，不以模型名选择服务调度 |
 | `ferrum-runtime` / `ferrum-kernels` | 验证并补齐 SM120 `comfy_convrot_w8a8.bf16` bias 路径与 Wan 形状覆盖；稠密非因果 `BF16` SDPA 与显式可选 Dense SageAttention（pinned lock）；受管锁页双缓冲异步 H2D 拷贝原语 | 精确档与量化注意力档分开标识；所有 workspace、stream 与 staging 纳入既有 runtime 账本 |
@@ -142,7 +142,7 @@ Ferrum 主干已具备大部分底层抽象，以下模块直接复用，**不�
 ### 5.1 共享迭代执行协议与单卡 `B=1` 事务
 
 - Wan-Animate-2 接入既有 `iterative_service`，复用请求入队、资源准入、单步提交、completion fence、取消与输出准入机制；保留 Qwen/P-H3/FastH3 既有测试不回退。
-- 每个请求独立持有 conditioning 引用、目标 latent、LCM continuation、`(seed, step_index)` RNG 身份、分窗状态、`PoseBranchCache` 生命周期所有权与取消标志。
+- 每个请求独立持有 conditioning 引用、目标 latent、LCM continuation、确定性连续 RNG 状态（记录 `seed` 与步序游标）、分窗状态、`PoseBranchCache` 生命周期所有权与取消标志。
 - 一次执行在 `NotSubmitted → Submitted → DeviceTerminal → ModelCommitted` 之间严格推进；只有证明未提交的工作允许等待重试，取消/卸载/缓冲复用必须发生在对应 completion fence 之后。
 
 ### 5.2 时空几何、双分支状态与长片续接
@@ -153,9 +153,9 @@ Ferrum 主干已具备大部分底层抽象，以下模块直接复用，**不�
 
 ### 5.3 LCM 求解器与静态时序分窗
 
-- 在 `ferrum-diffusion` 落地独立的 checked `FlowMatchLcmSchedule` / `ModelSamplingSd3Shift(5.0)` 合同，覆盖 `simple` sigma 采样与每步噪声注入，**不得借用普通 Euler 充当 LCM**。
-- `ContextWindows` 抽象与模型解耦：输入总时间步 `f_gen`、`context_length`、`context_overlap`、`retain_indices=[0]`，输出确定性的静态窗口索引列表与每窗 `pyramid` 融合权重；验证所有帧权重和恒正且归约后无零除或越界。
-- 每个静态窗口拥有独立的 `PoseBranchCache` 键，确保全部 10 步去噪期间每窗动作分支仅运行一次完整 40 层前向（第 0 步），第 1–9 步全部走缓存 + `kv_from_input`。
+- 在 `ferrum-diffusion` 落地独立的 checked `FlowMatchLcmSchedule` / `ModelSamplingSd3Shift(5.0)` 合同，覆盖 `simple` sigma 采样与单请求连续随机数流噪声注入（不每步重播种子），**不得借用普通 Euler 充当 LCM**。
+- `ContextWindows` 抽象与模型解耦：输入总时间步 `f_gen`、`dim=2`、`context_length`、`context_overlap`、`freenoise`、`causal_window_fix` 及分离的 `cond_retain_index_list` / `latent_retain_index_list`，输出确定性的窗口执行索引列表（含因果锚点槽位）、裁剪后输出索引列表与每窗 `pyramid` 融合权重；预算核算必须以**含因果锚点的实际前向槽位数**（如 9 槽窗实际按 10 槽前向）为准，并验证所有输出帧权重和恒正、归约无零除或越界。
+- 每个静态窗口拥有独立的 `PoseBranchCache` 键：**窗口首次启用动作分支（落入 `[pose_start_percent, pose_end_percent]`）且未命中缓存时运行完整 40 层 `forward_pose` 构建缓存；后续启用动作分支的步中，当该窗缓存完整且仍驻留（未被容量压力淘汰）时通过 `take` + `kv_from_input` 复用**。若发生容量淘汰，下次进入该窗时按相同规则重建，不得返回残缺块。
 
 ### 5.4 量化与稠密注意力原生算子合同
 
@@ -186,7 +186,7 @@ Ferrum 主干已具备大部分底层抽象，以下模块直接复用，**不�
 | 阶段 | 核心交付 | 必须取得的退出证据（归档至库外） |
 |---|---|---|
 | **G0 立项与基线合同** | 冻结 4 份权重 SHA-256、ComfyUI `bdc63e72` 源码锚点、架构边界与第 7–8 节全部量化门槛 | 本文合入草稿分支 [#535](https://github.com/sizzlecar/ferrum-infer-rs/pull/535)，CI `Plan and validate docs` 绿灯 |
-| **G1 合同、权重包与纯 Rust 编码器** | 4 归档 fail-closed 解析校验；`ferrum-diffusion` LCM + 静态金字塔分窗合同；UMT5-XXL FP8（含内嵌 `spiece_model` 纯 Rust 分词）与 CLIP-ViT-H/14 | 全量 CPU 单元测试通过；5090 上 UMT5/CLIP 满足 §7.2 全部数值门槛（Token ID 100% 一致） |
+| **G1 合同、权重包与纯 Rust 编码器** | 4 归档 fail-closed 解析校验（含 UMT5 `168` 权重 + `scaled_fp8` 标记）；`ferrum-diffusion` LCM + 静态金字塔分窗合同（含 `dim=2`/`freenoise`/`causal_window_fix`/分离 retain）；归档一份可逐项核对的窗口索引、初始噪声与逐步噪声参考样本；UMT5-XXL FP8（含内嵌 `spiece_model` 与 `min_length=512`）与 CLIP-ViT-H/14 | 全量 CPU 单元测试通过；窗口/噪声样本逐项对齐；5090 上 UMT5（含短提示词补零与 mask）/CLIP 满足 §7.2 全部数值门槛 |
 | **G2 Wan2.1 3D VAE 与双分支 DiT** | Wan2.1 3D Causal VAE 分块编解码；40 层 `WanAnimate2Model`（`forward_pose`/`forward_gen`/3D RoPE/`comfy_convrot_w8a8` 含 bias）；受管 `PoseBranchCache`（GPU/CPU × BF16/INT8） | 5090 上 VAE Encode/Decode、Cache 等价性与单步 DiT（`BF16 SDPA` 档）全部达到 §7.2 数值门槛 |
 | **G3 端到端闭环（`run` + `serve`）** | 贯通 Conditioning → 10 步 LCM（单窗 & 静态分窗）→ `trim_latent=1` → VAE Decode → MP4（含驱动音轨透传）；接入 `iterative_service` 与 `ferrum-video-jobs-v1` | 主档 A/B 与附加档 C 全部出片，`run`/`serve` 解码帧逐像素一致，通过 §7.3 容器与人工配对画质复查 |
 | **G4 性能优化与显存治理** | Dense SageAttention（显式档）、CPU `PoseBranchCache` 异步双缓冲预取、UMT5/CLIP 显式卸载、DiT 常驻、预处理/编码重叠 | 5090 正式配对 A/B 满足 §8.2 速度胜出门槛与 §7.4 显存/RSS 门槛 |
@@ -202,7 +202,7 @@ Ferrum 主干已具备大部分底层抽象，以下模块直接复用，**不�
 
 - `cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo test --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -A warnings` 退出码全部为 **`0`**（失败 **`0`**）；
 - macOS Metal 全目标编译检查与 Linux CUDA CLI 编译检查退出码均为 **`0`**；
-- 新增硬件无关 Rust 测试至少覆盖：4 归档缺失/损坏/未知 `comfy_quant` 拒绝、非 `16` 倍数分辨率与非 `4n+1` 帧数拒绝、3D RoPE pose 偏移（`t_start=1, shift_x=w_patches`）、LCM + `shift=5.0` sigma 网格与重噪公式、`standard_static + pyramid + retain[0]` 分窗权重归一化、`PoseBranchCache` 淘汰/取消零残留、`audio_policy` 与 `trim_latent=1` 边界。
+- 新增硬件无关 Rust 测试至少覆盖：4 归档缺失/损坏/未知 `comfy_quant` 拒绝（含 UMT5 `168` 权重与零长 `scaled_fp8` 标记校验）、非 `16` 倍数分辨率与非 `4n+1` 帧数拒绝、3D RoPE pose 偏移（`t_start=1, shift_x=w_patches`）、LCM + `shift=5.0` sigma 网格与连续噪声流（对照 G1 冻结初始/逐步噪声样本）、`standard_static + dim=2 + freenoise + causal_window_fix + 分离 cond/latent_retain + pyramid` 窗口索引（含 9 槽窗→10 槽锚点前向）与权重归一化、`PoseBranchCache` 延迟构建/命中复用/淘汰重建/取消零残留、`audio_policy` 与 `trim_latent=1` 边界。
 
 ### 7.2 SM120 CUDA 逐组件数值对齐（Gate 1B）
 
@@ -211,12 +211,12 @@ Ferrum 主干已具备大部分底层抽象，以下模块直接复用，**不�
 | 验证对象 | 对照基线 | 量化通过门槛 |
 |---|---|---|
 | `ComfyConvRot W8A8 BF16`（含 bias） | CPU F32/F64 参考 oracle | 继承既有 CUTLASS INT8 数值合同，**不放宽**既有 ULP/误差界 |
-| UMT5-XXL FP8（含内嵌 SentencePiece） | ComfyUI `CLIPTextEncode` | Token ID 序列 **`100%` 逐位一致（0 差异）**；有效 token hidden state 余弦相似度 **`≥ 0.999`**，相对 L2 误差 **`≤ 1.5%`** |
+| UMT5-XXL FP8（含内嵌 SentencePiece） | ComfyUI `CLIPTextEncode` | 以短提示词（`< 512` token）逐项对照：补齐至 `min_length=512` 的完整 Token ID 序列与 `attention_mask` **`100%` 逐位一致（0 差异）**；有效 token hidden state 余弦相似度 **`≥ 0.999`**，相对 L2 误差 **`≤ 1.5%`**，且被 mask 尾部按 `zero_out_masked=true` 归零 |
 | CLIP-ViT-H/14（`crop="none"`） | ComfyUI `CLIPVisionEncode` | `[1, 257, 1280]` 倒数第二层特征余弦相似度 **`≥ 0.9995`**，相对 L2 误差 **`≤ 0.5%`** |
 | Wan2.1 3D Causal VAE Encode | ComfyUI `vae.encode` | 输出 `[1, 16, T, H/8, W/8]` 相对 L2 误差 **`≤ 1.0%`**，`NaN/Inf = 0` |
 | Wan2.1 3D Causal VAE Decode（同输入 latent） | ComfyUI `vae.decode` | 全帧 **PSNR `≥ 38.0 dB`**、**RGB MAE `≤ 2.0 / 255`**，无分块接缝突变 |
-| `PoseBranchCache(bf16)` 等价性 | 同配置无 Cache `forward_pose` | 单步 DiT 速度场输出最大相对误差 **`≤ 1e-3`** |
-| `PoseBranchCache(int8 ConvRot)` 精度 | `PoseBranchCache(bf16)` | 单步 DiT 速度场余弦相似度 **`≥ 0.999`**，相对 L2 误差 **`≤ 2.0%`** |
+| `PoseBranchCache(bf16)` 命中读回等价性 | 同配置无 Cache `forward_pose` | **必须在已确认缓存命中的读回步骤（`cache_hit=true`，走 `take` + `kv_from_input`，不得仅测首次写入步）**验证：单步 DiT 速度场输出最大相对误差 **`≤ 1e-3`** |
+| `PoseBranchCache(int8 ConvRot)` 命中读回精度 | 同步 `PoseBranchCache(bf16)` 命中读回 | **必须在已确认缓存命中的读回步骤（`cache_hit=true`，完整经过 INT8 ConvRot 反量化 + `kv_from_input`）**验证：单步 DiT 速度场余弦相似度 **`≥ 0.999`**，相对 L2 误差 **`≤ 2.0%`** |
 | 单步 DiT 完整前向（`BF16 SDPA` 档） | ComfyUI 单步 DiT（`BF16 SDPA`） | 同初始噪声与 latent 下，速度场预测余弦相似度 **`≥ 0.998`**，相对 L2 误差 **`≤ 3.0%`** |
 | `ferrum run` vs `ferrum serve` 一致性 | 相同输入、seed、配置 | 解码原始 RGB 帧逐像素差异 **`= 0`**（或 MP4 SHA-256 逐字节一致） |
 
@@ -270,9 +270,10 @@ Ferrum 主干已具备大部分底层抽象，以下模块直接复用，**不�
 
 1. **先测后改、小切片闭环**：每项优化必须对应已定位的阶段瓶颈，避免脱离端到端数据盲目堆砌微优化；失败和回退记录完整保留在 §9。
 2. **已知高危陷阱（严禁重踩）**：
-   - **UMT5 相对位置偏置**：每层独立权重（24 份）且 `zero_out_masked=true`、`pad_with_end=false`，不可按 T5 v1.1 复用第 0 层偏置或用 EOS 填充。
+   - **UMT5 相对位置偏置与最短填充**：每层独立权重（24 份）、FP8 归档为 `168` 个线性权重 + `1` 个零长 `scaled_fp8` 标记；分词必须遵守 `min_length=512`（EOS 后以 `0` 补齐）、`pad_with_end=false`、`zero_out_masked=true`，不可按 T5 v1.1 复用第 0 层偏置或跳过 512 补零。
    - **Wan2.1 VAE 真实维度**：以 safetensors 实际 tensor shape（`dim=96, z_dim=16`）为准，不盲信 Python 构造器默认值（`dim=128, z_dim=4`）。
-   - **禁止动态漂移分窗**：分窗日程必须为 `standard_static` 且保留帧 `0`；使用 uniform 漂移日程会导致 `PoseBranchCache` 命中率为 0、耗时翻倍。
+   - **分窗因果锚点与连续 RNG**：分窗日程必须为 `standard_static` + `dim=2` + `freenoise=true` + `causal_window_fix=true` + 分离 `cond_retain_index_list=[0]` / `latent_retain_index_list=[]`（按含锚点的实际前向槽位数核算显存与 Cache）；LCM 噪声使用单请求连续随机数流，不得按 `(seed, step_index)` 每步重播种子。
+   - **Cache 读回验证与首步陷阱**：无分窗首步写 Cache 时当步直接使用刚算出的 K/V 而不读回 Cache，因此精度测试必须覆盖已确认命中的后续读回步（`cache_hit=true`）。
    - **显存 30 GiB 警戒线**：在 WSL2 / 32 GB 5090 上任何超 `~31 GiB` 的隐式分配都会触发 WDDM 共享显存 paging 断崖；编码器用完即卸、`121f`/`576p+` 走 CPU INT8 `PoseBranchCache` + 固定双缓冲 staging。
    - **异步拷贝取消安全**：CPU `PoseBranchCache` 在取消或淘汰 slot 时必须先同步拷贝流再释放锁页内存。
 
@@ -282,6 +283,6 @@ Ferrum 主干已具备大部分底层抽象，以下模块直接复用，**不�
   - 在 RTX 5090 上完成 `Comfy-Org/Wan-Animate-2` 蒸馏 INT8 ConvRot 4 份归档（24.90 GB）校验与 SHA-256 冻结；核对全部 safetensors 头文件与 ComfyUI `bdc63e72` 源码，确认 480 个量化线性层全部为 `int8_tensorwise + convrot(group=256)`，与 Ferrum 既有 [comfy_convrot.rs](../crates/ferrum-quantization/src/comfy_convrot.rs) 及 SM120 [cutlass_int8_fused_output.rs](../crates/ferrum-kernels/src/native_ops/cutlass_int8_fused_output.rs) 直接兼容；
   - 冻结本 Goal 开发文档与 5 项量化验收门槛，提交草稿 PR [#535](https://github.com/sizzlecar/ferrum-infer-rs/pull/535)（独立工作树 `/Users/chejinxuan/rust_ws/ferrum-wan-animate-2-20261202`，分支 `feat/wan-animate-2-5090`）。当前无实现代码，无正式配对性能证据。
   - **G1 首步清单**：
-    1. 在 `ferrum-models` 新增 `wan_animate2` 权重包解析、metadata/shape/`comfy_quant` fail-closed 合同及单元测试；
-    2. 在 `ferrum-diffusion` 落地 `ModelSamplingSd3Shift(5.0)` + `FlowMatchLcmSchedule` 与 `ContextWindows(standard_static, pyramid, retain=[0])` 合同测试；
-    3. 落地 UMT5-XXL FP8（含内嵌 `spiece_model` 纯 Rust SentencePiece 分词）与 CLIP-ViT-H/14，在 5090 上对照 ComfyUI `bdc63e72` 完成 Gate 1B 数值验收。
+    1. 在 `ferrum-models` 新增 `wan_animate2` 权重包解析、metadata/shape/`comfy_quant` fail-closed 合同及单元测试（覆盖 UMT5 `168` FP8 线性权重 + 零长 `scaled_fp8` 标记）；
+    2. 在 `ferrum-diffusion` 落地 `ModelSamplingSd3Shift(5.0)` + `FlowMatchLcmSchedule`（连续单请求噪声流）与 `ContextWindows(standard_static, dim=2, freenoise=true, causal_window_fix=true, cond_retain=[0], latent_retain=[], pyramid)` 合同测试，并从 ComfyUI `bdc63e72` 冻结一份可逐项核对的窗口索引（含锚点）、初始噪声与逐步噪声样本；
+    3. 落地 UMT5-XXL FP8（含内嵌 `spiece_model` 纯 Rust 分词与 `min_length=512` 补零）与 CLIP-ViT-H/14，在 5090 上对照 ComfyUI `bdc63e72` 完成 Gate 1B 数值验收（短提示词完整 token ID + `attention_mask` 逐位一致）。
