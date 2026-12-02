@@ -19,6 +19,7 @@ pub enum WanVaeDirection {
 }
 
 mod family;
+mod io;
 mod program;
 mod weights;
 pub use family::{WanVaeConfig, WanVaeFamily};

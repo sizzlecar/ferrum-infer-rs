@@ -334,3 +334,43 @@ pub(super) fn build(c: &WanVaeConfig) -> Result<Built, VNextError> {
         maps: g.maps,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wan::vae::WanVaeDirection;
+    #[test]
+    fn original_first_and_subsequent_frames_build_both_directions() {
+        for (t, latent) in [(1, 1), (5, 2), (9, 3)] {
+            let enc = WanVaeConfig::new(WanVaeDirection::Encode, t, 480, 832).unwrap();
+            let dec = WanVaeConfig::new(WanVaeDirection::Decode, t, 480, 832).unwrap();
+            assert_eq!(enc.output_dims(), [latent, 16, 60, 104]);
+            assert_eq!(dec.input_dims(), enc.output_dims());
+            for config in [&enc, &dec] {
+                let plan = build(config).unwrap();
+                let output = ProgramValueId::new(config.output_id()).unwrap();
+                assert_eq!(plan.specs[&output].dimensions, config.output_dims());
+                assert_eq!(plan.maps.is_empty(), t == 1);
+                let schema = weights::schema(config).unwrap();
+                for name in [
+                    "encoder.downsamples.5.time_conv.weight",
+                    "decoder.upsamples.3.time_conv.weight",
+                ] {
+                    let expected = t > 1
+                        && name.starts_with(if config.direction == WanVaeDirection::Encode {
+                            "encoder"
+                        } else {
+                            "decoder"
+                        });
+                    assert_eq!(
+                        schema
+                            .components
+                            .iter()
+                            .any(|w| w.external_names[0] == name),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+}
