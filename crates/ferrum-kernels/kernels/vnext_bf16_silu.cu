@@ -1154,6 +1154,7 @@ extern "C" __global__ void ferrum_vnext_spatial_upsample_gather_bf16(
 
 #include "vnext_tensor_primitives.cuh"
 #include "vnext_comfy_convrot.cuh"
+#include "vnext_comfy_convrot_rows.cuh"
 #include "vnext_comfy_convrot_embedding.cuh"
 #include "vnext_fused_head_rms_partial_rope.cuh"
 #include "vnext_head_rms_partial_rope_single_round_bf16.cuh"

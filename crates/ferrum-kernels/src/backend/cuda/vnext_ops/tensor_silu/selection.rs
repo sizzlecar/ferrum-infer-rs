@@ -82,6 +82,8 @@ pub enum CudaTensorOperation {
     PackHeadAxisF32ToBf16,
     ChannelBiasAddBf16,
     RowCenterBf16,
+    ComfyPackRows,
+    ComfyUnpackRows,
     HeadFp8RoundtripBf16,
     IndexedHeadFp8RoundtripBf16,
     MaskedTileMean,
@@ -157,7 +159,7 @@ impl CudaTensorOperation {
 
     // Legacy factories select the original leading operation subsets.
     // Append new capabilities so those callers never acquire a new dependency.
-    pub const ALL: [Self; 110] = [
+    pub const ALL: [Self; 112] = [
         Self::Silu,
         Self::SiluMul,
         Self::Tanh,
@@ -268,6 +270,8 @@ impl CudaTensorOperation {
         Self::RelativeBiasGqaF32,
         Self::NchwToPlaneRows,
         Self::PlaneRowsToNchw,
+        Self::ComfyPackRows,
+        Self::ComfyUnpackRows,
     ];
 
     fn primitive(self) -> Option<TensorPrimitiveBf16> {
@@ -375,6 +379,14 @@ impl CudaTensorOperation {
             }
             Self::ChannelBiasAddBf16 => channel_bias_add_bf16::descriptor(device),
             Self::RowCenterBf16 => row_center_bf16::descriptor(device),
+            Self::ComfyPackRows => comfy_convrot_rows::descriptor(
+                device,
+                ferrum_runtime::ComfyConvRotRowOperation::Pack,
+            ),
+            Self::ComfyUnpackRows => comfy_convrot_rows::descriptor(
+                device,
+                ferrum_runtime::ComfyConvRotRowOperation::Unpack,
+            ),
             Self::HeadFp8RoundtripBf16 => head_fp8_roundtrip_bf16::descriptor(device),
             Self::IndexedHeadFp8RoundtripBf16 => {
                 head_fp8_roundtrip_bf16::descriptor_for(device, true)
@@ -633,6 +645,16 @@ impl CudaTensorOperation {
             ),
             Self::ChannelBiasAddBf16 => channel_bias_add_bf16::provider(descriptor, kernels),
             Self::RowCenterBf16 => row_center_bf16::provider(descriptor, kernels),
+            Self::ComfyPackRows => comfy_convrot_rows::provider(
+                descriptor,
+                kernels,
+                ferrum_runtime::ComfyConvRotRowOperation::Pack,
+            ),
+            Self::ComfyUnpackRows => comfy_convrot_rows::provider(
+                descriptor,
+                kernels,
+                ferrum_runtime::ComfyConvRotRowOperation::Unpack,
+            ),
             Self::HeadFp8RoundtripBf16 | Self::IndexedHeadFp8RoundtripBf16 => {
                 head_fp8_roundtrip_bf16::provider(descriptor, kernels)
             }

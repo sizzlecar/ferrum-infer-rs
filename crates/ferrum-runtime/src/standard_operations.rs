@@ -26,6 +26,8 @@ mod comfy_convrot_w8a8_bf16;
 pub use comfy_convrot_w8a8_bf16::*;
 mod comfy_convrot_swiglu_f32_bf16;
 pub use comfy_convrot_swiglu_f32_bf16::*;
+mod comfy_convrot_rows;
+pub use comfy_convrot_rows::*;
 mod comfy_convrot_f32;
 pub use comfy_convrot_f32::*;
 mod comfy_convrot_int8_embedding_f32;

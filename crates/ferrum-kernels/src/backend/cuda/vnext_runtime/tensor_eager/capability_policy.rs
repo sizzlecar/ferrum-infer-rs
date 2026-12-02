@@ -45,6 +45,8 @@ pub(crate) fn validate(capabilities: &BTreeSet<CapabilityId>) -> Result<(), Stri
                 | ferrum_runtime::CHANNEL_BIAS_ADD_BF16_CAPABILITY_ID
                 | ferrum_runtime::ROW_CENTER_BF16_CAPABILITY_ID
                 | ferrum_runtime::HEAD_FP8_ROUNDTRIP_BF16_CAPABILITY_ID
+                | ferrum_runtime::COMFY_PACK_ROWS_CAPABILITY
+                | ferrum_runtime::COMFY_UNPACK_ROWS_CAPABILITY
                 | ferrum_runtime::INDEXED_HEAD_FP8_ROUNDTRIP_BF16_CAPABILITY_ID
                 | ferrum_runtime::MASKED_TILE_MEAN_BF16_F32_CAPABILITY_ID
                 | ferrum_runtime::FIR_RESAMPLE1D_F32_CAPABILITY_ID

@@ -149,6 +149,7 @@ pub use pointwise_f32::RESIDUAL_NUMERICAL_PROFILE as PLAIN_RESIDUAL_ADD_F32_PROF
 pub use pointwise_f32::SILU_MUL_NUMERICAL_PROFILE as SILU_MUL_F32_PROFILE_ID;
 pub use pointwise_f32::SILU_NUMERICAL_PROFILE as SILU_F32_PROFILE_ID;
 mod comfy_convrot;
+mod comfy_convrot_rows;
 pub(super) use comfy_convrot::fused_output_source_fingerprint;
 pub use comfy_convrot::CudaConvRotFusedOutputConfig;
 mod comfy_embedding;
@@ -454,6 +455,8 @@ pub(super) fn numerical_fingerprint() -> String {
             "/kernels/vnext_batched_f32.cuh"
         )),
         include_bytes!("tensor_silu/head_axis_pack.rs"),
+        include_bytes!("tensor_silu/comfy_convrot_rows.rs"),
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"),"/kernels/vnext_comfy_convrot_rows.cuh")),
         include_bytes!("tensor_silu/head_fp8_roundtrip_bf16.rs"),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

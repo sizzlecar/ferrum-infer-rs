@@ -489,6 +489,8 @@ pub fn cuda_tensor_runtime_config(
         CapabilityId::new(ferrum_runtime::ROW_SOFTMAX_RANK4_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::PACK_HEAD_AXIS_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::PACK_HEAD_AXIS_F32_TO_BF16_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::COMFY_PACK_ROWS_CAPABILITY)?,
+        CapabilityId::new(ferrum_runtime::COMFY_UNPACK_ROWS_CAPABILITY)?,
         CapabilityId::new(ferrum_runtime::HEAD_FP8_ROUNDTRIP_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::INDEXED_HEAD_FP8_ROUNDTRIP_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::MASKED_TILE_MEAN_BF16_F32_CAPABILITY_ID)?,
