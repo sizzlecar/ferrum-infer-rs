@@ -4,11 +4,18 @@
 
 ## 1. 目标、授权与操作红线
 
-### 1.1 用户目标与完成定义
+### 1.1 用户目标、架构第一原则与完成定义
 
-用户目标：Ferrum 原生支持 **`Wan-Animate-2`（`Wan-AI/Wan2.2-Animate-2-14B`，Apache 2.0）** 的角色动画生成（参考图 + 驱动视频 + 提示词 → 角色动作迁移视频），以既有核心抽象承载功能，不堆叠模型名特判，不另起平行运行时，在指定 RTX 5090（32 GB, SM120）上稳定运行并在同 checkpoint、同质量配置下端到端显著快于 ComfyUI 基线。
+用户目标：Ferrum 原生支持 **`Wan-Animate-2`（`Wan-AI/Wan2.2-Animate-2-14B`，Apache 2.0）** 的角色动画生成（参考图 + 驱动视频 + 提示词 → 角色动作迁移视频），在指定 RTX 5090（32 GB, SM120）上稳定运行并在同 checkpoint、同质量配置下端到端显著快于 ComfyUI 基线。
+
+**架构第一原则（绝不打补丁）**：沿用 [统一执行架构原则](goal-architecture-refactor.zh.md#1-目标与第一原则)——**正确性、性能、良好架构是第一原则；最小改动不是原则**。Wan-Animate-2 是 Ferrum 的第二个视频模型家族，必须借此把当前围绕 FastH3 单模型长出来的视频栈重构为**干净的多家族视频架构**，而不是在 FastH3 上硬塞分支或复制粘贴平行实现。以下四类“补丁式接入”在任何阶段均明确禁止：
+- 禁止把 Wan 挂进 `cuda-fast-h3` feature 或在 FastH3 配置/执行路径上堆 `Option<Wan...>` / `if model == "wan"` 特判；
+- 禁止为绕过强制 32 kHz 音轨校验而给无音轨视频伪造全零静音 PCM，或把驱动视频透传音轨伪装成模型生成音频；
+- 禁止整文件复制 `fast_h3/worker.rs`、`fast_h3/cuda.rs` 另起第二套视频 worker / CUDA 初始化状态机，或把 UMT5 / CLIP-ViT-H / Wan2.1 VAE / Wan DiT 全部锁死在 `wan_animate2` 私有目录里；
+- 禁止造无人使用的空插件框架或提前写无调用者的 Wan T2V/I2V 占位符——抽象必须由真实调用方（FastH3 与 Wan-Animate-2）共同验证。
 
 完成意味着：
+- 视频公共层（配置分派、请求/能力合同、CUDA 运行时配置、共享迭代视频 worker、可选音轨 MP4 编码）完成多家族解耦且 **FastH3 先行零回归通过**；
 - 同一纯 Rust 管线贯通 `ferrum run` 与 `ferrum serve`（`ferrum-video-jobs-v1`），**不调用 Python 或 ComfyUI 子进程完成推理**，不新增第二套设备分配账本或平行 worker；
 - 真实模型输出通过逐组件数值对齐、容器与完整解码校验、长稳/并发排队/取消验证及可复查人工配对画质检查；
 - 在同硬件、同 4 份冻结权重、同 10 步 LCM 与同注意力精度档的配对 A/B 下，取得可复查且满足统计区间的端到端胜出证据。
@@ -29,7 +36,7 @@
 
 ## 2. 固定起点与精确数值/源码边界
 
-### 2.1 冻结权重包（G1–G5 唯一对照身份）
+### 2.1 冻结权重包（G1–G6 唯一对照身份）
 
 首发合格权重包为 `Comfy-Org/Wan-Animate-2` 蒸馏 INT8 ConvRot 套件，共 4 个 safetensors 归档（合计 `24.90 GB`）：
 
@@ -96,8 +103,8 @@
 
 ## 3. 产品范围与接口合同
 
-- **首个最小可运行切片（G3 入口）**：1 张参考图 + 1 段驱动视频 + 提示词，`480×832`、81 帧、24 fps、10 步 LCM、单窗 + `PoseBranchCache(gpu, int8)`，贯通 `ferrum run` 与 `ferrum serve`。它只是最小验收入口，不是最终交付范围。
-- **完整产品交付范围（G4–G5）**：
+- **首个最小可运行切片（G4 入口）**：1 张参考图 + 1 段驱动视频 + 提示词，`480×832`、81 帧、24 fps、10 步 LCM、单窗 + `PoseBranchCache(gpu, int8)`，贯通 `ferrum run` 与 `ferrum serve`。它只是最小验收入口，不是最终交付范围。
+- **完整产品交付范围（G4–G6）**：
   - 全部合格档位：`480×832`（`81f` / `121f`）与 `1024×576`（`121f`）；若扩展 `1280×720`，必须经独立显存/正确性/性能验收后才声明支持；
   - 独立动作提示词 `pose_prompt`（缺省继承主 `prompt`）、参考图与驱动视频首帧各自的 CLIP Vision 编码；
   - 控制参数：`pose_strength`、`reference_image_strength`、`pose_start_percent`、`pose_end_percent`；
@@ -108,9 +115,11 @@
   - `ferrum serve --video-config wan-animate-2-rtx5090.json`：`POST /v1/videos`、`GET /v1/videos/{id}`、`GET /v1/videos/{id}/content`、`DELETE /v1/videos/{id}`、`/health`。
   - 宽高非 `16` 倍数、帧数非 `4n+1`、`pose_start_percent > pose_end_percent`、非法分窗参数或超预算规格在入队/加载前 fail-closed 显式拒绝；配置与能力声明反映运行中的实际模型与后端，禁用隐含环境变量组合。
 
-## 4. 已有基础与必须改变的边界
+## 4. 现有视频栈单模型耦合审计与必须先做的架构重构
 
-Ferrum 主干已具备大部分底层抽象，以下模块直接复用，**不得另建第二套分配账本或平行运行时**：
+### 4.1 可直接复用的底层抽象（继续作为唯一权威）
+
+以下底层基础设施本身已模型无关，直接复用，**不得另建第二套分配账本、并发队列或平行运行时**：
 
 - [张量工作与执行端口](../crates/ferrum-runtime/src/execution/work.rs)
 - [组件会话与驻留](../crates/ferrum-execution/src/component.rs)
@@ -118,24 +127,38 @@ Ferrum 主干已具备大部分底层抽象，以下模块直接复用，**不�
 - [时空 latent 布局合同](../crates/ferrum-diffusion/src/spatiotemporal_latent.rs)
 - [Comfy INT8 ConvRot 校验与引用源](../crates/ferrum-quantization/src/comfy_convrot.rs)
 - [SM120 CUTLASS INT8 ConvRot 算子](../crates/ferrum-kernels/src/native_ops/cutlass_int8_fused_output.rs) 与 [ConvRot CUDA 发射路径](../crates/ferrum-kernels/src/backend/cuda/vnext_ops/tensor_silu/comfy_convrot.rs)
-- [有界视频参考解码](../crates/ferrum-models/src/video_input.rs) 与 [FastH3 视频管线参考](../crates/ferrum-models/src/fast_h3.rs)
+- [有界视频参考解码](../crates/ferrum-models/src/video_input.rs) 与 [图像多架构显式分派范例](../crates/ferrum-cli/src/commands/image_product/document.rs)
 
-**必须隔离的既有模型语义（严禁混用）**：
+### 4.2 现状审计：主干视频栈的 6 处单模型耦合（必须在 G1 重构，禁止打补丁）
+
+静态审计当前主干（`89259ad2e`）确认，现有视频入口是围绕 FastH3 单模型直接长出来的，存在以下 6 处必须重构的结构性耦合：
+
+| # | 现有代码位置与单模型耦合事实 | 禁止的补丁做法 | 必须在 G1 落地的架构重构 |
+|---|---|---|---|
+| 1 | [mp4.rs](../crates/ferrum-output/src/mp4.rs#L68-L73) 的 `VideoAudioSpec::validate` 写死 `audio_sample_rate == 32000 && audio_sample_frames > 0`；[output.rs](../crates/ferrum-engine/src/video_generation/output.rs#L17-L21) 的 `RawVideoOutput` 强制持有非空 `stereo_f32le` | 给无音轨视频伪造 32 kHz 全零静音 PCM，或强行重采样驱动音频冒充模型生成 | 把 `VideoAudioSpec` / `RawVideoOutput` / `Mp4Encoder` 升级为 **`Option<AudioTrackSpec>` + `Option<ManagedHostBytes>`**（支持纯视频 H.264 MP4 与显式采样率音频轨，如 32/44.1/48 kHz）；FastH3 声明 `Some(32 kHz)` 行为不变 |
+| 2 | [video_product.rs](../crates/ferrum-cli/src/commands/video_product.rs#L5-L12) 把整个视频入口焊死在 `#[cfg(feature = "cuda-fast-h3")]`；[configuration.rs](../crates/ferrum-cli/src/commands/video_product/configuration.rs#L33-L59) 与 [execution.rs](../crates/ferrum-cli/src/commands/video_product/execution.rs#L19-L42) 无架构分派，直接写死 `FastH3Pipeline`、`FastH3AssetPaths`、`fast_h3::REFERENCE_LIMITS` 与 `max_num_seqs in 1..=2` | 把 Wan 塞进 `cuda-fast-h3` feature，或在单一 `Configuration` 里加一堆 `Option<Wan...>` 字段再用模型名分支 | 1) 解耦视频公共壳与单模型 feature（公共壳按多家族视频能力编译，模型专属算子锁按家族 feature 组合）；2) 参照 [ImageProductDocument](../crates/ferrum-cli/src/commands/image_product/document.rs) 引入显式 **`VideoProductDocument`**（缺失 `architecture` 仅兼容历史 FastH3 文档，显式 `"wan_animate_2"` 走独立 `deny_unknown_fields` schema 且失败不回退）；3) `execution.rs` 只面向统一 **`VideoPipeline`** 接口，消除对 FastH3 类型的直接依赖 |
+| 3 | [fast_h3/cuda.rs](../crates/ferrum-engine/src/video_generation/fast_h3/cuda.rs#L19-L54) 的 `FastH3CudaConfig` 全部 19 个字段均与 FastH3 无关，却藏在 `fast_h3/` 下 | 复制一份 `WanCudaConfig` 维护两份几乎相同的 CUDA 池/cuDNN 初始化代码 | 上提为模型无关的 `ferrum_engine::video_generation::cuda::VideoCudaRuntimeConfig` 与共享设备装配器；FastH3 与 Wan 各自仅声明自己所需的 `OperationProvider` 集合 |
+| 4 | [fast_h3/worker.rs](../crates/ferrum-engine/src/video_generation/fast_h3/worker.rs#L115-L160) 实现了通用的 `BatchWorker<VideoGenerationRequest, RawVideoOutput>` 多阶段状态机，但把 `ReadyFastH3Request` 与 `DenoisingStage` 绑定到了 FastH3 | 整文件复制成 `wan_worker.rs` 维护两套生命周期/取消/退休状态机 | 将 `prepare → admit → condition → stage suspend/restore → advance → fence → decode → retirement` 骨架泛化为 **`IterativeVideoWorker<R, P, C, S>`**，**FastH3 先迁回复用并删除重复代码**；FastH3 保留 B1/B2 兼容策略，Wan 注入 B1 + ContextWindow 策略 |
+| 5 | [video_generation/request.rs](../crates/ferrum-engine/src/video_generation/request.rs#L18-L32)、[composition.rs](../crates/ferrum-engine/src/video_generation/fast_h3/composition.rs#L49-L78) 与 [axum_server/videos/request.rs](../crates/ferrum-server/src/axum_server/videos/request.rs#L17-L31) 的输出规格解析只看 `parameters`（无法结合驱动视频音轨），且无能力驱动的扩展参数边界 | 往 `VideoGenerationParameters` 顶层硬塞 Wan 专属字段并让 FastH3 静默忽略 | 建立显式类型化的请求能力与可选扩展参数块（如 `motion_control` / `pose_prompt` / `audio_policy`），**不支持的家族（如 FastH3）在入口显式 `400` fail-closed 拒绝**；`VideoOutputSpecResolver` 接收请求与输入媒体摘要统一解析音视频输出计划 |
+| 6 | [configuration.rs](../crates/ferrum-cli/src/commands/video_product/configuration.rs#L16) 与 [axum_server/videos/request.rs](../crates/ferrum-server/src/axum_server/videos/request.rs#L8) 仍从 `ferrum_models::qwen_image21::image_input` 引入通用 PNG 解码与限额类型 | 让视频新家族继续跨模型依赖 `qwen_image21` 私有子模块 | 将通用受管图像输入/PNG 解码边界整理至模型无关位置 `ferrum_models::image_input`（`qwen_image21::image_input` 保留薄兼容重导出直至清理） |
+
+### 4.3 必须隔离的模型专属语义（严禁混用）
+
 - FastH3 的帧对齐 `17n+5`、PDD 8-eval 日程、NVFP4、稀疏 VSA FP4 与原生音频生成属于 FastH3，不得硬编码为通用视频合同；
 - P-H3 的 `SingleFrameLatentShape`、SwiGLU 融合算子与 W4A8 codebook 不等于 Wan 的 `GELU(tanh)` + `int8_tensorwise` ConvRot；
-- FastH3 的 `B2` 连续批处理假设不适用于 32 GB 卡上的 14B 双分支 Wan-Animate-2（但仍复用同一 `iterative_service` 的提交、排队、取消与输出交接框架）。
+- FastH3 的 `B2` 连续批处理假设不适用于 32 GB 卡上的 14B 双分支 Wan-Animate-2（但二者共用同一 `IterativeVideoWorker` 与 `iterative_service` 生命周期）。
 
 ## 5. 核心抽象、分层职责与执行不变量
 
 | 所在层 | 应拥有的职责 | 必须守住的边界 |
 |---|---|---|
-| `ferrum-types` | Wan-Animate-2 类型化配置、分窗参数、`PoseBranchCache` 策略（`gpu`/`cpu` × `bf16`/`int8`）、注意力精度档（`bf16_sdpa` / `sage_dense_v1`）、`audio_policy`、进度与能力声明 | 不持有设备 handle、模型推导逻辑或调度算法 |
+| `ferrum-types` | 多家族视频能力声明、通用扩展请求类型、Wan-Animate-2 配置、分窗参数、`PoseBranchCache` 策略（`gpu`/`cpu` × `bf16`/`int8`）、注意力精度档（`bf16_sdpa` / `sage_dense_v1`）、`audio_policy` | 不持有设备 handle、模型推导逻辑或调度算法 |
 | `ferrum-diffusion` | Checked LCM Flow-Matching Solver（`ModelSamplingSD3(shift=5.0)` + `simple` sigma 网格 + 连续单请求噪声流）；静态时序分窗与金字塔融合（`standard_static` + `dim=2` + `freenoise` + `causal_window_fix` + 分离 `cond/latent_retain_indices` + `pyramid`） | 不认识 Wan checkpoint 字段、HTTP 或 CUDA 内存策略 |
 | `ferrum-quantization` | 复用 `comfy_convrot` (`int8_tensorwise`, `convrot_groupsize=256`, `[N,1]` F32 scale)；校验 UMT5 标量缩放 `F8_E4M3` 归档与内嵌 `spiece_model` 视图 | 格式解析不等于设备分配授权；不反向依赖 kernels |
-| `ferrum-models` (`wan_animate2`) | 四归档包一致性与 fail-closed 校验；UMT5-XXL FP8（纯 Rust SentencePiece）；CLIP-ViT-H/14；Wan2.1 3D Causal VAE（空间/时间分块）；40 层双分支 DiT；受管 `PoseBranchCache` 逻辑契约与组件执行计划 | 不签发物理执行授权，不私建分配器，不以模型名选择服务调度 |
-| `ferrum-runtime` / `ferrum-kernels` | 验证并补齐 SM120 `comfy_convrot_w8a8.bf16` bias 路径与 Wan 形状覆盖；稠密非因果 `BF16` SDPA 与显式可选 Dense SageAttention（pinned lock）；受管锁页双缓冲异步 H2D 拷贝原语 | 精确档与量化注意力档分开标识；所有 workspace、stream 与 staging 纳入既有 runtime 账本 |
-| `ferrum-execution` / `ferrum-engine` | 复用唯一受管迭代 worker 协调 Conditioning → Pose 预计算/缓存 → 10 步 LCM 去噪 → `trim_latent` → VAE Decode → MP4 封装；步边界取消与故障回收 | 不另起第二套服务线程或平行 `wan_worker`；HTTP 与编解码不阻塞去噪热循环 |
-| `ferrum-output` / CLI / server | 复用 `ferrum-video-jobs-v1` 作业存储、reader lease、有界 FFmpeg/ffprobe 编解码、驱动音轨透传与 `wan-animate-2-rtx5090.json` 预设 | `run` 与 `serve` 共用同一装配与校验入口，不经本地 HTTP 绕行 |
+| `ferrum-models`（按可复用组件 + 家族底座分层） | 1) 公共媒体边界：`image_input`（从 `qwen_image21` 上提）；2) 独立可复用编码器：`umt5_text`（UMT5-XXL FP8 + 纯 Rust SentencePiece）、`clip_vision`（OpenCLIP ViT-H/14）；3) Wan 家族共享底座 `wan`（Wan2.1 3D Causal VAE、Wan21 归一化、3D RoPE、Wan DiT block/FFN/modulation）；4) 变体层 `wan::animate2`（双分支 `forward_pose`/`kv_from_input`/`forward_gen`、36ch 拼接、`PoseBranchCache`、`trim_latent=1`） | 不把通用编码器与 Wan 底座锁死在 `animate2` 私有目录，也不预先造无调用者的 T2V/I2V stub；不签发物理执行授权、不私建分配器、不以模型名选择服务调度 |
+| `ferrum-runtime` / `ferrum-kernels` | 全部为**模型无关数学算子原语**：1) `comfy_convrot_w8a8.bf16` 增加可选 `bias` 操作数（不复制 Wan 专用算子）；2) 统一非因果稠密注意力合同，参数化 `(B, Q, KV, H, D)` 且支持 `Q != KV`（一条合同覆盖 `forward_pose`、逐帧 `s+hw` `forward_gen` 与交叉注意力），分别由 `BF16` SDPA 与显式可选 Dense SageAttention（pinned lock）提供；3) 受管锁页双缓冲异步 H2D 预取原语 | 精确档与量化注意力档分开标识；禁止写入 `wan_fused_block` 这类模型绑定算子或裸 `cudaMemcpyAsync` 旁路；所有 workspace、stream 与 staging 纳入既有 runtime 账本 |
+| `ferrum-execution` / `ferrum-engine` | 共享 `VideoCudaRuntimeConfig`、泛化 `IterativeVideoWorker<R, P, C, S>` 与统一 `VideoPipeline` 装配接口（FastH3 与 Wan-Animate-2 共同消费）；协调 Conditioning → Pose 预计算/缓存 → 10 步 LCM → `trim_latent` → VAE Decode → MP4 封装与步边界取消 | 删除被替代的 FastH3 私有重复编排；不另起平行 `wan_worker`；HTTP 与编解码不阻塞去噪热循环 |
+| `ferrum-output` / CLI / server | `ferrum-output` 原生支持 `Option<AudioTrackSpec>`（纯视频 MP4 + 多采样率音轨）；CLI `VideoProductDocument` 显式架构分派；`POST /v1/videos` 能力驱动校验与 fail-closed 拒绝；`run` 与 `serve` 共用 `VideoPipeline` | 解除视频公共壳对 `cuda-fast-h3` feature 的绑定；`run` 与 `serve` 不经本地 HTTP 绕行、不以模型名做控制流分支 |
 
 依赖严格保持既有单向闭包：`engine → scheduler → execution → {runtime, interfaces} → types`，`models`/`quantization` 提供契约与计划，`kernels` 实现 `runtime` 端口，严禁引入依赖环。
 
@@ -159,9 +182,9 @@ Ferrum 主干已具备大部分底层抽象，以下模块直接复用，**不�
 
 ### 5.4 量化与稠密注意力原生算子合同
 
-- **DiT INT8 ConvRot**：直接复用 `ferrum-quantization::comfy_convrot` 与 SM120 `cutlass-int8-fused-output`（`comfy_convrot_w8a8.bf16`）；在 G2 核验并补齐 `[N]` `BF16` bias 融合与 Wan 矩阵维度（`5120×5120`、`13824×5120`、`5120×13824`）的数值与性能覆盖。
-- **UMT5 FP8**：按源包声明校验标量 `scale_weight`（`F32`）与 `F8_E4M3` 权重，复用既有 SM120 `cutlass-fp8` / `tensor_dense_fp8_bf16` 能力或受管 `F16` 路径（保留 `F16` 词嵌入与 norm 精度，不改变 UMT5 相对位置偏置语义）。
-- **稠密注意力**：先用 `BF16` cuDNN SDPA / FlashAttention 建立精确基线（`head_dim=128`, `40` heads）；加速阶段通过 pinned native operator-set lock 集成 Dense SageAttention（显式配置项 `attention_policy: "sage_dense_v1"`），明确标注其数值近似范围，不静默替换精确档。
+- **DiT INT8 ConvRot**：直接复用 `ferrum-quantization::comfy_convrot` 与 SM120 `cutlass-int8-fused-output`（`comfy_convrot_w8a8.bf16`）；以**模型无关的可选 `bias` 操作数**扩展既有规范算子合同并覆盖 Wan 矩阵维度（`5120×5120`、`13824×5120`、`5120×13824`），不复制分叉出一份 Wan 专用 ConvRot 算子。
+- **UMT5 FP8**：按源包声明校验 `168` 组标量 `scale_weight`（`F32`）与 `F8_E4M3` 权重及零长 `scaled_fp8` 标记，复用既有 SM120 `cutlass-fp8` / `tensor_dense_fp8_bf16` 能力或受管 `F16` 路径（保留 `F16` 词嵌入与 norm 精度，不改变 UMT5 逐层相对位置偏置语义）。
+- **统一非因果稠密注意力合同（支持 `Q != KV`）**：在 `ferrum-runtime` 定义统一的模型无关稠密非因果注意力算子合同（参数化 `(B, Q, KV, H, D)`，覆盖自注意力 `Q = KV = s`、逐帧 `forward_gen` `Q = hw, KV = s + hw` 与交叉注意力 `Q = s, KV = 257 + 512`）。先用 `BF16` cuDNN SDPA / FlashAttention 建立精确基线（`head_dim=128`, `40` heads）；加速阶段通过 pinned native operator-set lock 接入同合同下的显式可选 Dense SageAttention provider（`attention_policy: "sage_dense_v1"`），明确标注数值近似范围，不静默替换精确档。
 - **零外部依赖污染**：所有第三方原生 kernel 通过既有 `native-operators` source-lock 机制构建与指纹校验，不复制整个外部依赖树进仓。
 
 ### 5.5 受管容量、`PoseBranchCache` 与组件驻留生命周期
@@ -181,18 +204,19 @@ Ferrum 主干已具备大部分底层抽象，以下模块直接复用，**不�
 - **CPU/GPU 重叠**：上一条视频的 H.264/AAC 混流落盘与下一条排队请求的参考图/驱动视频预解码在 CPU 后台推进，不霸占 DiT 去噪主循环。
 - **多实例就绪**：服务进程不持有跨请求隐藏全局状态，外部网关 + 任务队列可直接按卡数横向起 `N` 个无状态 `ferrum serve` 实例承接 4–8+ 并发。
 
-## 6. 分阶段交付与退出条件（G0–G5）
+## 6. 分阶段交付与退出条件（G0–G6，先重构底座再接入模型）
 
 | 阶段 | 核心交付 | 必须取得的退出证据（归档至库外） |
 |---|---|---|
-| **G0 立项与基线合同** | 冻结 4 份权重 SHA-256、ComfyUI `bdc63e72` 源码锚点、架构边界与第 7–8 节全部量化门槛 | 本文合入草稿分支 [#535](https://github.com/sizzlecar/ferrum-infer-rs/pull/535)，CI `Plan and validate docs` 绿灯 |
-| **G1 合同、权重包与纯 Rust 编码器** | 4 归档 fail-closed 解析校验（含 UMT5 `168` 权重 + `scaled_fp8` 标记）；`ferrum-diffusion` LCM + 静态金字塔分窗合同（含 `dim=2`/`freenoise`/`causal_window_fix`/分离 retain）；归档一份可逐项核对的窗口索引、初始噪声与逐步噪声参考样本；UMT5-XXL FP8（含内嵌 `spiece_model` 与 `min_length=512`）与 CLIP-ViT-H/14 | 全量 CPU 单元测试通过；窗口/噪声样本逐项对齐；5090 上 UMT5（含短提示词补零与 mask）/CLIP 满足 §7.2 全部数值门槛 |
-| **G2 Wan2.1 3D VAE 与双分支 DiT** | Wan2.1 3D Causal VAE 分块编解码；40 层 `WanAnimate2Model`（`forward_pose`/`forward_gen`/3D RoPE/`comfy_convrot_w8a8` 含 bias）；受管 `PoseBranchCache`（GPU/CPU × BF16/INT8） | 5090 上 VAE Encode/Decode、Cache 等价性与单步 DiT（`BF16 SDPA` 档）全部达到 §7.2 数值门槛 |
-| **G3 端到端闭环（`run` + `serve`）** | 贯通 Conditioning → 10 步 LCM（单窗 & 静态分窗）→ `trim_latent=1` → VAE Decode → MP4（含驱动音轨透传）；接入 `iterative_service` 与 `ferrum-video-jobs-v1` | 主档 A/B 与附加档 C 全部出片，`run`/`serve` 解码帧逐像素一致，通过 §7.3 容器与人工配对画质复查 |
-| **G4 性能优化与显存治理** | Dense SageAttention（显式档）、CPU `PoseBranchCache` 异步双缓冲预取、UMT5/CLIP 显式卸载、DiT 常驻、预处理/编码重叠 | 5090 正式配对 A/B 满足 §8.2 速度胜出门槛与 §7.4 显存/RSS 门槛 |
-| **G5 长稳、过载排队与全仓回归** | 10 轮连续长稳、C4 过载安全排队、运行中取消收敛、`docs/wan-animate-2.md` 与预设样例、全仓回归（Linux CPU/CUDA + macOS Metal 编译） | §7–§8 全部硬门槛绿灯，PR 由 Draft 转为 Ready for Review |
+| **G0 立项与架构合同** | 冻结 4 份权重 SHA-256、ComfyUI `bdc63e72` 源码锚点、§4.2 六处耦合重构合同与第 7–8 节量化门槛 | 本文合入草稿分支 [#535](https://github.com/sizzlecar/ferrum-infer-rs/pull/535)，CI `Plan and validate docs` 与 `CI required` 绿灯 |
+| **G1 多家族视频架构前置重构（先过 FastH3 回归）** | 完成 §4.2 全部 6 项重构：`ferrum-output` 支持 `Option<AudioTrackSpec>`；抽离 `VideoCudaRuntimeConfig` 与泛化 `IterativeVideoWorker`（FastH3 迁回并删掉重复编排）；建立 `VideoPipeline` 装配契约、`VideoProductDocument` 显式架构分派与能力驱动的 fail-closed 请求校验；解耦 `cuda-fast-h3` feature 与 `qwen_image21::image_input` 依赖 | 全工作区 CPU/Metal/CUDA 编译测试通过；**FastH3 既有 CLI/HTTP 与 5090 回归零退化**（验证纯视频 MP4 单元测试 + FastH3 32 kHz MP4 SHA 不变），再进入 Wan 实现 |
+| **G2 扩散合同、通用算子与可复用编码器** | `ferrum-diffusion` LCM（连续 RNG）+ 静态金字塔分窗合同（`dim=2`/`freenoise`/`causal_window_fix`/分离 retain）；冻结窗口索引（含锚点）与初始/逐步噪声参考样本；`ferrum-models::{umt5_text, clip_vision}`（含 UMT5 `168` 权重 + `scaled_fp8` 标记、`min_length=512` 纯 Rust 分词）；`comfy_convrot_w8a8` 可选 bias 扩展与统一 `Q != KV` `BF16` 稠密注意力合同 | 全量 CPU 单元测试通过；窗口/噪声样本逐项对齐；5090 上 UMT5（含短提示词补零与 mask）/CLIP 与算子单测满足 §7.2 数值门槛 |
+| **G3 Wan 家族底座与 Animate-2 双分支** | `ferrum-models::wan`（Wan2.1 3D Causal VAE 分块编解码、Wan21 归一化、3D RoPE、Wan DiT block）与 `wan::animate2`（40 层双分支 `forward_pose`/`forward_gen`、受管 `PoseBranchCache` GPU/CPU × BF16/INT8） | 5090 上 VAE Encode/Decode、单步 DiT（`BF16 SDPA` 档）及 **确认命中读回步（`cache_hit=true`）** 的 BF16/INT8 Cache 全部达到 §7.2 数值门槛 |
+| **G4 端到端闭环（`run` + `serve`）** | 通过 G1 建立的统一 `VideoPipeline` / `VideoProductDocument` / `IterativeVideoWorker` 接入 `run` & `serve`（零模型名特判），贯通 Conditioning → 10 步 LCM（单窗 & 静态分窗）→ `trim_latent=1` → VAE Decode → 可选驱动音轨透传 MP4 | 主档 A/B 与附加档 C 全部出片，`run`/`serve` 解码帧逐像素一致，通过 §7.3 容器、音画同步与人工配对画质复查 |
+| **G5 性能优化与显存治理** | 通用 `Q != KV` 稠密注意力合同下接入显式可选 Dense SageAttention provider（pinned lock）；`ferrum-runtime` 受管异步 H2D 双缓冲预取原语接入 CPU `PoseBranchCache`；UMT5/CLIP 显式卸载、DiT 常驻、预处理/编码重叠 | 5090 正式配对 A/B 满足 §8.2 速度胜出门槛与 §7.4 显存/RSS 门槛 |
+| **G6 长稳、过载排队与全仓回归** | 10 轮连续长稳、C4 过载安全排队、运行中取消收敛、`docs/wan-animate-2.md` 与 `wan-animate-2-rtx5090.json` 预设样例、全仓回归（Linux CPU/CUDA + macOS Metal 编译 + FastH3 复核） | §7–§8 全部硬门槛绿灯，PR 由 Draft 转为 Ready for Review |
 
-每阶段切片必须可独立编译运行且有真实调用者；禁止先铺大量未接线 trait 或留 `unsupported` 占位后宣称阶段完成。
+每阶段切片必须可独立编译运行且有真实调用者；禁止先铺大量未接线 trait、复制平行 worker 或留 `unsupported` 占位后宣称阶段完成。
 
 ## 7. 正确性、质量与资源量化验收标准
 
@@ -202,7 +226,7 @@ Ferrum 主干已具备大部分底层抽象，以下模块直接复用，**不�
 
 - `cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo test --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -A warnings` 退出码全部为 **`0`**（失败 **`0`**）；
 - macOS Metal 全目标编译检查与 Linux CUDA CLI 编译检查退出码均为 **`0`**；
-- 新增硬件无关 Rust 测试至少覆盖：4 归档缺失/损坏/未知 `comfy_quant` 拒绝（含 UMT5 `168` 权重与零长 `scaled_fp8` 标记校验）、非 `16` 倍数分辨率与非 `4n+1` 帧数拒绝、3D RoPE pose 偏移（`t_start=1, shift_x=w_patches`）、LCM + `shift=5.0` sigma 网格与连续噪声流（对照 G1 冻结初始/逐步噪声样本）、`standard_static + dim=2 + freenoise + causal_window_fix + 分离 cond/latent_retain + pyramid` 窗口索引（含 9 槽窗→10 槽锚点前向）与权重归一化、`PoseBranchCache` 延迟构建/命中复用/淘汰重建/取消零残留、`audio_policy` 与 `trim_latent=1` 边界。
+- 新增硬件无关 Rust 测试至少覆盖：4 归档缺失/损坏/未知 `comfy_quant` 拒绝（含 UMT5 `168` 权重与零长 `scaled_fp8` 标记校验）、非 `16` 倍数分辨率与非 `4n+1` 帧数拒绝、3D RoPE pose 偏移（`t_start=1, shift_x=w_patches`）、LCM + `shift=5.0` sigma 网格与连续噪声流（对照 G2 冻结初始/逐步噪声样本）、`standard_static + dim=2 + freenoise + causal_window_fix + 分离 cond/latent_retain + pyramid` 窗口索引（含 9 槽窗→10 槽锚点前向）与权重归一化、`PoseBranchCache` 延迟构建/命中复用/淘汰重建/取消零残留、`audio_policy` 与 `trim_latent=1` 边界。
 
 ### 7.2 SM120 CUDA 逐组件数值对齐（Gate 1B）
 
@@ -279,10 +303,11 @@ Ferrum 主干已具备大部分底层抽象，以下模块直接复用，**不�
 
 ## 9. 进展与验收日志（倒序维护）
 
-- **2026-12-02（G0 完成，进入 G1 待启动）**：
+- **2026-12-02（G0 完成，进入 G1 多家族架构重构待启动）**：
   - 在 RTX 5090 上完成 `Comfy-Org/Wan-Animate-2` 蒸馏 INT8 ConvRot 4 份归档（24.90 GB）校验与 SHA-256 冻结；核对全部 safetensors 头文件与 ComfyUI `bdc63e72` 源码，确认 480 个量化线性层全部为 `int8_tensorwise + convrot(group=256)`，与 Ferrum 既有 [comfy_convrot.rs](../crates/ferrum-quantization/src/comfy_convrot.rs) 及 SM120 [cutlass_int8_fused_output.rs](../crates/ferrum-kernels/src/native_ops/cutlass_int8_fused_output.rs) 直接兼容；
+  - 静态审计主干视频栈并锁定 §4.2 六处单模型硬耦合（强制 32 kHz 音轨、`cuda-fast-h3` feature 与配置耦合、`FastH3CudaConfig`、`FastH3Worker`、请求扩展边界、`qwen_image21::image_input` 泄漏），明确 **G1 先做多家族视频底座重构并通过 FastH3 零回归，再落 Wan 实现**；
   - 冻结本 Goal 开发文档与 5 项量化验收门槛，提交草稿 PR [#535](https://github.com/sizzlecar/ferrum-infer-rs/pull/535)（独立工作树 `/Users/chejinxuan/rust_ws/ferrum-wan-animate-2-20261202`，分支 `feat/wan-animate-2-5090`）。当前无实现代码，无正式配对性能证据。
-  - **G1 首步清单**：
-    1. 在 `ferrum-models` 新增 `wan_animate2` 权重包解析、metadata/shape/`comfy_quant` fail-closed 合同及单元测试（覆盖 UMT5 `168` FP8 线性权重 + 零长 `scaled_fp8` 标记）；
-    2. 在 `ferrum-diffusion` 落地 `ModelSamplingSd3Shift(5.0)` + `FlowMatchLcmSchedule`（连续单请求噪声流）与 `ContextWindows(standard_static, dim=2, freenoise=true, causal_window_fix=true, cond_retain=[0], latent_retain=[], pyramid)` 合同测试，并从 ComfyUI `bdc63e72` 冻结一份可逐项核对的窗口索引（含锚点）、初始噪声与逐步噪声样本；
-    3. 落地 UMT5-XXL FP8（含内嵌 `spiece_model` 纯 Rust 分词与 `min_length=512` 补零）与 CLIP-ViT-H/14，在 5090 上对照 ComfyUI `bdc63e72` 完成 Gate 1B 数值验收（短提示词完整 token ID + `attention_mask` 逐位一致）。
+  - **G1 首步清单（架构重构，不打补丁）**：
+    1. 重构 `ferrum-output::mp4` 与 `ferrum-engine::video_generation::output`，支持 `Option<AudioTrackSpec>`（纯视频 MP4 + 显式采样率音轨），保留 FastH3 32 kHz 回归不变；
+    2. 从 `fast_h3/` 上提共享 `VideoCudaRuntimeConfig` 与泛化 `IterativeVideoWorker<R, P, C, S>`，抽象统一 `VideoPipeline` 与能力驱动的 fail-closed 请求扩展；将 FastH3 迁回共享骨架并删除重复状态机；
+    3. 在 `ferrum-cli::video_product` 引入 `VideoProductDocument` 显式架构分派并解除视频公共壳对 `cuda-fast-h3` feature 的绑定，整理公共 `ferrum_models::image_input`；跑通全仓测试与 FastH3 回归后进入 G2。
