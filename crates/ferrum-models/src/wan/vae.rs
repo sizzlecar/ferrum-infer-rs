@@ -1,0 +1,19 @@
+//! Wan2.1 causal video autoencoder from the original BF16 checkpoint.
+//! The encoder posterior mean and the Wan21 diffusion latent are separate
+//! representations. Apply the channel statistics at the diffusion boundary.
+
+mod checkpoint;
+mod normalization;
+mod topology;
+pub use checkpoint::WanVaeCheckpoint;
+pub use normalization::{
+    denormalize_latent, normalize_latent, WAN21_LATENT_MEAN, WAN21_LATENT_STD,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WanVaeDirection {
+    Encode,
+    Decode,
+}
