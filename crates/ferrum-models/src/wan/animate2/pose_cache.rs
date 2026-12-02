@@ -1,0 +1,191 @@
+//! Request-local cache of pose block *inputs*. Only completely filled windows
+//! may supply a later `kv_from_input` projection. A window's causal anchor,
+//! ordered pose frames and source identity are part of its key.
+use ferrum_runtime::{ElementType, ResolvedTensorLayout, ResolvedTensorSpec, VNextError};
+use std::collections::VecDeque;
+mod host;
+pub use host::HostPoseStorage;
+
+fn invalid(reason: impl std::fmt::Display) -> VNextError {
+    VNextError::InvalidExecutionPlan {
+        reason: format!("Wan pose cache: {reason}"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoseWindowKey {
+    source_sha256: [u8; 32],
+    // Actual pose conditioning indices after the context handler: includes
+    // the causal anchor when present and excludes the generation reference.
+    frames: Vec<usize>,
+    tokens_per_frame: usize,
+    hidden: usize,
+    rows: usize,
+    elements: usize,
+}
+impl PoseWindowKey {
+    pub fn new(
+        source_sha256: [u8; 32],
+        frames: Vec<usize>,
+        tokens_per_frame: usize,
+        hidden: usize,
+    ) -> Result<Self, VNextError> {
+        let rows = frames
+            .len()
+            .checked_mul(tokens_per_frame)
+            .ok_or_else(|| invalid("token count overflow"))?;
+        let elements = rows
+            .checked_mul(hidden)
+            .ok_or_else(|| invalid("element count overflow"))?;
+        if elements == 0 {
+            return Err(invalid("empty pose window"));
+        }
+        Ok(Self {
+            source_sha256,
+            frames,
+            tokens_per_frame,
+            hidden,
+            rows,
+            elements,
+        })
+    }
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+    pub fn elements(&self) -> usize {
+        self.elements
+    }
+    pub fn bf16_spec(&self) -> Result<ResolvedTensorSpec, VNextError> {
+        ResolvedTensorSpec::new(
+            vec![self.rows as u64, self.hidden as u64],
+            ElementType::Bf16,
+            ResolvedTensorLayout::Contiguous,
+        )
+    }
+}
+
+/// A backend owns the actual storage and any transfer fences. Replacement and
+/// reads go through this same backend, keeping ownership with the payload.
+pub trait PoseBlockStorage {
+    type Input;
+    type Block;
+    type Read;
+    fn block_bytes(&self, window: &PoseWindowKey) -> Result<usize, VNextError>;
+    fn put(&self, window: &PoseWindowKey, input: &Self::Input) -> Result<Self::Block, VNextError>;
+    fn take(&self, window: &PoseWindowKey, block: &Self::Block) -> Result<Self::Read, VNextError>;
+}
+
+struct Window<B> {
+    key: PoseWindowKey,
+    blocks: Vec<B>,
+    bytes: usize,
+}
+
+pub struct PoseBranchCache<S: PoseBlockStorage> {
+    storage: S,
+    blocks: usize,
+    capacity: usize,
+    used: usize,
+    // Least recently selected first. One cache belongs to one denoising request.
+    windows: VecDeque<Window<S::Block>>,
+}
+
+impl<S: PoseBlockStorage> PoseBranchCache<S> {
+    pub fn new(storage: S, blocks: usize, capacity_bytes: usize) -> Result<Self, VNextError> {
+        if blocks == 0 || capacity_bytes == 0 {
+            return Err(invalid("empty block count or byte budget"));
+        }
+        Ok(Self {
+            storage,
+            blocks,
+            capacity: capacity_bytes,
+            used: 0,
+            windows: VecDeque::new(),
+        })
+    }
+    pub fn resident_bytes(&self) -> usize {
+        self.used
+    }
+
+    /// Select once at the start of a forward. The first unwindowed step uses
+    /// the live K/V it just produced. A later selection of a committed window
+    /// yields a hit, from which every block input can be read repeatedly.
+    pub fn select(&mut self, key: PoseWindowKey) -> Result<PoseCacheSelection<'_, S>, VNextError> {
+        if let Some(index) = self.windows.iter().position(|w| w.key == key) {
+            let window = self.windows.remove(index).expect("located cached window");
+            self.windows.push_back(window);
+            return Ok(PoseCacheSelection::Hit(PoseCacheHit {
+                storage: &self.storage,
+                window: self.windows.back().expect("selected window"),
+            }));
+        }
+        let bytes = self
+            .storage
+            .block_bytes(&key)?
+            .checked_mul(self.blocks)
+            .ok_or_else(|| invalid("window size overflow"))?;
+        if bytes == 0 || bytes > self.capacity {
+            return Err(invalid("window exceeds cache budget"));
+        }
+        let mut blocks = Vec::new();
+        blocks.try_reserve_exact(self.blocks).map_err(invalid)?;
+        while self.used > self.capacity - bytes {
+            let evicted = self.windows.pop_front().expect("accounted resident window");
+            self.used -= evicted.bytes;
+        }
+        Ok(PoseCacheSelection::Miss(PoseCacheFill {
+            cache: self,
+            window: Window { key, blocks, bytes },
+        }))
+    }
+}
+
+pub enum PoseCacheSelection<'a, S: PoseBlockStorage> {
+    Hit(PoseCacheHit<'a, S>),
+    Miss(PoseCacheFill<'a, S>),
+}
+pub struct PoseCacheHit<'a, S: PoseBlockStorage> {
+    storage: &'a S,
+    window: &'a Window<S::Block>,
+}
+impl<S: PoseBlockStorage> PoseCacheHit<'_, S> {
+    pub fn take(&self, index: usize) -> Result<S::Read, VNextError> {
+        let block = self
+            .window
+            .blocks
+            .get(index)
+            .ok_or_else(|| invalid("block index outside cached window"))?;
+        self.storage.take(&self.window.key, block)
+    }
+}
+
+pub struct PoseCacheFill<'a, S: PoseBlockStorage> {
+    cache: &'a mut PoseBranchCache<S>,
+    window: Window<S::Block>,
+}
+impl<S: PoseBlockStorage> PoseCacheFill<'_, S> {
+    pub fn put(&mut self, index: usize, input: &S::Input) -> Result<(), VNextError> {
+        if index != self.window.blocks.len() || index >= self.cache.blocks {
+            return Err(invalid("fill requires successive block indices"));
+        }
+        let block = self.cache.storage.put(&self.window.key, input)?;
+        self.window.blocks.push(block);
+        Ok(())
+    }
+    /// Dropping an incomplete fill releases its owners. No partial window
+    /// becomes visible to the next generation step.
+    pub fn commit(self) -> Result<(), VNextError> {
+        if self.window.blocks.len() != self.cache.blocks {
+            return Err(invalid("incomplete pose window"));
+        }
+        self.cache.used += self.window.bytes;
+        self.cache.windows.push_back(self.window);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
