@@ -80,12 +80,18 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
     let mut deps = vec![];
     let mut device_gib = 28u64;
     let mut direction = String::from("both");
+    let mut execution = String::from("whole");
     let mut output = None;
     while let Some(flag) = args.next() {
         let value = args.next().context("missing option value")?;
         match flag.to_str() {
             Some("--cudnn-dependency") => deps.push(PathBuf::from(value)),
             Some("--device-gib") => device_gib = value.to_str().context("device GiB")?.parse()?,
+            Some("--execution") => {
+                execution = value
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("invalid execution mode"))?
+            }
             Some("--direction") => {
                 direction = value
                     .into_string()
@@ -120,7 +126,17 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
     let mu_dims = [1, c, latent_t, lh, lw];
     let rgb_dims = [1, frames, h, w, 3];
     let mu = floats(&capture, "encode_mu_ncthw", &mu_dims)?;
-    let limit = 2usize << 30;
+    ensure!(
+        matches!(execution.as_str(), "whole" | "stream" | "compare"),
+        "execution must be whole, stream or compare"
+    );
+    // The previous and next histories coexist until all output ports are
+    // validated; a decoder keeps approximately 1.8 GiB in each generation.
+    let limit = if execution == "whole" {
+        2usize << 30
+    } else {
+        8usize << 30
+    };
     let host = HostMemoryAccount::new(HostMemoryLimits::new(
         limit,
         HostMemoryClassLimits {
@@ -134,7 +150,7 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
         fs::create_dir_all(d)?
     }
     let mut report = json!({"checkpoint_sha256":sha256(&weights_path)?,"capture_sha256":sha256(&capture_path)?,"rgb_shape":rgb_dims,"latent_shape":mu_dims,
-        "limits":{"encode_relative_l2":0.01,"decode_psnr_db_min":38.0,"decode_mae_max":2./255.},"device_capacity_bytes":device.bytes});
+        "limits":{"encode_relative_l2":0.01,"decode_psnr_db_min":38.0,"decode_mae_max":2./255.},"device_capacity_bytes":device.bytes,"execution":execution});
     let mut pass = true;
     if direction != "decode" {
         let rgb = floats(&capture, "rgb_input_thwc", &[frames, h, w, 3])?;
@@ -152,14 +168,18 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
             input_mismatches == 0,
             "native RGB preprocessing differs from {input_mismatches} captured BF16 input values"
         );
-        let (actual, plan) = execute(
+        let (actual, plan, paths_pass) = run_paths(
+            &execution,
             &enc,
             WanVaeDirection::Encode,
             &checked,
             &host,
+            &rgb,
             input,
+            &mu,
             &device,
         )?;
+        pass &= paths_pass;
         let metric = Comparison::new(&actual, &mu)?;
         report["encode"] = json!({"passed":metric.encoder_pass(),"rgb_input_mismatches":input_mismatches,"metrics":metric.report(),"core":plan});
         pass &= metric.encoder_pass();
@@ -171,14 +191,18 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
     if direction != "encode" {
         let expected = floats(&capture, "decode_rgb_nthwc", &rgb_dims)?;
         let input = dec.input_ncthw(&host, &mu)?;
-        let (actual, plan) = execute(
+        let (actual, plan, paths_pass) = run_paths(
+            &execution,
             &dec,
             WanVaeDirection::Decode,
             &checked,
             &host,
+            &mu,
             input,
+            &expected,
             &device,
         )?;
+        pass &= paths_pass;
         let metric = Comparison::new(&actual, &expected)?;
         report["decode"] = json!({"passed":metric.decoder_pass(),"input":"captured encode_mu_ncthw","metrics":metric.report(),"core":plan});
         pass &= metric.decoder_pass();
@@ -194,4 +218,43 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
     println!("{text}");
     ensure!(pass, "Wan VAE numerical comparison exceeded its threshold");
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_paths(
+    mode: &str,
+    config: &WanVaeConfig,
+    dir: WanVaeDirection,
+    checked: &WanVaeCheckpoint<'_>,
+    host: &HostMemoryAccount,
+    raw: &[f32],
+    input: ferrum_runtime::ManagedHostTensor,
+    expected: &[f32],
+    device: &DeviceOptions,
+) -> Result<(Vec<f32>, serde_json::Value, bool)> {
+    if mode == "whole" {
+        let (actual, plan) = execute(config, dir, checked, host, input, device)?;
+        return Ok((actual, plan, true));
+    }
+    let whole = if mode == "compare" {
+        Some(execute(config, dir, checked, host, input, device)?)
+    } else {
+        drop(input);
+        None
+    };
+    let (streamed, mut plan) = super::stream::execute(config, dir, checked, host, raw, device)?;
+    let mut passed = true;
+    if let Some((output, whole_plan)) = whole {
+        let parity = Comparison::new(&streamed, &output)?;
+        let reference = Comparison::new(&output, expected)?;
+        let applied = |m: &Comparison| match dir {
+            WanVaeDirection::Encode => m.encoder_pass(),
+            WanVaeDirection::Decode => m.decoder_pass(),
+        };
+        passed = applied(&parity) && applied(&reference);
+        plan["stream_vs_whole"] = json!({"metrics":parity.report(),"passed":applied(&parity)});
+        plan["whole_vs_capture"] =
+            json!({"metrics":reference.report(),"passed":applied(&reference),"core":whole_plan});
+    }
+    Ok((streamed, plan, passed))
 }
