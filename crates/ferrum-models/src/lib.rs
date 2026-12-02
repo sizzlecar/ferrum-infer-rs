@@ -50,6 +50,7 @@ pub mod tensor_wrapper;
 pub mod test_support;
 pub mod tokenizer;
 pub mod umt5_text;
+pub mod wan;
 pub mod video_input;
 pub mod vnext;
 pub mod weight_format;
