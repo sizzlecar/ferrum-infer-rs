@@ -87,3 +87,40 @@ fn reads_only_complete_per_window_block_inputs_and_refunds_owners() {
     drop(first_read);
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }
+
+#[test]
+fn int8_hit_uses_each_tokens_scale_and_inverse_rotation() {
+    let host = account(64 << 10);
+    let key = PoseWindowKey::new([1; 32], vec![5, 6], 1, 5120).unwrap();
+    let port = ProgramValueId::new("value.wan.block.x").unwrap();
+    let mut cache = PoseBranchCache::new(
+        HostPoseStorage::new(host.clone(), port.clone(), PoseCacheDtype::Int8ConvRot),
+        1,
+        10248,
+    )
+    .unwrap();
+    let mut backing = host
+        .allocate_zeroed(HostMemoryClass::InputPreprocess, key.elements() * 2)
+        .unwrap();
+    for (i, row) in backing.as_mut().chunks_exact_mut(5120 * 2).enumerate() {
+        // A single impulse in each H256 group. Two rows differ by a factor
+        // of 1024, so sharing their scale would erase the second row.
+        for group in row.chunks_exact_mut(512) {
+            group[..2].copy_from_slice(&[0x4000_u16, 0x3b00][i].to_le_bytes());
+        }
+    }
+    let x = ManagedHostTensor::new(port, key.bf16_spec().unwrap(), backing.freeze()).unwrap();
+    let PoseCacheSelection::Miss(mut miss) = cache.select(key.clone()).unwrap() else {
+        panic!()
+    };
+    miss.put(0, &x).unwrap();
+    miss.commit().unwrap();
+    assert_eq!(cache.resident_bytes(), 10248);
+    let PoseCacheSelection::Hit(hit) = cache.select(key).unwrap() else {
+        panic!()
+    };
+    let read = hit.take(0).unwrap();
+    assert_eq!(read.bytes().bytes(), x.bytes().bytes());
+    drop((read, x, cache));
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}

@@ -1,20 +1,52 @@
 use super::*;
+use ferrum_quantization::comfy_convrot::ComfyConvRotRowCodec;
 use ferrum_runtime::{
     HostMemoryAccount, HostMemoryClass, ManagedHostBytes, ManagedHostTensor, ProgramValueId,
 };
 
-/// BF16 host storage. The cache owns an exact-sized immutable allocation for
-/// each block and passes a shared view directly to the next component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoseCacheDtype {
+    Bf16,
+    Int8ConvRot,
+}
+impl PoseCacheDtype {
+    pub fn block_bytes(self, window: &PoseWindowKey) -> Result<usize, VNextError> {
+        let bytes = match self {
+            Self::Bf16 => window.elements.checked_mul(2),
+            Self::Int8ConvRot => {
+                ComfyConvRotRowCodec::new(window.hidden).map_err(invalid)?;
+                window
+                    .rows
+                    .checked_mul(4)
+                    .and_then(|scales| window.elements.checked_add(scales))
+            }
+        };
+        bytes.ok_or_else(|| invalid("encoded block byte extent overflow"))
+    }
+}
+
+/// Host storage owns the block bytes and token scales in a single accounted
+/// allocation. BF16 reads share it. INT8 reads decode into an admitted BF16
+/// projection input without retaining an expanded copy in the cache.
 pub struct HostPoseStorage {
     host: HostMemoryAccount,
     projection_input: ProgramValueId,
+    dtype: PoseCacheDtype,
 }
 impl HostPoseStorage {
-    pub fn bf16(host: HostMemoryAccount, projection_input: ProgramValueId) -> Self {
+    pub fn new(
+        host: HostMemoryAccount,
+        projection_input: ProgramValueId,
+        dtype: PoseCacheDtype,
+    ) -> Self {
         Self {
             host,
             projection_input,
+            dtype,
         }
+    }
+    pub fn bf16(host: HostMemoryAccount, projection_input: ProgramValueId) -> Self {
+        Self::new(host, projection_input, PoseCacheDtype::Bf16)
     }
 }
 impl PoseBlockStorage for HostPoseStorage {
@@ -22,10 +54,7 @@ impl PoseBlockStorage for HostPoseStorage {
     type Block = ManagedHostBytes;
     type Read = ManagedHostTensor;
     fn block_bytes(&self, window: &PoseWindowKey) -> Result<usize, VNextError> {
-        window
-            .elements
-            .checked_mul(2)
-            .ok_or_else(|| invalid("BF16 byte extent overflow"))
+        self.dtype.block_bytes(window)
     }
     fn put(
         &self,
@@ -41,14 +70,54 @@ impl PoseBlockStorage for HostPoseStorage {
             .host
             .allocate_zeroed(HostMemoryClass::InputPreprocess, self.block_bytes(window)?)
             .map_err(invalid)?;
-        owned.as_mut().copy_from_slice(input.bytes().bytes());
+        let source = input.bytes().bytes();
+        match self.dtype {
+            PoseCacheDtype::Bf16 => owned.as_mut().copy_from_slice(source),
+            PoseCacheDtype::Int8ConvRot => {
+                let width = window.hidden;
+                let codec = ComfyConvRotRowCodec::new(width).map_err(invalid)?;
+                let (codes, scales) = owned.as_mut().split_at_mut(window.elements);
+                for ((row, out), scale) in source
+                    .chunks_exact(width * 2)
+                    .zip(codes.chunks_exact_mut(width))
+                    .zip(scales.chunks_exact_mut(4))
+                {
+                    scale.copy_from_slice(
+                        &codec
+                            .encode_bf16_le(row, out)
+                            .map_err(invalid)?
+                            .to_le_bytes(),
+                    );
+                }
+            }
+        }
         Ok(owned.freeze())
     }
     fn take(&self, window: &PoseWindowKey, block: &Self::Block) -> Result<Self::Read, VNextError> {
-        ManagedHostTensor::new(
-            self.projection_input.clone(),
-            window.bf16_spec()?,
-            block.clone(),
-        )
+        let bytes = match self.dtype {
+            PoseCacheDtype::Bf16 => block.clone(),
+            PoseCacheDtype::Int8ConvRot => {
+                let width = window.hidden;
+                let codec = ComfyConvRotRowCodec::new(width).map_err(invalid)?;
+                let mut output = self
+                    .host
+                    .allocate_zeroed(
+                        HostMemoryClass::InputPreprocess,
+                        PoseCacheDtype::Bf16.block_bytes(window)?,
+                    )
+                    .map_err(invalid)?;
+                let (codes, scales) = block.bytes().split_at(window.elements);
+                for ((row, scale), out) in codes
+                    .chunks_exact(width)
+                    .zip(scales.chunks_exact(4))
+                    .zip(output.as_mut().chunks_exact_mut(width * 2))
+                {
+                    let scale = f32::from_le_bytes(scale.try_into().expect("one F32 token scale"));
+                    codec.decode_bf16_le(row, scale, out).map_err(invalid)?;
+                }
+                output.freeze()
+            }
+        };
+        ManagedHostTensor::new(self.projection_input.clone(), window.bf16_spec()?, bytes)
     }
 }

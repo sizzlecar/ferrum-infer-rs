@@ -4,7 +4,7 @@
 use ferrum_runtime::{ElementType, ResolvedTensorLayout, ResolvedTensorSpec, VNextError};
 use std::collections::VecDeque;
 mod host;
-pub use host::HostPoseStorage;
+pub use host::{HostPoseStorage, PoseCacheDtype};
 
 fn invalid(reason: impl std::fmt::Display) -> VNextError {
     VNextError::InvalidExecutionPlan {
