@@ -62,6 +62,8 @@ pub struct VideoInputAudio {
 }
 #[derive(Clone)]
 pub struct VideoContainerPlan {
+    video_origin: Option<StreamTimestamp>,
+    audio_origin: Option<StreamTimestamp>,
     codec: VideoInputCodec,
     encoded: ManagedHostBytes,
     geometry: VideoInputGeometry,
@@ -132,7 +134,7 @@ impl VideoInputCodec {
                 format!("%+{}", config.maximum_duration.as_secs_f64()).into(),
             ]);
         }
-        args.extend(["-show_entries", "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,nb_frames,nb_read_frames,sample_rate,channels,start_time:stream_side_data=rotation", "-of", "json"].into_iter().map(OsString::from));
+        args.extend(["-show_entries", "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,nb_frames,nb_read_frames,sample_rate,channels,start_pts,time_base:stream_side_data=rotation", "-of", "json"].into_iter().map(OsString::from));
         let raw = process::run(
             self,
             &config.ffprobe,
@@ -163,11 +165,13 @@ impl VideoInputCodec {
                     .as_deref()
                     .and_then(rate)
                     .context("segmented video needs a declared constant frame rate")?;
+                let nominal = u128::from(nom_n) * u128::from(d);
+                let average = u128::from(n) * u128::from(nom_d);
                 ensure!(
-                    u64::from(n) * u64::from(nom_d) == u64::from(nom_n) * u64::from(d),
+                    nominal.abs_diff(average) * 200 <= nominal,
                     "variable frame rate is unsupported for frame-indexed segments"
                 );
-                let span = VideoSourceSpan::new(request, n, d, config)?;
+                let span = VideoSourceSpan::new(request, nom_n, nom_d, config)?;
                 if let Some(total) = video
                     .nb_frames
                     .as_deref()
@@ -214,17 +218,9 @@ impl VideoInputCodec {
                 && u64::from(width) * u64::from(height) <= config.image.maximum_pixels() as u64,
             "decoded video frame exceeds declared pixel capacity"
         );
-        let audio = metadata
-            .streams
-            .iter()
-            .find(|s| s.codec_type == "audio")
+        let soundtrack = metadata.streams.iter().find(|s| s.codec_type == "audio");
+        let audio = soundtrack
             .map(|s| -> Result<_> {
-                if span.is_some() {
-                    ensure!(
-                        s.start_time == video.start_time,
-                        "segmented soundtrack has a different stream start time"
-                    );
-                }
                 Ok(VideoInputAudio {
                     sample_rate: s
                         .sample_rate
@@ -240,6 +236,8 @@ impl VideoInputCodec {
             })
             .transpose()?;
         Ok(VideoContainerPlan {
+            video_origin: video.origin(),
+            audio_origin: soundtrack.and_then(Stream::origin),
             codec: self.clone(),
             encoded,
             geometry: VideoInputGeometry {
@@ -284,7 +282,13 @@ impl VideoContainerPlan {
         let raw_frames = if let Some(span) = self.span {
             args.extend([
                 "-vf".into(),
-                format!("trim=start_frame={}", span.first_source_frame()).into(),
+                format!(
+                    "setpts=PTS-STARTPTS,fps={}/{}:round=near,trim=start_frame={}",
+                    span.source_rate().0,
+                    span.source_rate().1,
+                    span.first_source_frame()
+                )
+                .into(),
             ]);
             usize::try_from(span.relative_source_frame(u32::try_from(frames - 1)?)? + 1)?
         } else {
@@ -430,11 +434,28 @@ struct Stream {
     r_frame_rate: Option<String>,
     nb_read_frames: Option<String>,
     nb_frames: Option<String>,
-    start_time: Option<String>,
+    start_pts: Option<i64>,
+    time_base: Option<String>,
     sample_rate: Option<String>,
     channels: Option<u32>,
     #[serde(default)]
     side_data_list: Vec<SideData>,
+}
+#[derive(Clone, Copy)]
+struct StreamTimestamp {
+    ticks: i64,
+    numerator: u32,
+    denominator: u32,
+}
+impl Stream {
+    fn origin(&self) -> Option<StreamTimestamp> {
+        let (numerator, denominator) = rate(self.time_base.as_deref()?)?;
+        Some(StreamTimestamp {
+            ticks: self.start_pts?,
+            numerator,
+            denominator,
+        })
+    }
 }
 #[derive(Deserialize)]
 struct SideData {

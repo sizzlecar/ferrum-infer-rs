@@ -532,3 +532,69 @@ fn ntsc_offset_uses_the_source_clock_beyond_the_short_clip_bound() {
     config.maximum_source_duration = Duration::from_secs(20);
     assert!(VideoSourceSpan::new(segment, 30000, 1001, &config).is_err());
 }
+
+#[test]
+#[ignore = "requires installed ffmpeg/ffprobe with H.264 and AAC"]
+fn segmented_mp4_aligns_aac_edit_list_and_keeps_the_last_44100_hz_sample() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = config(directory.path());
+    config.maximum_duration = Duration::from_secs(6);
+    config.maximum_source_frames = 150;
+    let path = directory.path().join("offset.mp4");
+    let status = Command::new(&config.ffmpeg)
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=16x16:rate=24:duration=6",
+            "-itsoffset",
+            "0.040",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1000:sample_rate=44100:duration=6",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let host = account(4 << 20);
+    let bytes = std::fs::read(path).unwrap();
+    let mut source = host
+        .allocate_zeroed(HostMemoryClass::InputPreprocess, bytes.len())
+        .unwrap();
+    source.as_mut().copy_from_slice(&bytes);
+    let codec = VideoInputCodec::new(config).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let segment = VideoSegmentRequest {
+        source_frame_offset: 0,
+        overlap_source_frames: 0,
+        output_frames: 121,
+        output_fps: 24,
+        trim_output_frames: 0,
+    };
+    let plan = codec
+        .inspect_segment(source.freeze(), segment, &cancelled)
+        .unwrap();
+    let pcm = plan
+        .prepare_audio(44100, 222338, &host, &cancelled)
+        .unwrap();
+    assert_eq!(pcm.tensor().dimensions(), [2, 1, 222338]);
+    let peak = |r: std::ops::Range<usize>| {
+        pcm.bytes().bytes()[r.start * 4..r.end * 4]
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()).abs())
+            .fold(0., f32::max)
+    };
+    assert!(peak(0..800) < 0.01);
+    assert!(peak(4410..8820) > 0.05);
+}

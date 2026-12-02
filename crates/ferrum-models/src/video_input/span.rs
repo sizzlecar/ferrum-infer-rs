@@ -85,6 +85,10 @@ impl VideoSourceSpan {
         self.request.trim_output_frames..self.request.output_frames
     }
 
+    pub(super) fn source_rate(self) -> (u32, u32) {
+        (self.source_n, self.source_d)
+    }
+
     pub(super) fn first_source_frame(self) -> u64 {
         self.first_source_frame
     }

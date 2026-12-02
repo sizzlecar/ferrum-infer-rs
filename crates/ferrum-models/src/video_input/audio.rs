@@ -45,20 +45,44 @@ impl VideoContainerPlan {
             .checked_mul(8)
             .context("soundtrack backing overflow")?;
         let mut output = host.allocate_zeroed(HostMemoryClass::InputPreprocess, bytes)?;
-        let trim = if self.span.is_some() {
-            format!("atrim=start_sample={start}:end_sample={end},asetpts=PTS-STARTPTS")
+        let resample = format!("aresample={sample_rate}:resampler=swr:filter_size=32:phase_shift=10:linear_interp=1:cutoff=0.97");
+        let mut args: Vec<OsString> = Vec::new();
+        let filter = if let Some(span) = self.span {
+            let video = self
+                .video_origin
+                .context("missing driving video timestamp origin")?;
+            let audio = self
+                .audio_origin
+                .context("missing soundtrack timestamp origin")?;
+            let audio_ticks = i128::from(audio.ticks)
+                * i128::from(audio.numerator)
+                * i128::from(video.denominator);
+            let video_ticks = i128::from(video.ticks)
+                * i128::from(video.numerator)
+                * i128::from(audio.denominator);
+            let delta = audio_ticks.abs_diff(video_ticks);
+            let (fps_n, fps_d) = span.source_rate();
+            let tolerance =
+                u128::from(video.denominator) * u128::from(audio.denominator) * u128::from(fps_d)
+                    / u128::from(fps_n);
+            ensure!(
+                delta <= tolerance,
+                "soundtrack and video start more than one source frame apart"
+            );
+            // Keep demux timestamps, including edit lists and decoded AAC skip
+            // samples. Align PCM zero to the first video PTS before cropping.
+            args.push("-copyts".into());
+            format!("asetpts=PTS-({}*{}/{})/TB,{resample}:first_pts=0,atrim=start_sample={start}:end_sample={end},asetpts=PTS-STARTPTS",video.ticks,video.numerator,video.denominator)
         } else {
-            format!("atrim=end_sample={end}")
+            args.extend(["-t".into(), duration.to_string().into()]);
+            format!("{resample},atrim=end_sample={end}")
         };
-        let filter = format!("aresample={sample_rate}:resampler=swr:filter_size=32:phase_shift=10:linear_interp=1:cutoff=0.97,{trim}");
-        let args = vec![
+        args.extend([
             "-map".into(),
             "0:a:0".into(),
             "-vn".into(),
             "-sn".into(),
             "-dn".into(),
-            "-t".into(),
-            duration.to_string().into(),
             "-af".into(),
             filter.into(),
             "-c:a".into(),
@@ -66,7 +90,7 @@ impl VideoContainerPlan {
             "-f".into(),
             "f32le".into(),
             "pipe:1".into(),
-        ];
+        ]);
         let samples = process::run(
             &self.codec,
             &self.codec.config().ffmpeg,
