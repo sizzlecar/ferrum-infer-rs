@@ -20,11 +20,8 @@ use std::sync::{Arc, Mutex};
 
 static GPU: Mutex<()> = Mutex::new(());
 fn runtime() -> Arc<CudaDeviceRuntime> {
-    runtime_with_convrot(false)
-}
-fn runtime_with_convrot(native: bool) -> Arc<CudaDeviceRuntime> {
     let mut device = cuda_tensor_runtime_config(0, id("device.cuda.0")).unwrap();
-    if native {
+    if cfg!(feature = "cuda-cutlass-int8-fused-output") {
         ferrum_kernels::backend::cuda::vnext_ops::cuda_tensor_runtime_config_enable_cutlass_int8_fused_output(&mut device).unwrap();
     }
     // Declared fixture allowances; not measured native-memory qualification.
@@ -573,7 +570,7 @@ fn w8_bias_cutlass_output_matches_cpu_for_projection_shapes() {
     let _gpu = GPU
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let runtime = runtime_with_convrot(true);
+    let runtime = runtime();
     let cudnn = CudaCudnnConfig {
         library_path: std::env::var_os("FERRUM_TEST_CUDNN_LIBRARY")
             .expect("explicit cuDNN library")
