@@ -19,7 +19,7 @@ struct Wire<'a> {
     prompt: Cow<'a, str>,
     seed: u64,
     #[serde(borrow)]
-    motion_control: Option<ferrum_engine::video_generation::VideoMotionControl<&'a str>>,
+    motion_control: Option<ferrum_engine::video_generation::VideoMotionControl<AnchorUrl<'a>>>,
     width: Option<u32>,
     height: Option<u32>,
     num_frames: Option<u32>,
@@ -29,6 +29,10 @@ struct Wire<'a> {
     #[serde(default, borrow)]
     references: Option<Vec<MediaReference<'a>>>,
 }
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct AnchorUrl<'a>(#[serde(borrow)] Cow<'a, str>);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reference<'a> {
@@ -262,8 +266,14 @@ fn parse(
         .motion_control
         .map(|motion| {
             motion.try_map_anchor(|url| {
-                decode_reference(host, config, &parameters, VideoReferenceKind::Image, url)
-                    .map(|r| r.bytes().clone())
+                decode_reference(
+                    host,
+                    config,
+                    &parameters,
+                    VideoReferenceKind::Image,
+                    url.0.as_ref(),
+                )
+                .map(|r| r.bytes().clone())
             })
         })
         .transpose()?;

@@ -23,11 +23,17 @@ fn parse_value(
     host: &HostMemoryAccount,
     config: &VideoHttpConfig,
 ) -> Result<VideoGenerationRequest, ServerError> {
-    let value = serde_json::to_vec(&value).unwrap();
+    parse_wire_bytes(&serde_json::to_vec(&value).unwrap(), host, config)
+}
+fn parse_wire_bytes(
+    value: &[u8],
+    host: &HostMemoryAccount,
+    config: &VideoHttpConfig,
+) -> Result<VideoGenerationRequest, ServerError> {
     let mut body = host
         .allocate_zeroed(HostMemoryClass::InputPreprocess, value.len())
         .unwrap();
-    body.as_mut().copy_from_slice(&value);
+    body.as_mut().copy_from_slice(value);
     parse(body.freeze(), host, config, "video")
 }
 
@@ -66,7 +72,10 @@ fn motion_control_requires_family_support_and_keeps_the_anchor_separate() {
     );
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
     config.supports_motion_control = true;
-    let request = parse_value(input, &host, &config).unwrap();
+    let escaped = serde_json::to_string(&input)
+        .unwrap()
+        .replace("image/png", r"image\/png");
+    let request = parse_wire_bytes(escaped.as_bytes(), &host, &config).unwrap();
     assert_eq!(request.references.len(), 1);
     let motion = request.motion_control.unwrap();
     assert_eq!(motion.video_frame_offset, 24);
