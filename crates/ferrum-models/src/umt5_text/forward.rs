@@ -1,6 +1,7 @@
 //! Independently admitted encoder layers. Each layer owns its seven decoded
 //! projection weights, both pre-norms and its own relative position table.
 use super::{forward_source::LayerSource, Umt5XxlCheckpoint, XXL};
+use ferrum_execution::TensorExecutionOutput;
 use ferrum_runtime::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -74,6 +75,54 @@ impl Umt5LayerPlan {
             host,
             rows: self.config.rows as usize,
         }
+    }
+}
+
+impl Umt5XxlCheckpoint {
+    /// Run every encoder block in source order. The caller provides an
+    /// admitted component executor and retains its native failure owners.
+    /// Each completed output becomes the next input with the same Host owner.
+    pub fn forward_layers<E>(
+        &self,
+        tokens: &super::Umt5TextInput,
+        host: &HostMemoryAccount,
+        mut execute: impl FnMut(
+            usize,
+            &Umt5LayerPlan,
+            ManagedHostTensor,
+        ) -> Result<TensorExecutionOutput, E>,
+    ) -> Result<ManagedHostBytes, E>
+    where
+        E: From<anyhow::Error>,
+    {
+        let prepared = self.prepare_input(tokens, host)?;
+        let shape = ResolvedTensorSpec::new(
+            vec![prepared.valid_rows() as u64, XXL.hidden],
+            ElementType::F32,
+            ResolvedTensorLayout::Contiguous,
+        )
+        .map_err(anyhow::Error::from)?;
+        let input_id = ProgramValueId::new(INPUT).map_err(anyhow::Error::from)?;
+        let mut current = prepared.embeddings().clone();
+        for layer in 0..XXL.layers {
+            let input = if layer == 0 {
+                ManagedHostTensor::new(input_id.clone(), shape.clone(), current)
+            } else {
+                ManagedHostTensor::from_retained_output(input_id.clone(), shape.clone(), current)
+            }
+            .map_err(anyhow::Error::from)?;
+            let plan =
+                Umt5LayerPlan::new(layer, prepared.valid_rows()).map_err(anyhow::Error::from)?;
+            let output = execute(layer, &plan, input)?;
+            if output.value_id().as_str() != OUTPUT || output.tensor() != &shape {
+                return Err(anyhow::anyhow!(
+                    "UMT5 layer {layer} returned a different output port or shape"
+                )
+                .into());
+            }
+            current = output.bytes().clone();
+        }
+        Ok(prepared.padded_hidden(host, current.bytes())?)
     }
 }
 

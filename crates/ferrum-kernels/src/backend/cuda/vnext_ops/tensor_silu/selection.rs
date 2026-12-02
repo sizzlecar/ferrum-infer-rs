@@ -154,7 +154,7 @@ impl CudaTensorOperation {
 
     // Legacy factories select the original leading operation subsets.
     // Append new capabilities so those callers never acquire a new dependency.
-    pub const ALL: [Self; 106] = [
+    pub const ALL: [Self; 107] = [
         Self::Silu,
         Self::SiluMul,
         Self::Tanh,

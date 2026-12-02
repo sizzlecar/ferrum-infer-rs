@@ -11,6 +11,10 @@ readme = "../../README.md"
 name = "w3_qwen35_s1_dump"
 required-features = ["test-support"]
 
+[[example]]
+name = "verify_umt5_hidden"
+required-features = ["cuda"]
+
 [dependencies]
 # Core dependencies - New architecture
 ferrum-types = { workspace = true }
