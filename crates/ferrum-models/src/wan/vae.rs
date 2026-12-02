@@ -3,7 +3,9 @@
 //! representations. Apply the channel statistics at the diffusion boundary.
 
 mod checkpoint;
+mod media;
 mod normalization;
+pub use media::WanVaeFrame;
 mod topology;
 pub use checkpoint::WanVaeCheckpoint;
 pub use normalization::{
