@@ -1,3 +1,4 @@
+mod temporal;
 use super::{
     invalid,
     topology::{layers, Layer},
@@ -5,6 +6,7 @@ use super::{
 };
 use ferrum_runtime::*;
 use std::collections::BTreeMap;
+use temporal::{PlaneMap, Window};
 
 type Attributes = BTreeMap<AttributeId, SemanticValue>;
 type Specs = BTreeMap<ProgramValueId, ProgramTensorSpec>;
@@ -18,10 +20,12 @@ struct FrameTensor {
 struct Graph {
     nodes: Vec<ProgramNode>,
     specs: Specs,
+    maps: BTreeMap<ProgramValueId, PlaneMap>,
 }
 pub(super) struct Built {
     pub program: ModelProgram,
     pub specs: Specs,
+    pub maps: BTreeMap<ProgramValueId, PlaneMap>,
 }
 fn tensor(dims: impl Into<Vec<u64>>, dtype: ElementType) -> ProgramTensorSpec {
     ProgramTensorSpec {
@@ -125,6 +129,13 @@ impl Graph {
         out: u64,
         k: u64,
     ) -> Result<FrameTensor, VNextError> {
+        let halo;
+        let x = if k > 1 && x.dims[0] > 1 {
+            halo = self.halo(&format!("{n}.history"), x, Window::Causal)?;
+            &halo
+        } else {
+            x
+        };
         self.conv(
             n,
             x,
@@ -248,7 +259,7 @@ pub(super) fn build(c: &WanVaeConfig) -> Result<Built, VNextError> {
         id: ProgramValueId::new(WanVaeFamily::INPUT_ID)?,
         dims: c.input_dims(),
     };
-    let inputs = BTreeMap::from([(x.id.clone(), tensor(x.dims, ElementType::Bf16))]);
+    let mut inputs = BTreeMap::from([(x.id.clone(), tensor(x.dims, ElementType::Bf16))]);
     g.specs = inputs.clone();
     for (n, layer) in layers(c.direction) {
         use Layer::*;
@@ -258,13 +269,23 @@ pub(super) fn build(c: &WanVaeConfig) -> Result<Built, VNextError> {
             Attention(_) => g.attention(&n, &x)?,
             Norm(_) => g.norm(&n, &x, false)?,
             Silu => g.silu(&n, &x)?,
-            Down { channels, .. } => g.conv(
-                &format!("{n}.resample.1"),
-                &x,
-                channels,
-                SpatialKernel::Down,
-            )?,
-            Up { channels, .. } => {
+            Down { channels, temporal } => {
+                let y = g.conv(
+                    &format!("{n}.resample.1"),
+                    &x,
+                    channels,
+                    SpatialKernel::Down,
+                )?;
+                if temporal && y.dims[0] > 1 {
+                    g.resample_time(&n, &y, false)?
+                } else {
+                    y
+                }
+            }
+            Up { channels, temporal } => {
+                if temporal && x.dims[0] > 1 {
+                    x = g.resample_time(&n, &x, true)?;
+                }
                 let y = g.spatial_gather(&format!("{n}.resample.0"), &x, channels, 2)?;
                 g.conv(
                     &format!("{n}.resample.1"),
@@ -292,6 +313,9 @@ pub(super) fn build(c: &WanVaeConfig) -> Result<Built, VNextError> {
             })
         })
         .collect::<Result<Vec<_>, VNextError>>()?;
+    for id in g.maps.keys() {
+        inputs.insert(id.clone(), g.specs[id].clone());
+    }
     let program = ModelProgram::new(
         ModelFamilyId::new(WanVaeFamily::FAMILY_ID)?,
         inputs.keys().cloned().collect(),
@@ -307,5 +331,6 @@ pub(super) fn build(c: &WanVaeConfig) -> Result<Built, VNextError> {
     Ok(Built {
         program,
         specs: g.specs,
+        maps: g.maps,
     })
 }

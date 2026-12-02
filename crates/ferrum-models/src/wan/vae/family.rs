@@ -4,12 +4,26 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "WireConfig")]
 pub struct WanVaeConfig {
     pub(super) direction: WanVaeDirection,
     pub(super) frames: u64,
     height: u64,
     width: u64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireConfig {
+    direction: WanVaeDirection,
+    frames: u64,
+    height: u64,
+    width: u64,
+}
+impl TryFrom<WireConfig> for WanVaeConfig {
+    type Error = VNextError;
+    fn try_from(w: WireConfig) -> Result<Self, VNextError> {
+        Self::new(w.direction, w.frames, w.height, w.width)
+    }
 }
 impl WanVaeConfig {
     /// Frames and spatial extents describe the RGB video in both directions.
@@ -29,18 +43,19 @@ impl WanVaeConfig {
         Ok(c)
     }
     pub(super) fn validate(&self) -> Result<(), VNextError> {
-        if self.frames != 1
+        if self.frames == 0
+            || (self.frames - 1) % 4 != 0
             || self.height == 0
             || self.width == 0
             || self.height % 8 != 0
             || self.width % 8 != 0
         {
             return Err(invalid(
-                "requires one frame and positive pixel dimensions divisible by eight",
+                "requires 4k+1 frames and positive pixel dimensions divisible by eight",
             ));
         }
         ResolvedTensorSpec::new(
-            vec![self.frames, 384, self.height, self.width],
+            vec![self.frames, 3 * 384, self.height, self.width],
             ElementType::Bf16,
             ResolvedTensorLayout::Contiguous,
         )?
@@ -74,6 +89,18 @@ impl WanVaeConfig {
             WanVaeDirection::Encode => "value.wan.vae.posterior_mean",
             WanVaeDirection::Decode => "value.wan.vae.decoder.head.2",
         }
+    }
+    /// Deterministic I32 plane maps for the selected temporal geometry.
+    /// Bind alongside the BF16 frames input; first-frame plans have no maps.
+    pub fn temporal_inputs(
+        &self,
+        host: &HostMemoryAccount,
+    ) -> Result<Vec<ManagedHostTensor>, VNextError> {
+        program::build(self)?
+            .maps
+            .into_values()
+            .map(|m| m.managed(host))
+            .collect()
     }
     pub fn compile_options(&self) -> Result<ProgramPlanCompileOptions, VNextError> {
         ProgramPlanCompileOptions::new(program::build(self)?.specs)
@@ -139,7 +166,16 @@ impl ModelFamilyProvider for WanVaeFamily {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|id| {
-                let copy = matches!(id.as_str(), SPATIAL_UPSAMPLE_GATHER_BF16_OPERATION_ID);
+                let copy = matches!(
+                    id.as_str(),
+                    SPATIAL_UPSAMPLE_GATHER_BF16_OPERATION_ID
+                        | NCHW_TO_PLANE_ROWS_BF16_OPERATION_ID
+                        | PLANE_ROWS_TO_NCHW_BF16_OPERATION_ID
+                        | ROW_INDEX_GATHER_OR_ZERO_BF16_OPERATION_ID
+                        | MERGE_LEADING_BATCH_BF16_OPERATION_ID
+                        | SPLIT_LEADING_BATCH_BF16_OPERATION_ID
+                        | BATCHED_ROW_CONCAT_BF16_OPERATION_ID
+                );
                 let add = id.as_str() == PLAIN_RESIDUAL_ADD_NCHW_BF16_OPERATION_ID;
                 NumericalOperationContract {
                     operation_id: id,
