@@ -20,10 +20,10 @@ struct Wire<'a> {
     #[serde(borrow)]
     prompt: Cow<'a, str>,
     seed: u64,
-    width: u32,
-    height: u32,
-    num_frames: u32,
-    fps: u32,
+    width: Option<u32>,
+    height: Option<u32>,
+    num_frames: Option<u32>,
+    fps: Option<u32>,
     #[serde(default, borrow)]
     image_reference: Option<Vec<Reference<'a>>>,
     #[serde(default, borrow)]
@@ -206,7 +206,22 @@ fn parse(
     if wire.prompt.trim().is_empty() || wire.prompt.len() > config.maximum_prompt_bytes {
         return Err(invalid("video prompt is empty or exceeds configured limit"));
     }
-    if wire.width == 0 || wire.height == 0 || wire.num_frames == 0 || wire.fps == 0 {
+    let parameters = ferrum_engine::video_generation::VideoGeometryOverrides {
+        width: wire.width,
+        height: wire.height,
+        num_frames: wire.num_frames,
+        fps: wire.fps,
+    }
+    .resolve(
+        config.geometry_defaults,
+        wire.prompt.into_owned(),
+        wire.seed,
+    );
+    if parameters.width == 0
+        || parameters.height == 0
+        || parameters.num_frames == 0
+        || parameters.frame_rate.numerator == 0
+    {
         return Err(invalid("video dimensions, frames and fps must be positive"));
     }
     let media = match (wire.references, wire.image_reference) {
@@ -287,8 +302,9 @@ fn parse(
             VideoReferenceKind::Audio => {
                 let plan =
                     WaveAudioPlan::parse(encoded.clone(), config.audio_limits).map_err(invalid)?;
-                let maximum_samples = u64::from(wire.num_frames) * u64::from(plan.sampling_rate())
-                    / u64::from(wire.fps);
+                let maximum_samples = u64::from(parameters.num_frames)
+                    * u64::from(plan.sampling_rate())
+                    / u64::from(parameters.frame_rate.numerator);
                 plan.validate_samples(usize::try_from(maximum_samples).map_err(invalid)?)
                     .map_err(invalid)?;
             }
@@ -299,17 +315,7 @@ fn parse(
         references.push(VideoReference::from_encoded(reference.kind, encoded));
     }
     Ok(VideoGenerationRequest {
-        parameters: VideoGenerationParameters {
-            prompt: wire.prompt.into_owned(),
-            width: wire.width,
-            height: wire.height,
-            num_frames: wire.num_frames,
-            frame_rate: VideoFrameRate {
-                numerator: wire.fps,
-                denominator: 1,
-            },
-            seed: wire.seed,
-        },
+        parameters,
         references,
     })
 }

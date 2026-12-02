@@ -240,6 +240,14 @@ impl FastH3Pipeline {
             resolver,
         })
     }
+    pub fn into_video_pipeline(self) -> crate::video_generation::VideoPipeline {
+        let resolver = self.resolver;
+        crate::video_generation::VideoPipeline {
+            worker: self.worker,
+            host: self.host,
+            resolver: Arc::new(move |request| resolver.resolve(&request.parameters)),
+        }
+    }
     pub fn host_account(&self) -> &HostMemoryAccount {
         &self.host
     }
@@ -253,7 +261,7 @@ impl FastH3Pipeline {
         self.resolver.clone()
     }
     pub fn into_service(self, config: VideoServiceConfig) -> Result<VideoService, ServiceError> {
-        VideoService::start_worker(self.worker, config, self.host)
+        self.into_video_pipeline().into_service(config)
     }
     pub async fn run(
         self,

@@ -2,13 +2,10 @@
 use clap::{parser::ValueSource, ArgMatches, Args};
 use std::{any::Any, fmt, path::PathBuf};
 
-#[cfg(feature = "cuda-fast-h3")]
 mod configuration;
-#[cfg(feature = "cuda-fast-h3")]
+mod document;
 mod execution;
-#[cfg(any(feature = "cuda-fast-h3", test))]
 mod media;
-#[cfg(any(feature = "cuda-fast-h3", test))]
 mod preset;
 #[cfg(test)]
 mod tests;
@@ -126,21 +123,15 @@ pub fn validate_cli_matches(
 
 pub struct VideoRunRequest {
     pub config: PathBuf,
-    pub parameters: ferrum_engine::video_generation::VideoGenerationParameters,
+    pub prompt: String,
+    pub seed: u64,
+    pub geometry: ferrum_engine::video_generation::VideoGeometryOverrides,
     pub references: Vec<VideoReferencePath>,
     pub destination: PathBuf,
 }
 
 pub async fn execute_run(request: VideoRunRequest) -> Result<(), VideoProductError> {
-    #[cfg(feature = "cuda-fast-h3")]
-    {
-        execution::run(request).await
-    }
-    #[cfg(not(feature = "cuda-fast-h3"))]
-    {
-        let _ = request;
-        Err(anyhow::anyhow!("FastH3 video generation requires the cuda-fast-h3 feature").into())
-    }
+    execution::run(request).await
 }
 
 pub async fn execute_serve(
@@ -150,15 +141,7 @@ pub async fn execute_serve(
     aliases: Vec<String>,
     api_key: Option<ferrum_server::ApiKey>,
 ) -> Result<(), VideoProductError> {
-    #[cfg(feature = "cuda-fast-h3")]
-    {
-        execution::serve(config, host, port, aliases, api_key).await
-    }
-    #[cfg(not(feature = "cuda-fast-h3"))]
-    {
-        let _ = (config, host, port, aliases, api_key);
-        Err(anyhow::anyhow!("FastH3 video serving requires the cuda-fast-h3 feature").into())
-    }
+    execution::serve(config, host, port, aliases, api_key).await
 }
 
 /// Keep original model/worker/codec retirement owners alive through reporting.
@@ -170,14 +153,12 @@ pub enum VideoProductError {
     },
 }
 impl VideoProductError {
-    #[cfg(feature = "cuda-fast-h3")]
     fn retain<T: Any + Send>(diagnostic: impl Into<String>, owner: T) -> Self {
         Self::Retained {
             diagnostic: diagnostic.into(),
             owner: Box::new(owner),
         }
     }
-    #[cfg(feature = "cuda-fast-h3")]
     fn retain_error<E: fmt::Display + Send + 'static>(stage: &'static str, error: E) -> Self {
         let owner = Box::new(error);
         let diagnostic =

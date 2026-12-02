@@ -20,3 +20,11 @@ pub const REFERENCE_LIMITS: super::VideoReferenceLimits = super::VideoReferenceL
     maximum_audio: 3,
     maximum_total: 12,
 };
+
+/// Released Ref2VA product defaults.
+pub const GEOMETRY_DEFAULTS: super::VideoGeometryDefaults = super::VideoGeometryDefaults {
+    width: 832,
+    height: 480,
+    num_frames: 124,
+    fps: 24,
+};

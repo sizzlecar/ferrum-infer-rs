@@ -1,10 +1,8 @@
-use super::{configuration::Configuration, VideoProductError, VideoReferencePath, VideoRunRequest};
+use super::{
+    document::VideoProductDocument, VideoProductError, VideoReferencePath, VideoRunRequest,
+};
 use anyhow::{ensure, Context, Result};
 use ferrum_engine::video_generation::{
-    fast_h3::{
-        assets::FastH3Assets,
-        composition::{FastH3Pipeline, FastH3PipelineLimits},
-    },
     VideoGenerationRequest, VideoOutputPlan, VideoReference, VideoReferenceKind, VideoServiceRun,
 };
 use ferrum_models::image_input::ImageInputLimits;
@@ -16,30 +14,11 @@ use std::{
     sync::Arc,
 };
 
-fn pipeline(
-    config: &Configuration,
-    input: ferrum_models::video_input::VideoInputCodec,
-) -> Result<FastH3Pipeline, VideoProductError> {
-    let mut limits = FastH3PipelineLimits::rtx5090();
-    limits.conditioning.reuse = config.conditioning_reuse;
-    limits.video_decoder_tile_batch = config.video_decoder_tile_batch;
-    limits.video_postprocessing = config.video_postprocessing;
-    limits.denoiser_residency = config.denoiser_residency;
-    limits.prediction_handoff = config.prediction_handoff;
-    limits.feed_forward_chunk_rows = config.feed_forward_chunk_rows;
-    limits.feed_forward_partition = config.feed_forward_partition;
-    limits.maximum_plan_nodes = config.maximum_plan_nodes.get();
-    let assets = Arc::new(FastH3Assets::load(
-        &config.source.paths(),
-        limits.asset_limits(),
-    )?);
-    FastH3Pipeline::new(assets, config.cuda.clone(), limits, input)
-        .map_err(|error| VideoProductError::retain_error("FastH3 startup", error))
-}
-
-fn reference_files(paths: &[VideoReferencePath]) -> Result<Vec<(VideoReferenceKind, File, usize)>> {
-    ferrum_engine::video_generation::fast_h3::REFERENCE_LIMITS
-        .validate_kinds(paths.iter().map(|p| p.kind))?;
+fn reference_files(
+    paths: &[VideoReferencePath],
+    limits: ferrum_engine::video_generation::VideoReferenceLimits,
+) -> Result<Vec<(VideoReferenceKind, File, usize)>> {
+    limits.validate_kinds(paths.iter().map(|p| p.kind))?;
     let mut files = Vec::with_capacity(paths.len());
     let mut total = 0usize;
     for path in paths {
@@ -100,38 +79,40 @@ fn read_reference(
 }
 
 pub(super) async fn run(request: VideoRunRequest) -> Result<(), VideoProductError> {
-    let config = Configuration::load(&request.config)?;
-    let service_config = config.serving.service_config()?;
-    let output = config.output.prepare().await?;
-    let files = reference_files(&request.references)?;
+    let mut document = VideoProductDocument::load(&request.config)?;
+    document.prepare_backend()?;
+    let config = document.product()?;
+    let service_config = config.service;
+    let output = config.output.prepare(config.audio_profiles).await?;
+    let files = reference_files(&request.references, service_config.ingress().references)?;
     ensure_destination(&request.destination)?;
     let input = config
         .input
-        .prepare(&config.output, &output.encoder.ffmpeg)?;
+        .prepare(config.output, &output.encoder.ffmpeg)?;
     super::media::check_run_input(
         files.iter().map(|(kind, _, _)| *kind),
         &input.config().ffmpeg,
         &input.config().ffprobe,
     )?;
-    let pipeline = pipeline(&config, input)?;
-    let spec = pipeline.output_spec(&request.parameters)?;
-    let plan = VideoOutputPlan::new(spec, output.encoder, output.spool, &output.budget)
-        .map_err(anyhow::Error::from)?;
+    let pipeline = document.open(input)?;
     let references = files
         .into_iter()
         .map(|(kind, file, length)| read_reference(pipeline.host_account(), kind, file, length))
         .collect::<Result<Vec<_>>>()?;
+    let input = VideoGenerationRequest {
+        parameters: request
+            .geometry
+            .resolve(config.defaults, request.prompt, request.seed),
+        references,
+    };
+    let spec = (pipeline.output_spec_resolver())(&input)?;
+    let plan = VideoOutputPlan::new(spec, output.encoder, output.spool, &output.budget)
+        .map_err(anyhow::Error::from)?;
     let started = std::time::Instant::now();
     let service = pipeline
         .into_service(service_config)
         .map_err(anyhow::Error::from)?;
-    let job = service.try_submit(
-        VideoGenerationRequest {
-            parameters: request.parameters,
-            references,
-        },
-        plan,
-    );
+    let job = service.try_submit(input, plan);
     let result = match job {
         Ok(job) => {
             let cancellation = job.cancellation_handle();
@@ -249,12 +230,14 @@ pub(super) async fn serve(
     if let Some(key) = &api_key {
         key.validate().map_err(anyhow::Error::from)?;
     }
-    let config = Configuration::load(&path)?;
+    let mut document = VideoProductDocument::load(&path)?;
+    document.prepare_backend()?;
+    let config = document.product()?;
     ensure_aliases(&aliases)?;
     let model = aliases
         .into_iter()
         .next()
-        .unwrap_or_else(|| config.model.clone());
+        .unwrap_or_else(|| config.model.to_owned());
     ferrum_server::ServedModelRegistry::try_new(
         model.clone(),
         ferrum_server::ServedModelKind::VideoGeneration,
@@ -262,8 +245,8 @@ pub(super) async fn serve(
         vec![],
     )
     .map_err(anyhow::Error::from)?;
-    let service_config = config.serving.service_config()?;
-    let output = config.output.prepare().await?;
+    let service_config = config.service;
+    let output = config.output.prepare(config.audio_profiles).await?;
     let maximum_body_bytes = ImageInputLimits::DEFAULT_MAXIMUM_ENCODED_BYTES
         .checked_mul(4)
         .and_then(|n| n.checked_div(3))
@@ -275,13 +258,11 @@ pub(super) async fn serve(
         .map_err(anyhow::Error::from)?;
     let input = config
         .input
-        .prepare(&config.output, &output.encoder.ffmpeg)?;
-    let pipeline = pipeline(&config, input)?;
+        .prepare(config.output, &output.encoder.ffmpeg)?;
+    let pipeline = document.open(input)?;
     let geometry = pipeline.output_spec_resolver();
     let resolve: VideoOutputPlanResolver = Arc::new(move |parameters| {
-        let spec = geometry
-            .resolve(parameters)
-            .map_err(|e| VideoPlanError::Invalid(e.to_string()))?;
+        let spec = geometry(parameters).map_err(|e| VideoPlanError::Invalid(e.to_string()))?;
         Ok(VideoOutputPlan::new(
             spec,
             output.encoder.clone(),
@@ -311,7 +292,8 @@ pub(super) async fn serve(
             ),
             upload_timeout: std::time::Duration::from_secs(config.serving.upload_timeout_seconds),
             maximum_prompt_bytes: config.serving.maximum_prompt_bytes,
-            references: ferrum_engine::video_generation::fast_h3::REFERENCE_LIMITS,
+            references: service_config.ingress().references,
+            geometry_defaults: config.defaults,
             image_limits: ImageInputLimits::default(),
             audio_limits: ferrum_models::audio_input::AudioInputLimits::default(),
             maximum_readers: 4,
@@ -338,7 +320,7 @@ pub(super) async fn serve(
         ..Default::default()
     };
     tracing::info!(scheduler=?service_config.service(), model=videos.model_name(),
-        "FastH3 video service uses the shared iterative worker");
+        "video service uses the shared iterative worker");
     let mut task = {
         let server = server.clone();
         tokio::spawn(async move {

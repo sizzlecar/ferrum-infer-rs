@@ -26,8 +26,8 @@ use axum::{
 use ferrum_engine::{
     iterative_service::{ServiceError, ServiceErrorKind},
     video_generation::{
-        VideoGenerationParameters, VideoOutputPlan, VideoReferenceLimits, VideoService,
-        VideoServiceShutdown,
+        VideoGenerationRequest, VideoGeometryDefaults, VideoOutputPlan, VideoReferenceLimits,
+        VideoService, VideoServiceShutdown,
     },
 };
 use ferrum_models::audio_input::AudioInputLimits;
@@ -58,6 +58,7 @@ pub struct VideoHttpConfig {
     pub upload_timeout: std::time::Duration,
     pub maximum_prompt_bytes: usize,
     pub references: VideoReferenceLimits,
+    pub geometry_defaults: VideoGeometryDefaults,
     pub image_limits: ImageInputLimits,
     pub audio_limits: AudioInputLimits,
     pub maximum_readers: u32,
@@ -141,9 +142,8 @@ impl VideoHttpConfig {
 /// Resolves an actual model output plan and opens its one original output
 /// session. In particular the model declares the precise audio sample count;
 /// the HTTP layer never computes it by truncating video frames / fps.
-pub type VideoOutputPlanResolver = Arc<
-    dyn Fn(&VideoGenerationParameters) -> Result<VideoOutputPlan, VideoPlanError> + Send + Sync,
->;
+pub type VideoOutputPlanResolver =
+    Arc<dyn Fn(&VideoGenerationRequest) -> Result<VideoOutputPlan, VideoPlanError> + Send + Sync>;
 
 /// The composition root can reject unsupported geometry without constructing
 /// an engine-private ServiceError. Original output admission errors keep their
@@ -313,10 +313,16 @@ pub(super) async fn create(
         .map_err(internal)??;
     let (input, reservation) = request::read(request, videos, reservation).await?;
     let seed = input.parameters.seed;
-    let output = (videos.output_plan)(&input.parameters).map_err(|e| match e {
-        VideoPlanError::Invalid(message) => invalid(message),
-        VideoPlanError::Service(error) => service_error(error),
-    })?;
+    let resolve = videos.output_plan.clone();
+    let (input, output, reservation) = tokio::task::spawn_blocking(move || {
+        let output = resolve(&input).map_err(|e| match e {
+            VideoPlanError::Invalid(message) => invalid(message),
+            VideoPlanError::Service(error) => service_error(error),
+        })?;
+        Ok::<_, ServerError>((input, output, reservation))
+    })
+    .await
+    .map_err(internal)??;
     // Registry lock covers the synchronous submit/installation boundary so a
     // concurrent shutdown cannot miss an accepted job. The blocking operation
     // installs its independent waiter even if its HTTP observer disconnects.

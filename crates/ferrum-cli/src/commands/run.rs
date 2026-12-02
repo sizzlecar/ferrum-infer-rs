@@ -701,7 +701,7 @@ pub async fn execute_cli(
 ) -> std::result::Result<(), super::image_product::CommandError> {
     if let Some(path) = cmd.video.product.video_config {
         use super::video_product::{VideoProductError, VideoReferencePath, VideoRunRequest};
-        use ferrum_engine::video_generation::{VideoFrameRate, VideoGenerationParameters};
+        use ferrum_engine::video_generation::VideoGeometryOverrides;
         let prompt = cmd.command.prompt.ok_or_else(|| {
             VideoProductError::from(anyhow::anyhow!("video run requires --prompt"))
         })?;
@@ -710,16 +710,13 @@ pub async fn execute_cli(
         })?;
         return super::video_product::execute_run(VideoRunRequest {
             config: path,
-            parameters: VideoGenerationParameters {
-                prompt,
-                width: cmd.image.width.unwrap_or(832),
-                height: cmd.image.height.unwrap_or(480),
-                num_frames: cmd.video.num_frames.unwrap_or(124),
-                frame_rate: VideoFrameRate {
-                    numerator: cmd.video.fps.unwrap_or(24),
-                    denominator: 1,
-                },
-                seed: cmd.command.seed.unwrap_or(0),
+            prompt,
+            seed: cmd.command.seed.unwrap_or(0),
+            geometry: VideoGeometryOverrides {
+                width: cmd.image.width,
+                height: cmd.image.height,
+                num_frames: cmd.video.num_frames,
+                fps: cmd.video.fps,
             },
             references: if cmd.video.references.is_empty() {
                 cmd.image

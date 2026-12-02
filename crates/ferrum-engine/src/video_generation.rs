@@ -8,6 +8,8 @@ mod cuda_config;
 pub use cuda_config::VideoCudaRuntimeConfig;
 pub mod fast_h3;
 mod output;
+mod pipeline;
+pub use pipeline::{VideoOutputSpecResolver, VideoPipeline};
 mod reference;
 mod request;
 mod service;
@@ -15,7 +17,8 @@ mod worker;
 pub use output::{RawVideoOutput, VideoGenerationResult, VideoOutputPlan};
 pub use reference::{VideoReference, VideoReferenceKind, VideoReferenceLimits};
 pub use request::{
-    VideoFrameRate, VideoGenerationParameters, VideoGenerationRequest, VideoRequestLimits,
+    VideoFrameRate, VideoGenerationParameters, VideoGenerationRequest, VideoGeometryDefaults,
+    VideoGeometryOverrides, VideoRequestLimits,
 };
 pub use service::{
     VideoCancellationHandle, VideoGeneratorOwner, VideoJob, VideoJobError, VideoService,

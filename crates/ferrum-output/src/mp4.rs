@@ -295,10 +295,17 @@ impl Mp4Encoder {
         })
     }
 
-    /// Encode one black frame and a short stereo silence through the configured
-    /// H.264/AAC muxer. The worker owns and retires its process and temporary
-    /// files exactly as for a full encode. No input decoder is involved.
+    /// Probe the original H.264 / stereo 32 kHz AAC profile.
     pub async fn check_output_profile(&self, session: OutputSession) -> Result<(), Mp4Error> {
+        self.check_track_profile(session, Some(32_000)).await
+    }
+
+    /// Encode one frame through the same bounded worker used for publication.
+    pub async fn check_track_profile(
+        &self,
+        session: OutputSession,
+        sample_rate: Option<u32>,
+    ) -> Result<(), Mp4Error> {
         use std::io::Read;
 
         let mut config = (*self.config).clone();
@@ -311,9 +318,9 @@ impl Mp4Encoder {
             frames: 1,
             fps_numerator: 25,
             fps_denominator: 1,
-            audio: Some(AudioTrackSpec {
-                sample_rate: 32000,
-                sample_frames: 1280,
+            audio: sample_rate.map(|sample_rate| AudioTrackSpec {
+                sample_rate,
+                sample_frames: u64::from(sample_rate).div_ceil(25),
             }),
         };
         let permit = encoder.try_admit(session, spec)?.ok_or_else(|| {
@@ -322,8 +329,9 @@ impl Mp4Encoder {
                 "no output capacity for the MP4 encoder check",
             )
         })?;
+        let pcm = spec.pcm_bytes()?;
         let artifact = permit
-            .start(vec![0; spec.rgb_bytes()?], Some(vec![0; spec.pcm_bytes()?]))?
+            .start(vec![0; spec.rgb_bytes()?], spec.audio.map(|_| vec![0; pcm]))?
             .wait()
             .await?;
         let mut header = [0; 8];

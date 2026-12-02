@@ -11,6 +11,44 @@ pub struct VideoFrameRate {
     pub denominator: u32,
 }
 
+/// Geometry defaults declared by the selected video family at both entrypoints.
+#[derive(Debug, Clone, Copy)]
+pub struct VideoGeometryDefaults {
+    pub width: u32,
+    pub height: u32,
+    pub num_frames: u32,
+    pub fps: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VideoGeometryOverrides {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub num_frames: Option<u32>,
+    pub fps: Option<u32>,
+}
+
+impl VideoGeometryOverrides {
+    pub fn resolve(
+        self,
+        defaults: VideoGeometryDefaults,
+        prompt: String,
+        seed: u64,
+    ) -> VideoGenerationParameters {
+        VideoGenerationParameters {
+            prompt,
+            seed,
+            width: self.width.unwrap_or(defaults.width),
+            height: self.height.unwrap_or(defaults.height),
+            num_frames: self.num_frames.unwrap_or(defaults.num_frames),
+            frame_rate: VideoFrameRate {
+                numerator: self.fps.unwrap_or(defaults.fps),
+                denominator: 1,
+            },
+        }
+    }
+}
+
 /// Product metadata; no latent dimensions, token tags, native budgets or model
 /// sampling tables are accepted from a transport as request metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
