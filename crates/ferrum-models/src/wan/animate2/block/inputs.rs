@@ -15,10 +15,11 @@ impl WanBlockPlan {
         time_projection: &[bf16],
     ) -> Result<Vec<ManagedHostTensor>> {
         ensure!(
-            matches!(self.config.branch, Branch::Reproject),
+            matches!(self.config.branch, Branch::Reproject)
+                && self.config.cache_phase != DevicePosePhase::Reproject,
             "pose_inputs requires the cache reprojection plan"
         );
-        self.common_inputs(checkpoint, host, x, time_projection)
+        self.common_inputs(checkpoint, host, Some(x), time_projection)
     }
     /// Projected context concatenates the image and text rows, in that order.
     pub fn pose_forward_inputs(
@@ -32,7 +33,7 @@ impl WanBlockPlan {
         let Branch::Pose { context: lengths } = self.config.branch else {
             anyhow::bail!("expected pose-forward plan")
         };
-        let mut inputs = self.common_inputs(checkpoint, host, x, time_projection)?;
+        let mut inputs = self.common_inputs(checkpoint, host, Some(x), time_projection)?;
         inputs.push(port(
             host,
             CONTEXT,
@@ -70,7 +71,7 @@ impl WanBlockPlan {
         );
         let grid = self.config.grid;
         let hw = u64::from(grid.height) * u64::from(grid.width);
-        let mut inputs = self.common_inputs(checkpoint, host, x, time_projection)?;
+        let mut inputs = self.common_inputs(checkpoint, host, Some(x), time_projection)?;
         inputs.push(port(
             host,
             CONTEXT,
@@ -130,19 +131,35 @@ impl WanBlockPlan {
         }
         Ok(inputs)
     }
+    /// Bind all per-step ports. X is already initialized in device request state.
+    pub fn resident_pose_inputs(
+        &self,
+        checkpoint: &WanAnimate2Checkpoint,
+        host: &HostMemoryAccount,
+        time_projection: &[bf16],
+    ) -> Result<Vec<ManagedHostTensor>> {
+        ensure!(
+            matches!(self.config.branch, Branch::Reproject)
+                && self.config.cache_phase == DevicePosePhase::Reproject,
+            "resident inputs require a device-state pose projection"
+        );
+        self.common_inputs(checkpoint, host, None, time_projection)
+    }
     fn common_inputs(
         &self,
         checkpoint: &WanAnimate2Checkpoint,
         host: &HostMemoryAccount,
-        x: ManagedHostBytes,
+        x: Option<ManagedHostBytes>,
         time_projection: &[bf16],
     ) -> Result<Vec<ManagedHostTensor>> {
         let grid = self.config.grid;
         let rows = grid.rows()?;
-        ensure!(
-            host.owns(&x),
-            "Wan pose input belongs to a different host account"
-        );
+        if let Some(x) = &x {
+            ensure!(
+                host.owns(x),
+                "Wan pose input belongs to a different host account"
+            );
+        }
         let modulation = checkpoint
             .weight_source()
             .archive()
@@ -178,13 +195,13 @@ impl WanBlockPlan {
             .allocate_zeroed(HostMemoryClass::InputPreprocess, WIDTH as usize * 2)?
             .freeze();
         let mut ports = Vec::new();
-        for (id, dims, ty, bytes) in [
-            (X, vec![rows, WIDTH], ElementType::Bf16, x),
+        let x = x.map(|bytes| (X, vec![rows, WIDTH], ElementType::Bf16, bytes));
+        for (id, dims, ty, bytes) in x.into_iter().chain([
             (PARAMS, vec![6, WIDTH], ElementType::Bf16, table.freeze()),
             (ROPE, vec![rows, HEAD_DIM / 2, 2], ElementType::F32, f),
             (ONES, vec![WIDTH], ElementType::Bf16, ones.freeze()),
             (ZEROS, vec![WIDTH], ElementType::Bf16, zeros),
-        ] {
+        ]) {
             ports.push(port(host, id, dims, ty, bytes)?);
         }
         Ok(ports)

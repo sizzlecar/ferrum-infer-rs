@@ -1,5 +1,6 @@
 //! Prepared, independently executable Wan transformer block components.
 use super::super::rope::WanPatchGrid;
+use super::pose_cache::DevicePosePhase;
 use super::{BLOCKS, HEAD_DIM, WIDTH};
 use ferrum_runtime::*;
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,15 @@ struct Configuration {
     layer: usize,
     grid: WanPatchGrid,
     branch: Branch,
+    #[serde(default, skip_serializing_if = "DevicePosePhase::direct")]
+    cache_phase: DevicePosePhase,
+}
+impl Configuration {
+    fn build(&self) -> Result<graph::Built, VNextError> {
+        let mut g = graph::build(self)?;
+        self.cache_phase.configure(&mut g.program, &mut g.specs)?;
+        Ok(g)
+    }
 }
 pub struct WanBlockPlan {
     config: Configuration,
@@ -62,6 +72,14 @@ pub struct WanBlockPlan {
     options: ProgramPlanCompileOptions,
 }
 impl WanBlockPlan {
+    /// A complete pose block may publish its pre-block input in the same
+    /// submission that produces its residual and live K/V.
+    pub fn with_device_cache(self, phase: DevicePosePhase) -> Result<Self, VNextError> {
+        prepare(Configuration {
+            cache_phase: phase,
+            ..self.config
+        })
+    }
     pub fn family(&self) -> &PreparedModelFamily {
         &self.family
     }
@@ -72,10 +90,18 @@ impl WanBlockPlan {
 /// Reproject the cached pre-block pose input through K/V, full-width K RMS,
 /// and adjacent-pair RoPE. Arguments name the original source layer and grid.
 pub fn kv_from_input(layer: usize, grid: WanPatchGrid) -> Result<WanBlockPlan, VNextError> {
+    kv_with_device_cache(layer, grid, DevicePosePhase::Direct)
+}
+pub fn kv_with_device_cache(
+    layer: usize,
+    grid: WanPatchGrid,
+    cache_phase: DevicePosePhase,
+) -> Result<WanBlockPlan, VNextError> {
     prepare(Configuration {
         layer,
         grid,
         branch: Branch::Reproject,
+        cache_phase,
     })
 }
 /// Execute one complete pose block, returning the next residual and this block's K/V.
@@ -87,6 +113,7 @@ pub fn forward_pose(
     prepare(Configuration {
         layer,
         grid,
+        cache_phase: DevicePosePhase::Direct,
         branch: Branch::Pose { context },
     })
 }
@@ -102,6 +129,7 @@ pub fn forward_gen(
     prepare(Configuration {
         layer,
         grid,
+        cache_phase: DevicePosePhase::Direct,
         branch: Branch::Generation {
             context,
             pose,
@@ -110,6 +138,14 @@ pub fn forward_gen(
     })
 }
 fn prepare(config: Configuration) -> Result<WanBlockPlan, VNextError> {
+    if matches!(config.branch, Branch::Generation { .. }) && !config.cache_phase.direct()
+        || matches!(config.branch, Branch::Pose { .. })
+            && config.cache_phase == DevicePosePhase::Reproject
+    {
+        return Err(invalid(
+            "device cache phase is incompatible with this block branch",
+        ));
+    }
     match config.branch {
         Branch::Generation {
             reference_strength,
@@ -135,7 +171,7 @@ fn prepare(config: Configuration) -> Result<WanBlockPlan, VNextError> {
             &serde_json::to_value(&config).map_err(invalid)?,
             &NumericalProfileId::new(PROFILE).map_err(invalid)?,
         )?;
-    let options = ProgramPlanCompileOptions::new(graph::build(&config)?.specs)?;
+    let options = ProgramPlanCompileOptions::new(config.build()?.specs)?;
     Ok(WanBlockPlan {
         config,
         family,
@@ -179,10 +215,10 @@ impl ModelFamilyProvider for Family {
         ExternalModelMetadataId::new(METADATA)
     }
     fn weights(&self, c: &Configuration) -> Result<ModelWeights, VNextError> {
-        Ok(ModelWeights::Stored(graph::build(c)?.schema))
+        Ok(ModelWeights::Stored(c.build()?.schema))
     }
     fn numerical_profiles(&self, c: &Configuration) -> Result<FamilyNumericalProfiles, VNextError> {
-        let graph = graph::build(c)?;
+        let graph = c.build()?;
         let mut operations = BTreeMap::new();
         let mut boundaries = BTreeMap::new();
         for node in graph.program.blocks().iter().flat_map(|b| &b.nodes) {
@@ -216,7 +252,7 @@ impl ModelFamilyProvider for Family {
                 version: VERSION,
                 primary_activation: graph.program.outputs()[0].clone(),
                 boundaries,
-                states: vec![],
+                states: graph.program.states().to_vec(),
                 kv_storage: vec![],
                 operations: operations.into_values().collect(),
             }],
@@ -231,7 +267,7 @@ impl ModelFamilyProvider for Family {
         if self.numerical_profiles(c)?.resolve(&p.id)? != p {
             return Err(invalid("unexpected numerical profile"));
         }
-        Ok(graph::build(c)?.program)
+        Ok(c.build()?.program)
     }
     fn semantic_metadata(&self, _: &Configuration) -> Result<ModelSemanticMetadata, VNextError> {
         Ok(ModelSemanticMetadata::TensorComponent)

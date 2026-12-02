@@ -3,7 +3,9 @@
 //! ordered pose frames and source identity are part of its key.
 use ferrum_runtime::{ElementType, ResolvedTensorLayout, ResolvedTensorSpec, VNextError};
 use std::collections::VecDeque;
+mod device_plan;
 mod host;
+pub use device_plan::{device_pose_input_mapping, DevicePosePhase};
 pub use host::{HostPoseStorage, PoseCacheDtype};
 
 fn invalid(reason: impl std::fmt::Display) -> VNextError {
