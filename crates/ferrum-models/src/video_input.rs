@@ -60,8 +60,17 @@ pub struct VideoInputAudio {
     pub sample_rate: u32,
     pub channels: u32,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoSegmentTail {
+    RequireSource,
+    /// A driving clip holds its last decoded frame through the requested interval.
+    /// If present, its soundtrack is silent after its last sample.
+    HoldLast,
+}
+
 #[derive(Clone)]
 pub struct VideoContainerPlan {
+    tail: VideoSegmentTail,
     video_origin: Option<StreamTimestamp>,
     audio_origin: Option<StreamTimestamp>,
     codec: VideoInputCodec,
@@ -105,7 +114,7 @@ impl VideoInputCodec {
         encoded: ManagedHostBytes,
         cancelled: &AtomicBool,
     ) -> Result<VideoContainerPlan> {
-        self.inspect_inner(encoded, None, cancelled)
+        self.inspect_inner(encoded, None, VideoSegmentTail::RequireSource, cancelled)
     }
 
     /// Metadata-only admission for a driving segment. Actual frame and PCM
@@ -116,13 +125,23 @@ impl VideoInputCodec {
         segment: VideoSegmentRequest,
         cancelled: &AtomicBool,
     ) -> Result<VideoContainerPlan> {
-        self.inspect_inner(encoded, Some(segment), cancelled)
+        self.inspect_segment_with_tail(encoded, segment, VideoSegmentTail::RequireSource, cancelled)
+    }
+    pub fn inspect_segment_with_tail(
+        &self,
+        encoded: ManagedHostBytes,
+        segment: VideoSegmentRequest,
+        tail: VideoSegmentTail,
+        cancelled: &AtomicBool,
+    ) -> Result<VideoContainerPlan> {
+        self.inspect_inner(encoded, Some(segment), tail, cancelled)
     }
 
     fn inspect_inner(
         &self,
         encoded: ManagedHostBytes,
         segment: Option<VideoSegmentRequest>,
+        tail: VideoSegmentTail,
         cancelled: &AtomicBool,
     ) -> Result<VideoContainerPlan> {
         let config = self.config();
@@ -182,7 +201,8 @@ impl VideoInputCodec {
                         .checked_add(span.relative_source_frame(request.output_frames - 1)?)
                         .context("source frame extent overflow")?;
                     ensure!(
-                        last < total,
+                        span.first_source_frame() < total
+                            && (tail == VideoSegmentTail::HoldLast || last < total),
                         "requested segment extends beyond source video"
                     );
                 }
@@ -236,6 +256,7 @@ impl VideoInputCodec {
             })
             .transpose()?;
         Ok(VideoContainerPlan {
+            tail,
             video_origin: video.origin(),
             audio_origin: soundtrack.and_then(Stream::origin),
             codec: self.clone(),
@@ -280,17 +301,20 @@ impl VideoContainerPlan {
         );
         let mut args: Vec<OsString> = Vec::new();
         let raw_frames = if let Some(span) = self.span {
-            args.extend([
-                "-vf".into(),
-                format!(
-                    "setpts=PTS-STARTPTS,fps={}/{}:round=near,trim=start_frame={}",
-                    span.source_rate().0,
-                    span.source_rate().1,
-                    span.first_source_frame()
-                )
-                .into(),
-            ]);
-            usize::try_from(span.relative_source_frame(u32::try_from(frames - 1)?)? + 1)?
+            let raw_frames =
+                usize::try_from(span.relative_source_frame(u32::try_from(frames - 1)?)? + 1)?;
+            let mut filter = format!(
+                "setpts=PTS-STARTPTS,fps={}/{}:round=near,trim=start_frame={}",
+                span.source_rate().0,
+                span.source_rate().1,
+                span.first_source_frame()
+            );
+            if self.tail == VideoSegmentTail::HoldLast {
+                use std::fmt::Write;
+                write!(filter, ",tpad=stop_mode=clone:stop={raw_frames}")?;
+            }
+            args.extend(["-vf".into(), filter.into()]);
+            raw_frames
         } else {
             frames
         };

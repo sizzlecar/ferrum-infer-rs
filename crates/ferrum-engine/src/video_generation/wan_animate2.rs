@@ -1,0 +1,186 @@
+//! Animate-2 media selection and output geometry for the shared video pipeline.
+use super::{
+    VideoAudioPolicy, VideoGenerationRequest, VideoGeometryDefaults, VideoReference,
+    VideoReferenceLimits,
+};
+use anyhow::{ensure, Context, Result};
+use ferrum_models::{
+    image_input::{ImageInputLimits, ManagedRgba8Image},
+    video_input::{VideoContainerPlan, VideoInputCodec, VideoSegmentRequest, VideoSegmentTail},
+    wan::{
+        animate2::conditioning::Animate2LatentLayout,
+        vae::{WanVaeConfig, WanVaeFrame},
+    },
+};
+use ferrum_output::mp4::{AudioTrackSpec, VideoAudioSpec};
+use ferrum_runtime::{HostMemoryAccount, ManagedHostBytes, ManagedHostTensor};
+use std::sync::atomic::AtomicBool;
+
+pub const GEOMETRY_DEFAULTS: VideoGeometryDefaults = VideoGeometryDefaults {
+    width: 480,
+    height: 832,
+    num_frames: 81,
+    fps: 24,
+};
+pub const REFERENCE_LIMITS: VideoReferenceLimits = VideoReferenceLimits {
+    minimum_visual: 2,
+    maximum_images: 1,
+    maximum_videos: 1,
+    maximum_audio: 0,
+    maximum_total: 2,
+};
+const AUDIO_RATE: u32 = 48_000;
+
+pub struct WanMediaPlan {
+    reference: ManagedHostBytes,
+    continuation: Option<ManagedHostBytes>,
+    driving: VideoContainerPlan,
+    layout: Animate2LatentLayout,
+    output: VideoAudioSpec,
+}
+impl WanMediaPlan {
+    /// Inspect metadata before reading video pixels. The same span supplies
+    /// decoder frames, the overlap cut for the output, and the AAC sample range.
+    pub fn inspect(
+        request: &VideoGenerationRequest,
+        codec: &VideoInputCodec,
+        cancelled: &AtomicBool,
+    ) -> Result<Self> {
+        let p = &request.parameters;
+        ensure!(
+            p.frame_rate.denominator > 0
+                && u64::from(p.frame_rate.numerator) == 24 * u64::from(p.frame_rate.denominator),
+            "Animate-2 requires 24 fps"
+        );
+        let layout = Animate2LatentLayout::from_video(
+            p.width as usize,
+            p.height as usize,
+            p.num_frames as usize,
+        )?;
+        let (reference, driving) = match request.references.as_slice() {
+            [VideoReference::Image(i), VideoReference::Video(v)]
+            | [VideoReference::Video(v), VideoReference::Image(i)] => (i, v),
+            _ => anyhow::bail!("Animate-2 requires one reference image and one driving video"),
+        };
+        let motion = request.motion_control.as_ref();
+        let continuation = motion.and_then(|m| m.continue_motion.clone());
+        let overlap = u32::from(continuation.is_some());
+        let segment = VideoSegmentRequest {
+            source_frame_offset: motion.map_or(0, |m| m.video_frame_offset),
+            overlap_source_frames: overlap,
+            output_fps: 24,
+            output_frames: p.num_frames,
+            trim_output_frames: overlap,
+        };
+        let driving = codec.inspect_segment_with_tail(
+            driving.clone(),
+            segment,
+            VideoSegmentTail::HoldLast,
+            cancelled,
+        )?;
+        let span = driving
+            .source_span()
+            .context("driving clip lacks source span")?;
+        let want_audio = motion
+            .and_then(|m| m.audio_policy)
+            .unwrap_or(VideoAudioPolicy::PassthroughDriving)
+            == VideoAudioPolicy::PassthroughDriving;
+        let audio = if want_audio && driving.audio().is_some() {
+            let samples = span.sample_range(AUDIO_RATE)?;
+            Some(AudioTrackSpec {
+                sample_rate: AUDIO_RATE,
+                sample_frames: samples.end - samples.start,
+            })
+        } else {
+            None
+        };
+        let output = VideoAudioSpec {
+            width: p.width,
+            height: p.height,
+            frames: span.effective_frames().len() as u64,
+            fps_numerator: 24,
+            fps_denominator: 1,
+            audio,
+        };
+        output.rgb_bytes().map_err(|e| anyhow::anyhow!("{e}"))?;
+        output.pcm_bytes().map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(Self {
+            reference: reference.clone(),
+            continuation,
+            driving,
+            layout,
+            output,
+        })
+    }
+    pub fn output_spec(&self) -> VideoAudioSpec {
+        self.output
+    }
+    pub fn latent_layout(&self) -> Animate2LatentLayout {
+        self.layout
+    }
+    pub fn driving(&self) -> &VideoContainerPlan {
+        &self.driving
+    }
+    pub fn reference_image(
+        &self,
+        host: &HostMemoryAccount,
+        limits: ImageInputLimits,
+    ) -> Result<ManagedRgba8Image> {
+        Ok(ManagedRgba8Image::decode_png(
+            host,
+            &self.reference,
+            limits,
+        )?)
+    }
+    pub fn continuation_image(
+        &self,
+        host: &HostMemoryAccount,
+        limits: ImageInputLimits,
+    ) -> Result<Option<ManagedRgba8Image>> {
+        self.continuation
+            .as_ref()
+            .map(|b| ManagedRgba8Image::decode_png(host, b, limits))
+            .transpose()
+            .map_err(Into::into)
+    }
+    /// Only the first motion-reference frame is known, if a continuation was
+    /// supplied. All remaining input pixels are exact model-domain zero.
+    pub fn motion_reference_chunk(
+        &self,
+        config: &WanVaeConfig,
+        host: &HostMemoryAccount,
+        first: usize,
+        anchor: Option<&ManagedRgba8Image>,
+    ) -> Result<ManagedHostTensor> {
+        ensure!(
+            anchor.is_some() == self.continuation.is_some(),
+            "continuation anchor does not match request"
+        );
+        config.encoder_media_input(host, |i| {
+            Ok(if first == 0 && i == 0 {
+                anchor
+                    .cloned()
+                    .map_or(WanVaeFrame::Neutral, WanVaeFrame::Image)
+            } else {
+                WanVaeFrame::Neutral
+            })
+        })
+    }
+    pub fn driving_audio(
+        &self,
+        host: &HostMemoryAccount,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ManagedHostTensor>> {
+        self.output
+            .audio
+            .map(|track| {
+                self.driving.prepare_audio(
+                    track.sample_rate,
+                    usize::try_from(track.sample_frames)?,
+                    host,
+                    cancelled,
+                )
+            })
+            .transpose()
+    }
+}

@@ -598,3 +598,70 @@ fn segmented_mp4_aligns_aac_edit_list_and_keeps_the_last_44100_hz_sample() {
     assert!(peak(0..800) < 0.01);
     assert!(peak(4410..8820) > 0.05);
 }
+
+#[test]
+fn driving_tail_holds_last_rgb_and_preserves_sound_only_during_source_interval() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = config(directory.path());
+    let host = account(2 << 20);
+    drop(fixture(&config, directory.path(), &host));
+    let with_audio = directory.path().join("short-driving.mkv");
+    let result = Command::new(&config.ffmpeg)
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(directory.path().join("source.mkv"))
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.125:s=48000:d=0.5",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "pcm_f32le",
+        ])
+        .arg(&with_audio)
+        .status()
+        .unwrap();
+    assert!(result.success());
+    let input = std::fs::read(with_audio).unwrap();
+    let mut bytes = host
+        .allocate_zeroed(HostMemoryClass::InputPreprocess, input.len())
+        .unwrap();
+    bytes.as_mut().copy_from_slice(&input);
+    let plan = VideoInputCodec::new(config)
+        .unwrap()
+        .inspect_segment_with_tail(
+            bytes.freeze(),
+            VideoSegmentRequest {
+                source_frame_offset: 4,
+                overlap_source_frames: 0,
+                output_fps: 12,
+                output_frames: 5,
+                trim_output_frames: 0,
+            },
+            VideoSegmentTail::HoldLast,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    plan.with_frames(5, &host, &AtomicBool::new(false), |r| {
+        for (i, red) in [80, 100, 100, 100, 100].into_iter().enumerate() {
+            assert_eq!(r.read(i)?.bytes().bytes()[0], red);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let sound = plan
+        .prepare_audio(48000, 20000, &host, &AtomicBool::new(false))
+        .unwrap();
+    let value =
+        |i: usize| f32::from_le_bytes(sound.bytes().bytes()[4 * i..4 * i + 4].try_into().unwrap());
+    for offset in [0, 20000] {
+        assert_eq!(value(offset + 100), 0.125);
+        assert_eq!(value(offset + 12000), 0.);
+        assert_eq!(value(offset + 19999), 0.);
+    }
+}

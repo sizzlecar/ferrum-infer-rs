@@ -160,20 +160,9 @@ impl VideoProductDocument {
                 service: c.serving.service_config(
                     1,
                     true,
-                    ferrum_engine::video_generation::VideoReferenceLimits {
-                        minimum_visual: 2,
-                        maximum_images: 1,
-                        maximum_videos: 1,
-                        maximum_audio: 0,
-                        maximum_total: 2,
-                    },
+                    ferrum_engine::video_generation::wan_animate2::REFERENCE_LIMITS,
                 )?,
-                defaults: VideoGeometryDefaults {
-                    width: 480,
-                    height: 832,
-                    num_frames: 81,
-                    fps: 24,
-                },
+                defaults: ferrum_engine::video_generation::wan_animate2::GEOMETRY_DEFAULTS,
                 audio_profiles: &[None, Some(48_000)],
             }),
         }

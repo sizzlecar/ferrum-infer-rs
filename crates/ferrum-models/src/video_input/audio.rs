@@ -72,7 +72,12 @@ impl VideoContainerPlan {
             // Keep demux timestamps, including edit lists and decoded AAC skip
             // samples. Align PCM zero to the first video PTS before cropping.
             args.push("-copyts".into());
-            format!("asetpts=PTS-({}*{}/{})/TB,{resample}:first_pts=0,atrim=start_sample={start}:end_sample={end},asetpts=PTS-STARTPTS",video.ticks,video.numerator,video.denominator)
+            let pad = if self.tail == VideoSegmentTail::HoldLast {
+                format!(",apad=whole_len={end}")
+            } else {
+                String::new()
+            };
+            format!("asetpts=PTS-({}*{}/{})/TB,{resample}:first_pts=0{pad},atrim=start_sample={start}:end_sample={end},asetpts=PTS-STARTPTS",video.ticks,video.numerator,video.denominator)
         } else {
             args.extend(["-t".into(), duration.to_string().into()]);
             format!("{resample},atrim=end_sample={end}")
