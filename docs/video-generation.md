@@ -43,6 +43,11 @@ default; set `input.ffmpeg` to select a separate build. Ferrum looks for
 ffprobe beside the input FFmpeg first, then on PATH. Set `input.ffprobe` to
 override that choice. PNG and WAVE references work without ffprobe.
 
+For frame-indexed driving video, `input.maximum_source_duration_seconds`
+bounds the latest segment endpoint on the source clock (default 300 seconds).
+Each segment can span up to 16 seconds. FastH3 reads its reference from the
+beginning using the existing 16-second probe window.
+
 This preset explicitly declares 29 GiB of managed device capacity, 4 GiB of
 managed Host buffers, 32768 graph nodes/command records, automatic FFN row
 partitioning and up to two active denoising requests. These are separate

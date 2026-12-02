@@ -269,7 +269,9 @@ impl FastH3Pipeline {
         request: VideoGenerationRequest,
         output: VideoOutputPlan,
     ) -> VideoServiceRun {
-        VideoService::run_with_worker(self.worker, config, self.host, request, output).await
+        self.into_video_pipeline()
+            .run(config, request, output)
+            .await
     }
 }
 

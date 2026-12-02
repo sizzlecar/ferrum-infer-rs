@@ -11,13 +11,21 @@ fn tool(name: &str) -> PathBuf {
     PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
 }
 fn config(directory: &std::path::Path) -> VideoInputCodecConfig {
+    test_config(directory, tool("ffmpeg"), tool("ffprobe"))
+}
+fn test_config(
+    directory: &std::path::Path,
+    ffmpeg: PathBuf,
+    ffprobe: PathBuf,
+) -> VideoInputCodecConfig {
     VideoInputCodecConfig {
-        ffmpeg: tool("ffmpeg"),
-        ffprobe: tool("ffprobe"),
+        ffmpeg,
+        ffprobe,
         staging_directory: directory.join("staging"),
         threads: 1,
         timeout: Duration::from_secs(10),
         maximum_duration: Duration::from_secs(2),
+        maximum_source_duration: Duration::from_secs(30),
         maximum_encoded_bytes: 1 << 20,
         maximum_metadata_bytes: 64 << 10,
         maximum_stderr_bytes: 8192,
@@ -420,4 +428,107 @@ fn real_codec_deadline_and_cancel_reap_before_staging_or_source_credit_is_releas
     }
     drop(encoded);
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
+#[ignore = "requires installed ffmpeg/ffprobe with FFV1 and PCM"]
+fn offset_segment_resamples_pixels_and_crops_the_same_pcm_clock() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = config(directory.path());
+    let host = account(2 << 20);
+    drop(fixture(&config, directory.path(), &host));
+    let joined = directory.path().join("driving.mkv");
+    let status = Command::new(&config.ffmpeg)
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(directory.path().join("source.mkv"))
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=t:s=32000:d=0.5",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "pcm_f32le",
+        ])
+        .arg(&joined)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let raw = std::fs::read(joined).unwrap();
+    let mut owned = host
+        .allocate_zeroed(HostMemoryClass::InputPreprocess, raw.len())
+        .unwrap();
+    owned.as_mut().copy_from_slice(&raw);
+    let encoded = owned.freeze();
+    let codec = VideoInputCodec::new(config).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let full = codec
+        .inspect(encoded.clone(), &cancelled)
+        .unwrap()
+        .prepare_audio(32000, 16000, &host, &cancelled)
+        .unwrap();
+    let segment = VideoSegmentRequest {
+        source_frame_offset: 3,
+        overlap_source_frames: 1,
+        output_fps: 18,
+        output_frames: 3,
+        trim_output_frames: 1,
+    };
+    let plan = codec.inspect_segment(encoded, segment, &cancelled).unwrap();
+    let span = plan.source_span().unwrap();
+    assert_eq!(span.effective_frames(), 1..3);
+    let source_pixels = plan
+        .with_frames(3, &host, &cancelled, |r| {
+            Ok([
+                r.read(0)?.bytes().bytes()[0],
+                r.read(1)?.bytes().bytes()[0],
+                r.read(2)?.bytes().bytes()[0],
+            ])
+        })
+        .unwrap();
+    assert_eq!(source_pixels, [40, 40, 60]);
+    let samples = span.sample_range(32000).unwrap();
+    assert_eq!(samples, 7112..10667);
+    let audio = plan
+        .prepare_audio(
+            32000,
+            usize::try_from(samples.end - samples.start).unwrap(),
+            &host,
+            &cancelled,
+        )
+        .unwrap();
+    assert_eq!(audio.tensor().dimensions(), [2, 1, 3555]);
+    assert_eq!(
+        &audio.bytes().bytes()[..3555 * 4],
+        &full.bytes().bytes()[7112 * 4..10667 * 4]
+    );
+}
+
+#[test]
+fn ntsc_offset_uses_the_source_clock_beyond_the_short_clip_bound() {
+    let d = tempfile::tempdir().unwrap();
+    let mut config = test_config(
+        d.path(),
+        PathBuf::from("/ffmpeg"),
+        PathBuf::from("/ffprobe"),
+    );
+    config.maximum_duration = Duration::from_secs(4);
+    config.maximum_source_frames = 128;
+    let segment = VideoSegmentRequest {
+        source_frame_offset: 601,
+        overlap_source_frames: 1,
+        output_frames: 81,
+        output_fps: 24,
+        trim_output_frames: 0,
+    };
+    let span = VideoSourceSpan::new(segment, 30000, 1001, &config).unwrap();
+    assert_eq!(span.sample_range(48000).unwrap(), 960960..1122960);
+    assert_eq!(span.relative_source_frame(80).unwrap(), 99);
+    config.maximum_source_duration = Duration::from_secs(20);
+    assert!(VideoSourceSpan::new(segment, 30000, 1001, &config).is_err());
 }

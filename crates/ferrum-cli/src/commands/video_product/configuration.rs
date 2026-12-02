@@ -66,6 +66,7 @@ pub(super) struct Input {
     directory: Option<PathBuf>,
     threads: u32,
     timeout_seconds: u64,
+    maximum_source_duration_seconds: u64,
 }
 impl Default for Input {
     fn default() -> Self {
@@ -75,6 +76,7 @@ impl Default for Input {
             directory: None,
             threads: 2,
             timeout_seconds: 120,
+            maximum_source_duration_seconds: 300,
         }
     }
 }
@@ -101,6 +103,7 @@ impl Input {
                 threads: self.threads,
                 timeout: Duration::from_secs(self.timeout_seconds),
                 maximum_duration: Duration::from_secs(16),
+                maximum_source_duration: Duration::from_secs(self.maximum_source_duration_seconds),
                 maximum_encoded_bytes: ImageInputLimits::DEFAULT_MAXIMUM_ENCODED_BYTES,
                 maximum_metadata_bytes: 64 << 10,
                 maximum_stderr_bytes: 16 << 10,

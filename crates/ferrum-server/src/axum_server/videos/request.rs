@@ -1,9 +1,7 @@
 use super::*;
 use axum::{extract::Request, http::header};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use ferrum_engine::video_generation::{
-    VideoFrameRate, VideoGenerationRequest, VideoReference, VideoReferenceKind,
-};
+use ferrum_engine::video_generation::{VideoGenerationRequest, VideoReference, VideoReferenceKind};
 use ferrum_models::audio_input::WaveAudioPlan;
 use ferrum_models::image_input::{ImageInputError, ManagedRgba8Image};
 use ferrum_runtime::{HostMemoryAccount, HostMemoryClass, ManagedHostBuffer, ManagedHostBytes};

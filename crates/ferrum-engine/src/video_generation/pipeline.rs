@@ -1,4 +1,7 @@
-use super::{RawVideoOutput, VideoGenerationRequest, VideoService, VideoServiceConfig};
+use super::{
+    RawVideoOutput, VideoGenerationRequest, VideoOutputPlan, VideoService, VideoServiceConfig,
+    VideoServiceRun,
+};
 use crate::iterative_service::{BatchWorker, ServiceError};
 use ferrum_output::mp4::VideoAudioSpec;
 use ferrum_runtime::HostMemoryAccount;
@@ -21,6 +24,14 @@ impl VideoPipeline {
     }
     pub fn output_spec_resolver(&self) -> VideoOutputSpecResolver {
         self.resolver.clone()
+    }
+    pub async fn run(
+        self,
+        config: VideoServiceConfig,
+        request: VideoGenerationRequest,
+        output: VideoOutputPlan,
+    ) -> VideoServiceRun {
+        VideoService::run_with_worker(self.worker, config, self.host, request, output).await
     }
     pub fn into_service(self, config: VideoServiceConfig) -> Result<VideoService, ServiceError> {
         VideoService::start_worker(self.worker, config, self.host)

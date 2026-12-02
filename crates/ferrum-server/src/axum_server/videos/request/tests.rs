@@ -1,4 +1,5 @@
 use super::*;
+use ferrum_engine::video_generation::VideoFrameRate;
 use std::time::Duration;
 
 fn png() -> Vec<u8> {

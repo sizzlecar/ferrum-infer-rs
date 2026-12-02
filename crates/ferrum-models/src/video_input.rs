@@ -15,6 +15,8 @@ use std::{
 
 mod audio;
 mod process;
+mod span;
+pub use span::{VideoSegmentRequest, VideoSourceSpan};
 
 #[derive(Debug, thiserror::Error)]
 pub enum VideoInputInterruption {
@@ -32,6 +34,7 @@ pub struct VideoInputCodecConfig {
     pub threads: u32,
     pub timeout: Duration,
     pub maximum_duration: Duration,
+    pub maximum_source_duration: Duration,
     pub maximum_encoded_bytes: usize,
     pub maximum_metadata_bytes: usize,
     pub maximum_stderr_bytes: usize,
@@ -63,6 +66,7 @@ pub struct VideoContainerPlan {
     encoded: ManagedHostBytes,
     geometry: VideoInputGeometry,
     audio: Option<VideoInputAudio>,
+    span: Option<VideoSourceSpan>,
 }
 impl VideoInputCodec {
     pub fn new(config: VideoInputCodecConfig) -> Result<Self> {
@@ -74,6 +78,7 @@ impl VideoInputCodec {
                 && config.threads <= 256
                 && !config.timeout.is_zero()
                 && !config.maximum_duration.is_zero()
+                && !config.maximum_source_duration.is_zero()
                 && config.maximum_encoded_bytes > 0
                 && config.maximum_encoded_bytes <= isize::MAX as usize
                 && config.maximum_metadata_bytes > 0
@@ -98,11 +103,36 @@ impl VideoInputCodec {
         encoded: ManagedHostBytes,
         cancelled: &AtomicBool,
     ) -> Result<VideoContainerPlan> {
+        self.inspect_inner(encoded, None, cancelled)
+    }
+
+    /// Metadata-only admission for a driving segment. Actual frame and PCM
+    /// extents are also verified when the original input is decoded.
+    pub fn inspect_segment(
+        &self,
+        encoded: ManagedHostBytes,
+        segment: VideoSegmentRequest,
+        cancelled: &AtomicBool,
+    ) -> Result<VideoContainerPlan> {
+        self.inspect_inner(encoded, Some(segment), cancelled)
+    }
+
+    fn inspect_inner(
+        &self,
+        encoded: ManagedHostBytes,
+        segment: Option<VideoSegmentRequest>,
+        cancelled: &AtomicBool,
+    ) -> Result<VideoContainerPlan> {
         let config = self.config();
-        let args: Vec<OsString> = ["-v", "error", "-count_frames", "-read_intervals"].into_iter().map(Into::into)
-            .chain([format!("%+{}", config.maximum_duration.as_secs_f64()).into()])
-            .chain(["-show_entries", "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,nb_read_frames,sample_rate,channels:stream_side_data=rotation", "-of", "json"]
-                .into_iter().map(Into::into)).collect();
+        let mut args: Vec<OsString> = vec!["-v".into(), "error".into()];
+        if segment.is_none() {
+            args.extend([
+                "-count_frames".into(),
+                "-read_intervals".into(),
+                format!("%+{}", config.maximum_duration.as_secs_f64()).into(),
+            ]);
+        }
+        args.extend(["-show_entries", "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,nb_frames,nb_read_frames,sample_rate,channels,start_time:stream_side_data=rotation", "-of", "json"].into_iter().map(OsString::from));
         let raw = process::run(
             self,
             &config.ffprobe,
@@ -126,13 +156,46 @@ impl VideoInputCodec {
         .flatten()
         .find_map(rate)
         .context("video lacks a positive frame rate")?;
-        let frames = video
-            .nb_read_frames
-            .as_deref()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .context("video contains no decoded frames")?
-            .min(config.maximum_source_frames);
+        let span = segment
+            .map(|request| -> Result<_> {
+                let (nom_n, nom_d) = video
+                    .r_frame_rate
+                    .as_deref()
+                    .and_then(rate)
+                    .context("segmented video needs a declared constant frame rate")?;
+                ensure!(
+                    u64::from(n) * u64::from(nom_d) == u64::from(nom_n) * u64::from(d),
+                    "variable frame rate is unsupported for frame-indexed segments"
+                );
+                let span = VideoSourceSpan::new(request, n, d, config)?;
+                if let Some(total) = video
+                    .nb_frames
+                    .as_deref()
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    let last = span
+                        .first_source_frame()
+                        .checked_add(span.relative_source_frame(request.output_frames - 1)?)
+                        .context("source frame extent overflow")?;
+                    ensure!(
+                        last < total,
+                        "requested segment extends beyond source video"
+                    );
+                }
+                Ok(span)
+            })
+            .transpose()?;
+        let frames = if let Some(request) = segment {
+            request.output_frames as usize
+        } else {
+            video
+                .nb_read_frames
+                .as_deref()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .context("video contains no decoded frames")?
+                .min(config.maximum_source_frames)
+        };
         let (mut width, mut height) = (
             video.width.context("missing video width")?,
             video.height.context("missing video height")?,
@@ -156,6 +219,12 @@ impl VideoInputCodec {
             .iter()
             .find(|s| s.codec_type == "audio")
             .map(|s| -> Result<_> {
+                if span.is_some() {
+                    ensure!(
+                        s.start_time == video.start_time,
+                        "segmented soundtrack has a different stream start time"
+                    );
+                }
                 Ok(VideoInputAudio {
                     sample_rate: s
                         .sample_rate
@@ -177,16 +246,20 @@ impl VideoInputCodec {
                 width,
                 height,
                 frames,
-                frame_rate_numerator: n,
-                frame_rate_denominator: d,
+                frame_rate_numerator: segment.map_or(n, |r| r.output_fps),
+                frame_rate_denominator: if segment.is_some() { 1 } else { d },
             },
             audio,
+            span,
         })
     }
 }
 impl VideoContainerPlan {
     pub fn geometry(&self) -> VideoInputGeometry {
         self.geometry
+    }
+    pub fn source_span(&self) -> Option<VideoSourceSpan> {
+        self.span
     }
     pub fn audio(&self) -> Option<VideoInputAudio> {
         self.audio
@@ -207,14 +280,24 @@ impl VideoContainerPlan {
             frames > 0 && frames <= self.geometry.frames && host.owns(&self.encoded),
             "video decode requires admitted source and bounded frame extent"
         );
-        let args = vec![
+        let mut args: Vec<OsString> = Vec::new();
+        let raw_frames = if let Some(span) = self.span {
+            args.extend([
+                "-vf".into(),
+                format!("trim=start_frame={}", span.first_source_frame()).into(),
+            ]);
+            usize::try_from(span.relative_source_frame(u32::try_from(frames - 1)?)? + 1)?
+        } else {
+            frames
+        };
+        args.extend([
             "-map".into(),
             "0:v:0".into(),
             "-an".into(),
             "-sn".into(),
             "-dn".into(),
             "-frames:v".into(),
-            frames.to_string().into(),
+            raw_frames.to_string().into(),
             "-fps_mode".into(),
             "passthrough".into(),
             "-pix_fmt".into(),
@@ -224,7 +307,7 @@ impl VideoContainerPlan {
             "-f".into(),
             "rawvideo".into(),
             "pipe:1".into(),
-        ];
+        ]);
         process::run(
             &self.codec,
             &self.codec.config().ffmpeg,
@@ -239,6 +322,10 @@ impl VideoContainerPlan {
                     geometry: self.geometry,
                     image: self.codec.config().image,
                     frames,
+                    raw_frames,
+                    span: self.span,
+                    cached: None,
+                    raw_next: 0,
                     next: 0,
                 };
                 let result = consume(&mut reader)?;
@@ -254,6 +341,10 @@ pub struct VideoFrameReader<'a> {
     geometry: VideoInputGeometry,
     image: ImageInputLimits,
     frames: usize,
+    raw_frames: usize,
+    span: Option<VideoSourceSpan>,
+    cached: Option<ManagedRgba8Image>,
+    raw_next: usize,
     next: usize,
 }
 impl VideoFrameReader<'_> {
@@ -274,7 +365,7 @@ impl VideoFrameReader<'_> {
             self.stdout.read_exact(&mut scratch[..n])?;
             left -= n;
         }
-        self.next += 1;
+        self.raw_next += 1;
         Ok(())
     }
     pub fn read(&mut self, index: usize) -> Result<ManagedRgba8Image> {
@@ -282,7 +373,17 @@ impl VideoFrameReader<'_> {
             index >= self.next && index < self.frames,
             "video decoder frame order or extent differs from plan"
         );
-        while self.next < index {
+        let raw_index = if let Some(span) = self.span {
+            usize::try_from(span.relative_source_frame(u32::try_from(index)?)?)?
+        } else {
+            index
+        };
+        self.next = index + 1;
+        if raw_index < self.raw_next {
+            return self.cached.clone().context("missing repeated source frame");
+        }
+        self.cached = None;
+        while self.raw_next < raw_index {
             self.skip()?;
         }
         let mut pixels = self
@@ -291,17 +392,21 @@ impl VideoFrameReader<'_> {
         self.stdout
             .read_exact(pixels.as_mut())
             .context("truncated decoded video frame")?;
-        self.next += 1;
-        Ok(ManagedRgba8Image::from_rgba8(
+        self.raw_next += 1;
+        let image = ManagedRgba8Image::from_rgba8(
             self.host,
             pixels.freeze(),
             self.geometry.width,
             self.geometry.height,
             self.image,
-        )?)
+        )?;
+        if self.span.is_some_and(VideoSourceSpan::needs_repeat) {
+            self.cached = Some(image.clone());
+        }
+        Ok(image)
     }
     fn finish(&mut self) -> Result<()> {
-        while self.next < self.frames {
+        while self.raw_next < self.raw_frames {
             self.skip()?;
         }
         let mut byte = [0];
@@ -324,6 +429,8 @@ struct Stream {
     avg_frame_rate: Option<String>,
     r_frame_rate: Option<String>,
     nb_read_frames: Option<String>,
+    nb_frames: Option<String>,
+    start_time: Option<String>,
     sample_rate: Option<String>,
     channels: Option<u32>,
     #[serde(default)]

@@ -24,16 +24,33 @@ impl VideoContainerPlan {
                 && maximum_samples > 0,
             "soundtrack requires admitted mono/stereo input and positive bounded sample rate"
         );
+        let interval = self.span.map(|s| s.sample_range(sample_rate)).transpose()?;
+        let (start, end) = if let Some(interval) = interval {
+            ensure!(
+                interval.end > interval.start
+                    && interval.end - interval.start <= u64::try_from(maximum_samples)?,
+                "planned soundtrack exceeds admitted sample extent"
+            );
+            (interval.start, interval.end)
+        } else {
+            (0, u64::try_from(maximum_samples)?)
+        };
+        let maximum_samples = usize::try_from(end - start)?;
         let duration = maximum_samples as f64 / f64::from(sample_rate);
         ensure!(
-            duration <= self.codec.config().maximum_duration.as_secs_f64(),
+            self.span.is_some() || duration <= self.codec.config().maximum_duration.as_secs_f64(),
             "soundtrack duration exceeds codec bound"
         );
         let bytes = maximum_samples
             .checked_mul(8)
             .context("soundtrack backing overflow")?;
         let mut output = host.allocate_zeroed(HostMemoryClass::InputPreprocess, bytes)?;
-        let filter = format!("aresample={sample_rate}:resampler=swr:filter_size=32:phase_shift=10:linear_interp=1:cutoff=0.97,atrim=end_sample={maximum_samples}");
+        let trim = if self.span.is_some() {
+            format!("atrim=start_sample={start}:end_sample={end},asetpts=PTS-STARTPTS")
+        } else {
+            format!("atrim=end_sample={end}")
+        };
+        let filter = format!("aresample={sample_rate}:resampler=swr:filter_size=32:phase_shift=10:linear_interp=1:cutoff=0.97,{trim}");
         let args = vec![
             "-map".into(),
             "0:a:0".into(),
@@ -84,6 +101,10 @@ impl VideoContainerPlan {
                     count += 1;
                 }
                 ensure!(count > 0, "soundtrack contains no samples");
+                ensure!(
+                    self.span.is_none() || count == maximum_samples,
+                    "soundtrack ends before the requested video segment"
+                );
                 Ok(count)
             },
         )?;
