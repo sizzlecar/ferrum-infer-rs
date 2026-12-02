@@ -67,10 +67,43 @@ struct Configuration {
     branch: Branch,
     #[serde(default, skip_serializing_if = "DevicePosePhase::direct")]
     cache_phase: DevicePosePhase,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    share_layer_weights: bool,
 }
 impl Configuration {
     fn build(&self) -> Result<graph::Built, VNextError> {
         let mut g = graph::build(self)?;
+        if self.share_layer_weights {
+            // A complete pose block references all twelve original W8 projections.
+            // One physical map must also back generation and K/V-only consumers.
+            // This template only supplies weight IDs and extents.
+            let inventory = graph::build(&Configuration {
+                grid: WanPatchGrid {
+                    frames: 1,
+                    height: 1,
+                    width: 1,
+                },
+                branch: Branch::Pose {
+                    context: ContextLengths {
+                        image: 257,
+                        text: 512,
+                    },
+                },
+                share_layer_weights: false,
+                cache_phase: DevicePosePhase::Direct,
+                ..self.clone()
+            })?;
+            g.program = ModelProgram::new(
+                g.program.family_id().clone(),
+                g.program.inputs().to_vec(),
+                g.program.blocks().to_vec(),
+                g.program.states().to_vec(),
+                inventory.program.weights().to_vec(),
+                g.program.outputs().to_vec(),
+            )?
+            .with_input_tensor_specs(g.program.input_tensor_specs().clone())?;
+            g.schema = inventory.schema;
+        }
         self.cache_phase.configure(&mut g.program, &mut g.specs)?;
         Ok(g)
     }
@@ -81,6 +114,15 @@ pub struct WanBlockPlan {
     options: ProgramPlanCompileOptions,
 }
 impl WanBlockPlan {
+    /// Prepare for an explicitly owned shared installation of this full layer.
+    /// All window geometries and both branches retain the original checked
+    /// component IDs; a caller still must bind the matching live weight owner.
+    pub fn with_shared_layer_weights(self) -> Result<Self, VNextError> {
+        prepare(Configuration {
+            share_layer_weights: true,
+            ..self.config
+        })
+    }
     /// A complete pose block may publish its pre-block input in the same
     /// submission that produces its residual and live K/V.
     pub fn with_device_cache(self, phase: DevicePosePhase) -> Result<Self, VNextError> {
@@ -107,6 +149,7 @@ pub fn kv_with_device_cache(
     cache_phase: DevicePosePhase,
 ) -> Result<WanBlockPlan, VNextError> {
     prepare(Configuration {
+        share_layer_weights: false,
         layer,
         grid,
         branch: Branch::Reproject,
@@ -120,6 +163,7 @@ pub fn forward_pose(
     context: ContextLengths,
 ) -> Result<WanBlockPlan, VNextError> {
     prepare(Configuration {
+        share_layer_weights: false,
         layer,
         grid,
         cache_phase: DevicePosePhase::Direct,
@@ -136,6 +180,7 @@ pub fn forward_gen(
     reference_strength: f32,
 ) -> Result<WanBlockPlan, VNextError> {
     prepare(Configuration {
+        share_layer_weights: false,
         layer,
         grid,
         cache_phase: DevicePosePhase::Direct,
@@ -292,6 +337,45 @@ impl ModelFamilyProvider for Family {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resident_layers_share_the_same_physical_inventory_across_shapes_and_branches() {
+        let p = WanPatchGrid {
+            frames: 2,
+            height: 6,
+            width: 8,
+        };
+        let g = WanPatchGrid { frames: 3, ..p };
+        let context = ContextLengths {
+            image: 257,
+            text: 512,
+        };
+        let source = forward_pose(0, p, context)
+            .unwrap()
+            .with_shared_layer_weights()
+            .unwrap();
+        for consumer in [
+            forward_gen(0, g, context, true, 1.).unwrap(),
+            kv_from_input(0, p).unwrap(),
+        ] {
+            let consumer = consumer.with_shared_layer_weights().unwrap();
+            assert_eq!(
+                source.family().stored_weight_schema().unwrap(),
+                consumer.family().stored_weight_schema().unwrap()
+            );
+            assert_eq!(
+                source.family().program().weights(),
+                consumer.family().program().weights()
+            );
+        }
+        let other = kv_from_input(1, p)
+            .unwrap()
+            .with_shared_layer_weights()
+            .unwrap();
+        assert_ne!(
+            source.family().stored_weight_schema().unwrap(),
+            other.family().stored_weight_schema().unwrap()
+        );
+    }
     #[test]
     fn cuda_adaln_threshold_preserves_fp32_affine_until_output() {
         for (rows, fused) in [(3276, false), (3277, true)] {

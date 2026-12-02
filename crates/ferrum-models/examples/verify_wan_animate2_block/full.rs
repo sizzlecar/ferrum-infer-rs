@@ -41,7 +41,9 @@ struct Runner {
 }
 impl Runner {
     fn new(cudnn: &Path) -> Result<Self> {
-        let budget = 8u64 << 30;
+        Self::with_budget(cudnn, 8u64 << 30)
+    }
+    fn with_budget(cudnn: &Path, budget: u64) -> Result<Self> {
         let runtime = Arc::new(CudaDeviceRuntime::new_tensor_eager(
             CudaTensorRuntimeConfig {
                 device: cuda_tensor_runtime_config(0, DeviceId::new("device.cuda.0")?)?,
@@ -171,20 +173,64 @@ impl Runner {
             &self.mat,
             options,
         )?;
-        let mut session = compiled
+        let session = compiled
             .initialize(
                 self.runtime.clone(),
                 host.clone(),
                 ComponentWeightSource::Stored(source),
-                ComponentInitializationConfig {
-                    run_id: RunId::new("run.wan.full.init")?,
-                    request_id: RequestIdentity::new("request.wan.full.init")?,
-                    transaction_id: TransactionId::new("transaction.wan.full.init")?,
-                    static_policy: StaticInitializationPolicy::new(8 << 20, 64)?,
-                    executor: TensorExecutorConfig::default(),
-                },
+                initialization()?,
             )
             .map_err(|e| anyhow::anyhow!("initialize Wan full block: {e:?}"))?;
+        Self::run_session(session, inputs)
+    }
+    fn execute_layer(
+        &self,
+        cp: &WanAnimate2Checkpoint,
+        plan: WanBlockPlan,
+        host: &HostMemoryAccount,
+        inputs: Vec<ManagedHostTensor>,
+        owner: Option<&mut Option<SharedComponentWeights<CudaDeviceRuntime>>>,
+    ) -> Result<Vec<TensorExecutionOutput>> {
+        let Some(owner) = owner else {
+            return self.execute(cp, &plan, host, inputs);
+        };
+        let plan = plan.with_shared_layer_weights()?;
+        let compiled = CompiledTensorComponent::compile(
+            plan.family().clone(),
+            &self.registry,
+            &self.catalog,
+            &self.policy,
+            &self.mat,
+            plan.compile_options(),
+        )?;
+        let session = if let Some(weights) = owner {
+            compiled
+                .initialize_with_shared_weights(
+                    self.runtime.clone(),
+                    host.clone(),
+                    weights,
+                    initialization()?,
+                )
+                .map_err(|e| anyhow::anyhow!("attach resident Wan layer: {e:?}"))?
+        } else {
+            let (session, weights) = compiled
+                .initialize_shared_weights_with_pool_policy(
+                    self.runtime.clone(),
+                    host.clone(),
+                    ComponentWeightSource::Stored(cp.weight_source()),
+                    initialization()?,
+                    ferrum_execution::component::ColdPoolInitializationPolicy::OnExecutionAdmission,
+                )
+                .map_err(|e| anyhow::anyhow!("install resident Wan layer: {e:?}"))?;
+            *owner = Some(weights);
+            session
+        };
+        Self::run_session(session, inputs)
+    }
+    fn run_session(
+        mut session: ferrum_execution::component::TensorComponentSession<CudaDeviceRuntime>,
+        inputs: Vec<ManagedHostTensor>,
+    ) -> Result<Vec<TensorExecutionOutput>> {
         let outputs = session
             .execute(
                 RunId::new("run.wan.full.execute")?,
@@ -203,6 +249,15 @@ impl Runner {
         );
         Ok(outputs)
     }
+}
+fn initialization() -> Result<ComponentInitializationConfig> {
+    Ok(ComponentInitializationConfig {
+        run_id: RunId::new("run.wan.full.init")?,
+        request_id: RequestIdentity::new("request.wan.full.init")?,
+        transaction_id: TransactionId::new("transaction.wan.full.init")?,
+        static_policy: StaticInitializationPolicy::new(8 << 20, 64)?,
+        executor: TensorExecutorConfig::default(),
+    })
 }
 fn owned(
     host: &HostMemoryAccount,
@@ -269,6 +324,7 @@ pub(super) fn run(
     cudnn: &Path,
     layers: usize,
     from_inputs: bool,
+    resident: bool,
 ) -> Result<Value> {
     ensure!(
         (1..=BLOCKS).contains(&layers),
@@ -303,7 +359,8 @@ pub(super) fn run(
         text: a.tensor("dit.context")?.shape()[1].try_into()?,
     };
     let context_rows = u64::from(lengths.image) + u64::from(lengths.text);
-    let runner = Runner::new(cudnn)?;
+    let runner = Runner::with_budget(cudnn, if resident { 28u64 << 30 } else { 8u64 << 30 })?;
+    let mut weights: Vec<_> = (0..layers).map(|_| None).collect();
     let mut report = json!({"executed_blocks":layers,"grid":gen,"from_model_inputs":from_inputs,"stage_comparisons":{}});
     let (mut p, mut g, ep, eg, pc, gc, head_time) = if from_inputs {
         let stems = full_inputs::project(&runner, cp, &host, a, gen, pose, lengths, &mut report)?;
@@ -329,23 +386,16 @@ pub(super) fn run(
     };
     for i in 0..layers {
         let pp = forward_pose(i, pose, lengths)?;
-        let mut out = runner.execute(
-            cp,
-            &pp,
-            &host,
-            pp.pose_forward_inputs(cp, &host, p, &ep, pc.clone())?,
-        )?;
+        let inputs = pp.pose_forward_inputs(cp, &host, p, &ep, pc.clone())?;
+        let mut out =
+            runner.execute_layer(cp, pp, &host, inputs, resident.then(|| &mut weights[i]))?;
         p = read(&out, block::OUTPUT)?;
         let pk = read(&out, block::K)?;
         let pv = read(&out, block::V)?;
         out.clear();
         let gp = forward_gen(i, gen, lengths, true, 1.0)?;
-        let out = runner.execute(
-            cp,
-            &gp,
-            &host,
-            gp.generation_inputs(cp, &host, g, &eg, gc.clone(), Some((pk, pv)), 1.0)?,
-        )?;
+        let inputs = gp.generation_inputs(cp, &host, g, &eg, gc.clone(), Some((pk, pv)), 1.0)?;
+        let out = runner.execute_layer(cp, gp, &host, inputs, resident.then(|| &mut weights[i]))?;
         g = read(&out, block::OUTPUT)?;
         for (tag, bytes) in [("pose", &p), ("gen", &g)] {
             let name = format!("block{i}.{tag}.output");
@@ -374,6 +424,24 @@ pub(super) fn run(
         if let Some(e) = head_time {
             report["velocity"] = full_inputs::velocity(&runner, cp, &host, a, gen, g, &e)?;
         }
+    }
+    if resident {
+        let mut installed = 0u64;
+        for weight in weights.into_iter().flatten() {
+            installed = installed
+                .checked_add(weight.evidence().physical_bytes())
+                .context("weight bytes overflow")?;
+            ensure!(
+                matches!(
+                    weight
+                        .close()
+                        .map_err(|e| anyhow::anyhow!("close Wan weights: {:?}", e.failure()))?,
+                    SharedComponentWeightsCloseOutcome::Closed(_)
+                ),
+                "resident Wan layer still in use"
+            );
+        }
+        report["shared_weight_bytes"] = json!(installed);
     }
     Ok(report)
 }

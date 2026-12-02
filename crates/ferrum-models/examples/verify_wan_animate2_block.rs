@@ -47,10 +47,10 @@ fn main() -> Result<()> {
     #[cfg(feature = "cuda")]
     if args
         .first()
-        .is_some_and(|a| a == "--full" || a == "--from-inputs")
+        .is_some_and(|a| a == "--full" || a == "--from-inputs" || a == "--resident-from-inputs")
     {
         let [_, model, capture, cudnn, layers] = args.as_slice() else {
-            anyhow::bail!("usage: verify_wan_animate2_block --full|--from-inputs DIT.safetensors COLD.safetensors CUDNN_LIBRARY LAYERS");
+            anyhow::bail!("usage: verify_wan_animate2_block --full|--from-inputs|--resident-from-inputs DIT.safetensors COLD.safetensors CUDNN_LIBRARY LAYERS");
         };
         let cp = WanAnimate2Checkpoint::new(Arc::new(open(Path::new(model))?))?;
         let layers = layers.to_str().context("invalid layer count")?.parse()?;
@@ -61,7 +61,8 @@ fn main() -> Result<()> {
                 &open(Path::new(capture))?,
                 Path::new(cudnn),
                 layers,
-                args[0] == "--from-inputs"
+                args[0] != "--full",
+                args[0] == "--resident-from-inputs"
             )?
         );
         return Ok(());
