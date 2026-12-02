@@ -1,0 +1,197 @@
+use super::{
+    cuda::{execute, DeviceOptions},
+    metrics::Comparison,
+    USAGE,
+};
+use anyhow::{bail, ensure, Context, Result};
+use ferrum_models::wan::vae::{WanVaeCheckpoint, WanVaeConfig, WanVaeDirection};
+use ferrum_quantization::SafetensorsArchive;
+use ferrum_runtime::{HostMemoryAccount, HostMemoryClassLimits, HostMemoryLimits};
+use half::bf16;
+use safetensors::{
+    tensor::{serialize_to_file, TensorView},
+    Dtype,
+};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsString,
+    fs::{self, File},
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+fn archive(p: &Path) -> Result<SafetensorsArchive> {
+    let path = p.canonicalize()?;
+    Ok(SafetensorsArchive::open_single_file(
+        path.parent().context("archive parent")?,
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .context("UTF-8 archive filename")?,
+    )?)
+}
+fn sha256(p: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut file = File::open(p)?;
+    let mut buffer = vec![0; 128 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n])
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+fn floats(archive: &SafetensorsArchive, key: &str, dims: &[u64]) -> Result<Vec<f32>> {
+    let t = archive.tensor(key)?;
+    ensure!(
+        t.dtype() == Dtype::F32 && t.shape() == dims,
+        "{key} expected F32 {dims:?}, got {:?} {:?}",
+        t.dtype(),
+        t.shape()
+    );
+    Ok(t.bytes()
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().expect("four bytes")))
+        .collect())
+}
+fn save(directory: &Path, name: &str, dims: &[u64], data: &[f32]) -> Result<()> {
+    let shape = dims
+        .iter()
+        .copied()
+        .map(usize::try_from)
+        .collect::<Result<_, _>>()?;
+    let bytes: Vec<_> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let t = TensorView::new(Dtype::F32, shape, &bytes)?;
+    serialize_to_file(
+        [(name, t)],
+        &None,
+        &directory.join(format!("{name}.safetensors")),
+    )?;
+    Ok(())
+}
+pub(super) fn run(args: Vec<OsString>) -> Result<()> {
+    let mut args = args.into_iter();
+    let mut required = || args.next().context(USAGE);
+    let weights_path = PathBuf::from(required()?);
+    let capture_path = PathBuf::from(required()?);
+    let lib = PathBuf::from(required()?);
+    let mut deps = vec![];
+    let mut device_gib = 28u64;
+    let mut direction = String::from("both");
+    let mut output = None;
+    while let Some(flag) = args.next() {
+        let value = args.next().context("missing option value")?;
+        match flag.to_str() {
+            Some("--cudnn-dependency") => deps.push(PathBuf::from(value)),
+            Some("--device-gib") => device_gib = value.to_str().context("device GiB")?.parse()?,
+            Some("--direction") => {
+                direction = value
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("invalid direction"))?
+            }
+            Some("--output") => output = Some(PathBuf::from(value)),
+            _ => bail!("unknown argument {flag:?}; {USAGE}"),
+        }
+    }
+    ensure!(
+        matches!(direction.as_str(), "both" | "encode" | "decode"),
+        "direction must be both, encode or decode"
+    );
+    ensure!(device_gib > 0, "device GiB must be positive");
+    let device = DeviceOptions {
+        lib,
+        deps,
+        bytes: device_gib
+            .checked_mul(1 << 30)
+            .context("device byte count overflow")?,
+    };
+    let source = archive(&weights_path)?;
+    let checked = WanVaeCheckpoint::new(&source)?;
+    let capture = archive(&capture_path)?;
+    let rgb_info = capture.tensor("rgb_input_thwc")?;
+    let &[frames, h, w, 3] = rgb_info.shape() else {
+        bail!("expected [T,H,W,3] RGB input")
+    };
+    let enc = WanVaeConfig::new(WanVaeDirection::Encode, frames, h, w)?;
+    let dec = WanVaeConfig::new(WanVaeDirection::Decode, frames, h, w)?;
+    let [latent_t, c, lh, lw] = enc.output_dims();
+    let mu_dims = [1, c, latent_t, lh, lw];
+    let rgb_dims = [1, frames, h, w, 3];
+    let mu = floats(&capture, "encode_mu_ncthw", &mu_dims)?;
+    let limit = 2usize << 30;
+    let host = HostMemoryAccount::new(HostMemoryLimits::new(
+        limit,
+        HostMemoryClassLimits {
+            input_preprocess_bytes: limit,
+            output_bytes: limit,
+            transfer_staging_bytes: limit,
+            weight_backing_bytes: limit,
+        },
+    )?);
+    if let Some(d) = &output {
+        fs::create_dir_all(d)?
+    }
+    let mut report = json!({"checkpoint_sha256":sha256(&weights_path)?,"capture_sha256":sha256(&capture_path)?,"rgb_shape":rgb_dims,"latent_shape":mu_dims,
+        "limits":{"encode_relative_l2":0.01,"decode_psnr_db_min":38.0,"decode_mae_max":2./255.},"device_capacity_bytes":device.bytes});
+    let mut pass = true;
+    if direction != "decode" {
+        let rgb = floats(&capture, "rgb_input_thwc", &[frames, h, w, 3])?;
+        let model_input = floats(&capture, "encoder_input_ncthw", &[1, 3, frames, h, w])?;
+        let input = enc.encoder_rgb_input(&host, &rgb)?;
+        let t = usize::try_from(frames)?;
+        let area = usize::try_from(h * w)?;
+        let mut input_mismatches = 0;
+        for (i, b) in input.bytes().bytes().chunks_exact(2).enumerate() {
+            let expected = model_input[(i / area % 3 * t + i / (area * 3)) * area + i % area];
+            let actual = bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32();
+            input_mismatches += usize::from(actual != expected);
+        }
+        ensure!(
+            input_mismatches == 0,
+            "native RGB preprocessing differs from {input_mismatches} captured BF16 input values"
+        );
+        let (actual, plan) = execute(
+            &enc,
+            WanVaeDirection::Encode,
+            &checked,
+            &host,
+            input,
+            &device,
+        )?;
+        let metric = Comparison::new(&actual, &mu)?;
+        report["encode"] = json!({"passed":metric.encoder_pass(),"rgb_input_mismatches":input_mismatches,"metrics":metric.report(),"core":plan});
+        pass &= metric.encoder_pass();
+        if let Some(d) = &output {
+            save(d, "actual_encode_mu_ncthw", &mu_dims, &actual)?
+        }
+        eprintln!("encoder {}", report["encode"]);
+    }
+    if direction != "encode" {
+        let expected = floats(&capture, "decode_rgb_nthwc", &rgb_dims)?;
+        let input = dec.input_ncthw(&host, &mu)?;
+        let (actual, plan) = execute(
+            &dec,
+            WanVaeDirection::Decode,
+            &checked,
+            &host,
+            input,
+            &device,
+        )?;
+        let metric = Comparison::new(&actual, &expected)?;
+        report["decode"] = json!({"passed":metric.decoder_pass(),"input":"captured encode_mu_ncthw","metrics":metric.report(),"core":plan});
+        pass &= metric.decoder_pass();
+        if let Some(d) = &output {
+            save(d, "actual_decode_rgb_nthwc", &rgb_dims, &actual)?
+        }
+    }
+    report["passed"] = json!(pass);
+    let text = serde_json::to_string_pretty(&report)?;
+    if let Some(d) = output {
+        fs::write(d.join("comparison.json"), &text)?
+    }
+    println!("{text}");
+    ensure!(pass, "Wan VAE numerical comparison exceeded its threshold");
+    Ok(())
+}
