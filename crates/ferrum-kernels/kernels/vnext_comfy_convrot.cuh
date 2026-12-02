@@ -180,15 +180,29 @@ extern "C" __global__ void ferrum_comfy_decode_codebook_w4_i8(
     }
 }
 
-extern "C" __global__ void ferrum_comfy_int8_epilogue_bf16(
+template<bool AddBias>
+__device__ void ferrum_comfy_int8_epilogue(
     const int32_t* accumulator, const float* row_scales, const float* channel_scales,
-    uint16_t* output, uint64_t elements, uint64_t n) {
+    const uint16_t* bias, uint16_t* output, uint64_t elements, uint64_t n) {
     const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
     for (uint64_t index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          index < elements; index += stride) {
+        const auto column = index % n;
         const float row_scaled = __fmul_rn(__int2float_rn(accumulator[index]), row_scales[index / n]);
-        output[index] = ferrum_bf16_rne(__fmul_rn(row_scaled, channel_scales[index % n]));
+        float scaled = __fmul_rn(row_scaled, channel_scales[column]);
+        if (AddBias) scaled = __fadd_rn(scaled, ferrum_bf16_decode(bias[column]));
+        output[index] = ferrum_bf16_rne(scaled);
     }
+}
+extern "C" __global__ void ferrum_comfy_int8_epilogue_bf16(
+    const int32_t* accumulator, const float* row_scales, const float* channel_scales,
+    uint16_t* output, uint64_t elements, uint64_t n) {
+    ferrum_comfy_int8_epilogue<false>(accumulator, row_scales, channel_scales, nullptr, output, elements, n);
+}
+extern "C" __global__ void ferrum_comfy_int8_epilogue_bias_bf16(
+    const int32_t* accumulator, const float* row_scales, const float* channel_scales,
+    uint16_t* output, uint64_t elements, uint64_t n, const uint16_t* bias) {
+    ferrum_comfy_int8_epilogue<true>(accumulator, row_scales, channel_scales, bias, output, elements, n);
 }
 
 extern "C" __global__ void ferrum_comfy_int8_epilogue_f32(

@@ -6,16 +6,42 @@ pub const COMFY_CONVROT_W8A8_BF16_OPERATION_ID: &str = "operation.comfy_convrot_
 pub const COMFY_CONVROT_W8A8_BF16_CAPABILITY_ID: &str =
     "capability.operation.comfy_convrot_w8a8.bf16";
 
+pub const COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID: &str =
+    "operation.comfy_convrot_w8a8.bias.bf16";
+pub const COMFY_CONVROT_W8A8_BIAS_BF16_CAPABILITY_ID: &str =
+    "capability.operation.comfy_convrot_w8a8.bias.bf16";
+
 /// BF16 X[M,K], already-rotated I8 W[N,K], F32 channel scales [N,1] -> BF16
 /// Y[M,N]. Scale shape is preserved from the canonical checkpoint; scalar,
 /// [1], [N] and implicit broadcasting belong to other, unsupported contracts.
 /// Regular H256, BF16/A8 row quantization, INT32 GEMM and epilogue follow the
 /// separately versioned staged numerical declaration. No bias/correction.
 pub fn comfy_convrot_w8a8_bf16_contract() -> Result<StandardOperationContract, VNextError> {
+    w8_contract(false)
+}
+
+/// Fixed-arity overload of the same W8 projection with trailing BF16 bias [N].
+/// Apply RN32(scaled + F32(bias[n])) immediately before the only BF16 store.
+pub fn comfy_convrot_w8a8_bias_bf16_contract() -> Result<StandardOperationContract, VNextError> {
+    w8_contract(true)
+}
+
+fn w8_contract(bias: bool) -> Result<StandardOperationContract, VNextError> {
+    let (id, capability) = if bias {
+        (
+            COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID,
+            COMFY_CONVROT_W8A8_BIAS_BF16_CAPABILITY_ID,
+        )
+    } else {
+        (
+            COMFY_CONVROT_W8A8_BF16_OPERATION_ID,
+            COMFY_CONVROT_W8A8_BF16_CAPABILITY_ID,
+        )
+    };
     let mut descriptor = dense_linear_contract_with_type(
-        COMFY_CONVROT_W8A8_BF16_OPERATION_ID,
+        id,
         ContractVersion::new(1, 0),
-        COMFY_CONVROT_W8A8_BF16_CAPABILITY_ID,
+        capability,
         ElementType::Bf16,
         OracleSpec::OperationDefined,
     )?
@@ -31,6 +57,13 @@ pub fn comfy_convrot_w8a8_bf16_contract() -> Result<StandardOperationContract, V
         [ElementType::F32],
         TensorAccess::Read,
     )?);
+    if bias {
+        descriptor.inputs.push(contiguous_tensor(
+            vec![symbol("out_features")],
+            [ElementType::Bf16],
+            TensorAccess::Read,
+        )?);
+    }
     descriptor.resources.scratch = ResourcePresenceRequirement::Required;
     descriptor.resources.minimum_value_alignment_bytes = 16;
     descriptor.validate()?;
@@ -93,8 +126,18 @@ impl ComfyConvRotW8A8Geometry {
         swiglu: bool,
         activation_type: ElementType,
     ) -> Result<Self, VNextError> {
-        if inputs.len() != 3 {
-            return Err(invalid("requires three input ports"));
+        let has_bias = inputs.len() == 4 && !swiglu && activation_type == ElementType::Bf16;
+        if inputs.len() != 3 && !has_bias {
+            return Err(invalid(
+                "requires canonical activation, weight, scales and an optional BF16 W8 bias",
+            ));
+        }
+        if has_bias
+            && (inputs[3].dimensions() != [n]
+                || inputs[3].element_type() != ElementType::Bf16
+                || inputs[3].layout() != &ResolvedTensorLayout::Contiguous)
+        {
+            return Err(invalid("bias must be contiguous BF16 [N]"));
         }
         let [m, width] = inputs[0].dimensions() else {
             return Err(invalid("activation must be rank two"));
@@ -174,6 +217,11 @@ impl ComfyConvRotW8A8Geometry {
             .and_then(|value| value.checked_mul(n))
             .and_then(|value| value.checked_mul(2))
             .ok_or_else(|| invalid("logical work overflows"))?;
+        if has_bias {
+            arithmetic = arithmetic
+                .checked_add(*m * n)
+                .ok_or_else(|| invalid("bias addition work overflows"))?;
+        }
         if swiglu {
             arithmetic = m
                 .checked_mul(k)
@@ -238,6 +286,30 @@ mod tests {
             4,
         )
     }
+    #[test]
+    fn bias_overload_preserves_the_original_signature_and_validates_its_channel_vector() {
+        let plain = comfy_convrot_w8a8_bf16_contract().unwrap();
+        let biased = comfy_convrot_w8a8_bias_bf16_contract().unwrap();
+        assert_eq!(plain.descriptor().inputs, biased.descriptor().inputs[..3]);
+        assert_eq!(
+            biased.descriptor().inputs[3].dimensions(),
+            &[DimensionConstraint::Symbol("out_features".into())]
+        );
+        assert!(biased
+            .validate_signature(&plain.descriptor().inputs, &biased.descriptor().outputs)
+            .is_err());
+        let x = tensor(&[2, 256], ElementType::Bf16);
+        let w = tensor(&[8, 256], ElementType::I8);
+        let scale = tensor(&[8, 1], ElementType::F32);
+        let y = tensor(&[2, 8], ElementType::Bf16);
+        let geometry = |bias: &ResolvedTensorSpec| {
+            ComfyConvRotW8A8Geometry::new(&[&x, &w, &scale, bias], &y, 256, 8)
+        };
+        assert!(geometry(&tensor(&[8], ElementType::Bf16)).is_ok());
+        assert!(geometry(&tensor(&[8], ElementType::F32)).is_err());
+        assert!(geometry(&tensor(&[1, 8], ElementType::Bf16)).is_err());
+    }
+
     #[test]
     fn w8_scale_scope_and_integer_overflow_boundary_are_explicit() {
         let shape = geometry(256, &[4, 1]).unwrap();

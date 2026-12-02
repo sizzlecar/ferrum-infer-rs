@@ -22,6 +22,8 @@ pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_UPSTREAM_Q6_F16: u32 = 9;
 pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W4A8: u32 = 10;
 /// Already-rotated signed INT8 weights with per-output [N,1] F32 scales.
 pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8: u32 = 11;
+/// Scaled W8 accumulator plus BF16 channel bias, added in F32 before output rounding.
+pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8_BIAS: u32 = 17;
 /// Gate|up BF16 -> F32 SwiGLU -> H256 -> BF16/A8, canonical W4 weights.
 pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_SWIGLU_F32_W4A8: u32 = 12;
 /// The same F32 SwiGLU activation with canonical rotated signed INT8 weights.
@@ -149,6 +151,8 @@ pub enum NumericalArithmeticStage {
     /// W4A8, but consumes canonical I8[N,K] directly, including -128, with
     /// F32 scales [N,1]. No codebook, decoding, bias or broadcasting.
     ComfyConvRotW8A8Projection {},
+    /// The same scaled F32 accumulator, RN32(+ BF16 channel bias), then BF16 RNE.
+    ComfyConvRotW8A8BiasProjection {},
     /// Gate|up BF16[M,2K] -> RN32(gate / RN32(1+exp_f32(-gate))) ->
     /// RN32(*up), with no intermediate BF16 conversion. Then the closed W4
     /// H256/A8/INT32/epilogue boundaries above. Exponential implementation is
@@ -262,6 +266,13 @@ impl StagedNumericalArithmetic {
         }
     }
 
+    pub fn comfy_convrot_w8a8_bias_bf16() -> Self {
+        Self {
+            schema_version: NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8_BIAS,
+            stages: vec![NumericalArithmeticStage::ComfyConvRotW8A8BiasProjection {}],
+        }
+    }
+
     pub fn comfy_convrot_w8a8_bf16() -> Self {
         Self {
             schema_version: NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8,
@@ -288,6 +299,7 @@ impl StagedNumericalArithmetic {
             Some(
                 NumericalArithmeticStage::ComfyConvRotW4A8Projection {}
                 | NumericalArithmeticStage::ComfyConvRotW8A8Projection {}
+                | NumericalArithmeticStage::ComfyConvRotW8A8BiasProjection {}
                 | NumericalArithmeticStage::ComfyConvRotSwiGluF32W4A8Projection {}
                 | NumericalArithmeticStage::ComfyConvRotSwiGluF32W8A8Projection {},
             ) => Some(ElementType::Bf16),
@@ -340,6 +352,15 @@ impl StagedNumericalArithmetic {
             return match self.stages.as_slice() {
                 [NumericalArithmeticStage::ComfyConvRotSwiGluF32W8A8Projection {}] => Ok(()),
                 _ => Err("F32 SwiGLU ConvRot W8A8 schema requires exactly its closed activation/projection policy".into()),
+            };
+        }
+        if self.schema_version == NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8_BIAS {
+            return match self.stages.as_slice() {
+                [NumericalArithmeticStage::ComfyConvRotW8A8BiasProjection {}] => Ok(()),
+                _ => Err(
+                    "biased W8 ConvRot requires one projection with F32 channel-bias addition"
+                        .into(),
+                ),
             };
         }
         if self.schema_version == NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8 {

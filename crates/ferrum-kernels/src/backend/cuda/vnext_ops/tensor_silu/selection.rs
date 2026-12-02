@@ -61,6 +61,7 @@ pub enum CudaTensorOperation {
     ComfyConvRotW4A8,
     /// Already-rotated signed INT8 weights and per-output [N,1] scales.
     ComfyConvRotW8A8,
+    ComfyConvRotW8A8Bias,
     FusedHeadRmsPartialRope,
     HeadRmsPartialRopeSingleRound,
     RowRmsNormSingleRound,
@@ -152,7 +153,7 @@ impl CudaTensorOperation {
 
     // Legacy factories select the original leading operation subsets.
     // Append new capabilities so those callers never acquire a new dependency.
-    pub const ALL: [Self; 105] = [
+    pub const ALL: [Self; 106] = [
         Self::Silu,
         Self::SiluMul,
         Self::Tanh,
@@ -190,6 +191,7 @@ impl CudaTensorOperation {
         Self::ComfyConvRotW4A8,
         Self::PartialHalfSplitRope,
         Self::ComfyConvRotW8A8,
+        Self::ComfyConvRotW8A8Bias,
         Self::FusedHeadRmsPartialRope,
         Self::RowRmsNormSingleRound,
         Self::Addcmul,
@@ -335,7 +337,8 @@ impl CudaTensorOperation {
             }
             Self::BlockLinear => block_linear::descriptor(device),
             Self::ComfyConvRotW4A8 => comfy_convrot::descriptor(device),
-            Self::ComfyConvRotW8A8 => comfy_convrot::int8_descriptor(device),
+            Self::ComfyConvRotW8A8 => comfy_convrot::int8_descriptor(device, false),
+            Self::ComfyConvRotW8A8Bias => comfy_convrot::int8_descriptor(device, true),
             Self::ComfyConvRotSwiGluF32W4A8 => comfy_convrot::swiglu_w4_descriptor(device),
             Self::ComfyConvRotSwiGluF32W8A8 => comfy_convrot::swiglu_w8_descriptor(device),
             Self::CastF32ToBf16 => {
@@ -573,7 +576,8 @@ impl CudaTensorOperation {
             }
             Self::BlockLinear => block_linear::provider(descriptor, kernels),
             Self::ComfyConvRotW4A8 => comfy_convrot::provider(descriptor, kernels),
-            Self::ComfyConvRotW8A8 => comfy_convrot::int8_provider(descriptor, kernels),
+            Self::ComfyConvRotW8A8 => comfy_convrot::int8_provider(descriptor, kernels, false),
+            Self::ComfyConvRotW8A8Bias => comfy_convrot::int8_provider(descriptor, kernels, true),
             Self::ComfyConvRotSwiGluF32W4A8 => {
                 comfy_convrot::swiglu_w4_provider(descriptor, kernels)
             }

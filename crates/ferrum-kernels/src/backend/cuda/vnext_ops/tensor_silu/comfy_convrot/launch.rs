@@ -41,6 +41,7 @@ pub(super) fn enqueue(
     let x = regions[0].device_ptr();
     let channel = regions[if storage.codebook() { 3 } else { 2 }].device_ptr();
     let y = regions[storage.inputs()].device_ptr();
+    let bias = storage.uses_bias().then(|| regions[3].device_ptr());
     let group_count = m * k / 256;
     let output_count = m * n;
     let mut rotate = stream.launch_builder(kernels.comfy_convrot_function(if storage.f32() {
@@ -144,8 +145,13 @@ pub(super) fn enqueue(
         )
     }
     .map_err(|error| CudaDeviceRuntimeError::blas("ConvRot INT8 x INT8 to INT32 GEMM", error))?;
-    let mut epilogue =
-        stream.launch_builder(kernels.comfy_convrot_function(if storage.f32() { 7 } else { 3 }));
+    let mut epilogue = stream.launch_builder(kernels.comfy_convrot_function(if storage.f32() {
+        7
+    } else if storage.uses_bias() {
+        9
+    } else {
+        3
+    }));
     epilogue
         .arg(&accumulator)
         .arg(&row_scales)
@@ -153,6 +159,9 @@ pub(super) fn enqueue(
         .arg(&y)
         .arg(&output_count)
         .arg(&n);
+    if let Some(ref bias) = bias {
+        epilogue.arg(bias);
+    }
     unsafe { epilogue.launch(flat(output_count)) }
         .map_err(|error| CudaDeviceRuntimeError::driver("ConvRot INT32 epilogue", error))?;
     Ok(())

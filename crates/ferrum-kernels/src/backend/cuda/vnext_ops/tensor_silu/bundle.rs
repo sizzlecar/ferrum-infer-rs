@@ -29,7 +29,7 @@ pub(super) struct RetainedFunctions {
     philox_f32_function: CudaFunction,
     primitive_function: CudaFunction,
     block_decode_function: CudaFunction,
-    comfy_convrot_functions: [CudaFunction; 9],
+    comfy_convrot_functions: [CudaFunction; 10],
     head_axis_pack_function: CudaFunction,
     head_fp8_roundtrip_bf16_function: CudaFunction,
     float_cast_function: CudaFunction,
@@ -250,25 +250,16 @@ impl RetainedFunctions {
                 "ferrum_comfy_quantize_activation_f32_i8",
                 "ferrum_comfy_int8_epilogue_f32",
                 "ferrum_comfy_convrot_int8_embedding_f32",
+                "ferrum_comfy_int8_epilogue_bias_bf16",
             ]
             .map(|name| module.load_function(name));
-            let [rotate, quantize, decode, epilogue, swiglu_rotate, f32_rotate, f32_quantize, f32_epilogue, embedding] =
-                comfy_convrot_functions;
-            let comfy_convrot_functions = [
-                rotate,
-                quantize,
-                decode,
-                epilogue,
-                swiglu_rotate,
-                f32_rotate,
-                f32_quantize,
-                f32_epilogue,
-                embedding,
-            ]
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| CudaDeviceRuntimeError::driver("ConvRot W4A8 function load", error))?;
-            let comfy_convrot_functions: [CudaFunction; 9] =
+            let comfy_convrot_functions = comfy_convrot_functions
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| {
+                    CudaDeviceRuntimeError::driver("ConvRot W4A8 function load", error)
+                })?;
+            let comfy_convrot_functions: [CudaFunction; 10] =
                 comfy_convrot_functions.try_into().map_err(|_| {
                     CudaDeviceRuntimeError::contract(
                         "ConvRot function list differs from its module ABI",

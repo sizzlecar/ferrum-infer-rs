@@ -510,6 +510,7 @@ pub fn cuda_tensor_runtime_config(
         CapabilityId::new(ferrum_runtime::ROW_SCATTER_ADD_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::COMFY_CONVROT_W4A8_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::COMFY_CONVROT_W8A8_BF16_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::COMFY_CONVROT_W8A8_BIAS_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::COMFY_CONVROT_W4A8_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::COMFY_CONVROT_W8A8_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::COMFY_CONVROT_INT8_EMBEDDING_F32_CAPABILITY_ID)?,
