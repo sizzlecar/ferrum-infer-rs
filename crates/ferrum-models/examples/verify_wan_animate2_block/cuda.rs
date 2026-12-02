@@ -22,7 +22,11 @@ use half::bf16;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-pub(super) fn compare(cp: &WanAnimate2Checkpoint, reference: &SafetensorsArchive) -> Result<Value> {
+pub(super) fn compare(
+    cp: &WanAnimate2Checkpoint,
+    reference: &SafetensorsArchive,
+    probe: Option<&super::cache::CacheProbe<'_>>,
+) -> Result<Value> {
     let src = reference.tensor("dit.x")?;
     let [1, 36, frames, height, width] = *src.shape() else {
         anyhow::bail!("expected a single [1,36,T,H,W] DiT input")
@@ -57,8 +61,18 @@ pub(super) fn compare(cp: &WanAnimate2Checkpoint, reference: &SafetensorsArchive
         input.dtype() == safetensors::Dtype::BF16 && input.shape() == [1, rows, WIDTH],
         "invalid reference pose input"
     );
-    let mut x = host.allocate_zeroed(HostMemoryClass::InputPreprocess, input.bytes().len())?;
-    x.as_mut().copy_from_slice(input.bytes());
+    let (x, cache_report) = match probe {
+        Some(probe) => {
+            let (x, report) = super::cache::read(probe, reference, &host, grid)?;
+            (x, Some(report))
+        }
+        None => {
+            let mut x =
+                host.allocate_zeroed(HostMemoryClass::InputPreprocess, input.bytes().len())?;
+            x.as_mut().copy_from_slice(input.bytes());
+            (x.freeze(), None)
+        }
+    };
     let e = reference.tensor(&format!("{branch}.time_projection"))?;
     ensure!(
         e.dtype() == safetensors::Dtype::BF16 && e.shape() == [1, 1, 6, WIDTH],
@@ -70,7 +84,7 @@ pub(super) fn compare(cp: &WanAnimate2Checkpoint, reference: &SafetensorsArchive
         .map(|b| bf16::from_le_bytes([b[0], b[1]]))
         .collect();
     let plan = kv_from_input(layer, grid)?;
-    let inputs = plan.pose_inputs(cp, &host, x.freeze(), &time)?;
+    let inputs = plan.pose_inputs(cp, &host, x, &time)?;
     let budget = 4u64 << 30;
     let runtime = Arc::new(CudaDeviceRuntime::new_tensor_eager(
         CudaTensorRuntimeConfig {
@@ -150,6 +164,9 @@ pub(super) fn compare(cp: &WanAnimate2Checkpoint, reference: &SafetensorsArchive
         )
         .map_err(|e| anyhow::anyhow!("execute Wan block: {e:?}"))?;
     let mut report = json!({"layer":layer,"branch":branch,"grid":grid,"plan_hash":compiled.executable().execution_plan().plan_hash()});
+    if let Some(cache) = cache_report {
+        report["cache"] = cache;
+    }
     for (id, suffix) in [(block::K, "k"), (block::V, "v")] {
         let got = outputs
             .iter()

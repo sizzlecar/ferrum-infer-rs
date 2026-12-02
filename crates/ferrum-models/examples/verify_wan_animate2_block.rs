@@ -8,6 +8,10 @@ use std::{path::Path, sync::Arc};
 #[path = "verify_wan_animate2_block/cuda.rs"]
 mod cuda;
 
+#[cfg(feature = "cuda")]
+#[path = "verify_wan_animate2_block/cache.rs"]
+mod cache;
+
 fn open(path: &Path) -> Result<SafetensorsArchive> {
     let path = path.canonicalize()?;
     Ok(SafetensorsArchive::open_single_file(
@@ -21,8 +25,8 @@ fn open(path: &Path) -> Result<SafetensorsArchive> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     ensure!(
-        (1..=2).contains(&args.len()),
-        "usage: verify_wan_animate2_block DIT.safetensors [STEP.safetensors]"
+        (1..=2).contains(&args.len()) || (args.len() == 5 && args[2] == "--cache-from"),
+        "usage: verify_wan_animate2_block DIT.safetensors [STEP.safetensors [--cache-from COLD.safetensors bf16|int8]]"
     );
     let checkpoint = WanAnimate2Checkpoint::new(Arc::new(open(Path::new(&args[0]))?))?;
     let source = checkpoint.weight_source();
@@ -33,7 +37,20 @@ fn main() -> Result<()> {
     );
     if let Some(path) = args.get(1) {
         #[cfg(feature = "cuda")]
-        println!("{}", cuda::compare(&checkpoint, &open(Path::new(path))?)?);
+        {
+            let cold = args.get(3).map(|p| open(Path::new(p))).transpose()?;
+            let probe = match cold.as_ref() {
+                Some(cold) => Some(cache::CacheProbe {
+                    cold,
+                    dtype: cache::dtype(&args[4])?,
+                }),
+                None => None,
+            };
+            println!(
+                "{}",
+                cuda::compare(&checkpoint, &open(Path::new(path))?, probe.as_ref())?
+            );
+        }
         #[cfg(not(feature = "cuda"))]
         {
             let _ = path;
