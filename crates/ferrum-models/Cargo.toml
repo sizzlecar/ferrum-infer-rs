@@ -34,6 +34,7 @@ sha2 = "0.10"
 
 # Tokenization (framework-agnostic)
 tokenizers = { workspace = true }
+sentencepiece-rs = "0.2.2"
 minijinja = { version = "2.20", features = ["json", "preserve_order", "fuel"] }
 minijinja-contrib = { version = "2.20", features = ["pycompat"] }
 

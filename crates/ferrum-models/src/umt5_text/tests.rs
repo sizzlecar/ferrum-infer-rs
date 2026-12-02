@@ -1,0 +1,161 @@
+use std::collections::BTreeMap;
+
+use safetensors::tensor::{serialize_to_file, TensorView};
+
+use super::*;
+
+// Tiny SentencePiece ModelProto: two controls, unknown, normal ▁x and a
+// user-defined symbol. The default Unigram normalizer adds a dummy prefix.
+fn unigram() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (text, kind) in [
+        ("<pad>", 3),
+        ("</s>", 3),
+        ("<unk>", 2),
+        ("▁x", 1),
+        ("▁", 1),
+        ("[who]", 4),
+    ] {
+        let n = text.len() as u8;
+        bytes.extend_from_slice(&[0x0a, n + 4, 0x0a, n]);
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(&[0x18, kind]);
+    }
+    bytes
+}
+
+#[test]
+fn embedded_unigram_keeps_control_ids_out_of_text_and_masks_only_after_eos() {
+    let tokenizer = Umt5Tokenizer::from_model(&unigram()).unwrap();
+    let short = tokenizer.encode_text("x [who]").unwrap();
+    assert_eq!(&short.token_ids[..4], &[3, 4, 5, 1]);
+    assert_eq!(&short.attention_mask[..4], &[1; 4]);
+    assert_eq!(short.token_ids.len(), 512);
+    assert_eq!(short.attention_mask.len(), 512);
+    assert!(short.token_ids[4..].iter().all(|id| *id == 0));
+    assert!(short.attention_mask[4..].iter().all(|bit| *bit == 0));
+
+    let literal = tokenizer.encode_text("</s>").unwrap();
+    assert_eq!(literal.token_ids.iter().filter(|id| **id == 1).count(), 1);
+    let empty = tokenizer.encode_text("").unwrap();
+    assert_eq!(
+        (&empty.token_ids[..2], &empty.attention_mask[..2]),
+        (&[1, 0][..], &[1, 0][..])
+    );
+    let long = tokenizer.encode_text(&"x ".repeat(512)).unwrap();
+    assert_eq!(long.token_ids.len(), 513);
+    assert_eq!(long.token_ids.last(), Some(&1));
+    assert!(long.attention_mask.iter().all(|id| *id == 1));
+    assert!(Umt5Tokenizer::from_model(b"broken").is_err());
+}
+
+type Tensors = BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>;
+
+fn fixture() -> Tensors {
+    let mut tensors = Tensors::new();
+    let mut add = |name: &str, dtype: Dtype, dims: &[usize]| {
+        let bytes = match dtype {
+            Dtype::F32 => 0.5_f32.to_le_bytes().to_vec(),
+            _ => vec![0; dims.iter().product::<usize>() * dtype.size()],
+        };
+        tensors.insert(name.to_owned(), (dtype, dims.to_vec(), bytes));
+    };
+    add("scaled_fp8", Dtype::F8_E4M3, &[0]);
+    add("shared.weight", Dtype::F16, &[8, 2]);
+    add("encoder.final_layer_norm.weight", Dtype::F16, &[2]);
+    for i in 0..2 {
+        let layer = format!("encoder.block.{i}.layer");
+        add(
+            &format!("{layer}.0.SelfAttention.relative_attention_bias.weight"),
+            Dtype::F16,
+            &[2, 1],
+        );
+        for sub in [0, 1] {
+            add(
+                &format!("{layer}.{sub}.layer_norm.weight"),
+                Dtype::F16,
+                &[2],
+            );
+        }
+        for (projection, dims) in [
+            ("0.SelfAttention.k", [2, 2]),
+            ("0.SelfAttention.v", [2, 2]),
+            ("0.SelfAttention.o", [2, 2]),
+            ("0.SelfAttention.q", [2, 2]),
+            ("1.DenseReluDense.wi_0", [3, 2]),
+            ("1.DenseReluDense.wi_1", [3, 2]),
+            ("1.DenseReluDense.wo", [2, 3]),
+        ] {
+            add(
+                &format!("{layer}.{projection}.weight"),
+                Dtype::F8_E4M3,
+                &dims,
+            );
+            add(
+                &format!("{layer}.{projection}.scale_weight"),
+                Dtype::F32,
+                &[],
+            );
+        }
+    }
+    let spiece = unigram();
+    tensors.insert(
+        "spiece_model".into(),
+        (Dtype::U8, vec![spiece.len()], spiece),
+    );
+    tensors
+}
+
+fn validate_fixture(mut modify: impl FnMut(&mut Tensors)) -> Result<()> {
+    let mut tensors = fixture();
+    modify(&mut tensors);
+    let dir = tempfile::tempdir()?;
+    let views = tensors.iter().map(|(name, (dtype, shape, data))| {
+        (name, TensorView::new(*dtype, shape.clone(), data).unwrap())
+    });
+    serialize_to_file(views, &None, &dir.path().join("text.safetensors"))?;
+    let archive = SafetensorsArchive::open_single_file(dir.path(), "text.safetensors")?;
+    let shape = EncoderShape {
+        layers: 2,
+        hidden: 2,
+        feed_forward: 3,
+        heads: 1,
+        relative_buckets: 2,
+        vocabulary: 8,
+    };
+    validate_weights(&archive, &shape)
+}
+
+#[test]
+fn scaled_archive_requires_every_relative_bias_scalar_and_empty_marker() {
+    validate_fixture(|_| {}).unwrap();
+    for name in [
+        "encoder.block.1.layer.0.SelfAttention.relative_attention_bias.weight",
+        "encoder.block.1.layer.1.DenseReluDense.wi_0.scale_weight",
+    ] {
+        assert!(validate_fixture(|tensors| {
+            let data = tensors.remove(name).unwrap();
+            tensors.insert("unknown.weight".into(), data);
+        })
+        .unwrap_err()
+        .to_string()
+        .contains(name));
+    }
+    for value in [f32::NAN, 0., -1.] {
+        assert!(validate_fixture(|tensors| {
+            tensors
+                .get_mut("encoder.block.1.layer.1.DenseReluDense.wo.scale_weight")
+                .unwrap()
+                .2 = value.to_le_bytes().to_vec();
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("finite and positive"));
+    }
+    assert!(validate_fixture(|tensors| {
+        tensors.insert("scaled_fp8".into(), (Dtype::F8_E4M3, vec![1], vec![0]));
+    })
+    .unwrap_err()
+    .to_string()
+    .contains("scaled_fp8"));
+}

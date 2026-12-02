@@ -250,6 +250,19 @@ impl SafetensorsArchive {
         self.tensors.contains_key(external_name)
     }
 
+    /// Header-only layout, including format markers with an empty payload.
+    /// No host memory region or weight component is created.
+    pub fn tensor_layout(&self, external_name: &str) -> Result<(Dtype, &[u64])> {
+        self.tensors
+            .get(external_name)
+            .map(|meta| (meta.dtype, meta.shape.as_slice()))
+            .ok_or_else(|| {
+                FerrumError::model(format!(
+                    "tensor {external_name:?} is absent from safetensors"
+                ))
+            })
+    }
+
     pub fn tensor_count(&self) -> usize {
         self.tensors.len()
     }

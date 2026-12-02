@@ -48,6 +48,7 @@ pub mod tensor_wrapper;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod tokenizer;
+pub mod umt5_text;
 pub mod video_input;
 pub mod vnext;
 pub mod weight_format;
