@@ -46,6 +46,8 @@ pub(super) enum Kind {
     SplitLeadingBatch,
     MergeLeadingBatchView,
     SplitLeadingBatchView,
+    NchwToPlaneRows,
+    PlaneRowsToNchw,
 }
 
 impl Kind {
@@ -58,6 +60,8 @@ impl Kind {
             Self::MergeLeadingBatch
             | Self::SplitLeadingBatch
             | Self::MergeLeadingBatchView
+            | Self::NchwToPlaneRows
+            | Self::PlaneRowsToNchw
             | Self::SplitLeadingBatchView => 3,
         }
     }
@@ -70,13 +74,18 @@ impl Kind {
             Self::MergeLeadingBatch
             | Self::SplitLeadingBatch
             | Self::MergeLeadingBatchView
+            | Self::NchwToPlaneRows
+            | Self::PlaneRowsToNchw
             | Self::SplitLeadingBatchView => "ferrum_vnext_transport_copy_bf16",
         }
     }
     fn is_view(self) -> bool {
         matches!(
             self,
-            Self::MergeLeadingBatchView | Self::SplitLeadingBatchView
+            Self::MergeLeadingBatchView
+                | Self::SplitLeadingBatchView
+                | Self::NchwToPlaneRows
+                | Self::PlaneRowsToNchw
         )
     }
     fn operation(self) -> &'static str {
@@ -89,6 +98,8 @@ impl Kind {
             Self::MergeLeadingBatchView => LeadingBatchBf16Kind::Merge.view_operation_id(),
             Self::SplitLeadingBatch => LeadingBatchBf16Kind::Split.operation_id(),
             Self::SplitLeadingBatchView => LeadingBatchBf16Kind::Split.view_operation_id(),
+            Self::NchwToPlaneRows => ferrum_runtime::NCHW_TO_PLANE_ROWS_BF16_OPERATION_ID,
+            Self::PlaneRowsToNchw => ferrum_runtime::PLANE_ROWS_TO_NCHW_BF16_OPERATION_ID,
         }
     }
     fn capability(self) -> &'static str {
@@ -101,6 +112,8 @@ impl Kind {
             Self::MergeLeadingBatchView => LeadingBatchBf16Kind::Merge.view_capability_id(),
             Self::SplitLeadingBatch => LeadingBatchBf16Kind::Split.capability_id(),
             Self::SplitLeadingBatchView => LeadingBatchBf16Kind::Split.view_capability_id(),
+            Self::NchwToPlaneRows => ferrum_runtime::NCHW_TO_PLANE_ROWS_BF16_CAPABILITY_ID,
+            Self::PlaneRowsToNchw => ferrum_runtime::PLANE_ROWS_TO_NCHW_BF16_CAPABILITY_ID,
         }
     }
     fn contract(self) -> Result<StandardOperationContract, VNextError> {
@@ -113,6 +126,8 @@ impl Kind {
             Self::MergeLeadingBatchView => LeadingBatchBf16Kind::Merge.view_contract(),
             Self::SplitLeadingBatch => LeadingBatchBf16Kind::Split.contract(),
             Self::SplitLeadingBatchView => LeadingBatchBf16Kind::Split.view_contract(),
+            Self::NchwToPlaneRows => ferrum_runtime::nchw_to_plane_rows_bf16_contract(),
+            Self::PlaneRowsToNchw => ferrum_runtime::plane_rows_to_nchw_bf16_contract(),
         }
     }
     fn profile(self) -> &'static str {
@@ -125,6 +140,8 @@ impl Kind {
             Self::MergeLeadingBatchView => "cuda.bitcopy.view.merge_leading_batch.bf16.v1",
             Self::SplitLeadingBatch => "cuda.bitcopy.split_leading_batch.bf16.v1",
             Self::SplitLeadingBatchView => "cuda.bitcopy.view.split_leading_batch.bf16.v1",
+            Self::NchwToPlaneRows => "cuda.bitcopy.view.nchw_to_plane_rows.bf16.v1",
+            Self::PlaneRowsToNchw => "cuda.bitcopy.view.plane_rows_to_nchw.bf16.v1",
         }
     }
     fn provider(self) -> &'static str {
@@ -137,6 +154,8 @@ impl Kind {
             Self::MergeLeadingBatchView => "provider.cuda.view.merge_leading_batch.bf16.bitcopy",
             Self::SplitLeadingBatch => "provider.cuda.split_leading_batch.bf16.bitcopy",
             Self::SplitLeadingBatchView => "provider.cuda.view.split_leading_batch.bf16.bitcopy",
+            Self::NchwToPlaneRows => "provider.cuda.view.nchw_to_plane_rows.bf16.bitcopy",
+            Self::PlaneRowsToNchw => "provider.cuda.view.plane_rows_to_nchw.bf16.bitcopy",
         }
     }
     fn estimator(self) -> &'static str {
@@ -153,6 +172,8 @@ impl Kind {
             Self::SplitLeadingBatchView => {
                 "resource-estimator.cuda.view.split_leading_batch.bf16.bitcopy"
             }
+            Self::NchwToPlaneRows => "resource-estimator.cuda.view.nchw_to_plane_rows.bf16.bitcopy",
+            Self::PlaneRowsToNchw => "resource-estimator.cuda.view.plane_rows_to_nchw.bf16.bitcopy",
         }
     }
     fn inputs(self) -> u32 {
@@ -161,6 +182,8 @@ impl Kind {
             | Self::MergeLeadingBatch
             | Self::SplitLeadingBatch
             | Self::MergeLeadingBatchView
+            | Self::NchwToPlaneRows
+            | Self::PlaneRowsToNchw
             | Self::SplitLeadingBatchView => 1,
             Self::BatchedRowConcat | Self::RowIndexGather | Self::RowWrite => 2,
         }
@@ -520,6 +543,18 @@ fn geometry(
     }
     let output_bytes = bounded_bytes(output.tensor())?;
     let (elements, parameters) = match kind {
+        Kind::NchwToPlaneRows => (
+            ferrum_runtime::PlaneRowsBf16View::ToRows
+                .checked_elements(source.tensor(), output.tensor(), attrs)
+                .map_err(|e| e.to_string())?,
+            Parameters::Copy,
+        ),
+        Kind::PlaneRowsToNchw => (
+            ferrum_runtime::PlaneRowsBf16View::ToNchw
+                .checked_elements(source.tensor(), output.tensor(), attrs)
+                .map_err(|e| e.to_string())?,
+            Parameters::Copy,
+        ),
         Kind::MergeLeadingBatch
         | Kind::SplitLeadingBatch
         | Kind::MergeLeadingBatchView

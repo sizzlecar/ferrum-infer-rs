@@ -44,6 +44,8 @@ mod row_index_gather_bf16;
 pub use row_index_gather_bf16::*;
 mod leading_batch_bf16;
 pub use leading_batch_bf16::*;
+mod plane_rows_bf16;
+pub use plane_rows_bf16::*;
 mod batched_f32;
 pub use batched_f32::*;
 mod channel_bias_add_bf16;

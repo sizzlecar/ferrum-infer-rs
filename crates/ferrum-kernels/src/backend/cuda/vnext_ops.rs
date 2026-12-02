@@ -555,6 +555,8 @@ pub fn cuda_tensor_runtime_config(
         CapabilityId::new(ferrum_runtime::SPLIT_LEADING_BATCH_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::LeadingBatchBf16Kind::Merge.view_capability_id())?,
         CapabilityId::new(ferrum_runtime::LeadingBatchBf16Kind::Split.view_capability_id())?,
+        CapabilityId::new(ferrum_runtime::NCHW_TO_PLANE_ROWS_BF16_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::PLANE_ROWS_TO_NCHW_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::BATCHED_ROW_CONCAT_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::PLAIN_RESIDUAL_ADD_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::HALF_SPLIT_ROPE_BF16_CAPABILITY_ID)?,

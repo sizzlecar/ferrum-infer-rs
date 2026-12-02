@@ -19,6 +19,8 @@ pub(crate) fn validate(capabilities: &BTreeSet<CapabilityId>) -> Result<(), Stri
         if [
             ferrum_runtime::LeadingBatchBf16Kind::Merge.view_capability_id(),
             ferrum_runtime::LeadingBatchBf16Kind::Split.view_capability_id(),
+            ferrum_runtime::NCHW_TO_PLANE_ROWS_BF16_CAPABILITY_ID,
+            ferrum_runtime::PLANE_ROWS_TO_NCHW_BF16_CAPABILITY_ID,
         ]
         .contains(&capability.as_str())
         {

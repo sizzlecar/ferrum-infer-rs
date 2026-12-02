@@ -35,6 +35,8 @@ pub enum CudaTensorOperation {
     SplitLeadingBatch,
     MergeLeadingBatchView,
     SplitLeadingBatchView,
+    NchwToPlaneRows,
+    PlaneRowsToNchw,
     PlainResidualAdd,
     HalfSplitRope,
     PartialHalfSplitRope,
@@ -154,7 +156,7 @@ impl CudaTensorOperation {
 
     // Legacy factories select the original leading operation subsets.
     // Append new capabilities so those callers never acquire a new dependency.
-    pub const ALL: [Self; 107] = [
+    pub const ALL: [Self; 109] = [
         Self::Silu,
         Self::SiluMul,
         Self::Tanh,
@@ -262,6 +264,8 @@ impl CudaTensorOperation {
         Self::AffineLinearF32ToBf16,
         Self::IndexedHeadFp8RoundtripBf16,
         Self::RelativeBiasGqaF32,
+        Self::NchwToPlaneRows,
+        Self::PlaneRowsToNchw,
     ];
 
     fn primitive(self) -> Option<TensorPrimitiveBf16> {
@@ -508,6 +512,12 @@ impl CudaTensorOperation {
             }
             Self::SplitLeadingBatchView => {
                 transport::descriptor(device, transport::Kind::SplitLeadingBatchView)
+            }
+            Self::NchwToPlaneRows => {
+                transport::descriptor(device, transport::Kind::NchwToPlaneRows)
+            }
+            Self::PlaneRowsToNchw => {
+                transport::descriptor(device, transport::Kind::PlaneRowsToNchw)
             }
             Self::BatchedRowConcat => {
                 transport::descriptor(device, transport::Kind::BatchedRowConcat)
@@ -796,6 +806,12 @@ impl CudaTensorOperation {
             }
             Self::SplitLeadingBatchView => {
                 transport::provider(transport::Kind::SplitLeadingBatchView, descriptor, kernels)
+            }
+            Self::NchwToPlaneRows => {
+                transport::provider(transport::Kind::NchwToPlaneRows, descriptor, kernels)
+            }
+            Self::PlaneRowsToNchw => {
+                transport::provider(transport::Kind::PlaneRowsToNchw, descriptor, kernels)
             }
             Self::BatchedRowConcat => {
                 transport::provider(transport::Kind::BatchedRowConcat, descriptor, kernels)
