@@ -1,8 +1,7 @@
 use super::*;
 use ferrum_runtime::{
     CanonicalRational, DeviceClass, DeviceId, DynamicStorageAllocator, DynamicStorageProfile,
-    DynamicStorageView, ResolvedTensorLayout,
-    STRUCTURED_GQA_ATTENTION_F32_OPERATION_ID,
+    DynamicStorageView, ResolvedTensorLayout, STRUCTURED_GQA_ATTENTION_F32_OPERATION_ID,
 };
 fn spec(rows: u64, columns: u64, dtype: ElementType) -> ResolvedTensorSpec {
     ResolvedTensorSpec::new(vec![rows, columns], dtype, ResolvedTensorLayout::Contiguous).unwrap()

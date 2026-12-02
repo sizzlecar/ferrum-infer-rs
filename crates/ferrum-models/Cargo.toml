@@ -49,6 +49,7 @@ memmap2 = "0.9"
 ferrum-kernels = { workspace = true }
 ferrum-quantization = { workspace = true }
 half = { workspace = true }
+float8 = { workspace = true }
 # Deterministic CPU conditioning arithmetic; same small pin as ferrum-kernels.
 libm = "=0.2.15"
 # Bounded managed input-image decoding shared by CLI and HTTP editing.
@@ -93,7 +94,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio-test = "0.4"
 tempfile = "3.8"
 ferrum-testkit = { workspace = true }
-float8 = { workspace = true }
 
 [features]
 default = []

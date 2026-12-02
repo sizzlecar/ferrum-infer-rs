@@ -51,6 +51,40 @@ fn embedded_unigram_keeps_control_ids_out_of_text_and_masks_only_after_eos() {
 
 type Tensors = BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>;
 
+#[test]
+fn prepared_layer_owns_its_projections_and_last_layer_applies_final_norm() {
+    for layer in [0, 23] {
+        let plan = Umt5LayerPlan::new(layer, 10).unwrap();
+        let family = plan.family();
+        let schema = family.stored_weight_schema().unwrap();
+        let prefix = format!("encoder.block.{layer}.layer.");
+        assert_eq!(
+            schema
+                .components
+                .iter()
+                .filter(|c| c.external_names.len() == 2)
+                .count(),
+            7
+        );
+        let bias = schema
+            .components
+            .iter()
+            .find(|c| c.external_names[0].ends_with(".relative_attention_bias.weight"))
+            .unwrap();
+        assert!(bias.external_names[0].starts_with(&prefix));
+        assert_eq!(bias.dimensions, [19, 64]);
+        assert_eq!(
+            schema
+                .components
+                .iter()
+                .any(|c| c.external_names == ["encoder.final_layer_norm.weight"]),
+            layer == 23
+        );
+    }
+    assert!(Umt5LayerPlan::new(24, 10).is_err());
+    assert!(Umt5LayerPlan::new(1, 0).is_err());
+}
+
 fn fixture() -> Tensors {
     let mut tensors = Tensors::new();
     let mut add = |name: &str, dtype: Dtype, dims: &[usize]| {
