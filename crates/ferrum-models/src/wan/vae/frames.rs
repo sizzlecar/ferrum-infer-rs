@@ -126,3 +126,53 @@ impl<'a> WanDecodedFrame<'a> {
         self.write(dst, |v| (v * 255.) as u8)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn decoded_frame_preserves_rgb_interleave_affine_and_byte_truncation() {
+        let data: Vec<_> = [-2., 1., 0., 2., -0.5, 0.5]
+            .into_iter()
+            .flat_map(|v| bf16::from_f32(v).to_le_bytes())
+            .collect();
+        let frame = WanDecodedFrame::new(&data, 2, 1);
+        let mut rgb = [0; 6];
+        frame.write_rgb24(&mut rgb).unwrap();
+        assert_eq!(rgb, [0, 127, 63, 255, 255, 191]);
+        let mut floats = [0.; 6];
+        frame.write_rgb_f32(&mut floats).unwrap();
+        assert_eq!(floats, [0., 0.5, 0.25, 1., 1., 0.75]);
+    }
+    #[test]
+    fn gathers_one_decoder_latent_from_each_ncthw_channel() {
+        let limit = 4096;
+        let host = HostMemoryAccount::new(
+            HostMemoryLimits::new(
+                limit,
+                HostMemoryClassLimits {
+                    input_preprocess_bytes: limit,
+                    output_bytes: limit,
+                    transfer_staging_bytes: limit,
+                    weight_backing_bytes: limit,
+                },
+            )
+            .unwrap(),
+        );
+        let data: Vec<_> = (0..96).map(|i| i as f32).collect();
+        let layout = LatentFrames::new([3, 16, 1, 2], data.len()).unwrap();
+        let frame = layout.input_frame(&host, 1, &data).unwrap();
+        let values: Vec<_> = frame
+            .bytes()
+            .bytes()
+            .chunks_exact(2)
+            .map(|b| bf16::from_le_bytes([b[0], b[1]]).to_f32())
+            .collect();
+        assert_eq!(
+            values,
+            (0..16)
+                .flat_map(|c| [(6 * c + 2) as f32, (6 * c + 3) as f32])
+                .collect::<Vec<_>>()
+        );
+    }
+}
