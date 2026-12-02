@@ -7,6 +7,8 @@ pub mod cuda;
 mod cuda_config;
 pub use cuda_config::VideoCudaRuntimeConfig;
 pub mod fast_h3;
+mod motion;
+pub use motion::{VideoAudioPolicy, VideoMotionControl};
 mod output;
 mod pipeline;
 pub use pipeline::{VideoOutputSpecResolver, VideoPipeline};

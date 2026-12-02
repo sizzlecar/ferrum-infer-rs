@@ -51,6 +51,28 @@ fn wave(samples: &[f32]) -> Vec<u8> {
 }
 
 #[test]
+fn motion_control_requires_family_support_and_keeps_the_anchor_separate() {
+    let host = super::super::tests::host();
+    let mut config = super::super::tests::config();
+    let png = png();
+    let mut input = wire(&png);
+    input["motion_control"] = serde_json::json!({"video_frame_offset": 24,
+        "continue_motion": format!("data:image/png;base64,{}", STANDARD.encode(&png))});
+    let error = parse_value(input.clone(), &host, &config).unwrap_err();
+    assert_eq!(
+        axum::response::IntoResponse::into_response(error).status(),
+        axum::http::StatusCode::BAD_REQUEST
+    );
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    config.supports_motion_control = true;
+    let request = parse_value(input, &host, &config).unwrap();
+    assert_eq!(request.references.len(), 1);
+    let motion = request.motion_control.unwrap();
+    assert_eq!(motion.video_frame_offset, 24);
+    assert_eq!(motion.continue_motion.unwrap().bytes(), png);
+}
+
+#[test]
 fn mixed_media_preserves_order_and_rejects_ambiguous_or_invalid_audio_before_queueing() {
     let host = super::super::tests::host();
     let config = super::super::tests::config();

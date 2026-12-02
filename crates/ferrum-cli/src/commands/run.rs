@@ -712,6 +712,7 @@ pub async fn execute_cli(
             config: path,
             prompt,
             seed: cmd.command.seed.unwrap_or(0),
+            motion_control: cmd.video.motion_control,
             geometry: VideoGeometryOverrides {
                 width: cmd.image.width,
                 height: cmd.image.height,

@@ -16,6 +16,7 @@ fn request(prompt: &str, images: &[&[u8]]) -> VideoGenerationRequest {
         .unwrap(),
     );
     VideoGenerationRequest {
+        motion_control: None,
         parameters: VideoGenerationParameters {
             prompt: prompt.into(),
             width: 832,

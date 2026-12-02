@@ -36,6 +36,15 @@ pub struct VideoRunArgs {
         conflicts_with = "image"
     )]
     pub references: Vec<VideoReferencePath>,
+    /// Motion-branch controls as JSON. continue_motion is a PNG file path.
+    #[arg(long, requires="video_config", value_name="JSON", value_parser=parse_motion)]
+    pub motion_control: Option<ferrum_engine::video_generation::VideoMotionControl<PathBuf>>,
+}
+
+fn parse_motion(
+    value: &str,
+) -> Result<ferrum_engine::video_generation::VideoMotionControl<PathBuf>, String> {
+    serde_json::from_str(value).map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +100,7 @@ pub fn validate_cli_matches(
             "output",
             "image",
             "references",
+            "motion_control",
             "width",
             "height",
             "seed",
@@ -124,6 +134,7 @@ pub fn validate_cli_matches(
 pub struct VideoRunRequest {
     pub config: PathBuf,
     pub prompt: String,
+    pub motion_control: Option<ferrum_engine::video_generation::VideoMotionControl<PathBuf>>,
     pub seed: u64,
     pub geometry: ferrum_engine::video_generation::VideoGeometryOverrides,
     pub references: Vec<VideoReferencePath>,

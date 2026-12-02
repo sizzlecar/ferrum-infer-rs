@@ -20,6 +20,8 @@ struct Wire<'a> {
     #[serde(borrow)]
     prompt: Cow<'a, str>,
     seed: u64,
+    #[serde(borrow)]
+    motion_control: Option<ferrum_engine::video_generation::VideoMotionControl<&'a str>>,
     width: Option<u32>,
     height: Option<u32>,
     num_frames: Option<u32>,
@@ -206,6 +208,11 @@ fn parse(
     if wire.prompt.trim().is_empty() || wire.prompt.len() > config.maximum_prompt_bytes {
         return Err(invalid("video prompt is empty or exceeds configured limit"));
     }
+    if let Some(motion) = &wire.motion_control {
+        motion
+            .validate(config.supports_motion_control, config.maximum_prompt_bytes)
+            .map_err(invalid)?;
+    }
     let parameters = ferrum_engine::video_generation::VideoGeometryOverrides {
         width: wire.width,
         height: wire.height,
@@ -245,79 +252,104 @@ fn parse(
         .map_err(invalid)?;
     let mut references = Vec::with_capacity(media.len());
     for reference in media {
-        let (encoded, byte_limit) = match reference.kind {
-            VideoReferenceKind::Image => (
-                reference.data_url.strip_prefix("data:image/png;base64,"),
-                config.image_limits.maximum_encoded_bytes(),
-            ),
-            VideoReferenceKind::Audio => (
-                reference
-                    .data_url
-                    .strip_prefix("data:audio/wav;base64,")
-                    .or_else(|| reference.data_url.strip_prefix("data:audio/x-wav;base64,")),
-                config.audio_limits.maximum_encoded_bytes,
-            ),
-            VideoReferenceKind::Video => (
-                [
-                    "data:video/mp4;base64,",
-                    "data:video/webm;base64,",
-                    "data:video/quicktime;base64,",
-                    "data:video/x-matroska;base64,",
-                ]
-                .into_iter()
-                .find_map(|prefix| reference.data_url.strip_prefix(prefix)),
-                config.image_limits.maximum_encoded_bytes(),
-            ),
-        };
-        let encoded = encoded.ok_or_else(|| invalid("reference requires a matching PNG, video container or WAVE base64 data URL; remote URLs and paths are not fetched"))?;
-        let maximum = base64::decoded_len_estimate(encoded.len());
-        // This estimate includes at most two padding bytes. The decoded extent
-        // is checked separately; even temporary backing has original Host credit.
-        if maximum == 0 || maximum > byte_limit.saturating_add(2) {
-            return Err(invalid("encoded reference exceeds configured limit"));
-        }
-        let mut decoded = host
-            .allocate_zeroed(HostMemoryClass::InputPreprocess, maximum)
-            .map_err(capacity)?;
-        let length = STANDARD
-            .decode_slice(encoded, decoded.as_mut())
-            .map_err(invalid)?;
-        if length == 0 || length > byte_limit {
-            return Err(invalid("encoded reference exceeds configured limit"));
-        }
-        let encoded = decoded.freeze().slice(0..length).map_err(internal)?;
-        // No image-shaped bytes are accepted on signature alone. The managed
-        // decoder checks framing/CRC/static RGB(A)8 and admitted pixel bounds.
-        // Pixels are discarded here; the worker later owns its actual model
-        // preprocessing. No extra decoded image is retained in the queue.
-        match reference.kind {
-            VideoReferenceKind::Image => {
-                ManagedRgba8Image::decode_png(host, &encoded, config.image_limits).map_err(
-                    |e| match e {
-                        ImageInputError::Host(e) => capacity(e),
-                        other => invalid(other),
-                    },
-                )?;
-            }
-            VideoReferenceKind::Audio => {
-                let plan =
-                    WaveAudioPlan::parse(encoded.clone(), config.audio_limits).map_err(invalid)?;
-                let maximum_samples = u64::from(parameters.num_frames)
-                    * u64::from(plan.sampling_rate())
-                    / u64::from(parameters.frame_rate.numerator);
-                plan.validate_samples(usize::try_from(maximum_samples).map_err(invalid)?)
-                    .map_err(invalid)?;
-            }
-            // The shared worker validates container geometry before admission;
-            // the HTTP task does not launch a second codec or retain raw frames.
-            VideoReferenceKind::Video => {}
-        }
-        references.push(VideoReference::from_encoded(reference.kind, encoded));
+        references.push(decode_reference(
+            host,
+            config,
+            &parameters,
+            reference.kind,
+            &reference.data_url,
+        )?);
     }
+    let motion_control = wire
+        .motion_control
+        .map(|motion| {
+            motion.try_map_anchor(|url| {
+                decode_reference(host, config, &parameters, VideoReferenceKind::Image, url)
+                    .map(|r| r.bytes().clone())
+            })
+        })
+        .transpose()?;
     Ok(VideoGenerationRequest {
+        motion_control,
         parameters,
         references,
     })
+}
+
+fn decode_reference(
+    host: &HostMemoryAccount,
+    config: &VideoHttpConfig,
+    parameters: &ferrum_engine::video_generation::VideoGenerationParameters,
+    kind: VideoReferenceKind,
+    data_url: &str,
+) -> Result<VideoReference, ServerError> {
+    let (encoded, byte_limit) = match kind {
+        VideoReferenceKind::Image => (
+            data_url.strip_prefix("data:image/png;base64,"),
+            config.image_limits.maximum_encoded_bytes(),
+        ),
+        VideoReferenceKind::Audio => (
+            data_url
+                .strip_prefix("data:audio/wav;base64,")
+                .or_else(|| data_url.strip_prefix("data:audio/x-wav;base64,")),
+            config.audio_limits.maximum_encoded_bytes,
+        ),
+        VideoReferenceKind::Video => (
+            [
+                "data:video/mp4;base64,",
+                "data:video/webm;base64,",
+                "data:video/quicktime;base64,",
+                "data:video/x-matroska;base64,",
+            ]
+            .into_iter()
+            .find_map(|prefix| data_url.strip_prefix(prefix)),
+            config.image_limits.maximum_encoded_bytes(),
+        ),
+    };
+    let encoded = encoded.ok_or_else(|| invalid("reference requires a matching PNG, video container or WAVE base64 data URL; remote URLs and paths are not fetched"))?;
+    let maximum = base64::decoded_len_estimate(encoded.len());
+    // This estimate includes at most two padding bytes. The decoded extent
+    // is checked separately; even temporary backing has original Host credit.
+    if maximum == 0 || maximum > byte_limit.saturating_add(2) {
+        return Err(invalid("encoded reference exceeds configured limit"));
+    }
+    let mut decoded = host
+        .allocate_zeroed(HostMemoryClass::InputPreprocess, maximum)
+        .map_err(capacity)?;
+    let length = STANDARD
+        .decode_slice(encoded, decoded.as_mut())
+        .map_err(invalid)?;
+    if length == 0 || length > byte_limit {
+        return Err(invalid("encoded reference exceeds configured limit"));
+    }
+    let encoded = decoded.freeze().slice(0..length).map_err(internal)?;
+    // No image-shaped bytes are accepted on signature alone. The managed
+    // decoder checks framing/CRC/static RGB(A)8 and admitted pixel bounds.
+    // Pixels are discarded here; the worker later owns its actual model
+    // preprocessing. No extra decoded image is retained in the queue.
+    match kind {
+        VideoReferenceKind::Image => {
+            ManagedRgba8Image::decode_png(host, &encoded, config.image_limits).map_err(
+                |e| match e {
+                    ImageInputError::Host(e) => capacity(e),
+                    other => invalid(other),
+                },
+            )?;
+        }
+        VideoReferenceKind::Audio => {
+            let plan =
+                WaveAudioPlan::parse(encoded.clone(), config.audio_limits).map_err(invalid)?;
+            let maximum_samples = u64::from(parameters.num_frames)
+                * u64::from(plan.sampling_rate())
+                / u64::from(parameters.frame_rate.numerator);
+            plan.validate_samples(usize::try_from(maximum_samples).map_err(invalid)?)
+                .map_err(invalid)?;
+        }
+        // The shared worker validates container geometry before admission;
+        // the HTTP task does not launch a second codec or retain raw frames.
+        VideoReferenceKind::Video => {}
+    }
+    Ok(VideoReference::from_encoded(kind, encoded))
 }
 
 #[cfg(test)]

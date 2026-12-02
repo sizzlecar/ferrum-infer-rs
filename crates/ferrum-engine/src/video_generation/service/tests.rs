@@ -52,6 +52,7 @@ fn spec() -> VideoAudioSpec {
 }
 fn request(host: &HostMemoryAccount, seed: u64) -> VideoGenerationRequest {
     VideoGenerationRequest {
+        motion_control: None,
         parameters: VideoGenerationParameters {
             prompt: "reference".into(),
             width: 2,
@@ -80,6 +81,7 @@ fn config() -> VideoServiceConfig {
             request_batch_max_wait_ms: 0,
         },
         VideoRequestLimits {
+            supports_motion_control: false,
             maximum_prompt_bytes: 128,
             references: VideoReferenceLimits {
                 minimum_visual: 1,

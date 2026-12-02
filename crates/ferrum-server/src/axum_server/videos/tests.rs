@@ -19,6 +19,7 @@ pub(super) fn host() -> HostMemoryAccount {
 }
 pub(super) fn config() -> VideoHttpConfig {
     VideoHttpConfig {
+        supports_motion_control: false,
         geometry_defaults: ferrum_engine::video_generation::VideoGeometryDefaults {
             width: 32,
             height: 24,

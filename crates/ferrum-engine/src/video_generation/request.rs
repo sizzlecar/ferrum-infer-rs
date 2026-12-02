@@ -1,7 +1,7 @@
-use super::{VideoReference, VideoReferenceLimits};
+use super::{VideoMotionControl, VideoReference, VideoReferenceLimits};
 use crate::iterative_service::{service_error, ServiceError, ServiceErrorKind, ServiceRequest};
 use ferrum_output::mp4::VideoAudioSpec;
-use ferrum_runtime::HostMemoryAccount;
+use ferrum_runtime::{HostMemoryAccount, HostMemoryClass, ManagedHostBytes};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +64,7 @@ pub struct VideoGenerationParameters {
 #[derive(Debug, Clone)]
 pub struct VideoGenerationRequest {
     pub parameters: VideoGenerationParameters,
+    pub motion_control: Option<VideoMotionControl<ManagedHostBytes>>,
     /// Encoded media in the model template's original reference order. The
     /// loaded adapter validates format and declares the actual supported count.
     pub references: Vec<VideoReference>,
@@ -71,6 +72,7 @@ pub struct VideoGenerationRequest {
 #[derive(Debug, Clone, Copy)]
 pub struct VideoRequestLimits {
     pub maximum_prompt_bytes: usize,
+    pub supports_motion_control: bool,
     pub references: VideoReferenceLimits,
     pub maximum_encoded_reference_bytes: usize,
 }
@@ -112,10 +114,24 @@ impl VideoGenerationRequest {
         limits
             .references
             .validate_kinds(self.references.iter().map(VideoReference::kind))?;
+        if let Some(motion) = &self.motion_control {
+            motion.validate(limits.supports_motion_control, limits.maximum_prompt_bytes)?;
+        }
+        let anchor = self
+            .motion_control
+            .as_ref()
+            .and_then(|m| m.continue_motion.as_ref());
         let mut encoded = 0usize;
-        for reference in &self.references {
-            let image = reference.bytes();
-            if image.is_empty() || !host.owns(image) {
+        for image in self
+            .references
+            .iter()
+            .map(VideoReference::bytes)
+            .chain(anchor)
+        {
+            if image.is_empty()
+                || !host.owns(image)
+                || image.class() != HostMemoryClass::InputPreprocess
+            {
                 return Err(invalid(
                     "video references must retain nonempty backings from the original Host account",
                 ));
@@ -142,19 +158,34 @@ impl VideoGenerationRequest {
 }
 impl ServiceRequest for VideoGenerationRequest {
     fn pending_bytes(&self) -> usize {
+        let anchor = self
+            .motion_control
+            .as_ref()
+            .and_then(|m| m.continue_motion.as_ref());
         self.references
             .iter()
+            .map(VideoReference::bytes)
+            .chain(anchor)
             .fold(self.admission_bytes(), |bytes, image| {
-                bytes.saturating_add(image.bytes().backing_bytes())
+                bytes.saturating_add(image.backing_bytes())
             })
     }
     fn admission_bytes(&self) -> usize {
         // The encoded backings are already charged to this Host account.
-        self.parameters.prompt.capacity().saturating_add(
-            self.references
-                .capacity()
-                .saturating_mul(std::mem::size_of::<VideoReference>()),
-        )
+        self.parameters
+            .prompt
+            .capacity()
+            .saturating_add(
+                self.motion_control
+                    .as_ref()
+                    .and_then(|m| m.pose_prompt.as_ref())
+                    .map_or(0, String::capacity),
+            )
+            .saturating_add(
+                self.references
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<VideoReference>()),
+            )
     }
     fn kind(&self) -> &'static str {
         "video"

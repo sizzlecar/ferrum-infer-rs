@@ -192,6 +192,7 @@ impl Serving {
     pub fn service_config(
         &self,
         max_active: usize,
+        supports_motion_control: bool,
         references: ferrum_engine::video_generation::VideoReferenceLimits,
     ) -> Result<VideoServiceConfig> {
         ensure!(
@@ -216,6 +217,7 @@ impl Serving {
                 request_batch_max_wait_ms: self.request_batch_max_wait_ms,
             },
             VideoRequestLimits {
+                supports_motion_control,
                 maximum_prompt_bytes: self.maximum_prompt_bytes,
                 references,
                 maximum_encoded_reference_bytes: ImageInputLimits::DEFAULT_MAXIMUM_ENCODED_BYTES,

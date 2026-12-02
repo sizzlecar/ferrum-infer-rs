@@ -146,6 +146,7 @@ impl VideoProductDocument {
                 serving: &c.serving,
                 service: c.serving.service_config(
                     2,
+                    false,
                     ferrum_engine::video_generation::fast_h3::REFERENCE_LIMITS,
                 )?,
                 audio_profiles: &[Some(32_000)],
@@ -158,6 +159,7 @@ impl VideoProductDocument {
                 serving: &c.serving,
                 service: c.serving.service_config(
                     1,
+                    true,
                     ferrum_engine::video_generation::VideoReferenceLimits {
                         minimum_visual: 2,
                         maximum_images: 1,

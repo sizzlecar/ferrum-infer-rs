@@ -59,6 +59,7 @@ pub struct VideoHttpConfig {
     pub maximum_prompt_bytes: usize,
     pub references: VideoReferenceLimits,
     pub geometry_defaults: VideoGeometryDefaults,
+    pub supports_motion_control: bool,
     pub image_limits: ImageInputLimits,
     pub audio_limits: AudioInputLimits,
     pub maximum_readers: u32,

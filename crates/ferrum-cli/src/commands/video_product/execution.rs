@@ -22,15 +22,7 @@ fn reference_files(
     let mut files = Vec::with_capacity(paths.len());
     let mut total = 0usize;
     for path in paths {
-        let file = File::open(&path.path).context("open video media reference")?;
-        let metadata = file.metadata()?;
-        let length =
-            usize::try_from(metadata.len()).context("reference length exceeds address space")?;
-        ensure!(
-            metadata.is_file()
-                && (1..=ImageInputLimits::DEFAULT_MAXIMUM_ENCODED_BYTES).contains(&length),
-            "video reference must be a nonempty regular file within the ingress byte limit"
-        );
+        let (file, length) = open_reference(&path.path)?;
         total = total
             .checked_add(length)
             .context("reference byte total overflow")?;
@@ -41,6 +33,19 @@ fn reference_files(
         files.push((path.kind, file, length));
     }
     Ok(files)
+}
+
+fn open_reference(path: &Path) -> Result<(File, usize)> {
+    let file = File::open(path).context("open video media reference")?;
+    let metadata = file.metadata()?;
+    let length =
+        usize::try_from(metadata.len()).context("reference length exceeds address space")?;
+    ensure!(
+        metadata.is_file()
+            && (1..=ImageInputLimits::DEFAULT_MAXIMUM_ENCODED_BYTES).contains(&length),
+        "video reference must be a nonempty regular file within the ingress byte limit"
+    );
+    Ok((file, length))
 }
 
 fn read_reference(
@@ -80,6 +85,12 @@ fn read_reference(
 
 pub(super) async fn run(request: VideoRunRequest) -> Result<(), VideoProductError> {
     let mut document = VideoProductDocument::load(&request.config)?;
+    if let Some(motion) = &request.motion_control {
+        let limits = document.product()?.service.ingress();
+        motion
+            .validate(limits.supports_motion_control, limits.maximum_prompt_bytes)
+            .map_err(anyhow::Error::from)?;
+    }
     document.prepare_backend()?;
     let config = document.product()?;
     let service_config = config.service;
@@ -99,7 +110,23 @@ pub(super) async fn run(request: VideoRunRequest) -> Result<(), VideoProductErro
         .into_iter()
         .map(|(kind, file, length)| read_reference(pipeline.host_account(), kind, file, length))
         .collect::<Result<Vec<_>>>()?;
+    let motion_control = request
+        .motion_control
+        .map(|motion| {
+            motion.try_map_anchor(|path| -> Result<_> {
+                let (file, len) = open_reference(&path)?;
+                let anchor = read_reference(
+                    pipeline.host_account(),
+                    VideoReferenceKind::Image,
+                    file,
+                    len,
+                )?;
+                Ok(anchor.bytes().clone())
+            })
+        })
+        .transpose()?;
     let input = VideoGenerationRequest {
+        motion_control,
         parameters: request
             .geometry
             .resolve(config.defaults, request.prompt, request.seed),
@@ -294,6 +321,7 @@ pub(super) async fn serve(
             maximum_prompt_bytes: config.serving.maximum_prompt_bytes,
             references: service_config.ingress().references,
             geometry_defaults: config.defaults,
+            supports_motion_control: service_config.ingress().supports_motion_control,
             image_limits: ImageInputLimits::default(),
             audio_limits: ferrum_models::audio_input::AudioInputLimits::default(),
             maximum_readers: 4,
