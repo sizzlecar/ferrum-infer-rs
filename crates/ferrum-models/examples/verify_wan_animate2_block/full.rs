@@ -12,7 +12,8 @@ use ferrum_kernels::backend::cuda::{
         CudaCudnnOperation, CudaTensorOperation as Op,
     },
     vnext_runtime::{
-        CudaCudnnConfig, CudaDeviceRuntime, CudaTensorRuntimeConfig, CudnnSdpaPlanPolicy,
+        CudaCudnnConfig, CudaDeviceRuntime, CudaPinnedWeightUploadConfig, CudaTensorRuntimeConfig,
+        CudaTensorRuntimeOptions, CudnnSdpaPlanPolicy,
     },
 };
 use ferrum_models::wan::{
@@ -41,8 +42,11 @@ struct Runner {
 }
 impl Runner {
     fn new(cudnn: &Path) -> Result<Self> {
+        Self::with_options(cudnn, CudaTensorRuntimeOptions::default())
+    }
+    fn with_options(cudnn: &Path, options: CudaTensorRuntimeOptions) -> Result<Self> {
         let budget = 8u64 << 30;
-        let runtime = Arc::new(CudaDeviceRuntime::new_tensor_eager(
+        let runtime = Arc::new(CudaDeviceRuntime::new_tensor_eager_with_options(
             CudaTensorRuntimeConfig {
                 device: cuda_tensor_runtime_config(0, DeviceId::new("device.cuda.0")?)?,
                 usable_memory_bytes: budget,
@@ -53,6 +57,7 @@ impl Runner {
                 maximum_commands_per_submission: 2048,
                 opaque_memory_profile: "wan.animate2.dual_block.verification".into(),
             },
+            options,
         )?);
         let config = CudaCudnnConfig {
             library_path: cudnn.canonicalize()?,
@@ -81,6 +86,7 @@ impl Runner {
                 Op::RowRmsNormSingleRound,
                 Op::AdjacentRope,
                 Op::ComfyConvRotW8A8Bias,
+                Op::ComfyUnpackRows,
                 Op::ComfyConvRotW8A8F32InputBias,
                 Op::PlainResidualAdd,
                 Op::CastBf16ToF32,
@@ -103,6 +109,7 @@ impl Runner {
                 Box::new(row_rms_norm_single_round_bf16_contract()?),
                 Box::new(adjacent_rope_bf16_contract()?),
                 Box::new(comfy_convrot_w8a8_bias_bf16_contract()?),
+                Box::new(ComfyConvRotRowOperation::Unpack.contract()?),
                 Box::new(cross_attention_fused_bf16_contract()?),
                 Box::new(comfy_convrot_w8a8_f32_input_bias_bf16_contract()?),
                 Box::new(plain_residual_add_bf16_contract()?),

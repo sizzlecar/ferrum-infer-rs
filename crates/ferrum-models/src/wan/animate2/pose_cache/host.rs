@@ -32,6 +32,8 @@ pub struct HostPoseStorage {
     host: HostMemoryAccount,
     projection_input: ProgramValueId,
     dtype: PoseCacheDtype,
+    #[cfg(feature = "cuda")]
+    pin: Option<std::sync::Arc<ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime>>,
 }
 impl HostPoseStorage {
     pub fn new(
@@ -43,7 +45,23 @@ impl HostPoseStorage {
             host,
             projection_input,
             dtype,
+            #[cfg(feature = "cuda")]
+            pin: None,
         }
+    }
+    #[cfg(feature = "cuda")]
+    pub fn with_cuda_pinning(
+        mut self,
+        runtime: std::sync::Arc<ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime>,
+    ) -> Result<Self, VNextError> {
+        let page=ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime::pinned_weight_upload_alignment().map_err(invalid)?;
+        if self.host.allocation_alignment() < page {
+            return Err(invalid(
+                "pose cache pinning requires page-aligned admitted host storage",
+            ));
+        }
+        self.pin = Some(runtime);
+        Ok(self)
     }
     pub fn bf16(host: HostMemoryAccount, projection_input: ProgramValueId) -> Self {
         Self::new(host, projection_input, PoseCacheDtype::Bf16)
@@ -54,7 +72,9 @@ impl PoseBlockStorage for HostPoseStorage {
     type Block = ManagedHostBytes;
     type Read = ManagedHostTensor;
     fn block_bytes(&self, window: &PoseWindowKey) -> Result<usize, VNextError> {
-        self.dtype.block_bytes(window)
+        self.host
+            .backing_bytes(self.dtype.block_bytes(window)?)
+            .map_err(invalid)
     }
     fn put(
         &self,
@@ -69,7 +89,10 @@ impl PoseBlockStorage for HostPoseStorage {
         }
         let mut owned = self
             .host
-            .allocate_zeroed(HostMemoryClass::InputPreprocess, self.block_bytes(window)?)
+            .allocate_zeroed(
+                HostMemoryClass::InputPreprocess,
+                self.dtype.block_bytes(window)?,
+            )
             .map_err(invalid)?;
         let source = input.bytes().bytes();
         match self.dtype {
@@ -92,7 +115,12 @@ impl PoseBlockStorage for HostPoseStorage {
                 }
             }
         }
-        Ok(owned.freeze())
+        let owned = owned.freeze();
+        #[cfg(feature = "cuda")]
+        if let Some(runtime) = &self.pin {
+            runtime.pin_tensor_input(&owned).map_err(invalid)?;
+        }
+        Ok(owned)
     }
     fn take(&self, window: &PoseWindowKey, block: &Self::Block) -> Result<Self::Read, VNextError> {
         let bytes = match self.dtype {
@@ -120,5 +148,47 @@ impl PoseBlockStorage for HostPoseStorage {
             }
         };
         ManagedHostTensor::new(self.projection_input.clone(), window.bf16_spec()?, bytes)
+    }
+}
+
+/// Zero-copy logical views of the retained CPU cache, both sharing the same
+/// managed allocation and its optional page registration.
+pub struct EncodedHostPose {
+    codes: ManagedHostBytes,
+    scales: ManagedHostBytes,
+    rows: u64,
+    width: u64,
+}
+impl EncodedHostPose {
+    pub fn codes(&self) -> &ManagedHostBytes {
+        &self.codes
+    }
+    pub fn scales(&self) -> &ManagedHostBytes {
+        &self.scales
+    }
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+    pub fn width(&self) -> u64 {
+        self.width
+    }
+}
+impl PoseCacheHit<'_, HostPoseStorage> {
+    pub fn encoded(&self, layer: usize) -> Result<EncodedHostPose, VNextError> {
+        if self.storage.dtype != PoseCacheDtype::Int8ConvRot {
+            return Err(invalid("encoded inputs require an INT8 cache"));
+        }
+        let block = self
+            .window
+            .blocks
+            .get(layer)
+            .ok_or_else(|| invalid("block index outside cached window"))?;
+        let k = &self.window.key;
+        Ok(EncodedHostPose {
+            codes: block.slice(0..k.elements).map_err(invalid)?,
+            scales: block.slice(k.elements..block.len()).map_err(invalid)?,
+            rows: k.rows as u64,
+            width: k.hidden as u64,
+        })
     }
 }

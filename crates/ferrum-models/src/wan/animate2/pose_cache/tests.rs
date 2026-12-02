@@ -119,8 +119,15 @@ fn int8_hit_uses_each_tokens_scale_and_inverse_rotation() {
     let PoseCacheSelection::Hit(hit) = cache.select(key).unwrap() else {
         panic!()
     };
+    let encoded = hit.encoded(0).unwrap();
+    assert_eq!((encoded.codes().len(), encoded.scales().len()), (10240, 8));
+    assert_eq!(
+        encoded.codes().backing_bytes(),
+        encoded.scales().backing_bytes()
+    );
+    assert_eq!((encoded.rows(), encoded.width()), (2, 5120));
     let read = hit.take(0).unwrap();
     assert_eq!(read.bytes().bytes(), x.bytes().bytes());
-    drop((read, x, cache));
+    drop((read, encoded, x, cache));
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }

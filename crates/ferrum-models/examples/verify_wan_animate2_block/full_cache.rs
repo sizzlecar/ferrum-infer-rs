@@ -52,22 +52,39 @@ pub(crate) fn run(
         WIDTH as usize,
     )?;
     let ceiling = 4 << 30;
-    let host = HostMemoryAccount::new(HostMemoryLimits::new(
-        ceiling,
-        HostMemoryClassLimits {
-            input_preprocess_bytes: ceiling,
-            output_bytes: ceiling,
-            transfer_staging_bytes: 64 << 20,
-            weight_backing_bytes: ceiling,
-        },
-    )?);
-    let runner = Runner::new(cudnn)?;
+    let host = HostMemoryAccount::with_allocation_alignment(
+        HostMemoryLimits::new(
+            ceiling,
+            HostMemoryClassLimits {
+                input_preprocess_bytes: ceiling,
+                output_bytes: ceiling,
+                transfer_staging_bytes: 64 << 20,
+                weight_backing_bytes: ceiling,
+            },
+        )?,
+        CudaDeviceRuntime::pinned_weight_upload_alignment()?,
+    )?;
+    let bf_bytes = host.backing_bytes(PoseCacheDtype::Bf16.block_bytes(&key)?)?;
+    let i8_bytes = host.backing_bytes(PoseCacheDtype::Int8ConvRot.block_bytes(&key)?)?;
+    // Register the cache explicitly and bound any eligible weight
+    // registrations with the same overall host ceiling.
+    let max = bf_bytes.max(i8_bytes);
+    let options = CudaTensorRuntimeOptions {
+        pinned_weight_upload: Some(CudaPinnedWeightUploadConfig {
+            minimum_allocation_bytes: max,
+            maximum_allocation_bytes: max.try_into()?,
+            maximum_registered_bytes: ceiling.try_into()?,
+        }),
+        ..Default::default()
+    };
+    let runner = Runner::with_options(cudnn, options)?;
     let mut report = json!({"cache_hit":false,"layers":BLOCKS,"grid":gen,"stage_comparisons":{}});
     let first = full_inputs::project(&runner, cp, &host, cold, gen, pose, lengths, &mut report)?;
     let port = ProgramValueId::new(block::X)?;
     let build_cache = |dtype: PoseCacheDtype| -> Result<_> {
         Ok(PoseBranchCache::new(
-            HostPoseStorage::new(host.clone(), port.clone(), dtype),
+            HostPoseStorage::new(host.clone(), port.clone(), dtype)
+                .with_cuda_pinning(runner.runtime.clone())?,
             BLOCKS,
             dtype
                 .block_bytes(&key)?
@@ -141,7 +158,17 @@ pub(crate) fn run(
             )
         };
         let bf_kv = cached(bf_hit.take(i)?)?;
-        let i8_kv = cached(i8_hit.take(i)?)?;
+        let uploaded = block::kv_with_device_cache(
+            i,
+            pose,
+            ferrum_models::wan::animate2::pose_cache::DevicePosePhase::UploadedInt8,
+        )?;
+        let i8_kv = runner.execute(
+            cp,
+            &uploaded,
+            &host,
+            uploaded.uploaded_pose_inputs(cp, &host, i8_hit.encoded(i)?, &next.pose_time)?,
+        )?;
         let g = forward_gen(i, gen, lengths, true, 1.0)?;
         for (current, kv) in generation.iter_mut().zip([&live, &bf_kv, &i8_kv]) {
             let ports = g.generation_inputs(
