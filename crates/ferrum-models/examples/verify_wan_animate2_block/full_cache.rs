@@ -16,41 +16,12 @@ pub(crate) fn run(
     hot: &SafetensorsArchive,
     cudnn: &Path,
 ) -> Result<Value> {
-    let shape = cold.tensor("dit.x")?;
-    let [1, 36, t, h, w] = *shape.shape() else {
-        anyhow::bail!("invalid source clip")
-    };
-    ensure!(
-        hot.tensor("dit.x")?.shape() == shape.shape() && t >= 2 && h % 2 == 0 && w % 2 == 0,
-        "cache verifier requires matching adjacent steps"
+    let (gen, pose, lengths, key) = geometry(cold, hot)?;
+    let (t, h, w) = (
+        u64::from(gen.frames),
+        2 * u64::from(gen.height),
+        2 * u64::from(gen.width),
     );
-    let gen = WanPatchGrid {
-        frames: t.try_into()?,
-        height: (h / 2).try_into()?,
-        width: (w / 2).try_into()?,
-    };
-    let pose = WanPatchGrid {
-        frames: gen.frames - 1,
-        ..gen
-    };
-    let lengths = ContextLengths {
-        image: cold.tensor("dit.clip_fea")?.shape()[1].try_into()?,
-        text: cold.tensor("dit.context")?.shape()[1].try_into()?,
-    };
-    let source = cold.tensor("dit.pose_latents")?;
-    let next = hot.tensor("dit.pose_latents")?;
-    ensure!(
-        source.shape() == next.shape()
-            && source.dtype() == next.dtype()
-            && source.bytes() == next.bytes(),
-        "pose source changes between selected steps"
-    );
-    let key = PoseWindowKey::new(
-        Sha256::digest(source.bytes()).into(),
-        (0..pose.frames as usize).collect(),
-        usize::try_from(pose.rows()? / u64::from(pose.frames))?,
-        WIDTH as usize,
-    )?;
     let ceiling = 4 << 30;
     let host = HostMemoryAccount::with_allocation_alignment(
         HostMemoryLimits::new(
@@ -222,4 +193,46 @@ pub(crate) fn run(
     report["bf16_vs_uncached"]["max_relative_error"] = json!(max_rel);
     report["bf16_vs_uncached"]["unequal_elements"] = json!(unequal);
     Ok(report)
+}
+
+pub(super) fn geometry(
+    cold: &SafetensorsArchive,
+    hot: &SafetensorsArchive,
+) -> Result<(WanPatchGrid, WanPatchGrid, ContextLengths, PoseWindowKey)> {
+    let shape = cold.tensor("dit.x")?;
+    let [1, 36, t, h, w] = *shape.shape() else {
+        anyhow::bail!("invalid source clip")
+    };
+    ensure!(
+        hot.tensor("dit.x")?.shape() == shape.shape() && t >= 2 && h % 2 == 0 && w % 2 == 0,
+        "cache verifier requires matching adjacent steps"
+    );
+    let gen = WanPatchGrid {
+        frames: t.try_into()?,
+        height: (h / 2).try_into()?,
+        width: (w / 2).try_into()?,
+    };
+    let pose = WanPatchGrid {
+        frames: gen.frames - 1,
+        ..gen
+    };
+    let lengths = ContextLengths {
+        image: cold.tensor("dit.clip_fea")?.shape()[1].try_into()?,
+        text: cold.tensor("dit.context")?.shape()[1].try_into()?,
+    };
+    let source = cold.tensor("dit.pose_latents")?;
+    let next = hot.tensor("dit.pose_latents")?;
+    ensure!(
+        source.shape() == next.shape()
+            && source.dtype() == next.dtype()
+            && source.bytes() == next.bytes(),
+        "pose source changes between selected steps"
+    );
+    let key = PoseWindowKey::new(
+        Sha256::digest(source.bytes()).into(),
+        (0..pose.frames as usize).collect(),
+        usize::try_from(pose.rows()? / u64::from(pose.frames))?,
+        WIDTH as usize,
+    )?;
+    Ok((gen, pose, lengths, key))
 }

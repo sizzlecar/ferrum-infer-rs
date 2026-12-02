@@ -33,6 +33,9 @@ mod full_cache;
 #[path = "full_inputs.rs"]
 mod full_inputs;
 pub(super) use full_cache::run as run_cache;
+#[path = "cache_route.rs"]
+mod cache_route;
+pub(super) use cache_route::run as run_cache_route;
 struct Runner {
     runtime: Arc<CudaDeviceRuntime>,
     registry: OperationRuntimeRegistry<CudaDeviceRuntime>,
@@ -45,7 +48,9 @@ impl Runner {
         Self::with_options(cudnn, CudaTensorRuntimeOptions::default())
     }
     fn with_options(cudnn: &Path, options: CudaTensorRuntimeOptions) -> Result<Self> {
-        let budget = 8u64 << 30;
+        Self::with_budget(cudnn, options, 8u64 << 30)
+    }
+    fn with_budget(cudnn: &Path, options: CudaTensorRuntimeOptions, budget: u64) -> Result<Self> {
         let runtime = Arc::new(CudaDeviceRuntime::new_tensor_eager_with_options(
             CudaTensorRuntimeConfig {
                 device: cuda_tensor_runtime_config(0, DeviceId::new("device.cuda.0")?)?,
