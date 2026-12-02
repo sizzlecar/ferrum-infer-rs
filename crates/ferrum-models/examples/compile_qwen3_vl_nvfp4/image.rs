@@ -6,7 +6,7 @@ use anyhow::{ensure, Result};
 #[cfg(feature = "cuda-cutlass-nvfp4")]
 use ferrum_models::{
     fast_h3::{FastH3ImagePresentation, FastH3PresentationLimits, FastH3VisionFeatureView},
-    qwen3_vl_text::Qwen3VLTextNvfp4Checkpoint,
+    qwen3_vl_text::{Qwen3VLTextImageSpan, Qwen3VLTextNvfp4Checkpoint},
     qwen3_vl_vision::{Qwen3VLVisionConfig, Qwen3VLVisionGrid},
 };
 #[cfg(feature = "cuda-cutlass-nvfp4")]
@@ -134,15 +134,18 @@ pub fn prepare(c: &Config, metadata: &[u8]) -> Result<Option<Prepared>> {
 }
 #[cfg(feature = "cuda-cutlass-nvfp4")]
 impl Prepared {
+    pub fn image_span(&self) -> Result<&Qwen3VLTextImageSpan> {
+        let [span] = self.presentation.image_spans() else {
+            anyhow::bail!("single-image example requires exactly one visual span");
+        };
+        Ok(span)
+    }
     pub fn inputs(
         &self,
         checkpoint: &Qwen3VLTextNvfp4Checkpoint,
         host: &HostMemoryAccount,
     ) -> Result<Vec<ManagedHostTensor>> {
-        let [span] = self.presentation.image_spans() else {
-            anyhow::bail!("single-image example requires exactly one visual span");
-        };
-        let rows = span.visual_run().length();
+        let rows = self.image_span()?.visual_run().length();
         let width = checkpoint.config().text().architecture().hidden_size();
         let mut features = Vec::with_capacity(4);
         for source in &self.manifest.outputs {

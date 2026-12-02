@@ -126,7 +126,7 @@ pub(super) fn run(
             &request.output,
             json!({"profile":ferrum_models::fast_h3::FastH3ImagePresentation::PROFILE,"input":request,
             "token_ids":prepared.presentation.token_ids(),"text_tags":prepared.presentation.text_tags(),
-            "image_rows":prepared.presentation.image_span().visual_run()}),
+            "image_rows":prepared.image_span().map_err(error)?.visual_run()}),
             ferrum_models::qwen3_vl_text::QWEN3_VL_EDIT_MROPE_PROFILE,
         )
     } else {
