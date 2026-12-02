@@ -6,14 +6,15 @@
 //! Latent layout transforms also borrow caller-owned storage; their checked
 //! dimensions do not authorize allocation or execution in the device runtime.
 //!
-//! This crate does not implement a model pipeline, latent initialization, a
-//! random-number generator, or experimentally established Torch/CUDA parity.
+//! Temporal context plans and CPU random draws operate on caller-owned storage.
 
 mod flow_match_euler;
 mod flow_match_lcm;
 mod latent_normalization;
+pub mod mt19937;
 mod spatial_latent;
 mod spatiotemporal_latent;
+pub mod temporal_context;
 
 pub use flow_match_euler::{
     Bf16EulerError, Bf16EulerOperand, Bf16EulerProfile, EulerStep, EulerStepError, FlowMatchEuler,
