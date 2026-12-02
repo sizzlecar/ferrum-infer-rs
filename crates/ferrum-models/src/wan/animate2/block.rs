@@ -139,8 +139,7 @@ pub fn forward_gen(
 }
 fn prepare(config: Configuration) -> Result<WanBlockPlan, VNextError> {
     if matches!(config.branch, Branch::Generation { .. }) && !config.cache_phase.direct()
-        || matches!(config.branch, Branch::Pose { .. })
-            && config.cache_phase == DevicePosePhase::Reproject
+        || matches!(config.branch, Branch::Pose { .. }) && config.cache_phase.reprojects()
     {
         return Err(invalid(
             "device cache phase is incompatible with this block branch",

@@ -69,8 +69,8 @@ pub(super) fn compare(
         "invalid reference pose input"
     );
     let device_cache = probe.filter(|p| p.device);
-    let phase = if device_cache.is_some() {
-        DevicePosePhase::Reproject
+    let phase = if let Some(probe) = device_cache {
+        DevicePosePhase::reproject_for(probe.dtype)
     } else {
         DevicePosePhase::Direct
     };
@@ -98,6 +98,8 @@ pub(super) fn compare(
             Op::HeadRmsNorm,
             Op::AdjacentRope,
             Op::ComfyConvRotW8A8Bias,
+            Op::ComfyPackRows,
+            Op::ComfyUnpackRows,
         ],
     )?;
     let registry = OperationRuntimeRegistry::new(
@@ -108,6 +110,8 @@ pub(super) fn compare(
             Box::new(head_rms_norm_bf16_contract()?),
             Box::new(adjacent_rope_bf16_contract()?),
             Box::new(comfy_convrot_w8a8_bias_bf16_contract()?),
+            Box::new(ComfyConvRotRowOperation::Pack.contract()?),
+            Box::new(ComfyConvRotRowOperation::Unpack.contract()?),
         ],
         providers,
     )?;
@@ -153,8 +157,9 @@ pub(super) fn compare(
     let (outputs, cache_report) = if let Some(probe) = device_cache {
         let key = super::cache::window_key(probe, reference, grid)?;
         let bytes = probe.dtype.block_bytes(&key)?;
-        let mut cache = PoseBranchCache::new(DevicePoseStorage::default(), 1, bytes)?;
-        let cold_plan = block::kv_with_device_cache(layer, grid, DevicePosePhase::Populate)?;
+        let mut cache = PoseBranchCache::new(DevicePoseStorage::new(probe.dtype), 1, bytes)?;
+        let cold_plan =
+            block::kv_with_device_cache(layer, grid, DevicePosePhase::populate_for(probe.dtype))?;
         let mut producer = initialize(&cold_plan)?;
         let cold = probe.cold.tensor("block0.pose.input")?;
         ensure!(
@@ -173,9 +178,10 @@ pub(super) fn compare(
         let PoseCacheSelection::Miss(mut fill) = cache.select(key.clone())? else {
             anyhow::bail!("unexpected initial hit")
         };
-        let (state, cold_kv) = ResidentPoseBlock::populate(
+        let (state, cold_kv) = ResidentPoseBlock::populate_encoded(
             key.clone(),
             layer,
+            probe.dtype,
             ResidentPoseHandoff {
                 producer: &mut producer,
                 consumer: &session,
@@ -200,7 +206,7 @@ pub(super) fn compare(
         (
             outputs,
             Some(
-                json!({"storage":"gpu","dtype":"bf16","resident_bytes":cache.resident_bytes(),"state_mappings":1}),
+                json!({"storage":"gpu","dtype":format!("{:?}",probe.dtype),"resident_bytes":cache.resident_bytes(),"state_mappings":ferrum_models::wan::animate2::pose_cache::device_pose_mappings(probe.dtype)?.len()}),
             ),
         )
     } else {

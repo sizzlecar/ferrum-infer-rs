@@ -109,7 +109,8 @@ pub(super) fn probe<'a>(
         "bf16" => (PoseCacheDtype::Bf16, false),
         "int8" => (PoseCacheDtype::Int8ConvRot, false),
         "gpu-bf16" => (PoseCacheDtype::Bf16, true),
-        _ => anyhow::bail!("cache mode must be bf16, int8 or gpu-bf16"),
+        "gpu-int8" => (PoseCacheDtype::Int8ConvRot, true),
+        _ => anyhow::bail!("cache mode must be bf16, int8, gpu-bf16 or gpu-int8"),
     };
     Ok(CacheProbe {
         cold,

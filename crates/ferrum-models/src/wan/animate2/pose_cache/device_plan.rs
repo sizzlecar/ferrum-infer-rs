@@ -1,4 +1,5 @@
 use super::super::{block, WIDTH};
+use super::PoseCacheDtype;
 use ferrum_runtime::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -15,12 +16,29 @@ pub enum DevicePosePhase {
     Direct,
     Populate,
     Reproject,
+    PopulateInt8,
+    ReprojectInt8,
 }
 impl DevicePosePhase {
     pub(crate) fn direct(&self) -> bool {
         *self == Self::Direct
     }
 
+    pub(crate) fn reprojects(self) -> bool {
+        matches!(self, Self::Reproject | Self::ReprojectInt8)
+    }
+    pub fn populate_for(dtype: PoseCacheDtype) -> Self {
+        match dtype {
+            PoseCacheDtype::Bf16 => Self::Populate,
+            PoseCacheDtype::Int8ConvRot => Self::PopulateInt8,
+        }
+    }
+    pub fn reproject_for(dtype: PoseCacheDtype) -> Self {
+        match dtype {
+            PoseCacheDtype::Bf16 => Self::Reproject,
+            PoseCacheDtype::Int8ConvRot => Self::ReprojectInt8,
+        }
+    }
     pub(crate) fn configure(
         self,
         program: &mut ModelProgram,
@@ -49,6 +67,65 @@ impl DevicePosePhase {
                     initialization: StateInitialization::None,
                     checkpoint: StateCheckpointCapability::Unsupported,
                 });
+            }
+            Self::PopulateInt8 | Self::ReprojectInt8 => {
+                let codes = ProgramValueId::new("value.wan.block.cache_codes")?;
+                let scales = ProgramValueId::new("value.wan.block.cache_scales")?;
+                let code_spec = ProgramTensorSpec {
+                    element_type: ElementType::I8,
+                    ..input.clone()
+                };
+                let scale_spec = ProgramTensorSpec {
+                    dimensions: vec![input.dimensions[0]],
+                    element_type: ElementType::F32,
+                    layout: ResolvedTensorLayout::Contiguous,
+                };
+                specs.insert(codes.clone(), code_spec.clone());
+                specs.insert(scales.clone(), scale_spec.clone());
+                let encoded = vec![codes.clone(), scales.clone()];
+                let encode = self == Self::PopulateInt8;
+                let (op, src, dst) = if encode {
+                    outputs.extend(encoded.iter().cloned());
+                    (ComfyConvRotRowOperation::Pack, vec![x], encoded)
+                } else {
+                    inputs.remove(&x);
+                    for (name, value, tensor) in
+                        [("codes", codes, code_spec), ("scales", scales, scale_spec)]
+                    {
+                        states.push(StateSpec {
+                            id: StateId::new(format!("state.wan.pose_{name}"))?,
+                            value_id: value,
+                            tensor,
+                            lifetime: StateLifetime::Request,
+                            capacity_demand: StateCapacityDemand::FixedPerScope,
+                            initialization: StateInitialization::None,
+                            checkpoint: StateCheckpointCapability::Unsupported,
+                        });
+                    }
+                    (ComfyConvRotRowOperation::Unpack, encoded, vec![x])
+                };
+                let node = ProgramNode {
+                    id: NodeId::new(if encode {
+                        "node.wan.block.pack_pose_input"
+                    } else {
+                        "node.wan.block.unpack_pose_input"
+                    })?,
+                    operation_id: OperationId::new(op.id())?,
+                    required_version: ContractVersion::new(1, 0),
+                    work: ProgramNodeWorkSpec::Fixed,
+                    inputs: src,
+                    outputs: dst,
+                    attributes: BTreeMap::new(),
+                };
+                if encode {
+                    blocks
+                        .last_mut()
+                        .expect("validated nonempty graph")
+                        .nodes
+                        .push(node);
+                } else {
+                    blocks[0].nodes.insert(0, node);
+                }
             }
             Self::Populate => {
                 // D2D initialization consumes a terminal produced port. RowGather
@@ -103,6 +180,27 @@ pub fn device_pose_input_mapping() -> Result<TensorRequestStateMapping, VNextErr
     })
 }
 
+pub fn device_pose_mappings(
+    dtype: PoseCacheDtype,
+) -> Result<Vec<TensorRequestStateMapping>, VNextError> {
+    if dtype == PoseCacheDtype::Bf16 {
+        return Ok(vec![device_pose_input_mapping()?]);
+    }
+    [
+        "value.wan.block.cache_codes",
+        "value.wan.block.cache_scales",
+    ]
+    .into_iter()
+    .map(|name| {
+        let id = ProgramValueId::new(name)?;
+        Ok(TensorRequestStateMapping {
+            source_output: id.clone(),
+            destination_state: id,
+            selection: TensorOutputSelection::Whole,
+        })
+    })
+    .collect()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +226,39 @@ mod tests {
         assert_eq!(b.states()[0].tensor.element_type, ElementType::Bf16);
         assert_eq!(a.states().len(), 0);
         assert_eq!(b.outputs().len(), 2);
+    }
+    #[test]
+    fn int8_state_keeps_codes_and_scale_without_a_bf16_state_copy() {
+        let grid = WanPatchGrid {
+            frames: 2,
+            height: 4,
+            width: 6,
+        };
+        let maps = device_pose_mappings(PoseCacheDtype::Int8ConvRot).unwrap();
+        let cold = kv_with_device_cache(0, grid, DevicePosePhase::PopulateInt8).unwrap();
+        let hot = kv_with_device_cache(0, grid, DevicePosePhase::ReprojectInt8).unwrap();
+        let consumer = hot.family().program();
+        let types = [ElementType::I8, ElementType::F32];
+        for (map, ty) in maps.iter().zip(types) {
+            assert!(cold
+                .family()
+                .program()
+                .outputs()
+                .contains(&map.source_output));
+            let state = consumer
+                .states()
+                .iter()
+                .find(|s| s.value_id == map.destination_state)
+                .unwrap();
+            assert_eq!(state.tensor.element_type, ty);
+        }
+        assert_eq!(consumer.states().len(), 2);
+        assert!(!consumer
+            .inputs()
+            .contains(&ProgramValueId::new(block::X).unwrap()));
+        assert_eq!(
+            consumer.blocks()[0].nodes[0].operation_id.as_str(),
+            ComfyConvRotRowOperation::Unpack.id()
+        );
     }
 }

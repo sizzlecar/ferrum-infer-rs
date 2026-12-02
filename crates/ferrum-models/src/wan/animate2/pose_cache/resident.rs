@@ -1,4 +1,4 @@
-use super::{device_pose_input_mapping, invalid, PoseBlockStorage, PoseCacheDtype, PoseWindowKey};
+use super::{device_pose_mappings, invalid, PoseBlockStorage, PoseCacheDtype, PoseWindowKey};
 use crate::wan::animate2::block;
 use ferrum_execution::{
     component::TensorComponentSession, TensorExecutionOutput, TensorRequestSession,
@@ -13,6 +13,7 @@ use std::{
 /// underlying state allocation together with the original completion fence.
 pub struct ResidentPoseBlock<R: DeviceRuntime> {
     key: PoseWindowKey,
+    dtype: PoseCacheDtype,
     layer: usize,
     request: Arc<Mutex<TensorRequestSession<R>>>,
 }
@@ -20,6 +21,7 @@ impl<R: DeviceRuntime> Clone for ResidentPoseBlock<R> {
     fn clone(&self) -> Self {
         Self {
             key: self.key.clone(),
+            dtype: self.dtype,
             layer: self.layer,
             request: Arc::clone(&self.request),
         }
@@ -39,6 +41,14 @@ impl<R: DeviceRuntime> ResidentPoseBlock<R> {
     pub fn populate(
         key: PoseWindowKey,
         layer: usize,
+        handoff: ResidentPoseHandoff<'_, R>,
+    ) -> Result<(Self, Vec<TensorExecutionOutput>), VNextError> {
+        Self::populate_encoded(key, layer, PoseCacheDtype::Bf16, handoff)
+    }
+    pub fn populate_encoded(
+        key: PoseWindowKey,
+        layer: usize,
+        dtype: PoseCacheDtype,
         handoff: ResidentPoseHandoff<'_, R>,
     ) -> Result<(Self, Vec<TensorExecutionOutput>), VNextError> {
         let spec = key.bf16_spec()?;
@@ -66,12 +76,13 @@ impl<R: DeviceRuntime> ResidentPoseBlock<R> {
                 handoff.request_id,
                 handoff.cold_inputs,
                 &mut request,
-                &[device_pose_input_mapping()?],
+                &device_pose_mappings(dtype)?,
             )
             .map_err(|e| invalid(format!("pose state handoff failed: {e:?}")))?;
         Ok((
             Self {
                 key,
+                dtype,
                 layer,
                 request: Arc::new(Mutex::new(request)),
             },
@@ -91,10 +102,15 @@ impl<R: DeviceRuntime> ResidentPoseBlock<R> {
             .map_err(|e| invalid(format!("resident pose projection failed: {e:?}")))
     }
 }
-pub struct DevicePoseStorage<R: DeviceRuntime>(PhantomData<fn() -> R>);
+pub struct DevicePoseStorage<R: DeviceRuntime>(PoseCacheDtype, PhantomData<fn() -> R>);
+impl<R: DeviceRuntime> DevicePoseStorage<R> {
+    pub fn new(dtype: PoseCacheDtype) -> Self {
+        Self(dtype, PhantomData)
+    }
+}
 impl<R: DeviceRuntime> Default for DevicePoseStorage<R> {
     fn default() -> Self {
-        Self(PhantomData)
+        Self::new(PoseCacheDtype::Bf16)
     }
 }
 impl<R: DeviceRuntime> PoseBlockStorage for DevicePoseStorage<R> {
@@ -102,7 +118,7 @@ impl<R: DeviceRuntime> PoseBlockStorage for DevicePoseStorage<R> {
     type Block = ResidentPoseBlock<R>;
     type Read = ResidentPoseBlock<R>;
     fn block_bytes(&self, window: &PoseWindowKey) -> Result<usize, VNextError> {
-        PoseCacheDtype::Bf16.block_bytes(window)
+        self.0.block_bytes(window)
     }
     fn put(
         &self,
@@ -110,7 +126,7 @@ impl<R: DeviceRuntime> PoseBlockStorage for DevicePoseStorage<R> {
         layer: usize,
         input: &Self::Input,
     ) -> Result<Self::Block, VNextError> {
-        if &input.key != window || input.layer != layer {
+        if &input.key != window || input.layer != layer || input.dtype != self.0 {
             return Err(invalid(
                 "resident pose state belongs to another window or layer",
             ));

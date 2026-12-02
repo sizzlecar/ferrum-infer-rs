@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 mod device_plan;
 mod host;
 mod resident;
-pub use device_plan::{device_pose_input_mapping, DevicePosePhase};
+pub use device_plan::{device_pose_input_mapping, device_pose_mappings, DevicePosePhase};
 pub use host::{HostPoseStorage, PoseCacheDtype};
 pub use resident::{DevicePoseStorage, ResidentPoseBlock, ResidentPoseHandoff};
 
