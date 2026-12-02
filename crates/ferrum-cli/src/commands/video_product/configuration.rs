@@ -5,12 +5,11 @@ use ferrum_engine::{
         fast_h3::{
             assets::FastH3AssetPaths,
             conditioning::FastH3ConditioningReuse,
-            cuda::FastH3CudaConfig,
             denoising::{
                 DenoisingResidencyPolicy, FeedForwardPartitionPolicy, PredictionHandoffPolicy,
             },
         },
-        VideoRequestLimits, VideoServiceConfig,
+        VideoCudaRuntimeConfig, VideoRequestLimits, VideoServiceConfig,
     },
 };
 use ferrum_models::image_input::ImageInputLimits;
@@ -33,7 +32,7 @@ use std::{
 pub(super) struct Configuration {
     pub model: String,
     pub source: Source,
-    pub cuda: FastH3CudaConfig,
+    pub cuda: VideoCudaRuntimeConfig,
     #[serde(default)]
     pub conditioning_reuse: FastH3ConditioningReuse,
     #[serde(default)]

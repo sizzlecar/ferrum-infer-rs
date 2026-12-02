@@ -2,6 +2,10 @@
 //! Model adapters own conditioning, solver and decoder execution; this facade
 //! owns neither a second model loop nor an HTTP job registry.
 
+#[cfg(feature = "cuda")]
+pub mod cuda;
+mod cuda_config;
+pub use cuda_config::VideoCudaRuntimeConfig;
 pub mod fast_h3;
 mod output;
 mod reference;
