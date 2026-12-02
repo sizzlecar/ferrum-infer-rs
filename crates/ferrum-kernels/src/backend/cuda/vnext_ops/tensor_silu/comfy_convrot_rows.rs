@@ -209,6 +209,12 @@ impl Provider {
         }
         let kernels = self.kernels.clone();
         let op = self.op;
+        let elements = rows * width;
+        // Four H4 stages each perform three additions and one scaling per lane.
+        // Pack rotates twice and divides once. Unpack multiplies before rotating.
+        let arithmetic = elements
+            .checked_mul(if op == Op::Pack { 33 } else { 17 })
+            .ok_or("ConvRot row work extent overflow")?;
         CudaDeviceCommand::operation(op.id(), regions, move |stream, regions| {
             let x = regions[0].device_ptr();
             let q = regions[1].device_ptr();
@@ -232,6 +238,7 @@ impl Provider {
             .map(|_| ())
             .map_err(|e| CudaDeviceRuntimeError::driver("ConvRot row codec launch", e))
         })
+        .and_then(|command| command.with_tensor_work(elements, arithmetic, 1, 0))
         .map_err(|e| e.to_string())
     }
 }
