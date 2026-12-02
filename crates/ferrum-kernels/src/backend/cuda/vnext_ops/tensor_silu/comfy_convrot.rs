@@ -35,6 +35,8 @@ fn fused_storage(operation: CudaTensorOperation) -> Option<Storage> {
     match operation {
         CudaTensorOperation::ComfyConvRotW4A8 => Some(Storage::CodebookW4),
         CudaTensorOperation::ComfyConvRotW8A8 => Some(Storage::RotatedI8),
+        #[cfg(ferrum_native_int8_output_bias)]
+        CudaTensorOperation::ComfyConvRotW8A8Bias => Some(Storage::BiasedRotatedI8),
         CudaTensorOperation::ComfyConvRotSwiGluF32W4A8 => Some(Storage::SwiGluCodebookW4),
         CudaTensorOperation::ComfyConvRotSwiGluF32W8A8 => Some(Storage::SwiGluRotatedI8),
         _ => None,

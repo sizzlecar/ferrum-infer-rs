@@ -9,9 +9,10 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 pub const CAPABILITY_ID: &str = "capability.cuda.convrot.cutlass_int8_fused_output";
-pub const OPERATION_IDS: [&str; 4] = [
+pub const OPERATION_IDS: [&str; 5] = [
     COMFY_CONVROT_W4A8_BF16_OPERATION_ID,
     COMFY_CONVROT_W8A8_BF16_OPERATION_ID,
+    COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID,
     COMFY_CONVROT_SWIGLU_F32_W4A8_BF16_OPERATION_ID,
     COMFY_CONVROT_SWIGLU_F32_W8A8_BF16_OPERATION_ID,
 ];
@@ -83,6 +84,12 @@ fn declaration(
             "resource-estimator.cuda.comfy_convrot_w8a8.bf16.cutlass_int8_fused_output",
             3,
         )),
+        COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID => Ok((
+            comfy_convrot_w8a8_bias_bf16_contract()?,
+            "provider.cuda.comfy_convrot_w8a8.bias.bf16.cutlass_int8_fused_output",
+            "resource-estimator.cuda.comfy_convrot_w8a8.bias.bf16.cutlass_int8_fused_output",
+            4,
+        )),
         COMFY_CONVROT_SWIGLU_F32_W4A8_BF16_OPERATION_ID => Ok((
             comfy_convrot_swiglu_f32_w4a8_bf16_contract()?,
             "provider.cuda.comfy_convrot_w4a8.swiglu_f32.bf16.cutlass_int8_fused_output",
@@ -109,6 +116,7 @@ fn descriptor_for(
     let operation_capability = match operation_id {
         COMFY_CONVROT_W4A8_BF16_OPERATION_ID => COMFY_CONVROT_W4A8_BF16_CAPABILITY_ID,
         COMFY_CONVROT_W8A8_BF16_OPERATION_ID => COMFY_CONVROT_W8A8_BF16_CAPABILITY_ID,
+        COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID => COMFY_CONVROT_W8A8_BIAS_BF16_CAPABILITY_ID,
         COMFY_CONVROT_SWIGLU_F32_W4A8_BF16_OPERATION_ID => {
             COMFY_CONVROT_SWIGLU_F32_W4A8_BF16_CAPABILITY_ID
         }

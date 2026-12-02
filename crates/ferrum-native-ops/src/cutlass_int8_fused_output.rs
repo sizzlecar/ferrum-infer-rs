@@ -8,6 +8,10 @@ pub const CUTLASS_INT8_FUSED_OUTPUT_EXPORTS: [&str; 2] = [
     "ferrum_int8_fused_output_prepare_v1",
     "ferrum_int8_fused_output_run_v1",
 ];
+pub const CUTLASS_INT8_FUSED_OUTPUT_BIAS_EXPORTS: [&str; 2] = [
+    "ferrum_int8_fused_output_prepare_bias_v1",
+    "ferrum_int8_fused_output_run_bias_v1",
+];
 pub const CUTLASS_INT8_FUSED_OUTPUT_NUMERICAL_IDENTITY: &str = concat!(
     "cutlass-cb4247394dd82148787aed73e5dc7cef33cbf862;Sm80-int8-tensorop;",
     "tile128x128x64;warp64x64x64;instruction16x8x32;stages3;",
@@ -76,6 +80,13 @@ impl CutlassInt8FusedOutputBindingsV1 {
         &self,
         shape: &CutlassInt8FusedOutputShapeV1,
     ) -> Result<(), CutlassInt8FusedOutputError> {
+        self.validate_with_bias(shape, None)
+    }
+    pub fn validate_with_bias(
+        &self,
+        shape: &CutlassInt8FusedOutputShapeV1,
+        bias: Option<u64>,
+    ) -> Result<(), CutlassInt8FusedOutputError> {
         shape.validate()?;
         let m = u64::from(shape.rows);
         let n = u64::from(shape.outputs);
@@ -96,7 +107,7 @@ impl CutlassInt8FusedOutputBindingsV1 {
                 .ok_or(CutlassInt8FusedOutputError::Span)
         };
         let output_end = checked(self.output, output_bytes, 16)?;
-        for (address, bytes, alignment) in reads {
+        for (address, bytes, alignment) in reads.into_iter().chain(bias.map(|p| (p, n * 2, 16))) {
             let end = checked(address, bytes, alignment)?;
             if self.output < end && address < output_end {
                 return Err(CutlassInt8FusedOutputError::Span);
@@ -182,6 +193,10 @@ mod tests {
             output: 1280,
         };
         valid.validate(&shape).unwrap();
+        valid.validate_with_bias(&shape, Some(1536)).unwrap();
+        for bias in [0, 1537, 1280, u64::MAX - 15] {
+            assert!(valid.validate_with_bias(&shape, Some(bias)).is_err());
+        }
         for output in [0, 257, 256, 512, 768, 1024, u64::MAX - 15] {
             assert!(CutlassInt8FusedOutputBindingsV1 { output, ..valid }
                 .validate(&shape)

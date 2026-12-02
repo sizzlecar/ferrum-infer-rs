@@ -108,7 +108,7 @@ impl Native {
         );
         let mut info = Info::default();
         if let Some(request) = &request {
-            prepare(request, &mut info)?;
+            prepare(request, &mut info, storage.uses_bias())?;
             info.validate()
                 .map_err(|e| CudaDeviceRuntimeError::contract(e.to_string()))?;
         }
@@ -128,6 +128,7 @@ impl Native {
         Ok(Arc::new(Prepared {
             native: Arc::clone(self),
             request,
+            uses_bias: storage.uses_bias(),
             geometry: [shape.rows, shape.outputs, shape.inputs],
             fingerprint,
         }))
@@ -137,6 +138,7 @@ impl Native {
 pub(super) struct Prepared {
     native: Arc<Native>,
     request: Option<NativeShape>,
+    uses_bias: bool,
     geometry: [u64; 3],
     pub(super) fingerprint: String,
 }
@@ -164,6 +166,7 @@ impl Prepared {
         weight: u64,
         row_scale: u64,
         channel_scale: u64,
+        bias: Option<u64>,
         output: u64,
         stream: *mut std::ffi::c_void,
     ) -> Result<(), CudaDeviceRuntimeError> {
@@ -175,6 +178,11 @@ impl Prepared {
                 "ConvRot native launch requires an explicit stream",
             ));
         }
+        if self.uses_bias != bias.is_some() {
+            return Err(CudaDeviceRuntimeError::contract(
+                "fused INT8 bias binding differs from prepared signature",
+            ));
+        }
         let bindings = Bindings {
             activation,
             weight,
@@ -183,10 +191,23 @@ impl Prepared {
             output,
         };
         bindings
-            .validate(request)
+            .validate_with_bias(request, bias)
             .map_err(|e| CudaDeviceRuntimeError::contract(e.to_string()))?;
         #[cfg(feature = "cuda-cutlass-int8-fused-output")]
         {
+            if let Some(bias) = bias {
+                #[cfg(ferrum_native_int8_output_bias)]
+                return status(unsafe {
+                    ferrum_int8_fused_output_run_bias_v1(request, &bindings, bias, stream)
+                });
+                #[cfg(not(ferrum_native_int8_output_bias))]
+                {
+                    let _ = bias;
+                    return Err(CudaDeviceRuntimeError::contract(
+                        "native archive lacks the fused INT8 bias ABI",
+                    ));
+                }
+            }
             status(unsafe { ferrum_int8_fused_output_run_v1(request, &bindings, stream) })
         }
         #[cfg(not(feature = "cuda-cutlass-int8-fused-output"))]
@@ -198,14 +219,26 @@ impl Prepared {
         }
     }
 }
-fn prepare(request: &NativeShape, info: &mut Info) -> Result<(), CudaDeviceRuntimeError> {
+fn prepare(
+    request: &NativeShape,
+    info: &mut Info,
+    uses_bias: bool,
+) -> Result<(), CudaDeviceRuntimeError> {
     #[cfg(feature = "cuda-cutlass-int8-fused-output")]
     {
+        if uses_bias {
+            #[cfg(ferrum_native_int8_output_bias)]
+            return status(unsafe { ferrum_int8_fused_output_prepare_bias_v1(request, info) });
+            #[cfg(not(ferrum_native_int8_output_bias))]
+            return Err(CudaDeviceRuntimeError::contract(
+                "native archive lacks the fused INT8 bias ABI",
+            ));
+        }
         status(unsafe { ferrum_int8_fused_output_prepare_v1(request, info) })
     }
     #[cfg(not(feature = "cuda-cutlass-int8-fused-output"))]
     {
-        let _ = (request, info);
+        let _ = (request, info, uses_bias);
         Err(CudaDeviceRuntimeError::contract(
             "fused INT8 output artifact not compiled",
         ))
@@ -223,6 +256,18 @@ fn status(code: i32) -> Result<(), CudaDeviceRuntimeError> {
 }
 #[cfg(feature = "cuda-cutlass-int8-fused-output")]
 unsafe extern "C" {
+    #[cfg(ferrum_native_int8_output_bias)]
+    fn ferrum_int8_fused_output_prepare_bias_v1(
+        request: *const NativeShape,
+        info: *mut Info,
+    ) -> i32;
+    #[cfg(ferrum_native_int8_output_bias)]
+    fn ferrum_int8_fused_output_run_bias_v1(
+        request: *const NativeShape,
+        bindings: *const Bindings,
+        bias: u64,
+        stream: *mut std::ffi::c_void,
+    ) -> i32;
     fn ferrum_int8_fused_output_prepare_v1(request: *const NativeShape, info: *mut Info) -> i32;
     fn ferrum_int8_fused_output_run_v1(
         request: *const NativeShape,

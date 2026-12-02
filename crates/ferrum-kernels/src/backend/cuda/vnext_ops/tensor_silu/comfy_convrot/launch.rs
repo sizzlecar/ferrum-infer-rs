@@ -93,6 +93,7 @@ pub(super) fn enqueue(
                 weight,
                 row_scales,
                 channel,
+                bias,
                 y,
                 stream.cu_stream() as _,
             )

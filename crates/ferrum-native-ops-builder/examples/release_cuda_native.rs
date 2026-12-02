@@ -343,6 +343,10 @@ fn validate_catalog_extension(
             "provider.cuda.comfy_convrot_w8a8.bf16.cutlass_int8_fused_output",
         ),
         (
+            "operation.comfy_convrot_w8a8.bias.bf16",
+            "provider.cuda.comfy_convrot_w8a8.bias.bf16.cutlass_int8_fused_output",
+        ),
+        (
             "operation.comfy_convrot_w8a8.swiglu_f32.bf16",
             "provider.cuda.comfy_convrot_w8a8.swiglu_f32.bf16.cutlass_int8_fused_output",
         ),

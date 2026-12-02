@@ -19,6 +19,11 @@ extern "C" int ferrum_int8_fused_output_prepare_v1(
     const FerrumInt8OutputShape*, FerrumInt8OutputInfo*);
 extern "C" int ferrum_int8_fused_output_run_v1(
     const FerrumInt8OutputShape*, const FerrumInt8OutputBindings*, void* stream);
+extern "C" int ferrum_int8_fused_output_prepare_bias_v1(
+    const FerrumInt8OutputShape*, FerrumInt8OutputInfo*);
+extern "C" int ferrum_int8_fused_output_run_bias_v1(
+    const FerrumInt8OutputShape*, const FerrumInt8OutputBindings*,
+    uint64_t bias_bf16, void* stream);
 extern "C" int ferrum_int8_output_reference_epilogue_v1(
     const FerrumInt8OutputShape*, const FerrumInt8OutputBindings*,
     uint64_t accumulator, void* stream);
