@@ -3,7 +3,10 @@
 use super::{
     assets::FastH3Assets,
     cuda::{FastH3CudaComposition, FastH3CudaConfig},
-    worker::*,
+    denoising::DenoisingStage,
+};
+use crate::video_generation::worker::{
+    ConditioningOutcome, IterativeVideoWorker, ReadyVideoRequest, VideoWorkerStages,
 };
 use crate::{
     iterative_service::{BatchError, BatchWorker, ServiceError},
@@ -232,7 +235,7 @@ impl FastH3Pipeline {
         }));
         let stages = stages(state, resolver.clone());
         Ok(Self {
-            worker: Box::new(FastH3Worker::new(actor, stages)),
+            worker: Box::new(IterativeVideoWorker::new(actor, stages)),
             host: cuda.host.clone(),
             resolver,
         })
@@ -339,7 +342,7 @@ struct State {
 fn stages(
     state: Arc<Mutex<State>>,
     resolver: FastH3OutputSpecResolver,
-) -> FastH3WorkerStages<Device, PreparedRequest, RequestContext> {
+) -> VideoWorkerStages<Device, PreparedRequest, RequestContext, DenoisingStage<Device>> {
     let prepare_state = state.clone();
     let admit_state = state.clone();
     let condition_state = state.clone();
@@ -348,7 +351,10 @@ fn stages(
     let advance_state = state.clone();
     let preflight_state = state.clone();
     let residency_state = state.clone();
-    FastH3WorkerStages {
+    VideoWorkerStages {
+        maximum_batch_size: std::num::NonZeroUsize::new(2).unwrap(),
+        references: super::REFERENCE_LIMITS,
+        compatible: super::worker::compatible,
         prepare: Box::new(move |request| {
             let mut state = lock(&prepare_state)?;
             if request
@@ -639,7 +645,7 @@ fn stages(
             .map_err(rejected_error)?;
             tracing::debug!(later_input_bytes, usage=?state.cuda.host.usage(),
                 "FastH3 retired conditioning input credit at the completed phase");
-            Ok(ConditioningOutcome::Ready(ReadyFastH3Request {
+            Ok(ConditioningOutcome::Ready(ReadyVideoRequest {
                 continuation,
                 parameters: request.parameters.clone(),
                 host,

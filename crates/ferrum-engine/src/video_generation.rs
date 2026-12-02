@@ -11,6 +11,7 @@ mod output;
 mod reference;
 mod request;
 mod service;
+mod worker;
 pub use output::{RawVideoOutput, VideoGenerationResult, VideoOutputPlan};
 pub use reference::{VideoReference, VideoReferenceKind, VideoReferenceLimits};
 pub use request::{

@@ -8,6 +8,7 @@ enum Refusal {
     Plan,
     RolledBackDynamic,
     Fatal,
+    RetirementFence,
     Host {
         account: HostMemoryAccount,
         attempted: mpsc::Sender<()>,
@@ -46,6 +47,12 @@ impl BatchWorker for CapacityWorker {
 impl DenoisingGenerator for CapacityWorker {
     type Request = TimelineRequest;
     type Output = TimelineOutput;
+    fn retire_request(&mut self, _: &mut DenoisingRequest) -> Result<(), GeneratorError> {
+        if matches!(self.refusal, Refusal::RetirementFence) {
+            return Err(Box::new(OriginalFailure));
+        }
+        Ok(())
+    }
     fn supports_request(&mut self, _: &Self::Request) -> bool {
         true
     }
@@ -84,7 +91,7 @@ impl DenoisingGenerator for CapacityWorker {
                     });
                 }
             }
-        } else if r.len() == 2 {
+        } else if r.len() == 2 && !matches!(self.refusal, Refusal::RetirementFence) {
             self.attempts.fetch_add(1, Ordering::Relaxed);
             // A candidate must keep both its unadvanced continuation and the
             // previous exact B1 owner. The worker may only advance that B1.
@@ -113,7 +120,7 @@ impl DenoisingGenerator for CapacityWorker {
                 }
                 Refusal::RolledBackDynamic => Ok(None),
                 Refusal::Fatal => Err(BatchError::Fatal(Box::new(OriginalFailure))),
-                Refusal::Host { .. } => unreachable!(),
+                Refusal::Host { .. } | Refusal::RetirementFence => unreachable!(),
             };
         }
         self.timeline.try_prepare_batch(r, previous)
@@ -320,5 +327,29 @@ async fn capacity_fallback_does_not_downgrade_original_fatal_owners() {
     assert_eq!(owners._requests.len(), 2);
     // This synthetic failure submitted no native work. Explicitly consume its
     // original owners here; production recovery obligations are unchanged.
+    drop((owners, retired.worker.take()));
+}
+
+#[tokio::test]
+async fn failed_retirement_fence_retains_the_completed_lane_before_decode() {
+    let (_, released) = mpsc::channel();
+    let service = ServiceCore::start(
+        Box::new(worker(Refusal::RetirementFence, None, released)),
+        config(),
+    )
+    .unwrap();
+    let job = service.try_submit(request(1)).unwrap();
+    assert_eq!(
+        job.wait().await.unwrap_err().kind(),
+        ServiceErrorKind::Generation
+    );
+    let mut retired = service.shutdown().await.unwrap();
+    let Some(WorkerFailure::Generation(error)) = retired.failure.take() else {
+        panic!("missing retirement error")
+    };
+    let owners = error.downcast::<steps::FailedOwners>().unwrap();
+    assert!(owners.source.downcast_ref::<OriginalFailure>().is_some());
+    let lane = owners._requests[0].get::<Lane>().unwrap();
+    assert_eq!(lane.cursor, lane.transitions);
     drop((owners, retired.worker.take()));
 }

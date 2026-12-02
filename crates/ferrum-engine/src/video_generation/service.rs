@@ -65,7 +65,6 @@ pub struct VideoService {
 }
 impl VideoService {
     /// Only an actual engine adapter supplies the existing worker protocol.
-    #[cfg(any(test, feature = "cuda-fast-h3"))]
     pub(crate) fn start_worker(
         worker: Box<Worker>,
         config: VideoServiceConfig,
@@ -137,7 +136,6 @@ impl VideoService {
     }
     /// A finite run seals and drains the same core, then waits for the same
     /// encoded result. Even rejected requests retire the supplied real worker.
-    #[cfg(any(test, feature = "cuda-fast-h3"))]
     pub(crate) async fn run_with_worker(
         worker: Box<Worker>,
         config: VideoServiceConfig,
