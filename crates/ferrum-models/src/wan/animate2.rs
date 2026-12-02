@@ -1,5 +1,6 @@
 //! Wan Animate-2 dual-branch diffusion transformer.
 mod checkpoint;
+pub mod conditioning;
 pub use checkpoint::WanAnimate2Checkpoint;
 
 pub const BLOCKS: usize = 40;
