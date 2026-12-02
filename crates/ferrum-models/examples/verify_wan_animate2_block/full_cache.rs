@@ -57,8 +57,7 @@ pub(crate) fn run(
             HostPoseStorage::new(host.clone(), port.clone(), dtype)
                 .with_cuda_pinning(runner.runtime.clone())?,
             BLOCKS,
-            dtype
-                .block_bytes(&key)?
+            host.backing_bytes(dtype.block_bytes(&key)?)?
                 .checked_mul(BLOCKS)
                 .context("cache byte extent")?,
         )?)
