@@ -7,7 +7,10 @@ use crate::video_generation::{
     VideoFrameRate, VideoGenerationParameters, VideoReference, VideoReferenceLimits,
 };
 use ferrum_output::{
-    mp4::{H264AacFragmentedV1, H264SpeedPreset, Mp4EncoderConfig, Mp4Spool, Mp4SpoolLimits},
+    mp4::{
+        AudioTrackSpec, H264AacFragmentedV1, H264SpeedPreset, Mp4EncoderConfig, Mp4Spool,
+        Mp4SpoolLimits,
+    },
     OutputBudget,
 };
 use ferrum_runtime::{HostMemoryClass, HostMemoryClassLimits, HostMemoryLimits};
@@ -41,8 +44,10 @@ fn spec() -> VideoAudioSpec {
         frames: 1,
         fps_numerator: 24,
         fps_denominator: 1,
-        audio_sample_rate: 32000,
-        audio_sample_frames: 7,
+        audio: Some(AudioTrackSpec {
+            sample_rate: 32000,
+            sample_frames: 7,
+        }),
     }
 }
 fn request(host: &HostMemoryAccount, seed: u64) -> VideoGenerationRequest {
@@ -185,10 +190,15 @@ impl BatchWorker for WorkerFixture {
                             .allocate_zeroed(HostMemoryClass::Output, spec().rgb_bytes().unwrap())
                             .unwrap()
                             .freeze(),
-                        self.host
-                            .allocate_zeroed(HostMemoryClass::Output, spec().pcm_bytes().unwrap())
-                            .unwrap()
-                            .freeze(),
+                        Some(
+                            self.host
+                                .allocate_zeroed(
+                                    HostMemoryClass::Output,
+                                    spec().pcm_bytes().unwrap(),
+                                )
+                                .unwrap()
+                                .freeze(),
+                        ),
                         &self.host,
                     )
                     .unwrap()
@@ -352,13 +362,20 @@ fn raw_result_rejects_foreign_host_wrong_class_and_same_extent_wrong_geometry() 
         .allocate_zeroed(HostMemoryClass::Output, spec().pcm_bytes().unwrap())
         .unwrap()
         .freeze();
-    assert!(RawVideoOutput::new(spec(), rgb.clone(), pcm.clone(), &other).is_err());
+    assert!(RawVideoOutput::new(spec(), rgb.clone(), Some(pcm.clone()), &other).is_err());
     let input_class = host
         .allocate_zeroed(HostMemoryClass::InputPreprocess, rgb.len())
         .unwrap()
         .freeze();
-    assert!(RawVideoOutput::new(spec(), input_class, pcm.clone(), &host).is_err());
-    let raw = RawVideoOutput::new(spec(), rgb, pcm, &host).unwrap();
+    assert!(RawVideoOutput::new(spec(), input_class, Some(pcm.clone()), &host).is_err());
+    let silent = VideoAudioSpec {
+        audio: None,
+        ..spec()
+    };
+    assert!(RawVideoOutput::new(silent, rgb.clone(), Some(pcm.clone()), &host).is_err());
+    assert!(RawVideoOutput::new(spec(), rgb.clone(), None, &host).is_err());
+    RawVideoOutput::new(silent, rgb.clone(), None, &host).unwrap();
+    let raw = RawVideoOutput::new(spec(), rgb, Some(pcm), &host).unwrap();
     let mut mismatched = spec();
     mismatched.fps_numerator = 25;
     assert!(raw.validate(&host, mismatched).is_err());

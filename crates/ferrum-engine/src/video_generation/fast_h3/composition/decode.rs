@@ -18,7 +18,7 @@ use ferrum_models::fast_h3::{
     FastH3DenoisingRequest, FastH3PackedLayout, FastH3VideoGeometry,
 };
 use ferrum_models::spatial_tiles::{SpatialTileBatch, SpatialTileGroups};
-use ferrum_output::mp4::VideoAudioSpec;
+use ferrum_output::mp4::{AudioTrackSpec, VideoAudioSpec};
 use ferrum_runtime::*;
 use std::{
     fmt,
@@ -262,8 +262,10 @@ impl PreparedDecoding {
             frames: frames.try_into()?,
             fps_numerator: 24,
             fps_denominator: 1,
-            audio_sample_rate: audio.source().architecture().sampling_rate(),
-            audio_sample_frames: output[3],
+            audio: Some(AudioTrackSpec {
+                sample_rate: audio.source().architecture().sampling_rate(),
+                sample_frames: output[3],
+            }),
         };
         spec.rgb_bytes()
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -438,7 +440,7 @@ impl PreparedDecoding {
             return Ok(None);
         }
         ensure_output(&waveform, self.spec).map_err(DecodingFailure::Validation)?;
-        RawVideoOutput::new(self.spec, rgb, waveform.into_bytes(), host)
+        RawVideoOutput::new(self.spec, rgb, Some(waveform.into_bytes()), host)
             .map(Some)
             .map_err(|error| DecodingFailure::Validation(anyhow::anyhow!(error.to_string())))
     }
@@ -449,8 +451,11 @@ fn ensure_output(
 ) -> Result<()> {
     ensure!(
         waveform.requests() == 1
-            && waveform.samples_per_channel() == spec.audio_sample_frames
-            && waveform.sampling_rate() == spec.audio_sample_rate,
+            && spec.audio
+                == Some(AudioTrackSpec {
+                    sample_rate: waveform.sampling_rate(),
+                    sample_frames: waveform.samples_per_channel()
+                }),
         "actual waveform differs from decoder output plan"
     );
     Ok(())

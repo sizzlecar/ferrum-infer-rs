@@ -17,13 +17,13 @@ use std::task::Waker;
 pub struct RawVideoOutput {
     spec: VideoAudioSpec,
     rgb: ManagedHostBytes,
-    stereo_f32le: ManagedHostBytes,
+    stereo_f32le: Option<ManagedHostBytes>,
 }
 impl RawVideoOutput {
     pub fn new(
         spec: VideoAudioSpec,
         rgb: ManagedHostBytes,
-        stereo_f32le: ManagedHostBytes,
+        stereo_f32le: Option<ManagedHostBytes>,
         host: &HostMemoryAccount,
     ) -> Result<Self, ServiceError> {
         let output = Self {
@@ -42,20 +42,27 @@ impl RawVideoOutput {
         host: &HostMemoryAccount,
         expected: VideoAudioSpec,
     ) -> Result<(), ServiceError> {
+        let expected_pcm = expected.pcm_bytes().map_err(|e| invalid(e.to_string()))?;
+        let valid_audio = match (&self.stereo_f32le, expected.audio) {
+            (None, None) => true,
+            (Some(pcm), Some(_)) => {
+                host.owns(pcm)
+                    && pcm.class() == HostMemoryClass::Output
+                    && pcm.len() == expected_pcm
+            }
+            _ => false,
+        };
         if self.spec != expected
             || !host.owns(&self.rgb)
-            || !host.owns(&self.stereo_f32le)
+            || !valid_audio
             || self.rgb.class() != HostMemoryClass::Output
-            || self.stereo_f32le.class() != HostMemoryClass::Output
             || self.rgb.len() != expected.rgb_bytes().map_err(|e| invalid(e.to_string()))?
-            || self.stereo_f32le.len()
-                != expected.pcm_bytes().map_err(|e| invalid(e.to_string()))?
         {
             return Err(invalid("raw video output differs from its resolved spec or original Output-class Host owners"));
         }
         Ok(())
     }
-    pub(super) fn into_parts(self) -> (ManagedHostBytes, ManagedHostBytes) {
+    pub(super) fn into_parts(self) -> (ManagedHostBytes, Option<ManagedHostBytes>) {
         (self.rgb, self.stereo_f32le)
     }
 }

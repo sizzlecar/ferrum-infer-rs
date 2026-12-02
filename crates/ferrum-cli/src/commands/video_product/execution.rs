@@ -186,8 +186,8 @@ pub(super) async fn run(request: VideoRunRequest) -> Result<(), VideoProductErro
             "output": request.destination,
             "width": spec.width, "height": spec.height, "frames": spec.frames,
             "fps": {"numerator": spec.fps_numerator, "denominator": spec.fps_denominator},
-            "audio_sample_rate": spec.audio_sample_rate,
-            "audio_sample_frames": spec.audio_sample_frames,
+            "audio_sample_rate": spec.audio.map(|track| track.sample_rate),
+            "audio_sample_frames": spec.audio.map(|track| track.sample_frames),
             "container_profile": receipt.container_profile,
             "request_seconds": started.elapsed().as_secs_f64(),
         })

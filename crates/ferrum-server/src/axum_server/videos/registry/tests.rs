@@ -309,8 +309,8 @@ fn concurrent_completed_outputs_reserve_bytes_and_evict_before_copying() {
 async fn real_mp4_completion_releases_encoder_budget_and_survives_restart() {
     use ferrum_output::{
         mp4::{
-            H264AacFragmentedV1, H264SpeedPreset, Mp4Encoder, Mp4EncoderConfig, Mp4Spool,
-            Mp4SpoolLimits, VideoAudioSpec,
+            AudioTrackSpec, H264AacFragmentedV1, H264SpeedPreset, Mp4Encoder, Mp4EncoderConfig,
+            Mp4Spool, Mp4SpoolLimits, VideoAudioSpec,
         },
         OutputBudget,
     };
@@ -326,8 +326,10 @@ async fn real_mp4_completion_releases_encoder_budget_and_survives_restart() {
         frames: 4,
         fps_numerator: 24,
         fps_denominator: 1,
-        audio_sample_rate: 32000,
-        audio_sample_frames: 5400,
+        audio: Some(AudioTrackSpec {
+            sample_rate: 32000,
+            sample_frames: 5400,
+        }),
     };
     let rgb = host
         .allocate_zeroed(
@@ -378,7 +380,7 @@ async fn real_mp4_completion_releases_encoder_budget_and_survives_restart() {
         .try_admit(output.try_open_session().unwrap(), spec)
         .unwrap()
         .unwrap()
-        .start(rgb, pcm)
+        .start(rgb, Some(pcm))
         .unwrap()
         .wait()
         .await

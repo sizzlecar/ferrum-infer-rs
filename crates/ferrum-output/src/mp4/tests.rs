@@ -14,9 +14,11 @@ fn spec() -> VideoAudioSpec {
         frames: 12,
         fps_numerator: 24,
         fps_denominator: 1,
-        audio_sample_rate: 32000,
         // Independent model lengths: the audio tail is longer than 12/24s.
-        audio_sample_frames: 16560,
+        audio: Some(AudioTrackSpec {
+            sample_rate: 32000,
+            sample_frames: 16560,
+        }),
     }
 }
 fn config(ffmpeg: PathBuf) -> Mp4EncoderConfig {
@@ -51,13 +53,15 @@ fn spool(directory: &tempfile::TempDir, bytes: u64) -> Mp4Spool {
     )
     .unwrap()
 }
-fn bytes(spec: VideoAudioSpec) -> (Vec<u8>, Vec<u8>) {
+fn bytes(spec: VideoAudioSpec) -> (Vec<u8>, Option<Vec<u8>>) {
     let rgb = (0..spec.rgb_bytes().unwrap())
         .map(|n| (n.wrapping_mul(73) ^ (n >> 5)) as u8)
         .collect();
-    let pcm = (0..spec.audio_sample_frames * 2)
-        .flat_map(|n| ((n as i32 % 127 - 63) as f32 / 128.0).to_le_bytes())
-        .collect();
+    let pcm = spec.audio.map(|track| {
+        (0..track.sample_frames * 2)
+            .flat_map(|n| ((n as i32 % 127 - 63) as f32 / 128.0).to_le_bytes())
+            .collect()
+    });
     (rgb, pcm)
 }
 
@@ -99,7 +103,7 @@ fn admission_reserves_real_staging_and_buffers_then_refunds_without_starting() {
     assert_eq!(spool_counter.0.load(Ordering::SeqCst), 0);
     assert_eq!(budget.usage().encoded_bytes, config.buffer_bytes().unwrap());
     assert!(permit
-        .start(vec![0u8; 1], vec![0u8; spec.pcm_bytes().unwrap()])
+        .start(vec![0u8; 1], Some(vec![0u8; spec.pcm_bytes().unwrap()]))
         .is_err());
     assert_eq!(store.usage(), Mp4SpoolUsage::default());
     assert!(
@@ -112,6 +116,37 @@ fn admission_reserves_real_staging_and_buffers_then_refunds_without_starting() {
 }
 
 #[test]
+fn video_only_admission_uses_two_files_and_requires_absent_pcm() {
+    let directory = tempfile::tempdir().unwrap();
+    let spec = VideoAudioSpec {
+        audio: None,
+        ..spec()
+    };
+    let config = config(PathBuf::from("/explicit/ffmpeg"));
+    let total = spec.rgb_bytes().unwrap() as u64 + config.maximum_encoded_bytes;
+    let spool = Mp4Spool::create(
+        directory.path().join("spool"),
+        Mp4SpoolLimits {
+            maximum_bytes: total,
+            maximum_files: 2,
+        },
+    )
+    .unwrap();
+    let encoder = Mp4Encoder::new(config, spool.clone()).unwrap();
+    let budget = budget();
+    let permit = encoder
+        .try_admit(budget.try_open_session().unwrap(), spec)
+        .unwrap()
+        .unwrap();
+    assert_eq!(spool.usage().reserved_bytes, total);
+    assert_eq!(spool.usage().reserved_files, 2);
+    assert!(permit
+        .start(vec![0; spec.rgb_bytes().unwrap()], Some(Vec::<u8>::new()))
+        .is_err());
+    assert_refunded(&spool, &budget);
+}
+
+#[test]
 fn media_geometry_and_existing_unowned_spool_are_rejected() {
     let mut invalid = spec();
     invalid.width = 31;
@@ -120,7 +155,7 @@ fn media_geometry_and_existing_unowned_spool_are_rejected() {
     invalid.frames = u64::MAX;
     assert!(invalid.rgb_bytes().is_err());
     invalid = spec();
-    invalid.audio_sample_rate = 44100;
+    invalid.audio.as_mut().unwrap().sample_rate = 44001;
     assert!(invalid.pcm_bytes().is_err());
     let mut overflowing = config(PathBuf::from("/explicit/ffmpeg"));
     overflowing.io_buffer_bytes = u32::MAX as usize;
@@ -187,20 +222,31 @@ async fn output_profile_checks_the_selected_encoder_and_retires_its_files() {
 #[ignore = "requires ffmpeg/libx264/AAC and ffprobe"]
 async fn real_ffmpeg_mp4_decodes_and_last_reader_retains_artifact_capacity() {
     for speed in [H264SpeedPreset::Veryfast, H264SpeedPreset::Ultrafast] {
-        assert_fragmented_audio_video_timing(speed).await;
+        assert_fragmented_timing(speed, spec()).await;
+    }
+    for rate in [None, Some(44100), Some(48000)] {
+        let audio = rate.map(|sample_rate| AudioTrackSpec {
+            sample_rate,
+            sample_frames: u64::from(sample_rate) / 2,
+        });
+        assert_fragmented_timing(
+            H264SpeedPreset::Veryfast,
+            VideoAudioSpec { audio, ..spec() },
+        )
+        .await;
     }
 }
 
-async fn assert_fragmented_audio_video_timing(speed: H264SpeedPreset) {
+async fn assert_fragmented_timing(speed: H264SpeedPreset, spec: VideoAudioSpec) {
     let directory = tempfile::tempdir().unwrap();
     let store = spool(&directory, 4 << 20);
     let mut configuration = config(tool("ffmpeg"));
     configuration.preset.h264_speed = speed;
     let encoder = Mp4Encoder::new(configuration, store.clone()).unwrap();
     let budget = budget();
-    let (rgb, pcm) = bytes(spec());
+    let (rgb, pcm) = bytes(spec);
     let artifact = encoder
-        .try_admit(budget.try_open_session().unwrap(), spec())
+        .try_admit(budget.try_open_session().unwrap(), spec)
         .unwrap()
         .unwrap()
         .start(rgb, pcm)
@@ -211,7 +257,11 @@ async fn assert_fragmented_audio_video_timing(speed: H264SpeedPreset) {
     assert!(artifact.receipt().process.success && artifact.receipt().process.reaped);
     assert_eq!(
         artifact.receipt().container_profile,
-        "h264-aac-fragmented-v1"
+        if spec.audio.is_some() {
+            "h264-aac-fragmented-v1"
+        } else {
+            "h264-fragmented-v1"
+        }
     );
     assert_eq!(
         store.usage().reserved_bytes,
@@ -271,33 +321,36 @@ async fn assert_fragmented_audio_video_timing(speed: H264SpeedPreset) {
         .iter()
         .filter(|frame| frame["media_type"] == "video")
         .collect::<Vec<_>>();
-    assert_eq!(frames.len(), spec().frames as usize);
+    assert_eq!(frames.len(), spec.frames as usize);
     for (index, frame) in frames.iter().enumerate() {
         let timestamp = frame["best_effort_timestamp"].as_i64().unwrap();
         assert_eq!(
-            timestamp * time_numerator * i64::from(spec().fps_numerator),
-            index as i64 * i64::from(spec().fps_denominator) * time_denominator,
+            timestamp * time_numerator * i64::from(spec.fps_numerator),
+            index as i64 * i64::from(spec.fps_denominator) * time_denominator,
             "presentation timestamp differs for {speed:?} frame {index}"
         );
     }
-    let audio = streams.iter().find(|s| s["codec_type"] == "audio").unwrap();
-    assert_eq!(audio["codec_name"], "aac");
-    assert_eq!(audio["sample_rate"], "32000");
-    assert_eq!(audio["channels"], 2);
-    let duration = audio["duration"].as_str().unwrap().parse::<f64>().unwrap();
-    assert!(duration >= spec().audio_sample_frames as f64 / spec().audio_sample_rate as f64);
-    assert!(
-        audio["nb_read_frames"]
-            .as_str()
-            .unwrap()
-            .parse::<usize>()
-            .unwrap()
-            > 0
-    );
+    assert_eq!(streams.len(), 1 + usize::from(spec.audio.is_some()));
+    if let Some(track) = spec.audio {
+        let audio = streams.iter().find(|s| s["codec_type"] == "audio").unwrap();
+        assert_eq!(audio["codec_name"], "aac");
+        assert_eq!(audio["sample_rate"], track.sample_rate.to_string());
+        assert_eq!(audio["channels"], 2);
+        let duration = audio["duration"].as_str().unwrap().parse::<f64>().unwrap();
+        assert!(duration >= track.sample_frames as f64 / track.sample_rate as f64);
+        assert!(
+            audio["nb_read_frames"]
+                .as_str()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+                > 0
+        );
+    }
     let decoded = Command::new(tool("ffmpeg"))
         .args(["-nostdin", "-v", "error", "-xerror", "-i"])
         .arg(&copy)
-        .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+        .args(["-map", "0", "-f", "null", "-"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -399,7 +452,7 @@ async fn real_ffmpeg_cancel_and_drop_retain_original_sources_until_reaping() {
             .try_admit(budget.try_open_session().unwrap(), slow_spec())
             .unwrap()
             .unwrap()
-            .start(wrap(rgb), wrap(pcm))
+            .start(wrap(rgb), pcm.map(wrap))
             .unwrap();
         let control = job.cancellation_handle();
         *shared.lock().unwrap() = Some(control.clone());

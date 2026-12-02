@@ -19,7 +19,7 @@ use ferrum_execution::{
 use ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime;
 use ferrum_models::fast_h3::{vsa::*, *};
 use ferrum_models::spatial_tiles::SpatialTileBatch;
-use ferrum_output::mp4::VideoAudioSpec;
+use ferrum_output::mp4::{AudioTrackSpec, VideoAudioSpec};
 use ferrum_runtime::*;
 use std::{
     any::Any,
@@ -65,10 +65,12 @@ impl FastH3OutputSpecResolver {
             frames: geometry.aligned_frames() as u64,
             fps_numerator: 24,
             fps_denominator: 1,
-            audio_sample_rate: self.audio_sample_rate,
-            audio_sample_frames: (geometry.audio_latents_per_channel() as u64)
-                .checked_mul(self.audio_hop)
-                .context("audio output extent overflow")?,
+            audio: Some(AudioTrackSpec {
+                sample_rate: self.audio_sample_rate,
+                sample_frames: (geometry.audio_latents_per_channel() as u64)
+                    .checked_mul(self.audio_hop)
+                    .context("audio output extent overflow")?,
+            }),
         };
         spec.rgb_bytes()
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -145,6 +147,11 @@ impl FastH3Pipeline {
         limits: FastH3PipelineLimits,
         video_input: ferrum_models::video_input::VideoInputCodec,
     ) -> Result<Self, FastH3PipelineError> {
+        if assets.audio_vae.sampling_rate() != 32_000 {
+            return Err(FastH3PipelineError::preparation(anyhow::anyhow!(
+                "FastH3 output requires the released 32 kHz audio decoder"
+            )));
+        }
         let resolver = FastH3OutputSpecResolver {
             width: limits.maximum_width,
             height: limits.maximum_height,
