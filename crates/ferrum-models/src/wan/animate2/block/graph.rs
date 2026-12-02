@@ -1,4 +1,5 @@
 use super::*;
+mod branches;
 use ferrum_quantization::comfy_convrot::COMFY_CONVROT_CANONICAL_WEIGHT_FORMAT_ID;
 type Id = ProgramValueId;
 type Specs = BTreeMap<Id, ProgramTensorSpec>;
@@ -85,12 +86,19 @@ impl Builder {
         dims: &[u64],
         attrs: Attrs,
     ) -> Result<Id, VNextError> {
+        self.emit_type(label, op, inputs, dims, attrs, ElementType::Bf16)
+    }
+    fn emit_type(
+        &mut self,
+        label: &str,
+        op: &str,
+        inputs: Vec<Id>,
+        dims: &[u64],
+        attrs: Attrs,
+        dtype: ElementType,
+    ) -> Result<Id, VNextError> {
         let id = Id::new(format!("value.wan.block.{label}"))?;
-        if self
-            .specs
-            .insert(id.clone(), spec(dims, ElementType::Bf16))
-            .is_some()
-        {
+        if self.specs.insert(id.clone(), spec(dims, dtype)).is_some() {
             return Err(invalid("duplicate Wan graph value"));
         }
         self.nodes.push(ProgramNode {
@@ -254,10 +262,63 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
     let k = g.emit(
         "k",
         ADJACENT_ROPE_BF16_OPERATION_ID,
-        vec![nk, f],
+        vec![nk, f.clone()],
         &[rows, WIDTH],
         vec![("head_dim", uint(HEAD_DIM))],
     )?;
     let v = g.w8("v", "self_attn.v", &z, rows, WIDTH, WIDTH)?;
-    g.finish(vec![k, v])
+    match c.branch {
+        Branch::Reproject => g.finish(vec![k, v]),
+        branch => {
+            let q = g.w8("raw_q", "self_attn.q", &z, rows, WIDTH, WIDTH)?;
+            let q = g.norm_rms("normalized_q", "self_attn.norm_q", q, rows)?;
+            let q = g.emit(
+                "q",
+                ADJACENT_ROPE_BF16_OPERATION_ID,
+                vec![q, f],
+                &[rows, WIDTH],
+                vec![("head_dim", uint(HEAD_DIM))],
+            )?;
+            let (context, self_attn) = match branch {
+                Branch::Pose { context } => (
+                    context,
+                    g.attention("self_attention", q, k.clone(), v.clone(), rows, rows)?,
+                ),
+                Branch::Generation {
+                    context,
+                    pose,
+                    reference_strength,
+                } => (
+                    context,
+                    g.gen_self(q, k.clone(), v.clone(), c.grid, pose, reference_strength)?,
+                ),
+                Branch::Reproject => unreachable!(),
+            };
+            let ctx = g.input(
+                CONTEXT,
+                &[u64::from(context.image) + u64::from(context.text), WIDTH],
+                ElementType::Bf16,
+            )?;
+            let a = g.w8("self_out", "self_attn.o", &self_attn, rows, WIDTH, WIDTH)?;
+            let a = g.residual("self_residual", x, p.clone(), a, 2, rows)?;
+            let cross = g.cross(a, ctx, context, rows)?;
+            let ff = g.modulate("ffn_input", &cross, &p, &ones, &zeros, 3, rows)?;
+            let fc = g.w8("ffn_up", "ffn.0", &ff, rows, WIDTH, super::super::INNER)?;
+            let ge = g.emit(
+                "ffn_gelu",
+                GELU_TANH_BF16_OPERATION_ID,
+                vec![fc],
+                &[rows, super::super::INNER],
+                vec![],
+            )?;
+            let down = g.w8("ffn_down", "ffn.2", &ge, rows, super::super::INNER, WIDTH)?;
+            let out = g.residual("output", cross, p, down, 5, rows)?;
+            let outputs = if matches!(branch, Branch::Pose { .. }) {
+                vec![out, k, v]
+            } else {
+                vec![out]
+            };
+            g.finish(outputs)
+        }
+    }
 }

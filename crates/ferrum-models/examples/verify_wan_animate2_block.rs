@@ -7,6 +7,9 @@ use std::{path::Path, sync::Arc};
 #[cfg(feature = "cuda")]
 #[path = "verify_wan_animate2_block/cuda.rs"]
 mod cuda;
+#[cfg(feature = "cuda")]
+#[path = "verify_wan_animate2_block/full.rs"]
+mod full;
 
 #[cfg(feature = "cuda")]
 #[path = "verify_wan_animate2_block/cache.rs"]
@@ -24,6 +27,19 @@ fn open(path: &Path) -> Result<SafetensorsArchive> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(feature = "cuda")]
+    if args.first().is_some_and(|a| a == "--full") {
+        let [_, model, capture, cudnn, layers] = args.as_slice() else {
+            anyhow::bail!("usage: verify_wan_animate2_block --full DIT.safetensors COLD.safetensors CUDNN_LIBRARY LAYERS");
+        };
+        let cp = WanAnimate2Checkpoint::new(Arc::new(open(Path::new(model))?))?;
+        let layers = layers.to_str().context("invalid layer count")?.parse()?;
+        println!(
+            "{}",
+            full::run(&cp, &open(Path::new(capture))?, Path::new(cudnn), layers)?
+        );
+        return Ok(());
+    }
     ensure!(
         (1..=2).contains(&args.len()) || (args.len() == 5 && args[2] == "--cache-from"),
         "usage: verify_wan_animate2_block DIT.safetensors [STEP.safetensors [--cache-from COLD.safetensors bf16|int8]]"

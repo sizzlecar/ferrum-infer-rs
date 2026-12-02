@@ -4,7 +4,7 @@ mod checkpoint;
 pub mod conditioning;
 pub mod pose_cache;
 pub mod projections;
-pub use block::{kv_from_input, WanBlockPlan};
+pub use block::{forward_gen, forward_pose, kv_from_input, ContextLengths, WanBlockPlan};
 pub use checkpoint::WanAnimate2Checkpoint;
 
 pub const BLOCKS: usize = 40;

@@ -18,6 +18,31 @@ pub const ONES: &str = "value.wan.block.unit_gamma";
 pub const ZEROS: &str = "value.wan.block.zero_beta";
 pub const K: &str = "value.wan.block.k";
 pub const V: &str = "value.wan.block.v";
+pub const OUTPUT: &str = "value.wan.block.output";
+pub const CONTEXT: &str = "value.wan.block.context";
+pub const POSE_K: &str = "value.wan.block.pose_k";
+pub const POSE_V: &str = "value.wan.block.pose_v";
+const REF_SCALE: &str = "value.wan.block.reference_scale";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextLengths {
+    pub image: u32,
+    pub text: u32,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "branch", rename_all = "snake_case", deny_unknown_fields)]
+enum Branch {
+    Reproject,
+    Pose {
+        context: ContextLengths,
+    },
+    Generation {
+        context: ContextLengths,
+        pose: bool,
+        reference_strength: f32,
+    },
+}
 
 fn invalid(reason: impl std::fmt::Display) -> VNextError {
     VNextError::InvalidExecutionPlan {
@@ -29,6 +54,7 @@ fn invalid(reason: impl std::fmt::Display) -> VNextError {
 struct Configuration {
     layer: usize,
     grid: WanPatchGrid,
+    branch: Branch,
 }
 pub struct WanBlockPlan {
     config: Configuration,
@@ -46,7 +72,64 @@ impl WanBlockPlan {
 /// Reproject the cached pre-block pose input through K/V, full-width K RMS,
 /// and adjacent-pair RoPE. Arguments name the original source layer and grid.
 pub fn kv_from_input(layer: usize, grid: WanPatchGrid) -> Result<WanBlockPlan, VNextError> {
-    let config = Configuration { layer, grid };
+    prepare(Configuration {
+        layer,
+        grid,
+        branch: Branch::Reproject,
+    })
+}
+/// Execute one complete pose block, returning the next residual and this block's K/V.
+pub fn forward_pose(
+    layer: usize,
+    grid: WanPatchGrid,
+    context: ContextLengths,
+) -> Result<WanBlockPlan, VNextError> {
+    prepare(Configuration {
+        layer,
+        grid,
+        branch: Branch::Pose { context },
+    })
+}
+/// Execute one complete generation block. Each non-reference frame may
+/// additionally attend its corresponding pose frame.
+pub fn forward_gen(
+    layer: usize,
+    grid: WanPatchGrid,
+    context: ContextLengths,
+    pose: bool,
+    reference_strength: f32,
+) -> Result<WanBlockPlan, VNextError> {
+    prepare(Configuration {
+        layer,
+        grid,
+        branch: Branch::Generation {
+            context,
+            pose,
+            reference_strength,
+        },
+    })
+}
+fn prepare(config: Configuration) -> Result<WanBlockPlan, VNextError> {
+    match config.branch {
+        Branch::Generation {
+            reference_strength,
+            pose,
+            ..
+        } if !reference_strength.is_finite()
+            || !(0.0..=10.0).contains(&reference_strength)
+            || (pose && config.grid.frames < 2) =>
+        {
+            return Err(invalid(
+                "invalid generation reference strength or pose grid",
+            ))
+        }
+        Branch::Pose { context } | Branch::Generation { context, .. }
+            if context.image == 0 || context.text == 0 =>
+        {
+            return Err(invalid("both Wan I2V context segments must be nonempty"))
+        }
+        _ => {}
+    }
     let family = TypedFamilyRegistration::new(Family(ModelFamilyId::new(FAMILY)?))
         .prepare_with_profile(
             &serde_json::to_value(&config).map_err(invalid)?,
@@ -120,7 +203,7 @@ impl ModelFamilyProvider for Family {
             boundaries.extend(
                 node.outputs
                     .iter()
-                    .map(|id| (id.clone(), ElementType::Bf16)),
+                    .map(|id| (id.clone(), graph.specs[id].element_type)),
             );
         }
         let id = NumericalProfileId::new(PROFILE).map_err(invalid)?;
@@ -187,5 +270,59 @@ mod tests {
             );
         }
         assert!(kv_from_input(BLOCKS, grid).is_err());
+    }
+}
+
+#[cfg(test)]
+mod dual_branch_tests {
+    use super::*;
+    #[test]
+    fn complete_pose_and_generation_blocks_wire_separate_contexts_and_previous_pose_frame() {
+        let c = ContextLengths {
+            image: 257,
+            text: 512,
+        };
+        let p = forward_pose(
+            39,
+            WanPatchGrid {
+                frames: 2,
+                height: 6,
+                width: 8,
+            },
+            c,
+        )
+        .unwrap();
+        assert_eq!(p.family().program().outputs().len(), 3);
+        let g = forward_gen(
+            0,
+            WanPatchGrid {
+                frames: 3,
+                height: 6,
+                width: 8,
+            },
+            c,
+            true,
+            0.75,
+        )
+        .unwrap();
+        let program = g.family().program();
+        let nodes = &program.blocks()[0].nodes;
+        let frames: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.operation_id.as_str() == CROSS_ATTENTION_FUSED_BF16_OPERATION_ID)
+            .collect();
+        assert_eq!(frames.len(), 5);
+        let visible = AttributeId::new("key_run_lengths").unwrap();
+        assert_eq!(
+            frames
+                .iter()
+                .map(|n| n.attributes[&visible].clone())
+                .collect::<Vec<_>>(),
+            [144, 192, 192, 257, 512].map(|n| SemanticValue::Integers(vec![n]))
+        );
+        assert_eq!(
+            g.family().stored_weight_schema().unwrap().components.len(),
+            43
+        );
     }
 }

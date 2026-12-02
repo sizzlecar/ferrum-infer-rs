@@ -1,0 +1,324 @@
+use anyhow::{ensure, Context, Result};
+use ferrum_execution::{
+    component::{
+        CompiledTensorComponent, ComponentInitializationConfig, ComponentWeightSource,
+        TensorComponentPolicy,
+    },
+    TensorExecutionOutput, TensorExecutorConfig,
+};
+use ferrum_kernels::backend::cuda::{
+    vnext_ops::{
+        cuda_tensor_runtime_config, cuda_vnext_tensor_providers_with_cudnn_selection,
+        CudaCudnnOperation, CudaTensorOperation as Op,
+    },
+    vnext_runtime::{
+        CudaCudnnConfig, CudaDeviceRuntime, CudaTensorRuntimeConfig, CudnnSdpaPlanPolicy,
+    },
+};
+use ferrum_models::wan::{
+    animate2::{
+        block, forward_gen, forward_pose, ContextLengths, WanAnimate2Checkpoint, WanBlockPlan,
+        BLOCKS, WIDTH,
+    },
+    rope::WanPatchGrid,
+};
+use ferrum_quantization::SafetensorsArchive;
+use ferrum_runtime::*;
+use half::bf16;
+use serde_json::{json, Value};
+use std::{path::Path, sync::Arc};
+struct Runner {
+    runtime: Arc<CudaDeviceRuntime>,
+    registry: OperationRuntimeRegistry<CudaDeviceRuntime>,
+    catalog: CapabilityCatalog,
+    mat: WeightMaterializerRegistry,
+    policy: TensorComponentPolicy,
+}
+impl Runner {
+    fn new(cudnn: &Path) -> Result<Self> {
+        let budget = 8u64 << 30;
+        let runtime = Arc::new(CudaDeviceRuntime::new_tensor_eager(
+            CudaTensorRuntimeConfig {
+                device: cuda_tensor_runtime_config(0, DeviceId::new("device.cuda.0")?)?,
+                usable_memory_bytes: budget,
+                bootstrap_memory_bytes: 384 << 20,
+                stream_memory_bytes: 64 << 20,
+                maximum_streams: 1,
+                maximum_in_flight_per_stream: 1,
+                maximum_commands_per_submission: 2048,
+                opaque_memory_profile: "wan.animate2.dual_block.verification".into(),
+            },
+        )?);
+        let config = CudaCudnnConfig {
+            library_path: cudnn.canonicalize()?,
+            dependency_libraries: vec![],
+            opaque_memory_bytes: 256 << 20,
+            workspace_limit_bytes: 512 << 20,
+            opaque_memory_profile: "wan.block.cudnn".into(),
+        };
+        let sdpa = CudnnSdpaPlanPolicy {
+            maximum_plans: 64,
+            maximum_live_bindings: 512,
+            opaque_memory_bytes: 256 << 20,
+            workspace_limit_bytes: 512 << 20,
+        };
+        let providers = cuda_vnext_tensor_providers_with_cudnn_selection(
+            &runtime,
+            &config,
+            Some(sdpa),
+            &[CudaCudnnOperation::CrossAttentionBf16],
+            &[
+                Op::AffineLayerNorm,
+                Op::RowGather,
+                Op::BatchedRowConcat,
+                Op::AddcmulFma,
+                Op::HeadRmsNorm,
+                Op::AdjacentRope,
+                Op::ComfyConvRotW8A8Bias,
+                Op::GeluTanh,
+                Op::PlainResidualAdd,
+                Op::CastBf16ToF32,
+                Op::CastF32ToBf16,
+                Op::MultiplyF32,
+            ],
+        )?;
+        let registry = OperationRuntimeRegistry::new(
+            vec![
+                Box::new(affine_layer_norm_bf16_contract()?),
+                Box::new(row_gather_bf16_contract()?),
+                Box::new(batched_row_concat_bf16_contract()?),
+                Box::new(addcmul_fma_bf16_contract()?),
+                Box::new(head_rms_norm_bf16_contract()?),
+                Box::new(adjacent_rope_bf16_contract()?),
+                Box::new(comfy_convrot_w8a8_bias_bf16_contract()?),
+                Box::new(cross_attention_fused_bf16_contract()?),
+                Box::new(gelu_tanh_bf16_contract()?),
+                Box::new(plain_residual_add_bf16_contract()?),
+                Box::new(cast_bf16_to_f32_contract()?),
+                Box::new(cast_f32_to_bf16_contract()?),
+                Box::new(multiply_f32_contract()?),
+            ],
+            providers,
+        )?;
+        let desc = runtime.descriptor();
+        let engine = EngineProviderDescriptor::new(
+            ProviderId::new("provider.engine.wan.full")?,
+            ContractVersion::new(1, 0),
+            desc.runtime_implementation_fingerprint.clone(),
+            desc.id.clone(),
+            desc.capabilities.clone(),
+        )?;
+        let mat = WeightMaterializerRegistry::identity_only()?;
+        let catalog =
+            mat.augment_catalog(registry.capability_catalog(desc.clone(), vec![engine])?)?;
+        let policy = TensorComponentPolicy::new(
+            budget,
+            desc.dynamic_storage_profiles.iter().copied().collect(),
+        )?;
+        Ok(Self {
+            runtime,
+            registry,
+            catalog,
+            mat,
+            policy,
+        })
+    }
+    fn execute(
+        &self,
+        cp: &WanAnimate2Checkpoint,
+        plan: &WanBlockPlan,
+        host: &HostMemoryAccount,
+        inputs: Vec<ManagedHostTensor>,
+    ) -> Result<Vec<TensorExecutionOutput>> {
+        let compiled = CompiledTensorComponent::compile(
+            plan.family().clone(),
+            &self.registry,
+            &self.catalog,
+            &self.policy,
+            &self.mat,
+            plan.compile_options(),
+        )?;
+        let mut session = compiled
+            .initialize(
+                self.runtime.clone(),
+                host.clone(),
+                ComponentWeightSource::Stored(cp.weight_source()),
+                ComponentInitializationConfig {
+                    run_id: RunId::new("run.wan.full.init")?,
+                    request_id: RequestIdentity::new("request.wan.full.init")?,
+                    transaction_id: TransactionId::new("transaction.wan.full.init")?,
+                    static_policy: StaticInitializationPolicy::new(8 << 20, 64)?,
+                    executor: TensorExecutorConfig::default(),
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("initialize Wan full block: {e:?}"))?;
+        let outputs = session
+            .execute(
+                RunId::new("run.wan.full.execute")?,
+                RequestIdentity::new("request.wan.full.execute")?,
+                inputs,
+            )
+            .map_err(|e| anyhow::anyhow!("execute Wan full block: {e:?}"))?;
+        ensure!(
+            matches!(
+                session
+                    .close()
+                    .map_err(|e| anyhow::anyhow!("close Wan full block: {:?}", e.failure()))?,
+                PlanRuntimeCloseOutcome::Closed(_)
+            ),
+            "Wan block retains device owners"
+        );
+        Ok(outputs)
+    }
+}
+fn owned(
+    host: &HostMemoryAccount,
+    a: &SafetensorsArchive,
+    name: &str,
+    shape: &[u64],
+) -> Result<ManagedHostBytes> {
+    let t = a.tensor(name)?;
+    ensure!(
+        t.shape() == shape && t.dtype() == safetensors::Dtype::BF16,
+        "unexpected dtype or shape for {name}"
+    );
+    let mut bytes = host.allocate_zeroed(HostMemoryClass::InputPreprocess, t.bytes().len())?;
+    bytes.as_mut().copy_from_slice(t.bytes());
+    Ok(bytes.freeze())
+}
+fn time(a: &SafetensorsArchive, name: &str) -> Result<Vec<bf16>> {
+    let t = a.tensor(name)?;
+    ensure!(
+        t.shape() == [1, 1, 6, WIDTH] && t.dtype() == safetensors::Dtype::BF16,
+        "unexpected time projection for {name}"
+    );
+    Ok(t.bytes()
+        .chunks_exact(2)
+        .map(|b| bf16::from_le_bytes([b[0], b[1]]))
+        .collect())
+}
+fn read(out: &[TensorExecutionOutput], id: &str) -> Result<ManagedHostBytes> {
+    Ok(out
+        .iter()
+        .find(|o| o.value_id().as_str() == id)
+        .with_context(|| format!("missing output {id}"))?
+        .bytes()
+        .clone())
+}
+fn measure(a: &ManagedHostBytes, b: &[u8]) -> Result<Value> {
+    ensure!(
+        a.len() == b.len() && a.len() % 2 == 0,
+        "incompatible BF16 capture"
+    );
+    let mut xx = 0.;
+    let mut yy = 0.;
+    let mut xy = 0.;
+    let mut error = 0.;
+    let mut max = 0f64;
+    for (x, y) in a.bytes().chunks_exact(2).zip(b.chunks_exact(2)) {
+        let x = f64::from(bf16::from_le_bytes([x[0], x[1]]).to_f32());
+        let y = f64::from(bf16::from_le_bytes([y[0], y[1]]).to_f32());
+        ensure!(x.is_finite() && y.is_finite(), "nonfinite block residual");
+        xx += x * x;
+        yy += y * y;
+        xy += x * y;
+        error += (x - y).powi(2);
+        max = max.max((x - y).abs());
+    }
+    ensure!(xx > 0. && yy > 0., "zero block residual");
+    Ok(
+        json!({"elements":a.len()/2,"cosine":xy/(xx*yy).sqrt(),"relative_l2":(error/yy).sqrt(),"max_abs":max}),
+    )
+}
+pub(super) fn run(
+    cp: &WanAnimate2Checkpoint,
+    a: &SafetensorsArchive,
+    cudnn: &Path,
+    layers: usize,
+) -> Result<Value> {
+    ensure!(
+        (1..=BLOCKS).contains(&layers),
+        "expected 1..40 original blocks"
+    );
+    let src = a.tensor("dit.x")?;
+    let [1, 36, t, h, w] = *src.shape() else {
+        anyhow::bail!("invalid source clip");
+    };
+    ensure!(t >= 2 && h % 2 == 0 && w % 2 == 0, "invalid patch grid");
+    let gen = WanPatchGrid {
+        frames: t.try_into()?,
+        height: (h / 2).try_into()?,
+        width: (w / 2).try_into()?,
+    };
+    let pose = WanPatchGrid {
+        frames: gen.frames - 1,
+        ..gen
+    };
+    let capacity = 4usize << 30;
+    let host = HostMemoryAccount::new(HostMemoryLimits::new(
+        capacity,
+        HostMemoryClassLimits {
+            input_preprocess_bytes: capacity,
+            output_bytes: capacity,
+            transfer_staging_bytes: 64 << 20,
+            weight_backing_bytes: capacity,
+        },
+    )?);
+    let lengths = ContextLengths {
+        image: a.tensor("dit.clip_fea")?.shape()[1].try_into()?,
+        text: a.tensor("dit.context")?.shape()[1].try_into()?,
+    };
+    let context_rows = u64::from(lengths.image) + u64::from(lengths.text);
+    let mut p = owned(&host, a, "block0.pose.input", &[1, pose.rows()?, WIDTH])?;
+    let mut g = owned(&host, a, "block0.gen.input", &[1, gen.rows()?, WIDTH])?;
+    let ep = time(a, "block0.pose.time_projection")?;
+    let eg = time(a, "block0.gen.time_projection")?;
+    let pc = owned(&host, a, "block0.pose.context", &[1, context_rows, WIDTH])?;
+    let gc = owned(&host, a, "block0.gen.context", &[1, context_rows, WIDTH])?;
+    let runner = Runner::new(cudnn)?;
+    let mut report = json!({"executed_blocks":layers,"grid":gen,"stage_comparisons":{}});
+    for i in 0..layers {
+        let pp = forward_pose(i, pose, lengths)?;
+        let mut out = runner.execute(
+            cp,
+            &pp,
+            &host,
+            pp.pose_forward_inputs(cp, &host, p, &ep, pc.clone())?,
+        )?;
+        p = read(&out, block::OUTPUT)?;
+        let pk = read(&out, block::K)?;
+        let pv = read(&out, block::V)?;
+        out.clear();
+        let gp = forward_gen(i, gen, lengths, true, 1.0)?;
+        let out = runner.execute(
+            cp,
+            &gp,
+            &host,
+            gp.generation_inputs(cp, &host, g, &eg, gc.clone(), Some((pk, pv)), 1.0)?,
+        )?;
+        g = read(&out, block::OUTPUT)?;
+        for (tag, bytes) in [("pose", &p), ("gen", &g)] {
+            let name = format!("block{i}.{tag}.output");
+            if a.tensor_names().any(|n| n == name) {
+                let t = a.tensor(&name)?;
+                ensure!(
+                    t.dtype() == safetensors::Dtype::BF16
+                        && t.shape()
+                            == [
+                                1,
+                                if tag == "pose" {
+                                    pose.rows()?
+                                } else {
+                                    gen.rows()?
+                                },
+                                WIDTH
+                            ],
+                    "bad {name} reference"
+                );
+                report["stage_comparisons"][&name] = measure(bytes, t.bytes())?;
+            }
+        }
+        eprintln!("completed Wan pose and generation block {i}");
+    }
+    Ok(report)
+}
