@@ -1,8 +1,9 @@
+mod stream;
 mod temporal;
 use super::{
     invalid,
     topology::{layers, Layer},
-    weights, WanVaeConfig, WanVaeFamily,
+    weights, WanVaeConfig, WanVaeFamily, WanVaePhase,
 };
 use ferrum_runtime::*;
 use std::collections::BTreeMap;
@@ -18,12 +19,16 @@ struct FrameTensor {
 }
 #[derive(Default)]
 struct Graph {
+    phase: WanVaePhase,
+    cache_inputs: Specs,
+    cache_outputs: Specs,
     nodes: Vec<ProgramNode>,
     specs: Specs,
     maps: BTreeMap<ProgramValueId, PlaneMap>,
 }
 pub(super) struct Built {
     pub program: ModelProgram,
+    pub cache_outputs: Specs,
     pub specs: Specs,
     pub maps: BTreeMap<ProgramValueId, PlaneMap>,
 }
@@ -129,10 +134,15 @@ impl Graph {
         out: u64,
         k: u64,
     ) -> Result<FrameTensor, VNextError> {
-        let halo;
-        let x = if k > 1 && x.dims[0] > 1 {
-            halo = self.halo(&format!("{n}.history"), x, Window::Causal)?;
-            &halo
+        let staged;
+        let x = if k == 1 {
+            x
+        } else if self.phase != WanVaePhase::Whole {
+            staged = self.causal_stream(n, x)?;
+            &staged
+        } else if x.dims[0] > 1 {
+            staged = self.halo(&format!("{n}.history"), x, Window::Causal)?;
+            &staged
         } else {
             x
         };
@@ -255,7 +265,10 @@ enum SpatialKernel {
 }
 pub(super) fn build(c: &WanVaeConfig) -> Result<Built, VNextError> {
     c.validate()?;
-    let mut g = Graph::default();
+    let mut g = Graph {
+        phase: c.phase,
+        ..Graph::default()
+    };
     let mut x = FrameTensor {
         id: ProgramValueId::new(WanVaeFamily::INPUT_ID)?,
         dims: c.input_dims(),
@@ -277,14 +290,18 @@ pub(super) fn build(c: &WanVaeConfig) -> Result<Built, VNextError> {
                     channels,
                     SpatialKernel::Down,
                 )?;
-                if temporal && y.dims[0] > 1 {
+                if temporal && g.phase != WanVaePhase::Whole {
+                    g.stream_resample(&n, &y, false)?
+                } else if temporal && y.dims[0] > 1 {
                     g.resample_time(&n, &y, false)?
                 } else {
                     y
                 }
             }
             Up { channels, temporal } => {
-                if temporal && x.dims[0] > 1 {
+                if temporal && g.phase != WanVaePhase::Whole {
+                    x = g.stream_resample(&n, &x, true)?;
+                } else if temporal && x.dims[0] > 1 {
                     x = g.resample_time(&n, &x, true)?;
                 }
                 let y = g.spatial_gather(&format!("{n}.resample.0"), &x, channels, 2)?;
@@ -317,6 +334,9 @@ pub(super) fn build(c: &WanVaeConfig) -> Result<Built, VNextError> {
     for id in g.maps.keys() {
         inputs.insert(id.clone(), g.specs[id].clone());
     }
+    inputs.extend(g.cache_inputs);
+    let mut output_ids = vec![x.id];
+    output_ids.extend(g.cache_outputs.keys().cloned());
     let program = ModelProgram::new(
         ModelFamilyId::new(WanVaeFamily::FAMILY_ID)?,
         inputs.keys().cloned().collect(),
@@ -326,11 +346,12 @@ pub(super) fn build(c: &WanVaeConfig) -> Result<Built, VNextError> {
         }],
         vec![],
         references,
-        vec![x.id],
+        output_ids,
     )?
     .with_input_tensor_specs(inputs)?;
     Ok(Built {
         program,
+        cache_outputs: g.cache_outputs,
         specs: g.specs,
         maps: g.maps,
     })

@@ -3,17 +3,30 @@ use ferrum_runtime::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WanVaePhase {
+    #[default]
+    Whole,
+    /// One RGB frame or one latent, plus the initial per-layer histories.
+    First,
+    /// Four RGB frames or one latent, plus the rolling per-layer histories.
+    Continue,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "WireConfig")]
 pub struct WanVaeConfig {
     pub(super) direction: WanVaeDirection,
     pub(super) frames: u64,
+    pub(super) phase: WanVaePhase,
     height: u64,
     width: u64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireConfig {
+    #[serde(default)]
+    phase: WanVaePhase,
     direction: WanVaeDirection,
     frames: u64,
     height: u64,
@@ -22,7 +35,15 @@ struct WireConfig {
 impl TryFrom<WireConfig> for WanVaeConfig {
     type Error = VNextError;
     fn try_from(w: WireConfig) -> Result<Self, VNextError> {
-        Self::new(w.direction, w.frames, w.height, w.width)
+        let c = Self {
+            direction: w.direction,
+            frames: w.frames,
+            height: w.height,
+            width: w.width,
+            phase: w.phase,
+        };
+        c.validate()?;
+        Ok(c)
     }
 }
 impl WanVaeConfig {
@@ -34,6 +55,7 @@ impl WanVaeConfig {
         width: u64,
     ) -> Result<Self, VNextError> {
         let c = Self {
+            phase: WanVaePhase::Whole,
             direction,
             frames,
             height,
@@ -42,9 +64,38 @@ impl WanVaeConfig {
         c.validate()?;
         Ok(c)
     }
+    /// Compile one reusable chunk of a causal stream. Use First once, then
+    /// Continue once per four further pixel frames.
+    pub fn stream_chunk(
+        direction: WanVaeDirection,
+        phase: WanVaePhase,
+        height: u64,
+        width: u64,
+    ) -> Result<Self, VNextError> {
+        let frames = match phase {
+            WanVaePhase::Whole => {
+                return Err(invalid("use the complete clip constructor for Whole"))
+            }
+            WanVaePhase::First => 1,
+            WanVaePhase::Continue => 4,
+        };
+        let c = Self {
+            direction,
+            frames,
+            height,
+            width,
+            phase,
+        };
+        c.validate()?;
+        Ok(c)
+    }
     pub(super) fn validate(&self) -> Result<(), VNextError> {
-        if self.frames == 0
-            || (self.frames - 1) % 4 != 0
+        let valid_clock = match self.phase {
+            WanVaePhase::Whole => self.frames > 0 && (self.frames - 1) % 4 == 0,
+            WanVaePhase::First => self.frames == 1,
+            WanVaePhase::Continue => self.frames == 4,
+        };
+        if !valid_clock
             || self.height == 0
             || self.width == 0
             || self.height % 8 != 0

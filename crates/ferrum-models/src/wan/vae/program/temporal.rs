@@ -10,6 +10,10 @@ pub(super) enum Window {
     /// chunk starts with empty history for the temporal convolution.
     Up,
     First,
+    LastOne,
+    LastTwo,
+    ZeroTwo,
+    Valid,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -25,6 +29,10 @@ impl PlaneMap {
             Window::Down => "down",
             Window::Up => "up",
             Window::First => "first",
+            Window::LastOne => "last_one",
+            Window::LastTwo => "last_two",
+            Window::ZeroTwo => "zero_two",
+            Window::Valid => "valid",
         };
         ProgramValueId::new(format!(
             "value.wan.vae.map.{kind}.{}.{}",
@@ -36,7 +44,9 @@ impl PlaneMap {
             Window::Causal => [self.frames, 3 * self.channels],
             Window::Down => [(self.frames - 1) / 2, 3 * self.channels],
             Window::Up => [self.frames - 1, 3 * self.channels],
-            Window::First => [1, self.channels],
+            Window::First | Window::LastOne => [1, self.channels],
+            Window::LastTwo | Window::ZeroTwo => [2, self.channels],
+            Window::Valid => [self.frames - 2, 3 * self.channels],
         }
     }
     fn rows(self) -> u64 {
@@ -46,8 +56,16 @@ impl PlaneMap {
     // Input plane IDs run (time,channel). Conv2d's input channels run
     // (original input channel,temporal kernel tap) in OITHW weight order.
     fn source(self, row: u64) -> i32 {
-        if self.kind == Window::First {
-            return row as i32;
+        match self.kind {
+            Window::First => return row as i32,
+            Window::LastOne => return ((self.frames - 1) * self.channels + row) as i32,
+            Window::LastTwo => {
+                return (self.frames * self.channels + row)
+                    .checked_sub(2 * self.channels)
+                    .map_or(-1, |r| r as i32)
+            }
+            Window::ZeroTwo => return -1,
+            _ => {}
         }
         let k = row % 3;
         let ch = (row / 3) % self.channels;
@@ -56,7 +74,8 @@ impl PlaneMap {
             Window::Causal => (out + k).checked_sub(2),
             Window::Down => Some(2 * out + k),
             Window::Up => (out + k).checked_sub(2).map(|v| v + 1),
-            Window::First => unreachable!(),
+            Window::Valid => Some(out + k),
+            Window::First | Window::LastOne | Window::LastTwo | Window::ZeroTwo => unreachable!(),
         };
         t.map_or(-1, |t| (t * self.channels + ch) as i32)
     }
@@ -89,7 +108,11 @@ impl PlaneMap {
 }
 
 impl Graph {
-    fn planes(&mut self, n: &str, x: &FrameTensor) -> Result<ProgramValueId, VNextError> {
+    pub(super) fn planes(
+        &mut self,
+        n: &str,
+        x: &FrameTensor,
+    ) -> Result<ProgramValueId, VNextError> {
         let [t, c, h, w] = x.dims;
         self.emit(
             n,
@@ -99,7 +122,7 @@ impl Graph {
             attrs([])?,
         )
     }
-    fn to_image(
+    pub(super) fn to_image(
         &mut self,
         n: &str,
         rows: ProgramValueId,

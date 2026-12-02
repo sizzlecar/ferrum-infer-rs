@@ -22,7 +22,7 @@ mod family;
 mod io;
 mod program;
 mod weights;
-pub use family::{WanVaeConfig, WanVaeFamily};
+pub use family::{WanVaeConfig, WanVaeFamily, WanVaePhase};
 pub use weights::WanVaeWeightSource;
 
 fn invalid(reason: impl std::fmt::Display) -> ferrum_runtime::VNextError {
@@ -32,3 +32,6 @@ fn invalid(reason: impl std::fmt::Display) -> ferrum_runtime::VNextError {
         reason: reason.to_string(),
     }
 }
+
+mod stream;
+pub use stream::{WanVaeChunk, WanVaeStream};
