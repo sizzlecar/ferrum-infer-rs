@@ -17,3 +17,17 @@ pub enum WanVaeDirection {
     Encode,
     Decode,
 }
+
+mod family;
+mod program;
+mod weights;
+pub use family::{WanVaeConfig, WanVaeFamily};
+pub use weights::WanVaeWeightSource;
+
+fn invalid(reason: impl std::fmt::Display) -> ferrum_runtime::VNextError {
+    ferrum_runtime::VNextError::InvalidModelConfig {
+        family_id: WanVaeFamily::FAMILY_ID.into(),
+        field: "vae".into(),
+        reason: reason.to_string(),
+    }
+}
