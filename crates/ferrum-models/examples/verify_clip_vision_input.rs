@@ -45,12 +45,13 @@ fn main() -> Result<()> {
     let reference = archive.tensor("pixel_values")?;
     ensure!(
         reference.dtype() == safetensors::Dtype::F32
-            && reference.shape() == [1, 3, IMAGE_SIZE, IMAGE_SIZE]
+            && reference.shape() == [1, 3, IMAGE_SIZE as u64, IMAGE_SIZE as u64]
             && reference.bytes().len() == pixels.len(),
         "reference pixel_values must be F32 NCHW"
     );
     let mut max_abs = 0.0_f32;
     let mut differing = 0usize;
+    let mut above_float_roundoff = 0usize;
     let mut error_sq = 0.0;
     let mut reference_sq = 0.0;
     for (actual, expected) in pixels
@@ -66,6 +67,7 @@ fn main() -> Result<()> {
         );
         let delta = actual - expected;
         differing += usize::from(delta != 0.0);
+        above_float_roundoff += usize::from(delta.abs() > 1e-5);
         max_abs = max_abs.max(delta.abs());
         error_sq += f64::from(delta).powi(2);
         reference_sq += f64::from(expected).powi(2);
@@ -73,7 +75,7 @@ fn main() -> Result<()> {
     println!(
         "{}",
         serde_json::json!({"width":image.width(),"height":image.height(),"elements":pixels.len()/4,
-        "differing":differing,"max_abs":max_abs,"relative_l2":(error_sq/reference_sq).sqrt()})
+        "differing":differing,"abs_error_above_1e_5":above_float_roundoff,"max_abs":max_abs,"relative_l2":(error_sq/reference_sq).sqrt()})
     );
     Ok(())
 }
