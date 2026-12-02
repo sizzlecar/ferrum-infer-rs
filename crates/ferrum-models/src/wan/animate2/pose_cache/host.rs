@@ -59,6 +59,7 @@ impl PoseBlockStorage for HostPoseStorage {
     fn put(
         &self,
         window: &PoseWindowKey,
+        _layer: usize,
         input: &ManagedHostTensor,
     ) -> Result<Self::Block, VNextError> {
         if input.tensor() != &window.bf16_spec()? {

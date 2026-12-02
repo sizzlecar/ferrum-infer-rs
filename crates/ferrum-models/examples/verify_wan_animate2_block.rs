@@ -51,7 +51,7 @@ fn main() -> Result<()> {
     }
     ensure!(
         (1..=2).contains(&args.len()) || (args.len() == 5 && args[2] == "--cache-from"),
-        "usage: verify_wan_animate2_block DIT.safetensors [STEP.safetensors [--cache-from COLD.safetensors bf16|int8]]"
+        "usage: verify_wan_animate2_block DIT.safetensors [STEP.safetensors [--cache-from COLD.safetensors bf16|int8|gpu-bf16]]"
     );
     let checkpoint = WanAnimate2Checkpoint::new(Arc::new(open(Path::new(&args[0]))?))?;
     let source = checkpoint.weight_source();
@@ -65,10 +65,7 @@ fn main() -> Result<()> {
         {
             let cold = args.get(3).map(|p| open(Path::new(p))).transpose()?;
             let probe = match cold.as_ref() {
-                Some(cold) => Some(cache::CacheProbe {
-                    cold,
-                    dtype: cache::dtype(&args[4])?,
-                }),
+                Some(cold) => Some(cache::probe(cold, &args[4])?),
                 None => None,
             };
             println!(

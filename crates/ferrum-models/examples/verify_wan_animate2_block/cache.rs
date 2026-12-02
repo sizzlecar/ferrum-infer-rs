@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 pub(super) struct CacheProbe<'a> {
     pub(super) cold: &'a SafetensorsArchive,
     pub(super) dtype: PoseCacheDtype,
+    pub(super) device: bool,
 }
 
 /// Start from the previous diffusion call. The reference hit tensor is used
@@ -36,20 +37,7 @@ pub(super) fn read(
             && hot_input.shape() == cold.shape(),
         "cache probe requires cold and hit BF16 captures of the same geometry"
     );
-    let pose = probe.cold.tensor("dit.pose_latents")?;
-    let next_pose = hot.tensor("dit.pose_latents")?;
-    ensure!(
-        pose.dtype() == next_pose.dtype()
-            && pose.shape() == next_pose.shape()
-            && pose.bytes() == next_pose.bytes(),
-        "cold and hit captures use different pose conditioning"
-    );
-    let key = PoseWindowKey::new(
-        Sha256::digest(pose.bytes()).into(),
-        (0..grid.frames as usize).collect(),
-        (rows / u64::from(grid.frames)).try_into()?,
-        WIDTH.try_into()?,
-    )?;
+    let key = window_key(probe, hot, grid)?;
     let port = ProgramValueId::new(block::X)?;
     let bytes = probe.dtype.block_bytes(&key)?;
     let storage = HostPoseStorage::new(host.clone(), port.clone(), probe.dtype);
@@ -92,10 +80,40 @@ pub(super) fn read(
         "decoded_elements":cold.bytes().len()/2,"unequal_bf16_elements":unequal,"max_abs":max_absolute});
     Ok((x.bytes().clone(), result))
 }
-pub(super) fn dtype(raw: &std::ffi::OsStr) -> Result<PoseCacheDtype> {
-    match raw.to_str().context("invalid cache dtype")? {
-        "bf16" => Ok(PoseCacheDtype::Bf16),
-        "int8" => Ok(PoseCacheDtype::Int8ConvRot),
-        _ => anyhow::bail!("cache dtype must be bf16 or int8"),
-    }
+pub(super) fn window_key(
+    probe: &CacheProbe<'_>,
+    hot: &SafetensorsArchive,
+    grid: WanPatchGrid,
+) -> Result<PoseWindowKey> {
+    let pose = probe.cold.tensor("dit.pose_latents")?;
+    let next_pose = hot.tensor("dit.pose_latents")?;
+    ensure!(
+        pose.dtype() == next_pose.dtype()
+            && pose.shape() == next_pose.shape()
+            && pose.bytes() == next_pose.bytes(),
+        "cold and hit captures use different pose conditioning"
+    );
+    Ok(PoseWindowKey::new(
+        Sha256::digest(pose.bytes()).into(),
+        (0..grid.frames as usize).collect(),
+        (grid.rows()? / u64::from(grid.frames)).try_into()?,
+        WIDTH.try_into()?,
+    )?)
+}
+
+pub(super) fn probe<'a>(
+    cold: &'a SafetensorsArchive,
+    raw: &std::ffi::OsStr,
+) -> Result<CacheProbe<'a>> {
+    let (dtype, device) = match raw.to_str().context("invalid cache dtype")? {
+        "bf16" => (PoseCacheDtype::Bf16, false),
+        "int8" => (PoseCacheDtype::Int8ConvRot, false),
+        "gpu-bf16" => (PoseCacheDtype::Bf16, true),
+        _ => anyhow::bail!("cache mode must be bf16, int8 or gpu-bf16"),
+    };
+    Ok(CacheProbe {
+        cold,
+        dtype,
+        device,
+    })
 }

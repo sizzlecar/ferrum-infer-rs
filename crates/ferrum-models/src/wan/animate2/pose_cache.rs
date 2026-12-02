@@ -5,8 +5,10 @@ use ferrum_runtime::{ElementType, ResolvedTensorLayout, ResolvedTensorSpec, VNex
 use std::collections::VecDeque;
 mod device_plan;
 mod host;
+mod resident;
 pub use device_plan::{device_pose_input_mapping, DevicePosePhase};
 pub use host::{HostPoseStorage, PoseCacheDtype};
+pub use resident::{DevicePoseStorage, ResidentPoseBlock, ResidentPoseHandoff};
 
 fn invalid(reason: impl std::fmt::Display) -> VNextError {
     VNextError::InvalidExecutionPlan {
@@ -76,7 +78,12 @@ pub trait PoseBlockStorage {
     type Block;
     type Read;
     fn block_bytes(&self, window: &PoseWindowKey) -> Result<usize, VNextError>;
-    fn put(&self, window: &PoseWindowKey, input: &Self::Input) -> Result<Self::Block, VNextError>;
+    fn put(
+        &self,
+        window: &PoseWindowKey,
+        layer: usize,
+        input: &Self::Input,
+    ) -> Result<Self::Block, VNextError>;
     fn take(&self, window: &PoseWindowKey, block: &Self::Block) -> Result<Self::Read, VNextError>;
 }
 
@@ -173,7 +180,7 @@ impl<S: PoseBlockStorage> PoseCacheFill<'_, S> {
         if index != self.window.blocks.len() || index >= self.cache.blocks {
             return Err(invalid("fill requires successive block indices"));
         }
-        let block = self.cache.storage.put(&self.window.key, input)?;
+        let block = self.cache.storage.put(&self.window.key, index, input)?;
         self.window.blocks.push(block);
         Ok(())
     }
