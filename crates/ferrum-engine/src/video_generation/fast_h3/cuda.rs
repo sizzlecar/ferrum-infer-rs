@@ -1,5 +1,5 @@
 //! FastH3's CUDA capabilities and operation providers.
-use crate::video_generation::cuda::VideoCudaRuntime;
+use crate::video_generation::cuda::{VideoCudaFamily, VideoCudaRuntime};
 pub use crate::video_generation::VideoCudaRuntimeConfig as FastH3CudaConfig;
 use anyhow::Result;
 use ferrum_kernels::{
@@ -18,14 +18,18 @@ pub struct FastH3CudaComposition {
     providers: Vec<Arc<dyn OperationProvider<CudaDeviceRuntime>>>,
     sage: SageVsaFp4Config,
 }
-impl FastH3CudaComposition {
-    pub fn new(c: &FastH3CudaConfig) -> Result<Self> {
-        let device = VideoCudaRuntime::open(c, "fast_h3.product.cuda.v1", |device| {
-            cuda_tensor_runtime_enable_cutlass_nvfp4(device)?;
-            cuda_tensor_runtime_enable_sage_vsa_fp4_regions(device)?;
-            cuda_tensor_runtime_enable_sage_vsa_fp4_quantize(device)?;
-            Ok(())
-        })?;
+impl VideoCudaFamily for FastH3CudaComposition {
+    const OPAQUE_MEMORY_PROFILE: &'static str = "fast_h3.product.cuda.v1";
+    // FastH3 overlaps its retained worker lane and its initialization lane.
+    const MAXIMUM_STREAMS: usize = 2;
+
+    fn configure_device(device: &mut CudaDeviceRuntimeConfig) -> Result<()> {
+        cuda_tensor_runtime_enable_cutlass_nvfp4(device)?;
+        cuda_tensor_runtime_enable_sage_vsa_fp4_regions(device)?;
+        cuda_tensor_runtime_enable_sage_vsa_fp4_quantize(device)?;
+        Ok(())
+    }
+    fn register_providers(device: VideoCudaRuntime, c: &FastH3CudaConfig) -> Result<Self> {
         let runtime = &device.runtime;
         let vendor = [
             CudaCudnnOperation::Conv2dBf16,
@@ -80,6 +84,12 @@ impl FastH3CudaComposition {
             providers: providers.into_iter().map(Arc::from).collect(),
             sage,
         })
+    }
+}
+
+impl FastH3CudaComposition {
+    pub fn new(c: &FastH3CudaConfig) -> Result<Self> {
+        VideoCudaRuntime::open(c)
     }
     pub fn registry(
         &self,

@@ -6,6 +6,17 @@ use ferrum_kernels::backend::cuda::{vnext_ops::cuda_tensor_runtime_config, vnext
 use ferrum_runtime::*;
 use std::{num::NonZeroUsize, sync::Arc};
 
+pub(crate) trait VideoCudaFamily: Sized {
+    const OPAQUE_MEMORY_PROFILE: &'static str;
+    const MAXIMUM_STREAMS: usize;
+
+    fn configure_device(device: &mut CudaDeviceRuntimeConfig) -> Result<()>;
+    fn register_providers(
+        device: VideoCudaRuntime,
+        config: &VideoCudaRuntimeConfig,
+    ) -> Result<Self>;
+}
+
 pub struct VideoCudaRuntime {
     pub runtime: Arc<CudaDeviceRuntime>,
     pub host: HostMemoryAccount,
@@ -19,29 +30,23 @@ pub struct VideoCudaRuntime {
 }
 
 impl VideoCudaRuntime {
-    pub(crate) fn open(
-        c: &VideoCudaRuntimeConfig,
-        profile: &'static str,
-        configure_device: impl FnOnce(&mut CudaDeviceRuntimeConfig) -> Result<()>,
-    ) -> Result<Self> {
+    pub(crate) fn open<F: VideoCudaFamily>(c: &VideoCudaRuntimeConfig) -> Result<F> {
         c.validate()?;
         let mut device = cuda_tensor_runtime_config(
             c.device,
             DeviceId::new(format!("device.cuda.{}", c.device))?,
         )?;
-        configure_device(&mut device)?;
+        F::configure_device(&mut device)?;
         let runtime = Arc::new(CudaDeviceRuntime::new_tensor_eager_with_options(
             CudaTensorRuntimeConfig {
                 device,
                 usable_memory_bytes: c.device_bytes,
                 bootstrap_memory_bytes: c.bootstrap_bytes,
                 stream_memory_bytes: c.stream_bytes,
-                // The worker retains one serial lane while initialization uses
-                // another. There is still only one inference worker.
-                maximum_streams: 2,
+                maximum_streams: F::MAXIMUM_STREAMS,
                 maximum_in_flight_per_stream: 1,
                 maximum_commands_per_submission: c.maximum_commands_per_submission,
-                opaque_memory_profile: profile.into(),
+                opaque_memory_profile: F::OPAQUE_MEMORY_PROFILE.into(),
             },
             CudaTensorRuntimeOptions {
                 pinned_weight_upload: Some(CudaPinnedWeightUploadConfig {
@@ -79,14 +84,17 @@ impl VideoCudaRuntime {
         )?
         .with_execution_order(c.execution_order);
         let capacity = DeviceCapacityOwner::open(runtime.descriptor(), c.device_bytes)?;
-        Ok(Self {
-            capacity,
-            device_bytes: c.device_bytes,
-            initialization_stream_bytes: c.stream_bytes,
-            runtime,
-            host,
-            policy,
-            materializers: WeightMaterializerRegistry::identity_only()?,
-        })
+        F::register_providers(
+            Self {
+                capacity,
+                device_bytes: c.device_bytes,
+                initialization_stream_bytes: c.stream_bytes,
+                runtime,
+                host,
+                policy,
+                materializers: WeightMaterializerRegistry::identity_only()?,
+            },
+            c,
+        )
     }
 }
