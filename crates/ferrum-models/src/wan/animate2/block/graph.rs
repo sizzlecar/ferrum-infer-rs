@@ -149,12 +149,32 @@ impl Builder {
         k: u64,
         n: u64,
     ) -> Result<Id, VNextError> {
+        self.w8_with_input(
+            label,
+            module,
+            x,
+            rows,
+            k,
+            n,
+            COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID,
+        )
+    }
+    fn w8_with_input(
+        &mut self,
+        label: &str,
+        module: &str,
+        x: &Id,
+        rows: u64,
+        k: u64,
+        n: u64,
+        op: &str,
+    ) -> Result<Id, VNextError> {
         let w = self.weight(&format!("{module}.weight"), &[n, k], ElementType::I8)?;
         let s = self.weight(&format!("{module}.weight_scale"), &[n, 1], ElementType::F32)?;
         let b = self.weight(&format!("{module}.bias"), &[n], ElementType::Bf16)?;
         self.emit(
             label,
-            COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID,
+            op,
             vec![x.clone(), w, s, b],
             &[rows, n],
             vec![("in_features", uint(k)), ("out_features", uint(n))],
@@ -304,14 +324,32 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
             let cross = g.cross(a, ctx, context, rows)?;
             let ff = g.modulate("ffn_input", &cross, &p, &ones, &zeros, 3, rows)?;
             let fc = g.w8("ffn_up", "ffn.0", &ff, rows, WIDTH, super::super::INNER)?;
-            let ge = g.emit(
-                "ffn_gelu",
-                GELU_TANH_BF16_OPERATION_ID,
+            let width = super::super::INNER;
+            let expanded = g.emit_type(
+                "ffn_float",
+                CAST_BF16_TO_F32_OPERATION_ID,
                 vec![fc],
-                &[rows, super::super::INNER],
+                &[rows, width],
                 vec![],
+                ElementType::F32,
             )?;
-            let down = g.w8("ffn_down", "ffn.2", &ge, rows, super::super::INNER, WIDTH)?;
+            let ge = g.emit_type(
+                "ffn_gelu",
+                GELU_TANH_F32_OPERATION_ID,
+                vec![expanded],
+                &[rows, width],
+                vec![],
+                ElementType::F32,
+            )?;
+            let down = g.w8_with_input(
+                "ffn_down",
+                "ffn.2",
+                &ge,
+                rows,
+                width,
+                WIDTH,
+                COMFY_CONVROT_W8A8_F32_INPUT_BIAS_BF16_OPERATION_ID,
+            )?;
             let out = g.residual("output", cross, p, down, 5, rows)?;
             let outputs = if matches!(branch, Branch::Pose { .. }) {
                 vec![out, k, v]

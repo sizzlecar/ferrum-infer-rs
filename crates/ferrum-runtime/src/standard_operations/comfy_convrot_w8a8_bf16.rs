@@ -26,6 +26,31 @@ pub fn comfy_convrot_w8a8_bias_bf16_contract() -> Result<StandardOperationContra
     w8_contract(true)
 }
 
+pub const COMFY_CONVROT_W8A8_F32_INPUT_BIAS_BF16_OPERATION_ID: &str =
+    "operation.comfy_convrot_w8a8.f32_input.bias.bf16";
+pub const COMFY_CONVROT_W8A8_F32_INPUT_BIAS_BF16_CAPABILITY_ID: &str =
+    "capability.operation.comfy_convrot_w8a8.f32_input.bias.bf16";
+
+/// The preceding activation remains F32 through regular H256. The quantizer
+/// uses the original BF16 model's numerator, denominator and quotient
+/// rounding. INT32 dot, per-row/output scaling and BF16 bias precede one
+/// final BF16 output conversion, as in the original biased linear contract.
+pub fn comfy_convrot_w8a8_f32_input_bias_bf16_contract(
+) -> Result<StandardOperationContract, VNextError> {
+    let mut descriptor = comfy_convrot_w8a8_bias_bf16_contract()?.descriptor;
+    descriptor.id = OperationId::new(COMFY_CONVROT_W8A8_F32_INPUT_BIAS_BF16_OPERATION_ID)?;
+    descriptor.provider = provider_requirement(
+        COMFY_CONVROT_W8A8_F32_INPUT_BIAS_BF16_CAPABILITY_ID,
+        ContractVersion::new(1, 0),
+    )?;
+    descriptor.inputs[0] = contiguous_tensor(
+        descriptor.inputs[0].dimensions().to_vec(),
+        [ElementType::F32],
+        TensorAccess::Read,
+    )?;
+    descriptor.validate()?;
+    Ok(StandardOperationContract { descriptor })
+}
 fn w8_contract(bias: bool) -> Result<StandardOperationContract, VNextError> {
     let (id, capability) = if bias {
         (
@@ -93,7 +118,15 @@ impl ComfyConvRotW8A8Geometry {
         k: u64,
         n: u64,
     ) -> Result<Self, VNextError> {
-        Self::new_for(inputs, output, k, n, false, ElementType::Bf16)
+        Self::new_for(
+            inputs,
+            output,
+            k,
+            n,
+            false,
+            ElementType::Bf16,
+            ElementType::Bf16,
+        )
     }
 
     /// Gate|up [M,2K] is consumed without a BF16 activation materialization;
@@ -104,7 +137,15 @@ impl ComfyConvRotW8A8Geometry {
         k: u64,
         n: u64,
     ) -> Result<Self, VNextError> {
-        Self::new_for(inputs, output, k, n, true, ElementType::Bf16)
+        Self::new_for(
+            inputs,
+            output,
+            k,
+            n,
+            true,
+            ElementType::Bf16,
+            ElementType::Bf16,
+        )
     }
 
     /// F32 activation/output with the same direct-I8 canonical storage and
@@ -115,9 +156,36 @@ impl ComfyConvRotW8A8Geometry {
         k: u64,
         n: u64,
     ) -> Result<Self, VNextError> {
-        Self::new_for(inputs, output, k, n, false, ElementType::F32)
+        Self::new_for(
+            inputs,
+            output,
+            k,
+            n,
+            false,
+            ElementType::F32,
+            ElementType::F32,
+        )
     }
 
+    pub fn new_f32_input_with_bias(
+        inputs: &[&ResolvedTensorSpec],
+        output: &ResolvedTensorSpec,
+        k: u64,
+        n: u64,
+    ) -> Result<Self, VNextError> {
+        if inputs.len() != 4 {
+            return Err(invalid("mixed-precision W8 requires a BF16 bias"));
+        }
+        Self::new_for(
+            inputs,
+            output,
+            k,
+            n,
+            false,
+            ElementType::F32,
+            ElementType::Bf16,
+        )
+    }
     fn new_for(
         inputs: &[&ResolvedTensorSpec],
         output: &ResolvedTensorSpec,
@@ -125,8 +193,9 @@ impl ComfyConvRotW8A8Geometry {
         n: u64,
         swiglu: bool,
         activation_type: ElementType,
+        output_type: ElementType,
     ) -> Result<Self, VNextError> {
-        let has_bias = inputs.len() == 4 && !swiglu && activation_type == ElementType::Bf16;
+        let has_bias = inputs.len() == 4 && !swiglu && output_type == ElementType::Bf16;
         if inputs.len() != 3 && !has_bias {
             return Err(invalid(
                 "requires canonical activation, weight, scales and an optional BF16 W8 bias",
@@ -172,7 +241,7 @@ impl ComfyConvRotW8A8Geometry {
             }
         }
         if output.dimensions() != [*m, n]
-            || output.element_type() != activation_type
+            || output.element_type() != output_type
             || output.layout() != &ResolvedTensorLayout::Contiguous
         {
             return Err(invalid(
@@ -285,6 +354,40 @@ mod tests {
             k,
             4,
         )
+    }
+    #[test]
+    fn f32_activation_with_bf16_quantizer_requires_f32_input_and_a_biased_bf16_output() {
+        let f32_x = tensor(&[3, 256], ElementType::F32);
+        let bf16_x = tensor(&[3, 256], ElementType::Bf16);
+        let w = tensor(&[4, 256], ElementType::I8);
+        let s = tensor(&[4, 1], ElementType::F32);
+        let bias = tensor(&[4], ElementType::Bf16);
+        let y = tensor(&[3, 4], ElementType::Bf16);
+        let exact =
+            ComfyConvRotW8A8Geometry::new_f32_input_with_bias(&[&f32_x, &w, &s, &bias], &y, 256, 4)
+                .unwrap();
+        let ordinary =
+            ComfyConvRotW8A8Geometry::new(&[&bf16_x, &w, &s, &bias], &y, 256, 4).unwrap();
+        assert_eq!(exact.scratch(), ordinary.scratch());
+        assert!(ComfyConvRotW8A8Geometry::new_f32_input_with_bias(
+            &[&bf16_x, &w, &s, &bias],
+            &y,
+            256,
+            4
+        )
+        .is_err());
+        assert!(
+            ComfyConvRotW8A8Geometry::new_f32_input_with_bias(&[&f32_x, &w, &s], &y, 256, 4)
+                .is_err()
+        );
+        assert!(ComfyConvRotW8A8Geometry::new_f32_input_with_bias(
+            &[&f32_x, &w, &s, &bias],
+            &tensor(&[3, 4], ElementType::F32),
+            256,
+            4
+        )
+        .is_err());
+        assert!(comfy_convrot_w8a8_f32_input_bias_bf16_contract().is_ok());
     }
     #[test]
     fn bias_overload_preserves_the_original_signature_and_validates_its_channel_vector() {

@@ -44,13 +44,15 @@ pub(super) fn enqueue(
     let bias = storage.uses_bias().then(|| regions[3].device_ptr());
     let group_count = m * k / 256;
     let output_count = m * n;
-    let mut rotate = stream.launch_builder(kernels.comfy_convrot_function(if storage.f32() {
-        5
-    } else if storage.swiglu() {
-        4
-    } else {
-        0
-    }));
+    let mut rotate = stream.launch_builder(kernels.comfy_convrot_function(
+        if storage.f32() || matches!(storage, Storage::F32InputBiasedRotatedI8) {
+            5
+        } else if storage.swiglu() {
+            4
+        } else {
+            0
+        },
+    ));
     rotate.arg(&x).arg(&rotated).arg(&group_count);
     if storage.swiglu() {
         rotate.arg(&k);

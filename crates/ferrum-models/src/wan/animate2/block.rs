@@ -223,8 +223,15 @@ impl ModelFamilyProvider for Family {
         let mut boundaries = BTreeMap::new();
         for node in graph.program.blocks().iter().flat_map(|b| &b.nodes) {
             let op = &node.operation_id;
-            let staged = (op.as_str() == COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID)
-                .then(StagedNumericalArithmetic::comfy_convrot_w8a8_bias_bf16);
+            let staged = match op.as_str() {
+                COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID => {
+                    Some(StagedNumericalArithmetic::comfy_convrot_w8a8_bias_bf16())
+                }
+                COMFY_CONVROT_W8A8_F32_INPUT_BIAS_BF16_OPERATION_ID => {
+                    Some(StagedNumericalArithmetic::comfy_convrot_w8a8_f32_input_bias_bf16())
+                }
+                _ => None,
+            };
             let float = op.as_str() != ROW_GATHER_BF16_OPERATION_ID && staged.is_none();
             operations
                 .entry(op.clone())
