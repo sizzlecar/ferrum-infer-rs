@@ -4,6 +4,10 @@ use ferrum_models::wan::animate2::{WanAnimate2Checkpoint, BLOCKS, HEADS, HEAD_DI
 use ferrum_quantization::SafetensorsArchive;
 use std::{path::Path, sync::Arc};
 
+#[cfg(feature = "cuda")]
+#[path = "verify_wan_animate2_block/cuda.rs"]
+mod cuda;
+
 fn open(path: &Path) -> Result<SafetensorsArchive> {
     let path = path.canonicalize()?;
     Ok(SafetensorsArchive::open_single_file(
@@ -17,8 +21,8 @@ fn open(path: &Path) -> Result<SafetensorsArchive> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     ensure!(
-        args.len() == 1,
-        "usage: verify_wan_animate2_block DIT.safetensors"
+        (1..=2).contains(&args.len()),
+        "usage: verify_wan_animate2_block DIT.safetensors [STEP.safetensors]"
     );
     let checkpoint = WanAnimate2Checkpoint::new(Arc::new(open(Path::new(&args[0]))?))?;
     let source = checkpoint.weight_source();
@@ -27,5 +31,14 @@ fn main() -> Result<()> {
         serde_json::json!({"tensors":source.archive().tensor_count(), "quantized_modules":source.modules().len(),
         "blocks":BLOCKS,"width":WIDTH,"heads":HEADS,"head_dimension":HEAD_DIM})
     );
+    if let Some(path) = args.get(1) {
+        #[cfg(feature = "cuda")]
+        println!("{}", cuda::compare(&checkpoint, &open(Path::new(path))?)?);
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = path;
+            anyhow::bail!("step comparison requires CUDA")
+        }
+    }
     Ok(())
 }
