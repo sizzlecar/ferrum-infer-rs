@@ -154,6 +154,7 @@ impl Graph {
                 SemanticValue::Rational(CanonicalRational::new(1, 1_000_000_000_000)?),
             ),
             ("scale", scale((x.dims[1] as f64).sqrt() as f32)?),
+            ("bf16_denominator", SemanticValue::Bool(true)),
         ])?;
         self.image(
             n,
@@ -342,9 +343,9 @@ mod tests {
     #[test]
     fn original_first_and_subsequent_frames_build_both_directions() {
         for (t, latent) in [(1, 1), (5, 2), (9, 3)] {
-            let enc = WanVaeConfig::new(WanVaeDirection::Encode, t, 480, 832).unwrap();
-            let dec = WanVaeConfig::new(WanVaeDirection::Decode, t, 480, 832).unwrap();
-            assert_eq!(enc.output_dims(), [latent, 16, 60, 104]);
+            let enc = WanVaeConfig::new(WanVaeDirection::Encode, t, 832, 480).unwrap();
+            let dec = WanVaeConfig::new(WanVaeDirection::Decode, t, 832, 480).unwrap();
+            assert_eq!(enc.output_dims(), [latent, 16, 104, 60]);
             assert_eq!(dec.input_dims(), enc.output_dims());
             for config in [&enc, &dec] {
                 let plan = build(config).unwrap();

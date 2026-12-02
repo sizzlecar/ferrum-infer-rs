@@ -48,7 +48,7 @@ struct Params {
     channels: u32,
     padded: u32,
     threads: u32,
-    reserved: u32,
+    bf16_denominator: u32,
     epsilon: f32,
     scale: f32,
 }
@@ -82,7 +82,7 @@ pub(super) fn encode(
         channels: g.channels() as u32,
         padded: shape.padded,
         threads: threads as u32,
-        reserved: 0,
+        bf16_denominator: u32::from(g.bf16_denominator()),
         epsilon: g.effective_epsilon(),
         scale: g.effective_scale(),
     };

@@ -329,3 +329,33 @@ fn whole_submission_preflight_rejects_alias_or_short_region_before_any_spatial_l
     );
     assert_eq!(r.stream_state(&stream), StreamState::Ready);
 }
+
+#[test]
+fn bf16_denominator_rounds_the_norm_before_dividing() {
+    // sqrt(2^2 + 5^2) = 5.38516..., which rounds to 5.375 in BF16.
+    let one = CanonicalRational::new(1, 1).unwrap();
+    for (mode, expected) in [
+        (None, 0.37109375),
+        (Some(false), 0.37109375),
+        (Some(true), 0.373046875),
+    ] {
+        let r = ReferenceDeviceRuntime::new(config()).unwrap();
+        let dims = &[1, 2, 1, 1];
+        let mut launch = norm(&r, dims, &[2., 5.], &[1., 1.], one);
+        let mut attrs = norm_attrs(one);
+        if let Some(value) = mode {
+            attrs.insert(
+                AttributeId::new("bf16_denominator").unwrap(),
+                SemanticValue::Bool(value),
+            );
+        }
+        launch.shape =
+            ChannelL2NormBf16Geometry::new(&t(dims), &t(&[2, 1, 1, 1]), &t(dims), &attrs).unwrap();
+        let out = launch.output.clone();
+        run(
+            &r,
+            ReferenceDeviceCommand::channel_l2_norm_tensor(launch).unwrap(),
+        );
+        assert_eq!(bits(&out)[0], bf16::from_f32(expected).to_bits());
+    }
+}

@@ -861,6 +861,17 @@ extern "C" __global__ void ferrum_vnext_nchw_bias_bf16(
     }
 }
 
+// Preserve the precision of an explicitly stored BF16 vector norm and
+// clamp scalar when requested. The original F32 denominator remains available.
+__device__ __forceinline__ float ferrum_channel_l2_denominator(
+    float norm, float epsilon, uint32_t bf16_denominator) {
+    if (bf16_denominator) {
+        norm = ferrum_bf16_decode(ferrum_bf16_rne(norm));
+        epsilon = ferrum_bf16_decode(ferrum_bf16_rne(epsilon));
+    }
+    return isnan(norm) ? norm : fmaxf(norm, epsilon);
+}
+
 // Spatial lanes read consecutive NCHW pixels. The carry at level j is the
 // completed left subtree of 2^j adjacent channel leaves. Inserting the next
 // square combines left + right with the same RN32 boundary as the old tree.
@@ -868,7 +879,7 @@ extern "C" __global__ void ferrum_vnext_nchw_bias_bf16(
 __device__ __forceinline__ void ferrum_channel_l2_spatial_lanes_bf16(
     const uint16_t* input, const uint16_t* gamma, uint16_t* output,
     uint64_t positions, uint64_t channels, uint64_t spatial,
-    uint32_t tree_width, float epsilon, float scale) {
+    uint32_t tree_width, float epsilon, float scale, uint32_t bf16_denominator) {
     const uint64_t first = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t step = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t p = first; p < positions; p += step) {
@@ -899,7 +910,7 @@ __device__ __forceinline__ void ferrum_channel_l2_spatial_lanes_bf16(
 #undef FERRUM_L2_CARRY
         }
         const float norm = __fsqrt_rn(sum);
-        const float denominator = isnan(norm) ? norm : fmaxf(norm, epsilon);
+        const float denominator = ferrum_channel_l2_denominator(norm, epsilon, bf16_denominator);
         for (uint64_t c = 0; c < channels; ++c) {
             const uint64_t i = (n * channels + c) * spatial + pixel;
             const float x = ferrum_bf16_decode(input[i]);
@@ -916,10 +927,10 @@ __device__ __forceinline__ void ferrum_channel_l2_spatial_lanes_bf16(
 extern "C" __global__ void ferrum_vnext_channel_l2_norm_bf16(
     const uint16_t* input, const uint16_t* gamma, uint16_t* output,
     uint64_t positions, uint64_t channels, uint64_t spatial,
-    uint32_t tree_width, float epsilon, float scale) {
+    uint32_t tree_width, float epsilon, float scale, uint32_t bf16_denominator) {
     if (spatial >= 32) {
         ferrum_channel_l2_spatial_lanes_bf16(input, gamma, output, positions,
-            channels, spatial, tree_width, epsilon, scale);
+            channels, spatial, tree_width, epsilon, scale, bf16_denominator);
         return;
     }
     extern __shared__ float reduction[];
@@ -939,7 +950,7 @@ extern "C" __global__ void ferrum_vnext_channel_l2_norm_bf16(
             __syncthreads();
         }
         const float norm = __fsqrt_rn(reduction[0]);
-        const float denominator = isnan(norm) ? norm : fmaxf(norm,epsilon);
+        const float denominator = ferrum_channel_l2_denominator(norm, epsilon, bf16_denominator);
         for (uint64_t c = threadIdx.x; c < channels; c += blockDim.x) {
             const uint64_t i = (n * channels + c) * spatial + pixel;
             const float x = ferrum_bf16_decode(input[i]);

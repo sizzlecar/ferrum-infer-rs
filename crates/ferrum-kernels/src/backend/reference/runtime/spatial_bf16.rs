@@ -229,11 +229,15 @@ pub(super) fn execute_channel_l2_norm(launch: &ReferenceChannelL2NormLaunch) {
             })
             .sqrt();
             // f32::max would suppress a NaN; clamp_min in the source propagates it.
-            let denominator = if norm < g.effective_epsilon() {
-                g.effective_epsilon()
+            let (norm, eps) = if g.bf16_denominator() {
+                (
+                    bf16::from_f32(norm).to_f32(),
+                    bf16::from_f32(g.effective_epsilon()).to_f32(),
+                )
             } else {
-                norm
+                (norm, g.effective_epsilon())
             };
+            let denominator = if norm < eps { eps } else { norm };
             for c in 0..channels {
                 let i = base + c * spatial;
                 let x = bf16::from_bits(storage.read_bits(0, i)).to_f32();

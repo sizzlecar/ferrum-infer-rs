@@ -11,6 +11,10 @@ pub const CHANNEL_L2_NORM_BF16_MAX_CHANNELS: u64 = 1 << 24;
 /// implicit reshape. For each N/H/W position: L=sqrt(sum_c x[c]^2) in FP32,
 /// d=max(L,epsilon), t=B(RN32(x/d)), u=B(RN32(t*scale)),
 /// v=B(RN32(u*gamma)), y=B(RN32(v+positive_zero)). The last add clears -0.
+/// With the optional `bf16_denominator=true`, d=max(B(L),B(epsilon)):
+/// the input norm and the clamp scalar are BF16 before division, as for an
+/// explicitly stored BF16 normalized-vector denominator. Absent/false uses
+/// the original F32 denominator. Scale retains F32 precision in both modes.
 /// Epsilon and scale are explicit positive rationals converted by F64 division
 /// then F32. No mean reduction, additive epsilon, inferred sqrt(C), or fusion
 /// across the BF16 boundaries. NaN in L propagates through clamp and division.
@@ -45,6 +49,14 @@ pub fn channel_l2_norm_bf16_contract() -> Result<StandardOperationContract, VNex
         attributes: AttributeSchema::new(BTreeMap::from([
             positive_epsilon_attribute("epsilon")?,
             (
+                AttributeId::new("bf16_denominator")?,
+                AttributeSpec {
+                    value_kind: AttributeValueKind::Bool,
+                    required: false,
+                    constraint: AttributeConstraint::None,
+                },
+            ),
+            (
                 AttributeId::new("scale")?,
                 AttributeSpec {
                     value_kind: AttributeValueKind::Rational,
@@ -70,6 +82,7 @@ pub fn channel_l2_norm_bf16_contract() -> Result<StandardOperationContract, VNex
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChannelL2NormBf16Geometry {
     shape: [u64; 4],
+    bf16_denominator: bool,
     epsilon: CanonicalRational,
     scale: CanonicalRational,
     elements: u64,
@@ -123,6 +136,10 @@ impl ChannelL2NormBf16Geometry {
             .ok_or_else(|| invalid("logical work overflows"))?;
         Ok(Self {
             shape,
+            bf16_denominator: matches!(
+                attrs.get(&AttributeId::new("bf16_denominator")?),
+                Some(SemanticValue::Bool(true))
+            ),
             epsilon,
             scale,
             elements,
@@ -140,6 +157,9 @@ impl ChannelL2NormBf16Geometry {
     }
     pub const fn width(self) -> u64 {
         self.shape[3]
+    }
+    pub const fn bf16_denominator(self) -> bool {
+        self.bf16_denominator
     }
     pub const fn epsilon(self) -> CanonicalRational {
         self.epsilon

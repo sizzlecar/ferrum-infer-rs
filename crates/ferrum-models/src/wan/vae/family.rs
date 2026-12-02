@@ -112,7 +112,7 @@ pub struct WanVaeFamily {
 }
 impl WanVaeFamily {
     pub const FAMILY_ID: &'static str = "family.wan.vae";
-    pub const PROFILE_ID: &'static str = "wan.vae.bf16_f32.v1";
+    pub const PROFILE_ID: &'static str = "wan.vae.bf16_norm_f32_accum.v1";
     pub const INPUT_ID: &'static str = "value.wan.vae.input";
     const METADATA_ID: &'static str = "metadata.wan.vae";
     pub fn new() -> Result<Self, VNextError> {
