@@ -25,7 +25,7 @@ pub const POSE_K: &str = "value.wan.block.pose_k";
 pub const POSE_V: &str = "value.wan.block.pose_v";
 // Frozen CUDA modulation switches from torch.addcmul(norm(x), ...) to
 // comfy-kitchen AdaLN at 16 Mi elements, preserving FP32 until the output.
-fn use_fp32_modulation(rows: u64) -> bool {
+pub(super) fn use_fp32_modulation(rows: u64) -> bool {
     rows >= (16_u64 * 1024 * 1024).div_ceil(WIDTH)
 }
 const MODULATION_PORTS: [(&str, &str); 2] = [

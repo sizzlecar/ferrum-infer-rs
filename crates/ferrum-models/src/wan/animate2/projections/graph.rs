@@ -142,6 +142,82 @@ impl Builder {
             ],
         )
     }
+    fn head_modulation(&mut self, x: Id, rows: u64) -> Result<Id, VNextError> {
+        if use_fp32_modulation(rows) {
+            let factor = self.input(HEAD_FACTOR, &[WIDTH], ElementType::F32)?;
+            let shift = self.input(HEAD_SHIFT, &[WIDTH], ElementType::F32)?;
+            let dims = &[rows, WIDTH];
+            let hidden = self.emit(
+                "head_float",
+                CAST_BF16_TO_F32_OPERATION_ID,
+                vec![x],
+                dims,
+                ElementType::F32,
+                vec![],
+            )?;
+            let norm = self.emit(
+                "head_norm",
+                LAYER_NORM_F32_OPERATION_ID,
+                vec![hidden, factor, shift],
+                dims,
+                ElementType::F32,
+                vec![(
+                    "epsilon",
+                    SemanticValue::Rational(CanonicalRational::new(1, 1_000_000)?),
+                )],
+            )?;
+            return self.emit(
+                "head_modulated",
+                CAST_F32_TO_BF16_OPERATION_ID,
+                vec![norm],
+                dims,
+                ElementType::Bf16,
+                vec![],
+            );
+        }
+        let gamma = self.input(UNIT_GAMMA, &[WIDTH], ElementType::Bf16)?;
+        let beta = self.input(ZERO_BETA, &[WIDTH], ElementType::Bf16)?;
+        let shift = self.input(HEAD_SHIFT, &[1, WIDTH], ElementType::Bf16)?;
+        let factor = self.input(HEAD_FACTOR, &[1, WIDTH], ElementType::Bf16)?;
+        let n = self.emit(
+            "head_norm",
+            AFFINE_LAYER_NORM_BF16_OPERATION_ID,
+            vec![x, gamma, beta],
+            &[rows, WIDTH],
+            ElementType::Bf16,
+            vec![
+                ("hidden_size", SemanticValue::Unsigned(WIDTH)),
+                (
+                    "epsilon",
+                    SemanticValue::Rational(CanonicalRational::new(1, 1_000_000)?),
+                ),
+            ],
+        )?;
+        let shift = self.emit(
+            "head_shift_rows",
+            ROW_GATHER_BF16_OPERATION_ID,
+            vec![shift],
+            &[rows, WIDTH],
+            ElementType::Bf16,
+            vec![
+                ("batch", SemanticValue::Unsigned(1)),
+                ("column_start", SemanticValue::Unsigned(0)),
+                ("column_count", SemanticValue::Unsigned(WIDTH)),
+                ("run_lengths", SemanticValue::Integers(vec![rows as i64])),
+                ("source_starts", SemanticValue::Integers(vec![0])),
+                ("source_batch_strides", SemanticValue::Integers(vec![0])),
+                ("source_row_strides", SemanticValue::Integers(vec![0])),
+            ],
+        )?;
+        self.emit(
+            "head_modulated",
+            ADDCMUL_FMA_BF16_OPERATION_ID,
+            vec![shift, factor, n],
+            &[rows, WIDTH],
+            ElementType::Bf16,
+            vec![("broadcast", SemanticValue::Text("row".into()))],
+        )
+    }
     fn nonlinear(&mut self, label: &str, op: &str, x: Id, dims: &[u64]) -> Result<Id, VNextError> {
         let x = self.emit(
             &format!("{label}.widen"),
@@ -181,48 +257,7 @@ pub(super) fn build(config: WanProjection) -> Result<Graph, VNextError> {
         WanProjection::Head { grid } => {
             let rows = grid.rows().map_err(invalid)?;
             let x = b.input(HEAD_INPUT, &[rows, WIDTH], ElementType::Bf16)?;
-            let gamma = b.input(UNIT_GAMMA, &[WIDTH], ElementType::Bf16)?;
-            let beta = b.input(ZERO_BETA, &[WIDTH], ElementType::Bf16)?;
-            let shift = b.input(HEAD_SHIFT, &[1, WIDTH], ElementType::Bf16)?;
-            let factor = b.input(HEAD_FACTOR, &[1, WIDTH], ElementType::Bf16)?;
-            let n = b.emit(
-                "head_norm",
-                AFFINE_LAYER_NORM_BF16_OPERATION_ID,
-                vec![x, gamma, beta],
-                &[rows, WIDTH],
-                ElementType::Bf16,
-                vec![
-                    ("hidden_size", SemanticValue::Unsigned(WIDTH)),
-                    (
-                        "epsilon",
-                        SemanticValue::Rational(CanonicalRational::new(1, 1_000_000)?),
-                    ),
-                ],
-            )?;
-            let shift = b.emit(
-                "head_shift_rows",
-                ROW_GATHER_BF16_OPERATION_ID,
-                vec![shift],
-                &[rows, WIDTH],
-                ElementType::Bf16,
-                vec![
-                    ("batch", SemanticValue::Unsigned(1)),
-                    ("column_start", SemanticValue::Unsigned(0)),
-                    ("column_count", SemanticValue::Unsigned(WIDTH)),
-                    ("run_lengths", SemanticValue::Integers(vec![rows as i64])),
-                    ("source_starts", SemanticValue::Integers(vec![0])),
-                    ("source_batch_strides", SemanticValue::Integers(vec![0])),
-                    ("source_row_strides", SemanticValue::Integers(vec![0])),
-                ],
-            )?;
-            let x = b.emit(
-                "head_modulated",
-                ADDCMUL_FMA_BF16_OPERATION_ID,
-                vec![shift, factor, n],
-                &[rows, WIDTH],
-                ElementType::Bf16,
-                vec![("broadcast", SemanticValue::Text("row".into()))],
-            )?;
+            let x = b.head_modulation(x, rows)?;
             vec![b.affine("head_output", "head.head", x, rows, WIDTH, 64)?]
         }
         WanProjection::Timestep => {

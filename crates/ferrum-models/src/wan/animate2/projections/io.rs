@@ -100,37 +100,59 @@ pub fn head_inputs(
         ElementType::Bf16,
         hidden,
     )?];
-    for (which, id) in [HEAD_SHIFT, HEAD_FACTOR, UNIT_GAMMA, ZERO_BETA]
-        .into_iter()
-        .enumerate()
-    {
+    let full_precision = use_fp32_modulation(rows);
+    let ty = if full_precision {
+        ElementType::F32
+    } else {
+        ElementType::Bf16
+    };
+    let element_bytes = if full_precision { 4 } else { 2 };
+    let ids: &[_] = if full_precision {
+        &[HEAD_SHIFT, HEAD_FACTOR]
+    } else {
+        &[HEAD_SHIFT, HEAD_FACTOR, UNIT_GAMMA, ZERO_BETA]
+    };
+    for &id in ids {
         let mut data = host
-            .allocate_zeroed(HostMemoryClass::InputPreprocess, WIDTH as usize * 2)
+            .allocate_zeroed(
+                HostMemoryClass::InputPreprocess,
+                WIDTH as usize * element_bytes,
+            )
             .map_err(invalid)?;
-        for (j, (chunk, t)) in data.as_mut().chunks_exact_mut(2).zip(time).enumerate() {
-            let value = if which < 2 {
-                let offset = 2 * (which * WIDTH as usize + j);
-                let pair = &raw.bytes()[offset..offset + 2];
-                let m = bf16::from_le_bytes([pair[0], pair[1]]);
-                let s = bf16::from_f32(m.to_f32() + t.to_f32());
-                if which == 0 {
-                    s
-                } else {
-                    bf16::from_f32(1. + s.to_f32())
+        for (j, (chunk, t)) in data
+            .as_mut()
+            .chunks_exact_mut(element_bytes)
+            .zip(time)
+            .enumerate()
+        {
+            let value = match id {
+                UNIT_GAMMA => 1.0,
+                ZERO_BETA => 0.0,
+                _ => {
+                    let scale = id == HEAD_FACTOR;
+                    let index = usize::from(scale) * WIDTH as usize + j;
+                    let pair = &raw.bytes()[index * 2..index * 2 + 2];
+                    let learned = bf16::from_le_bytes([pair[0], pair[1]]);
+                    let modulation = bf16::from_f32(learned.to_f32() + t.to_f32()).to_f32();
+                    if scale {
+                        1.0 + modulation
+                    } else {
+                        modulation
+                    }
                 }
-            } else if which == 2 {
-                bf16::ONE
-            } else {
-                bf16::ZERO
             };
-            chunk.copy_from_slice(&value.to_le_bytes());
+            if full_precision {
+                chunk.copy_from_slice(&value.to_le_bytes());
+            } else {
+                chunk.copy_from_slice(&bf16::from_f32(value).to_le_bytes());
+            }
         }
-        let dims = if which < 2 {
+        let dims = if !full_precision && matches!(id, HEAD_SHIFT | HEAD_FACTOR) {
             vec![1, WIDTH]
         } else {
             vec![WIDTH]
         };
-        ports.push(port(id, dims, ElementType::Bf16, data.freeze())?);
+        ports.push(port(id, dims, ty, data.freeze())?);
     }
     Ok(ports)
 }
@@ -185,6 +207,28 @@ mod tests {
         assert_eq!(out[24], x[6 * 64].to_f32());
         assert_eq!(out[48], 1.);
         assert!(unpack_velocity(g, &x, &mut out[1..]).is_err());
+    }
+    #[test]
+    fn head_normalization_matches_the_frozen_size_transition() {
+        let first_wide = (16u64 * 1024 * 1024).div_ceil(WIDTH) as u32;
+        for (rows, expected) in [
+            (first_wide - 1, AFFINE_LAYER_NORM_BF16_OPERATION_ID),
+            (first_wide, LAYER_NORM_F32_OPERATION_ID),
+        ] {
+            let grid = WanPatchGrid {
+                frames: 1,
+                height: 1,
+                width: rows,
+            };
+            let (family, _) = (WanProjection::Head { grid }).prepare().unwrap();
+            let program = family.program();
+            let node = program.blocks()[0]
+                .nodes
+                .iter()
+                .find(|node| node.id.as_str() == "node.wan.projections.head_norm")
+                .unwrap();
+            assert_eq!(node.operation_id.as_str(), expected);
+        }
     }
     #[test]
     fn every_projection_stage_prepares_its_full_ports() {

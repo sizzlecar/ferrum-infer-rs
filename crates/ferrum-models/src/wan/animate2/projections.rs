@@ -1,5 +1,5 @@
 //! Patch, timestep, and encoder projections shared by the two Animate-2 branches.
-use super::{WanAnimate2Checkpoint, WIDTH};
+use super::{block::use_fp32_modulation, WanAnimate2Checkpoint, WIDTH};
 use crate::wan::rope::WanPatchGrid;
 use ferrum_runtime::*;
 use half::bf16;
