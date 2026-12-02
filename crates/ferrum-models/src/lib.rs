@@ -12,6 +12,7 @@
 
 pub mod audio_input;
 mod block_quantized_linear;
+pub mod clip_vision;
 pub mod common;
 pub mod definition;
 pub mod deltanet_s1;
