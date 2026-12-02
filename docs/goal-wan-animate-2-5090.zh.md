@@ -319,6 +319,11 @@
 
 ## 9. 进展与验收日志（倒序维护）
 
+- **2026-12-03（G1 多家族视频重构及 FastH3 回归）**
+  - 完成 §4.2 七项重构。CLI 和 HTTP 共享家族几何默认值、可选音轨输出与能力校验。续接 PNG 单独计入请求预算，分段画面与 PCM 使用同一源时钟。真实 H.264/AAC 测试覆盖带时间偏移的 44.1 kHz 音轨，121 帧 @ 24 fps 的区间保留 222338 个样本。
+  - 在 RTX 5090 上分别经 `ferrum run` 与 `ferrum serve` 重跑正式 FastH3 单图输入（seed 1101）。HTTP 提交返回 202，完成后下载的 MP4、CLI 产物和原发布样本均为 3453885 字节，SHA-256 均为 `ef9680e507015ef0439bf78ea7c2b462386a17ef88c60fc1501d59b02cdbbdb0`。两路完整解码通过，视频为 832×480、124 帧、24 fps 的 H.264 yuv420p，音频为 32 kHz 双声道 AAC。
+  - 验证提交 `8470ba91e` 通过全工作区格式、CPU 编译、测试和 Clippy 检查，测试合计 8611 项通过、102 项默认跳过。macOS Metal、5090 CUDA 全目标编译通过，另行运行的 SM120 FastH3 provider 初始化测试通过。该轮覆盖 FastH3 回归，Wan 数值与性能验收从 G2 起开展。
+
 - **2026-12-02（G0 完成，进入 G1 多家族架构重构待启动）**：
   - 在 RTX 5090 上完成 `Comfy-Org/Wan-Animate-2` 蒸馏 INT8 ConvRot 4 份归档（24.90 GB）校验与 SHA-256 冻结；核对全部 safetensors 头文件与 ComfyUI `bdc63e72` 源码，确认 480 个量化线性层全部为 `int8_tensorwise + convrot(group=256)`，与 Ferrum 既有 [comfy_convrot.rs](../crates/ferrum-quantization/src/comfy_convrot.rs) 及 SM120 [cutlass_int8_fused_output.rs](../crates/ferrum-kernels/src/native_ops/cutlass_int8_fused_output.rs) 直接兼容；
   - 静态审计主干视频栈并锁定 §4.2 七处单模型硬耦合（强制 32 kHz 音轨、`cuda-fast-h3` feature 与 `VideoService`/`run.rs` 默认 `124` 帧耦合、CUDA 创建设备前无条件启用 NVFP4/VSA、`FastH3Worker`、请求扩展边界、`qwen_image21::image_input` 泄漏、`video_input` 从 `t=0`/16s 与样本 `0` 硬裁剪），明确 **G1 先做多家族视频底座重构并通过 FastH3 零回归，再落 Wan 实现**；
