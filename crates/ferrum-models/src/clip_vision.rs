@@ -1,7 +1,22 @@
 //! OpenCLIP ViT-H/14 image conditioning from the original Hugging Face layout.
 mod checkpoint;
+mod family;
 pub mod preprocess;
+mod program;
+#[cfg(test)]
+mod tests;
+mod weights;
 pub use checkpoint::ClipVisionCheckpoint;
+pub use family::{ClipVisionConfig, ClipVisionFamily};
+pub use weights::ClipVisionWeightSource;
+
+fn invalid(reason: impl std::fmt::Display) -> ferrum_runtime::VNextError {
+    ferrum_runtime::VNextError::InvalidModelConfig {
+        family_id: ClipVisionFamily::FAMILY_ID.into(),
+        field: "clip_vision".into(),
+        reason: reason.to_string(),
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Architecture {
