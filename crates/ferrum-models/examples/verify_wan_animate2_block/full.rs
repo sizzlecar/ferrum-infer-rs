@@ -27,6 +27,8 @@ use ferrum_runtime::*;
 use half::bf16;
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
+#[path = "full_inputs.rs"]
+mod full_inputs;
 struct Runner {
     runtime: Arc<CudaDeviceRuntime>,
     registry: OperationRuntimeRegistry<CudaDeviceRuntime>,
@@ -80,6 +82,11 @@ impl Runner {
                 Op::CastBf16ToF32,
                 Op::CastF32ToBf16,
                 Op::MultiplyF32,
+                Op::AffineLinear,
+                Op::AffineLinearF32ToBf16,
+                Op::GeluErf,
+                Op::GeluTanhF32,
+                Op::SiluF32,
             ],
         )?;
         let registry = OperationRuntimeRegistry::new(
@@ -97,6 +104,11 @@ impl Runner {
                 Box::new(cast_bf16_to_f32_contract()?),
                 Box::new(cast_f32_to_bf16_contract()?),
                 Box::new(multiply_f32_contract()?),
+                Box::new(affine_linear_bf16_contract()?),
+                Box::new(affine_linear_f32_to_bf16_contract()?),
+                Box::new(gelu_erf_bf16_contract()?),
+                Box::new(gelu_tanh_f32_contract()?),
+                Box::new(silu_f32_contract()?),
             ],
             providers,
         )?;
@@ -130,19 +142,35 @@ impl Runner {
         host: &HostMemoryAccount,
         inputs: Vec<ManagedHostTensor>,
     ) -> Result<Vec<TensorExecutionOutput>> {
-        let compiled = CompiledTensorComponent::compile(
+        self.component(
             plan.family().clone(),
+            plan.compile_options(),
+            cp.weight_source(),
+            host,
+            inputs,
+        )
+    }
+    fn component(
+        &self,
+        family: PreparedModelFamily,
+        options: &ProgramPlanCompileOptions,
+        source: &dyn WeightComponentSource,
+        host: &HostMemoryAccount,
+        inputs: Vec<ManagedHostTensor>,
+    ) -> Result<Vec<TensorExecutionOutput>> {
+        let compiled = CompiledTensorComponent::compile(
+            family,
             &self.registry,
             &self.catalog,
             &self.policy,
             &self.mat,
-            plan.compile_options(),
+            options,
         )?;
         let mut session = compiled
             .initialize(
                 self.runtime.clone(),
                 host.clone(),
-                ComponentWeightSource::Stored(cp.weight_source()),
+                ComponentWeightSource::Stored(source),
                 ComponentInitializationConfig {
                     run_id: RunId::new("run.wan.full.init")?,
                     request_id: RequestIdentity::new("request.wan.full.init")?,
@@ -235,6 +263,7 @@ pub(super) fn run(
     a: &SafetensorsArchive,
     cudnn: &Path,
     layers: usize,
+    from_inputs: bool,
 ) -> Result<Value> {
     ensure!(
         (1..=BLOCKS).contains(&layers),
@@ -269,14 +298,30 @@ pub(super) fn run(
         text: a.tensor("dit.context")?.shape()[1].try_into()?,
     };
     let context_rows = u64::from(lengths.image) + u64::from(lengths.text);
-    let mut p = owned(&host, a, "block0.pose.input", &[1, pose.rows()?, WIDTH])?;
-    let mut g = owned(&host, a, "block0.gen.input", &[1, gen.rows()?, WIDTH])?;
-    let ep = time(a, "block0.pose.time_projection")?;
-    let eg = time(a, "block0.gen.time_projection")?;
-    let pc = owned(&host, a, "block0.pose.context", &[1, context_rows, WIDTH])?;
-    let gc = owned(&host, a, "block0.gen.context", &[1, context_rows, WIDTH])?;
     let runner = Runner::new(cudnn)?;
-    let mut report = json!({"executed_blocks":layers,"grid":gen,"stage_comparisons":{}});
+    let mut report = json!({"executed_blocks":layers,"grid":gen,"from_model_inputs":from_inputs,"stage_comparisons":{}});
+    let (mut p, mut g, ep, eg, pc, gc, head_time) = if from_inputs {
+        let stems = full_inputs::project(&runner, cp, &host, a, gen, pose, lengths, &mut report)?;
+        (
+            stems.pose,
+            stems.gen,
+            stems.pose_time,
+            stems.gen_time,
+            stems.pose_context,
+            stems.gen_context,
+            Some(stems.head_time),
+        )
+    } else {
+        (
+            owned(&host, a, "block0.pose.input", &[1, pose.rows()?, WIDTH])?,
+            owned(&host, a, "block0.gen.input", &[1, gen.rows()?, WIDTH])?,
+            time(a, "block0.pose.time_projection")?,
+            time(a, "block0.gen.time_projection")?,
+            owned(&host, a, "block0.pose.context", &[1, context_rows, WIDTH])?,
+            owned(&host, a, "block0.gen.context", &[1, context_rows, WIDTH])?,
+            None,
+        )
+    };
     for i in 0..layers {
         let pp = forward_pose(i, pose, lengths)?;
         let mut out = runner.execute(
@@ -319,6 +364,11 @@ pub(super) fn run(
             }
         }
         eprintln!("completed Wan pose and generation block {i}");
+    }
+    if layers == BLOCKS {
+        if let Some(e) = head_time {
+            report["velocity"] = full_inputs::velocity(&runner, cp, &host, a, gen, g, &e)?;
+        }
     }
     Ok(report)
 }
