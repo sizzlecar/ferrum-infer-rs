@@ -125,7 +125,7 @@ impl Runner {
             )
             .map_err(fail)?,
         );
-        let source = plan.weight_source(checkpoint, host);
+        let source = plan.weight_source(checkpoint, host).map_err(fail)?;
         let phase = (compiled.clone(), input.clone());
         let mut state = compiled
             .initialize_retained(

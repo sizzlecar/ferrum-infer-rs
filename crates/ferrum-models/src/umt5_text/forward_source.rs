@@ -110,6 +110,7 @@ fn relative_bucket(key_minus_query: i64) -> usize {
 /// Installation asks for one weight at a time. Only that weight's decoded
 /// representation is retained by its accounted host owner during transfer.
 pub(super) struct LayerSource<'a> {
+    pub components: &'a [WeightComponentSpec],
     pub checkpoint: &'a Umt5XxlCheckpoint,
     pub host: &'a HostMemoryAccount,
     pub rows: usize,
@@ -128,6 +129,10 @@ impl WeightComponentSource for LayerSource<'_> {
 }
 impl LayerSource<'_> {
     fn load<'a>(&'a self, spec: &WeightComponentSpec) -> Result<WeightComponentPayload<'a>> {
+        ensure!(
+            self.components.contains(spec),
+            "weight does not belong to this prepared UMT5 layer"
+        );
         let names = &spec.external_names;
         let source = self
             .checkpoint

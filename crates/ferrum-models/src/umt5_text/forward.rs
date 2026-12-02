@@ -69,12 +69,13 @@ impl Umt5LayerPlan {
         &'a self,
         checkpoint: &'a Umt5XxlCheckpoint,
         host: &'a HostMemoryAccount,
-    ) -> impl WeightComponentSource + 'a {
-        LayerSource {
+    ) -> Result<impl WeightComponentSource + 'a, VNextError> {
+        Ok(LayerSource {
             checkpoint,
             host,
             rows: self.config.rows as usize,
-        }
+            components: &self.family.stored_weight_schema()?.components,
+        })
     }
 }
 
