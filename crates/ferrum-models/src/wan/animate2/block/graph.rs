@@ -24,13 +24,13 @@ fn list(v: u64) -> SemanticValue {
     SemanticValue::Integers(vec![v as i64])
 }
 fn norm_attrs(key: &'static str) -> Result<Attrs, VNextError> {
-    Ok(vec![
-        (key, uint(WIDTH)),
-        (
-            "epsilon",
-            SemanticValue::Rational(CanonicalRational::new(1, 1_000_000)?),
-        ),
-    ])
+    Ok(vec![(key, uint(WIDTH)), epsilon()?])
+}
+fn epsilon() -> Result<(&'static str, SemanticValue), VNextError> {
+    Ok((
+        "epsilon",
+        SemanticValue::Rational(CanonicalRational::new(1, 1_000_000)?),
+    ))
 }
 struct Builder {
     layer: usize,
@@ -184,10 +184,10 @@ impl Builder {
         let g = self.weight(&format!("{module}.weight"), &[WIDTH], ElementType::Bf16)?;
         self.emit(
             label,
-            HEAD_RMS_NORM_BF16_OPERATION_ID,
+            ROW_RMS_NORM_SINGLE_ROUND_BF16_OPERATION_ID,
             vec![x, g],
             &[rows, WIDTH],
-            norm_attrs("head_dim")?,
+            vec![epsilon()?],
         )
     }
     fn modulate(

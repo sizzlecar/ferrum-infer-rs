@@ -350,6 +350,13 @@ mod dual_branch_tests {
         .unwrap();
         let program = g.family().program();
         let nodes = &program.blocks()[0].nodes;
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| n.operation_id.as_str() == ROW_RMS_NORM_SINGLE_ROUND_BF16_OPERATION_ID)
+                .count(),
+            5
+        );
         let frames: Vec<_> = nodes
             .iter()
             .filter(|n| n.operation_id.as_str() == CROSS_ATTENTION_FUSED_BF16_OPERATION_ID)
