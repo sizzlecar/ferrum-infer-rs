@@ -3,6 +3,7 @@ pub mod block;
 mod checkpoint;
 pub mod conditioning;
 pub mod pose_cache;
+pub mod projections;
 pub use block::{kv_from_input, WanBlockPlan};
 pub use checkpoint::WanAnimate2Checkpoint;
 

@@ -1,0 +1,213 @@
+use super::*;
+fn port(
+    id: &str,
+    dims: Vec<u64>,
+    ty: ElementType,
+    bytes: ManagedHostBytes,
+) -> Result<ManagedHostTensor, VNextError> {
+    let id = ProgramValueId::new(id)?;
+    let spec = ResolvedTensorSpec::new(dims, ty, ResolvedTensorLayout::Contiguous)?;
+    if bytes.class() == HostMemoryClass::Output {
+        ManagedHostTensor::from_retained_output(id, spec, bytes)
+    } else {
+        ManagedHostTensor::new(id, spec, bytes)
+    }
+}
+/// Input to the float32 Conv3d has already been rounded to model dtype.
+/// Unlike the final velocity head, Conv3d flattens input channels *before* patch pixels.
+pub fn patch_input(
+    grid: WanPatchGrid,
+    host: &HostMemoryAccount,
+    source: &[bf16],
+) -> Result<ManagedHostTensor, VNextError> {
+    let rows = grid.rows().map_err(invalid)?;
+    let count = usize::try_from(
+        rows.checked_mul(144)
+            .ok_or_else(|| invalid("patch size overflow"))?,
+    )
+    .map_err(invalid)?;
+    if source.len() != count {
+        return Err(invalid("expected 36 NCTHW channels for this grid"));
+    }
+    let nbytes = count
+        .checked_mul(4)
+        .ok_or_else(|| invalid("patch bytes overflow"))?;
+    let mut data = host
+        .allocate_zeroed(HostMemoryClass::InputPreprocess, nbytes)
+        .map_err(invalid)?;
+    let mut dest = data.as_mut().chunks_exact_mut(4);
+    let [frames, gh, gw] = [grid.frames, grid.height, grid.width].map(|n| n as usize);
+    for t in 0..frames {
+        for y in 0..gh {
+            for x in 0..gw {
+                for c in 0..36 {
+                    for dy in 0..2 {
+                        let base = (((c * frames + t) * 2 * gh + y * 2 + dy) * 2 * gw) + x * 2;
+                        for value in &source[base..base + 2] {
+                            dest.next()
+                                .expect("checked patch rows")
+                                .copy_from_slice(&value.to_f32().to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    port(PATCHES, vec![rows, 144], ElementType::F32, data.freeze())
+}
+/// The pose branch always supplies 1; the generation branch supplies its model timestep.
+pub fn timestep_input(host: &HostMemoryAccount, t: f32) -> Result<ManagedHostTensor, VNextError> {
+    if !t.is_finite() {
+        return Err(invalid("nonfinite model timestep"));
+    }
+    let mut data = host
+        .allocate_zeroed(HostMemoryClass::InputPreprocess, 512)
+        .map_err(invalid)?;
+    let (cosines, sines) = data.as_mut().split_at_mut(256);
+    for (i, (c, s)) in cosines
+        .chunks_exact_mut(2)
+        .zip(sines.chunks_exact_mut(2))
+        .enumerate()
+    {
+        let phase = t * 10_000f32.powf(-(i as f32) / 128.);
+        let (sin, cos) = phase.sin_cos();
+        c.copy_from_slice(&bf16::from_f32(cos).to_le_bytes());
+        s.copy_from_slice(&bf16::from_f32(sin).to_le_bytes());
+    }
+    port(TIMESTEP, vec![1, 256], ElementType::Bf16, data.freeze())
+}
+/// Materialize just the two compact AdaLN modulation vectors before the
+/// selected Core plan broadcasts them. Frozen Wan uses BF16 additions here.
+pub fn head_inputs(
+    grid: WanPatchGrid,
+    checkpoint: &WanAnimate2Checkpoint,
+    host: &HostMemoryAccount,
+    hidden: ManagedHostBytes,
+    time: &[bf16],
+) -> Result<Vec<ManagedHostTensor>, VNextError> {
+    if !host.owns(&hidden) || time.len() != WIDTH as usize {
+        return Err(invalid("invalid hidden owner or time embedding"));
+    }
+    let rows = grid.rows().map_err(invalid)?;
+    let raw = checkpoint
+        .weight_source()
+        .archive()
+        .tensor("head.modulation")
+        .map_err(invalid)?;
+    let mut ports = vec![port(
+        HEAD_INPUT,
+        vec![rows, WIDTH],
+        ElementType::Bf16,
+        hidden,
+    )?];
+    for (which, id) in [HEAD_SHIFT, HEAD_FACTOR, UNIT_GAMMA, ZERO_BETA]
+        .into_iter()
+        .enumerate()
+    {
+        let mut data = host
+            .allocate_zeroed(HostMemoryClass::InputPreprocess, WIDTH as usize * 2)
+            .map_err(invalid)?;
+        for (j, (chunk, t)) in data.as_mut().chunks_exact_mut(2).zip(time).enumerate() {
+            let value = if which < 2 {
+                let offset = 2 * (which * WIDTH as usize + j);
+                let pair = &raw.bytes()[offset..offset + 2];
+                let m = bf16::from_le_bytes([pair[0], pair[1]]);
+                let s = bf16::from_f32(m.to_f32() + t.to_f32());
+                if which == 0 {
+                    s
+                } else {
+                    bf16::from_f32(1. + s.to_f32())
+                }
+            } else if which == 2 {
+                bf16::ONE
+            } else {
+                bf16::ZERO
+            };
+            chunk.copy_from_slice(&value.to_le_bytes());
+        }
+        let dims = if which < 2 {
+            vec![1, WIDTH]
+        } else {
+            vec![WIDTH]
+        };
+        ports.push(port(id, dims, ElementType::Bf16, data.freeze())?);
+    }
+    Ok(ports)
+}
+/// Unpatch the head's [T, H/2, W/2, 2, 2, 16] rows to one NCTHW velocity.
+pub fn unpack_velocity(
+    grid: WanPatchGrid,
+    rows: &[bf16],
+    dst: &mut [f32],
+) -> Result<(), VNextError> {
+    let expected = grid
+        .rows()
+        .map_err(invalid)?
+        .checked_mul(64)
+        .ok_or_else(|| invalid("head output overflow"))?;
+    if u64::try_from(rows.len()).map_err(invalid)? != expected || rows.len() != dst.len() {
+        return Err(invalid("incorrect velocity extent"));
+    }
+    let [frames, gh, gw] = [grid.frames, grid.height, grid.width].map(|n| n as usize);
+    for (token, patch) in rows.chunks_exact(64).enumerate() {
+        let x = token % gw;
+        let y = token / gw % gh;
+        let t = token / (gh * gw);
+        for dy in 0..2 {
+            for dx in 0..2 {
+                for c in 0..16 {
+                    dst[((c * frames + t) * 2 * gh + 2 * y + dy) * 2 * gw + 2 * x + dx] =
+                        patch[(dy * 2 + dx) * 16 + c].to_f32();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn head_uses_pixel_then_channel_order_and_preserves_frame_axis() {
+        let g = WanPatchGrid {
+            frames: 2,
+            height: 2,
+            width: 3,
+        };
+        let count = g.rows().unwrap() as usize * 64;
+        let x: Vec<_> = (0..count).map(|v| bf16::from_f32(v as f32)).collect();
+        let mut out = vec![0.; count];
+        unpack_velocity(g, &x, &mut out).unwrap();
+        assert_eq!(out[0], 0.);
+        assert_eq!(out[1], 16.);
+        assert_eq!(out[2], 64.);
+        assert_eq!(out[6], 32.);
+        assert_eq!(out[24], x[6 * 64].to_f32());
+        assert_eq!(out[48], 1.);
+        assert!(unpack_velocity(g, &x, &mut out[1..]).is_err());
+    }
+    #[test]
+    fn every_projection_stage_prepares_its_full_ports() {
+        for c in [
+            WanProjection::Patch {
+                grid: WanPatchGrid {
+                    frames: 3,
+                    height: 6,
+                    width: 8,
+                },
+            },
+            WanProjection::Head {
+                grid: WanPatchGrid {
+                    frames: 3,
+                    height: 6,
+                    width: 8,
+                },
+            },
+            WanProjection::Timestep,
+            WanProjection::Context { text_rows: 512 },
+        ] {
+            let (family, _) = c.prepare().unwrap();
+            assert!(!family.program().outputs().is_empty());
+        }
+    }
+}
