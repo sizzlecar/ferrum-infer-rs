@@ -63,6 +63,7 @@ pub enum Kind {
     UnitHeadRmsPartialRopeF32,
     ComfyW4A8,
     ComfyW8A8,
+    ComfyW8A8Bias,
     ComfySwiGluF32W4A8,
     ComfySwiGluF32W8A8,
     GeluTanhF32,
@@ -110,6 +111,7 @@ impl Kind {
             Self::UnitHeadRmsPartialRopeF32 => UNIT_HEAD_RMS_PARTIAL_ROPE_F32_OPERATION_ID,
             Self::ComfyW4A8 => COMFY_CONVROT_W4A8_BF16_OPERATION_ID,
             Self::ComfyW8A8 => COMFY_CONVROT_W8A8_BF16_OPERATION_ID,
+            Self::ComfyW8A8Bias => COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID,
             Self::ComfySwiGluF32W4A8 => COMFY_CONVROT_SWIGLU_F32_W4A8_BF16_OPERATION_ID,
             Self::ComfySwiGluF32W8A8 => COMFY_CONVROT_SWIGLU_F32_W8A8_BF16_OPERATION_ID,
         }
@@ -143,6 +145,7 @@ impl Kind {
             | Self::LeadingBatchSplitView
             | Self::F32ToBf16
             | Self::ComfyW8A8
+            | Self::ComfyW8A8Bias
             | Self::ComfySwiGluF32W4A8
             | Self::ComfySwiGluF32W8A8 => ElementType::Bf16,
         }
@@ -178,6 +181,7 @@ impl Kind {
             }
             Self::ComfyW4A8 => "test.tensor_component.comfy_w4a8",
             Self::ComfyW8A8 => "test.tensor_component.comfy_w8a8",
+            Self::ComfyW8A8Bias => "test.tensor_component.comfy_w8a8_bias",
             Self::ComfySwiGluF32W4A8 => "test.tensor_component.comfy_swiglu_f32_w4a8",
             Self::ComfySwiGluF32W8A8 => "test.tensor_component.comfy_swiglu_f32_w8a8",
         }
@@ -332,7 +336,10 @@ impl Config {
                     (id(CODEBOOK), spec(&[16], ElementType::F32)),
                 ]);
             }
-            Kind::ComfyW8A8 | Kind::ComfySwiGluF32W8A8 => {
+            Kind::ComfyW8A8 | Kind::ComfyW8A8Bias | Kind::ComfySwiGluF32W8A8 => {
+                if matches!(self.kind, Kind::ComfyW8A8Bias) {
+                    result.insert(id(BIAS), spec(&[self.outputs], ElementType::Bf16));
+                }
                 result.extend([
                     (
                         id(WEIGHT),
@@ -549,6 +556,9 @@ impl ModelFamilyProvider for Family {
                         Kind::ComfyW8A8 => {
                             Some(StagedNumericalArithmetic::comfy_convrot_w8a8_bf16())
                         }
+                        Kind::ComfyW8A8Bias => {
+                            Some(StagedNumericalArithmetic::comfy_convrot_w8a8_bias_bf16())
+                        }
                         Kind::ComfySwiGluF32W4A8 => {
                             Some(StagedNumericalArithmetic::comfy_convrot_swiglu_f32_w4a8_bf16())
                         }
@@ -603,6 +613,7 @@ impl ModelFamilyProvider for Family {
                     .map(id)
                     .collect()
             }
+            Kind::ComfyW8A8Bias => [INPUT, WEIGHT, CHANNEL, BIAS].into_iter().map(id).collect(),
             Kind::ComfyW8A8 | Kind::ComfySwiGluF32W8A8 => {
                 [INPUT, WEIGHT, CHANNEL].into_iter().map(id).collect()
             }

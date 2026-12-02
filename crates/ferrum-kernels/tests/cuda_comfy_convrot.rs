@@ -20,10 +20,17 @@ use std::sync::{Arc, Mutex};
 
 static GPU: Mutex<()> = Mutex::new(());
 fn runtime() -> Arc<CudaDeviceRuntime> {
+    runtime_with_convrot(false)
+}
+fn runtime_with_convrot(native: bool) -> Arc<CudaDeviceRuntime> {
+    let mut device = cuda_tensor_runtime_config(0, id("device.cuda.0")).unwrap();
+    if native {
+        ferrum_kernels::backend::cuda::vnext_ops::cuda_tensor_runtime_config_enable_cutlass_int8_fused_output(&mut device).unwrap();
+    }
     // Declared fixture allowances; not measured native-memory qualification.
     Arc::new(
         CudaDeviceRuntime::new_tensor_eager(CudaTensorRuntimeConfig {
-            device: cuda_tensor_runtime_config(0, id("device.cuda.0")).unwrap(),
+            device,
             usable_memory_bytes: 1024 * 1024 * 1024,
             bootstrap_memory_bytes: 256 * 1024 * 1024,
             stream_memory_bytes: 16 * 1024 * 1024,
@@ -532,5 +539,185 @@ fn fused_swiglu_projection(w4: bool) {
         )),
         PlanRuntimeCloseOutcome::Closed(_)
     ));
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
+#[ignore = "requires CUDA; executes the cuBLAS INT32 and F32 bias epilogue"]
+fn w8_bias_materialized_output_matches_cpu_before_bf16_rounding() {
+    let _gpu = GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime = runtime();
+    let providers =
+        cuda_vnext_tensor_providers(&runtime, &[CudaTensorOperation::ComfyConvRotW8A8Bias])
+            .unwrap();
+    let registry = OperationRuntimeRegistry::new(
+        vec![Box::new(comfy_convrot_w8a8_bias_bf16_contract().unwrap())],
+        providers,
+    )
+    .unwrap();
+    verify_w8_bias(&runtime, &registry, 256, 4);
+}
+
+#[cfg(feature = "cuda-cutlass-int8-fused-output")]
+#[test]
+#[ignore = "requires SM80+ linked bias-capable CUTLASS, CUDA and explicit cuDNN library"]
+fn w8_bias_cutlass_output_matches_cpu_for_projection_shapes() {
+    use ferrum_kernels::backend::cuda::{
+        vnext_ops::{
+            cuda_vnext_cnn_f32_providers_with_native_options, CudaConvRotFusedOutputConfig,
+        },
+        vnext_runtime::CudaCudnnConfig,
+    };
+    let _gpu = GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime = runtime_with_convrot(true);
+    let cudnn = CudaCudnnConfig {
+        library_path: std::env::var_os("FERRUM_TEST_CUDNN_LIBRARY")
+            .expect("explicit cuDNN library")
+            .into(),
+        dependency_libraries: std::env::var_os("FERRUM_TEST_CUDNN_DEPENDENCIES")
+            .map(|paths| std::env::split_paths(&paths).collect())
+            .unwrap_or_default(),
+        opaque_memory_bytes: 128 << 20,
+        workspace_limit_bytes: 0,
+        opaque_memory_profile: "fixture.convrot.cudnn.v1".into(),
+    };
+    let config = CudaConvRotFusedOutputConfig {
+        opaque_memory_bytes: 64 << 20,
+        opaque_memory_profile: "fixture.convrot.fused_output.v1".into(),
+    };
+    let mut providers = cuda_vnext_cnn_f32_providers_with_native_options(
+        &runtime,
+        &cudnn,
+        None,
+        None,
+        Some(&config),
+        &[CudaTensorOperation::ComfyConvRotW8A8Bias],
+    )
+    .unwrap();
+    providers.retain(|provider| {
+        provider.descriptor().provider_id().as_str()
+            == "provider.cuda.comfy_convrot_w8a8.bias.bf16.cutlass_int8_fused_output"
+    });
+    assert_eq!(providers.len(), 1);
+    let registry = OperationRuntimeRegistry::new(
+        vec![Box::new(comfy_convrot_w8a8_bias_bf16_contract().unwrap())],
+        providers,
+    )
+    .unwrap();
+    for (k, n) in [(256, 8), (5120, 5120), (5120, 13824), (13824, 5120)] {
+        verify_w8_bias(&runtime, &registry, k, n);
+    }
+}
+
+// Uniform rows survive every normalized H4 stage. Their A8 codes and exact
+// integer dot products have a closed form, independent of either GPU epilogue.
+fn verify_w8_bias(
+    runtime: &Arc<CudaDeviceRuntime>,
+    registry: &OperationRuntimeRegistry<CudaDeviceRuntime>,
+    k: usize,
+    n: usize,
+) {
+    let config = Config {
+        rows: 3,
+        inputs: k as u64,
+        outputs: n as u64,
+        kind: Kind::ComfyW8A8Bias,
+    };
+    let materializers = WeightMaterializerRegistry::identity_only().unwrap();
+    let catalog = catalog(runtime, registry, &materializers);
+    let component = config.compile(runtime.as_ref(), registry, &catalog, &materializers);
+    let host = HostMemoryAccount::new(
+        HostMemoryLimits::new(
+            320 << 20,
+            HostMemoryClassLimits {
+                input_preprocess_bytes: 128 << 20,
+                transfer_staging_bytes: 128 << 20,
+                output_bytes: 32 << 20,
+                weight_backing_bytes: 32 << 20,
+            },
+        )
+        .unwrap(),
+    );
+    let mut session = component
+        .initialize(
+            runtime.clone(),
+            host.clone(),
+            ComponentWeightSource::None,
+            initialization(),
+        )
+        .unwrap();
+    let rows = [1.0f32, -0.5, 0.0];
+    let activation = rows
+        .iter()
+        .flat_map(|&value| std::iter::repeat_n(bf16::from_f32(value).to_bits(), k))
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    let codes = [1i8, -128, 127, -3];
+    let bias = [-1.0f32, 1.0, -0.5, 0.0].map(bf16::from_f32);
+    let mut weight = vec![0u8; n * k];
+    let mut scales = Vec::with_capacity(n * 4);
+    let mut bias_bytes = Vec::with_capacity(n * 2);
+    let scale =
+        |channel: usize| 1.002f32 / (k as f32 * f32::from(codes[channel % codes.len()]).abs());
+    for (channel, row) in weight.chunks_exact_mut(k).enumerate() {
+        row.fill(codes[channel % codes.len()] as u8);
+        scales.extend_from_slice(&scale(channel).to_le_bytes());
+        bias_bytes.extend_from_slice(&bias[channel % bias.len()].to_bits().to_le_bytes());
+    }
+    let output = session
+        .execute(
+            id("run.cuda.comfy.w8_bias"),
+            id("request.cuda.comfy.w8_bias"),
+            [INPUT, WEIGHT, CHANNEL, BIAS]
+                .into_iter()
+                .zip([
+                    activation.as_slice(),
+                    weight.as_slice(),
+                    scales.as_slice(),
+                    bias_bytes.as_slice(),
+                ])
+                .map(|(name, bytes)| config.managed(&host, name, bytes))
+                .collect(),
+        )
+        .unwrap();
+    assert_eq!(
+        output[0].tensor().dimensions(),
+        &[rows.len() as u64, n as u64]
+    );
+    for (i, bytes) in output[0].bytes().bytes().chunks_exact(2).enumerate() {
+        let x = rows[i / n];
+        let channel = i % n;
+        let q = if x > 0.0 {
+            127
+        } else if x < 0.0 {
+            -127
+        } else {
+            0
+        };
+        let acc = q * i32::from(codes[channel % codes.len()]) * k as i32;
+        let row_scale = (x.abs() * (1.0f32 / 127.0)).max(1e-30);
+        let scaled = (acc as f32 * row_scale) * scale(channel);
+        let bias = bias[channel % bias.len()].to_f32();
+        let expected = bf16::from_f32(scaled + bias).to_bits();
+        if i == 0 {
+            assert_ne!(
+                expected,
+                bf16::from_f32(bf16::from_f32(scaled).to_f32() + bias).to_bits()
+            );
+        }
+        assert_eq!(
+            u16::from_le_bytes(bytes.try_into().unwrap()),
+            expected,
+            "K={k} N={n} at output {i}"
+        );
+    }
+    drop(output);
+    session
+        .close()
+        .unwrap_or_else(|f| panic!("CUDA component close failed: {:?}", f.failure()));
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }
