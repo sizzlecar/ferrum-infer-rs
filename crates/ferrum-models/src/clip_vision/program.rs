@@ -1,6 +1,6 @@
 use super::checkpoint::{CLASS, PATCH, POSITION};
 use super::weights::{schema, weight_value};
-use super::{invalid, Architecture, ClipVisionFamily};
+use super::{invalid, Architecture, ClipVisionFamily, ClipVisionPatchPrecision};
 use ferrum_runtime::*;
 use std::collections::BTreeMap;
 
@@ -113,13 +113,16 @@ impl Graph {
     }
 }
 
-pub(super) fn build(a: Architecture) -> Result<(ModelProgram, Specs), VNextError> {
+pub(super) fn build(
+    a: Architecture,
+    precision: ClipVisionPatchPrecision,
+) -> Result<(ModelProgram, Specs), VNextError> {
     let rows = a.tokens() as u64;
     let h = a.hidden as u64;
     let m = a.inner as u64;
     let d = h / a.heads as u64;
     let k = (3 * a.patch * a.patch) as u64;
-    let input = ProgramValueId::new(ClipVisionFamily::PATCHES_ID)?;
+    let input = ProgramValueId::new(precision.patches_id())?;
     let inputs = BTreeMap::from([(input.clone(), tensor(vec![rows - 1, k]))]);
     let mut g = Graph {
         nodes: Vec::new(),

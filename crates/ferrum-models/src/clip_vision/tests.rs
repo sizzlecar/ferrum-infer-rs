@@ -207,10 +207,28 @@ fn original_f16_patch_cls_attention_mlp_and_penultimate_readback_match_scalar_mo
             initialization,
         )
         .unwrap();
-    let pixels = (0..3 * TEST_ARCH.image.pow(2))
+    let patch_operands = (0..3 * TEST_ARCH.image.pow(2))
         .map(|i| ((i * 7) % 23) as f32 / 4. - 2.)
         .collect::<Vec<_>>();
-    let input = family::patch_input(TEST_ARCH, &host, &pixels).unwrap();
+    // Move a quarter of the way to the next TF32 value. Correct rounding
+    // recovers the original operands used by the independent scalar model.
+    let pixels: Vec<_> = patch_operands
+        .iter()
+        .map(|&p| {
+            if p == 0.0 {
+                p
+            } else {
+                f32::from_bits(p.to_bits() + 0x800)
+            }
+        })
+        .collect();
+    let input = family::patch_input(
+        TEST_ARCH,
+        ClipVisionPatchPrecision::default(),
+        &host,
+        &pixels,
+    )
+    .unwrap();
     let outputs = session
         .execute(
             RunId::new("run.clip_vision.forward").unwrap(),
@@ -229,7 +247,7 @@ fn original_f16_patch_cls_attention_mlp_and_penultimate_readback_match_scalar_mo
         .bytes()
         .bytes()
         .chunks_exact(4)
-        .zip(expected(&pixels))
+        .zip(expected(&patch_operands))
         .enumerate()
     {
         let actual = f32::from_le_bytes(raw.try_into().unwrap()) as f64;

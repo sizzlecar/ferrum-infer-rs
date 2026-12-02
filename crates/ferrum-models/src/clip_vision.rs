@@ -8,6 +8,8 @@ mod tests;
 mod weights;
 pub use checkpoint::ClipVisionCheckpoint;
 pub use family::{ClipVisionConfig, ClipVisionFamily};
+mod patch_precision;
+pub use patch_precision::ClipVisionPatchPrecision;
 pub use weights::ClipVisionWeightSource;
 
 fn invalid(reason: impl std::fmt::Display) -> ferrum_runtime::VNextError {

@@ -1,4 +1,4 @@
-use super::{invalid, program, weights, Architecture, H14};
+use super::{invalid, program, weights, Architecture, ClipVisionPatchPrecision, H14};
 use ferrum_execution::TensorExecutionOutput;
 use ferrum_runtime::*;
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,13 @@ impl ClipVisionConfig {
         }
     }
     pub fn compile_options(self) -> Result<ProgramPlanCompileOptions, VNextError> {
-        ProgramPlanCompileOptions::new(program::build(self.architecture())?.1)
+        self.compile_options_for(ClipVisionPatchPrecision::default())
+    }
+    pub fn compile_options_for(
+        self,
+        precision: ClipVisionPatchPrecision,
+    ) -> Result<ProgramPlanCompileOptions, VNextError> {
+        ProgramPlanCompileOptions::new(program::build(self.architecture(), precision)?.1)
     }
 }
 
@@ -29,8 +35,8 @@ pub struct ClipVisionFamily {
 }
 impl ClipVisionFamily {
     pub const FAMILY_ID: &'static str = "family.clip_vision.h14";
-    pub const PROFILE_ID: &'static str = "clip_vision.h14.f32.penultimate.v1";
-    pub const PATCHES_ID: &'static str = "value.clip_vision.patches";
+    pub const PROFILE_ID: &'static str = ClipVisionPatchPrecision::Tf32Rne.profile_id();
+    pub const PATCHES_ID: &'static str = ClipVisionPatchPrecision::Tf32Rne.patches_id();
     pub const OUTPUT_ID: &'static str = "value.clip_vision.penultimate";
     const METADATA_ID: &'static str = "metadata.clip_vision.h14";
     pub fn new() -> Result<Self, VNextError> {
@@ -39,12 +45,13 @@ impl ClipVisionFamily {
         })
     }
     /// Present one contiguous normalized RGB NCHW image to the Core graph.
-    /// Each row is one spatial patch, flattened in original kernel C,Y,X order.
+    /// Each row is one spatial patch, flattened in original kernel C,Y,X order
+    /// with the default TF32 round-to-nearest-even input precision.
     pub fn patch_input(
         host: &HostMemoryAccount,
         nchw: &[f32],
     ) -> anyhow::Result<ManagedHostTensor> {
-        patch_input(H14, host, nchw)
+        ClipVisionPatchPrecision::default().patch_input(host, nchw)
     }
     /// Retain the Core readback as a single-image [1,257,1280] hidden state.
     pub fn batched_output(output: &TensorExecutionOutput) -> Result<ManagedHostTensor, VNextError> {
@@ -53,6 +60,7 @@ impl ClipVisionFamily {
 }
 pub(super) fn patch_input(
     a: Architecture,
+    precision: ClipVisionPatchPrecision,
     host: &HostMemoryAccount,
     nchw: &[f32],
 ) -> anyhow::Result<ManagedHostTensor> {
@@ -73,14 +81,14 @@ pub(super) fn patch_input(
                         target
                             .next()
                             .expect("one slot per pixel")
-                            .copy_from_slice(&pixel.to_le_bytes());
+                            .copy_from_slice(&precision.operand(*pixel).to_le_bytes());
                     }
                 }
             }
         }
     }
     Ok(ManagedHostTensor::new(
-        ProgramValueId::new(ClipVisionFamily::PATCHES_ID)?,
+        ProgramValueId::new(precision.patches_id())?,
         ResolvedTensorSpec::new(
             vec![(grid * grid) as u64, (3 * a.patch * a.patch) as u64],
             ElementType::F32,
@@ -148,7 +156,7 @@ impl ModelFamilyProvider for ClipVisionFamily {
         Ok(ModelWeights::Stored(weights::schema(c.architecture())?))
     }
     fn numerical_profiles(&self, c: &Self::Config) -> Result<FamilyNumericalProfiles, VNextError> {
-        let (g, _) = program::build(c.architecture())?;
+        let (g, _) = program::build(c.architecture(), ClipVisionPatchPrecision::default())?;
         let nodes = || g.blocks().iter().flat_map(|b| &b.nodes);
         let operations = nodes()
             .map(|n| n.operation_id.clone())
@@ -181,10 +189,13 @@ impl ModelFamilyProvider for ClipVisionFamily {
             operations,
         };
         let default = profile.id.clone();
+        let mut ieee = profile.clone();
+        ieee.id = NumericalProfileId::new(ClipVisionPatchPrecision::IeeeF32.profile_id())
+            .map_err(invalid)?;
         FamilyNumericalProfiles::new(
             &self.id,
             ContractVersion::new(1, 0),
-            vec![profile],
+            vec![profile, ieee],
             vec![default],
         )
     }
@@ -196,7 +207,12 @@ impl ModelFamilyProvider for ClipVisionFamily {
         if self.numerical_profiles(c)?.resolve(&p.id)? != p {
             return Err(invalid("CLIP numerical profile differs"));
         }
-        Ok(program::build(c.architecture())?.0)
+        let precision = if p.id.as_str() == ClipVisionPatchPrecision::IeeeF32.profile_id() {
+            ClipVisionPatchPrecision::IeeeF32
+        } else {
+            ClipVisionPatchPrecision::Tf32Rne
+        };
+        Ok(program::build(c.architecture(), precision)?.0)
     }
     fn semantic_metadata(&self, _: &Self::Config) -> Result<ModelSemanticMetadata, VNextError> {
         Ok(ModelSemanticMetadata::TensorComponent)
