@@ -715,6 +715,11 @@ fn verify_w8_bias(
             "K={k} N={n} at output {i}"
         );
     }
+    eprintln!(
+        "W8A8 bias verified M={} N={n} K={k} BF16 elements={} mismatches=0",
+        rows.len(),
+        rows.len() * n
+    );
     drop(output);
     session
         .close()
