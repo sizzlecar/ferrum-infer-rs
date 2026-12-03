@@ -193,12 +193,19 @@ impl Store {
                 record.version == 1 && record.snapshot.id == *id,
                 "invalid video job record identity"
             );
-            let snapshot = record.snapshot;
+            let mut snapshot = record.snapshot;
+            snapshot.object = snapshot
+                .presentation
+                .as_mut()
+                .and_then(|m| m.publication.take());
             ensure!(
                 snapshot.error.as_ref().is_none_or(|e| e.len() <= 1024),
                 "video job error metadata is too large"
             );
-            if snapshot.status == Status::Completed && !snapshot.delete_requested {
+            let encoded = snapshot.status == Status::InProgress
+                && snapshot.encoded_bytes.is_some()
+                && suffixes.contains("mp4");
+            if (snapshot.status == Status::Completed || encoded) && !snapshot.delete_requested {
                 let bytes = snapshot
                     .encoded_bytes
                     .context("completed video has no byte receipt")?;
@@ -228,7 +235,16 @@ impl Store {
                 self.remove_record(id)?;
                 continue;
             }
-            if snapshot.status == Status::InProgress {
+            if snapshot.status == Status::InProgress
+                && snapshot.encoded_bytes.is_some()
+                && self.path(id, "mp4").exists()
+            {
+                // Only copy_reserved can rename this file, after checking its length and
+                // ftyp against the encoder receipt. Recovery validated it before any cleanup.
+                snapshot.status = Status::Completed;
+                snapshot.finished_at = Some(chrono::Utc::now().timestamp());
+                self.write(&snapshot)?;
+            } else if snapshot.status == Status::InProgress {
                 remove_if_exists(&self.path(id, "mp4"))?;
                 snapshot.status = Status::Failed;
                 snapshot.finished_at = Some(chrono::Utc::now().timestamp());
@@ -249,10 +265,14 @@ impl Store {
         if self.0.fail_record_write.swap(false, Ordering::AcqRel) {
             bail!("injected video record write failure");
         }
-        let bytes = serde_json::to_vec(&Record {
+        let mut record = Record {
             version: 1,
             snapshot: snapshot.clone(),
-        })?;
+        };
+        if let Some(meta) = &mut record.snapshot.presentation {
+            meta.publication = snapshot.object.clone();
+        }
+        let bytes = serde_json::to_vec(&record)?;
         ensure!(
             bytes.len() as u64 <= RECORD_LIMIT,
             "video job metadata exceeds record bound"

@@ -1,4 +1,5 @@
 use super::*;
+mod publication;
 
 pub(super) struct Directory(pub(super) std::path::PathBuf);
 impl Directory {
@@ -16,6 +17,7 @@ impl Drop for Directory {
 }
 pub(super) fn pending(id: Uuid) -> Snapshot {
     Snapshot {
+        object: None,
         id,
         status: Status::InProgress,
         created_at: chrono::Utc::now().timestamp(),
@@ -28,6 +30,21 @@ pub(super) fn pending(id: Uuid) -> Snapshot {
         encoded_bytes: None,
         url: None,
     }
+}
+pub(super) fn sdk_metadata() -> super::super::sdk::Presentation {
+    super::super::sdk::Presentation::new(
+        "wan",
+        ferrum_output::mp4::VideoAudioSpec {
+            width: 1024,
+            height: 576,
+            frames: 121,
+            fps_numerator: 24,
+            fps_denominator: 1,
+            audio: None,
+        },
+        true,
+        ferrum_engine::video_generation::VideoDurationGeometry::InclusiveEndpoints,
+    )
 }
 fn install_pending(registry: &Registry, id: Uuid, slot: Arc<OwnedSemaphorePermit>) {
     let snapshot = pending(id);
@@ -398,19 +415,26 @@ async fn real_mp4_completion_releases_encoder_budget_and_survives_restart() {
     let correlation = ferrum_types::RequestCorrelation::new(None);
     let id = correlation.request_id;
     install_pending(&registry, id, registry.reserve().unwrap());
-    let completing = registry.clone();
-    tokio::task::spawn_blocking(move || {
-        completing.complete(
+    let bucket = publication::Bucket::new().await;
+    bucket.hold_put();
+    registry
+        .finish_and_publish(
             id,
             Outcome::Finished(Ok(VideoGenerationResult {
                 correlation,
                 seed: 42,
                 artifact,
             })),
-        );
-    })
-    .await
-    .unwrap();
+            Some(&bucket.storage),
+        )
+        .await;
+    // Completion itself attempted PUT, before any status poll or content read.
+    bucket.wait_for_first_put().await;
+    assert!(registry.publication_slot.try_acquire().is_err());
+    assert!(
+        registry.reserve().is_ok(),
+        "an offline PUT cannot hold the last inference permit"
+    );
     assert_eq!(registry.get(id).unwrap().status, Status::Completed);
     assert_eq!(output.usage().sessions, 0);
     assert_eq!(spool.usage().reserved_bytes, 0);
@@ -418,7 +442,10 @@ async fn real_mp4_completion_releases_encoder_budget_and_survives_restart() {
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
     assert_eq!(registry.slots.available_permits(), 1);
     assert_eq!(registry.retained_bytes(), expected.len() as u64);
-    registry.close();
+    bucket.release_put();
+    for task in registry.close() {
+        task.await.unwrap();
+    }
     registry.clear_retired();
     drop(registry);
     let registry = directory.registry(1);

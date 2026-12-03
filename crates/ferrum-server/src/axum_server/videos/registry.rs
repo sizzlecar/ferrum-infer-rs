@@ -22,13 +22,22 @@ pub(super) use store::Artifact;
 
 pub(super) struct Registry {
     slots: Arc<Semaphore>,
+    publication_slot: Arc<Semaphore>,
+    retry_wake: Arc<tokio::sync::Notify>,
     state: Mutex<State>,
     store: store::Store,
     retention: VideoJobRetention,
 }
+impl Drop for Registry {
+    fn drop(&mut self) {
+        // An idle recovery task holds only a Weak registry and this wake handle.
+        self.retry_wake.notify_one();
+    }
+}
 #[derive(Default)]
 struct State {
     closing: bool,
+    publication_worker_started: bool,
     entries: HashMap<Uuid, Entry>,
     tasks: Vec<JoinHandle<()>>,
     drain_error: Option<String>,
@@ -53,6 +62,18 @@ struct Entry {
     // Only live work and unreaped/panicked owners retain active admission.
     _slot: Option<Arc<OwnedSemaphorePermit>>,
 }
+impl Entry {
+    fn artifact(&self) -> Option<&Artifact> {
+        match &self.outcome {
+            Some(Outcome::Stored(artifact))
+                if self.snapshot.status == Status::Completed && !self.snapshot.delete_requested =>
+            {
+                Some(artifact)
+            }
+            _ => None,
+        }
+    }
+}
 enum Outcome {
     Finished(Result<VideoGenerationResult, VideoJobError>),
     Stored(Artifact),
@@ -76,6 +97,9 @@ pub(super) enum Status {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Snapshot {
+    /// The store encodes this only inside extensible presentation metadata.
+    #[serde(skip)]
+    object: Option<ObjectPublication>,
     pub id: Uuid,
     pub status: Status,
     pub created_at: i64,
@@ -95,6 +119,12 @@ pub(super) struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ObjectPublication {
+    Pending,
+    Uploaded(String),
+}
 impl Registry {
     pub fn new(
         maximum: usize,
@@ -105,6 +135,8 @@ impl Registry {
         let maximum_records = maximum
             .checked_add(retention.maximum_jobs)
             .and_then(|n| n.checked_add(readers))
+            // One object transfer may still own a deleted artifact.
+            .and_then(|n| n.checked_add(1))
             .ok_or_else(|| anyhow::anyhow!("video record limit overflow"))?;
         let (store, snapshots) =
             store::Store::open(directory, retention.maximum_bytes, maximum_records)?;
@@ -118,7 +150,12 @@ impl Registry {
             state.entries.insert(
                 snapshot.id,
                 Entry {
-                    publication: Default::default(),
+                    publication: super::publication::Publication::recovered(
+                        match &snapshot.object {
+                            Some(ObjectPublication::Uploaded(target)) => Some(target.clone()),
+                            _ => None,
+                        },
+                    ),
                     snapshot,
                     timing: Default::default(),
                     cancel: None,
@@ -129,6 +166,8 @@ impl Registry {
         }
         let registry = Self {
             slots: Arc::new(Semaphore::new(maximum)),
+            publication_slot: Arc::new(Semaphore::new(1)),
+            retry_wake: Default::default(),
             state: Mutex::new(state),
             store,
             retention,
@@ -194,12 +233,16 @@ impl Registry {
         storage: Option<crate::storage::S3ObjectStore>,
         submit: impl FnOnce() -> Result<VideoJob, ServiceError>,
     ) -> Result<Snapshot, ServerError> {
+        if let Some(storage) = &storage {
+            self.start_publication_recovery(storage.clone());
+        }
         let mut state = self.state();
         self.accepting(&state)?;
         let job = submit().map_err(service_error)?;
         let cancel = job.cancellation_handle();
         let id = job.correlation().request_id;
         let snapshot = Snapshot {
+            object: storage.as_ref().map(|_| ObjectPublication::Pending),
             id,
             status: Status::InProgress,
             created_at: chrono::Utc::now().timestamp(),
@@ -219,55 +262,25 @@ impl Registry {
             cancel.cancel();
             state.drain_error = Some(format!("video job persistence failed: {error}"));
         }
-        let publication = super::publication::Publication::default();
         state.entries.insert(
             id,
             Entry {
-                publication: publication.clone(),
+                publication: Default::default(),
                 snapshot: snapshot.clone(),
                 timing: Default::default(),
                 cancel: Some(cancel),
                 outcome: None,
-                _slot: Some(slot.clone()),
+                _slot: Some(slot),
             },
         );
         let registry = self.clone();
         state.tasks.push(tokio::spawn(async move {
-            let _slot = slot;
             let result = AssertUnwindSafe(job.wait()).catch_unwind().await;
             let waiter_terminal = Instant::now();
             let outcome = match result {
                 Ok(result) => Outcome::Finished(result),
                 Err(_payload) => Outcome::Panicked { _payload },
             };
-            if let (Some(storage), Outcome::Finished(Ok(result))) = (&storage, &outcome) {
-                let artifact = result.artifact.clone();
-                let length = artifact.receipt().encoded_bytes;
-                if let Err(error) = publication
-                    .ensure(storage, id, length, move || {
-                        artifact.open().map_err(internal)
-                    })
-                    .await
-                {
-                    tracing::warn!(job_id=%id, ?error, "video object upload failed");
-                    let finishing = registry.clone();
-                    if let Err(error) = tokio::task::spawn_blocking(move || {
-                        finishing.record_completion(
-                            id,
-                            Outcome::Retired,
-                            Some("video upload to object storage failed".into()),
-                            None,
-                        );
-                    })
-                    .await
-                    {
-                        registry.record_drain_error(format!(
-                            "video persistence worker failed: {error}"
-                        ));
-                    }
-                    return;
-                }
-            }
             if matches!(&outcome, Outcome::Finished(Err(e)) if e.is_cancelled())
                 && !outcome.requires_retention()
             {
@@ -275,18 +288,46 @@ impl Registry {
                     entry.timing.cancelled_waiter = Some(waiter_terminal);
                 }
             }
-            // Durable copying/syncing runs away from the async executor. The
-            // registry mutex is released throughout the MP4 copy itself.
-            let finishing = registry.clone();
-            if let Err(error) =
-                tokio::task::spawn_blocking(move || finishing.complete(id, outcome)).await
-            {
-                registry.record_drain_error(format!("video persistence worker failed: {error}"));
-            }
+            registry
+                .finish_and_publish(id, outcome, storage.as_ref())
+                .await;
         }));
         saved.map_err(internal)?;
         Ok(snapshot)
     }
+    async fn finish_and_publish(
+        self: &Arc<Self>,
+        id: Uuid,
+        outcome: Outcome,
+        storage: Option<&crate::storage::S3ObjectStore>,
+    ) {
+        let upload = storage.is_some() && matches!(outcome, Outcome::Finished(Ok(_)));
+        let registry = self.clone();
+        let completed = tokio::task::spawn_blocking(move || {
+            registry.complete(id, outcome);
+            if upload {
+                registry.publishable(id)
+            } else {
+                None
+            }
+        })
+        .await;
+        match completed {
+            Ok(Some((publication, artifact))) => {
+                if let Some(storage) = storage {
+                    if let Some(upload) = publication.attempt(self, storage, id, artifact) {
+                        self.try_resume_publication(upload);
+                    }
+                }
+                self.wake_publication_recovery();
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.record_drain_error(format!("video persistence worker failed: {error}"))
+            }
+        }
+    }
+
     fn complete(&self, id: Uuid, outcome: Outcome) {
         let (outcome, stored_error, result_details) = match outcome {
             Outcome::Finished(Ok(result)) => {
@@ -309,7 +350,8 @@ impl Registry {
                                     );
                                 }
                             };
-                            self.store.copy_reserved(id, reservation, reader)
+                            self.checkpoint_encoded_output(id, details)
+                                .and_then(|()| self.store.copy_reserved(id, reservation, reader))
                         }
                         Err(error) => Err(error),
                     };
@@ -335,6 +377,18 @@ impl Registry {
             outcome => (outcome, None, None),
         };
         self.record_completion(id, outcome, stored_error, result_details);
+    }
+    /// A restart can recognize a fully renamed MP4 by the encoder's original receipt,
+    /// even if it interrupted the final Completed record write.
+    fn checkpoint_encoded_output(&self, id: Uuid, (seed, bytes): (u64, u64)) -> anyhow::Result<()> {
+        let mut state = self.state();
+        let entry = state.entries.get_mut(&id).expect("live encoder record");
+        let mut checkpoint = entry.snapshot.clone();
+        checkpoint.seed = seed;
+        checkpoint.encoded_bytes = Some(bytes);
+        self.store.write(&checkpoint)?;
+        entry.snapshot = checkpoint;
+        Ok(())
     }
     fn reserve_output(&self, id: Uuid, bytes: u64) -> Option<anyhow::Result<store::Reservation>> {
         let mut state = self.state();
@@ -385,6 +439,7 @@ impl Registry {
             entry.snapshot.encoded_bytes = Some(bytes);
         } else if let Some(error) = stored_error {
             entry.snapshot.status = Status::Failed;
+            entry.snapshot.encoded_bytes = None;
             entry.snapshot.error = Some(error);
         } else {
             match &outcome {
@@ -514,6 +569,124 @@ impl Registry {
             }
         }
     }
+    /// Metadata polling never queues transfers. The retry owns its file/slot through
+    /// completion and joins the same task set as the original waiter during shutdown.
+    pub(super) fn try_resume_publication(
+        &self,
+        upload: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let Ok(slot) = self.publication_slot.clone().try_acquire_owned() else {
+            return;
+        };
+        let mut state = self.state();
+        if state.closing {
+            return;
+        }
+        state.tasks.retain(|task| !task.is_finished());
+        state.tasks.push(tokio::spawn(async move {
+            let _slot = slot;
+            upload.await;
+        }));
+    }
+
+    pub(super) fn start_publication_recovery(
+        self: &Arc<Self>,
+        storage: crate::storage::S3ObjectStore,
+    ) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut state = self.state();
+        if state.closing || state.publication_worker_started {
+            return;
+        }
+        state.publication_worker_started = true;
+        let weak = Arc::downgrade(self);
+        let wake = self.retry_wake.clone();
+        state.tasks.push(runtime.spawn(async move {
+            loop {
+                let Some(registry) = weak.upgrade() else {
+                    return;
+                };
+                let pending = {
+                    let state = registry.state();
+                    if state.closing {
+                        return;
+                    }
+                    state
+                        .entries
+                        .values()
+                        .filter(|e| {
+                            e.snapshot.status == Status::Completed
+                                && !e.snapshot.delete_requested
+                                && matches!(e.snapshot.object, Some(ObjectPublication::Pending))
+                        })
+                        .map(|e| e.snapshot.id)
+                        .collect::<Vec<_>>()
+                };
+                let has_pending = !pending.is_empty();
+                for id in pending {
+                    if registry.is_closing() {
+                        return;
+                    }
+                    let Ok(_slot) = registry.publication_slot.try_acquire() else {
+                        break;
+                    };
+                    let jobs = registry.clone();
+                    if let Ok(Some((publication, artifact))) =
+                        tokio::task::spawn_blocking(move || jobs.publishable(id)).await
+                    {
+                        if let Some(upload) = publication.attempt(&registry, &storage, id, artifact)
+                        {
+                            upload.await;
+                        }
+                    }
+                }
+                drop(registry);
+                tokio::select! {
+                    _ = wake.notified() => {}
+                    _ = tokio::time::sleep(super::publication::RETRY_DELAY), if has_pending => {}
+                }
+            }
+        }));
+    }
+
+    pub(super) fn record_publication(
+        &self,
+        id: Uuid,
+        target: Option<String>,
+    ) -> anyhow::Result<()> {
+        let mut state = self.state();
+        if let Some(entry) = state.entries.get_mut(&id) {
+            if entry.snapshot.status == Status::Completed && !entry.snapshot.delete_requested {
+                let receipt =
+                    Some(target.map_or(ObjectPublication::Pending, ObjectPublication::Uploaded));
+                if entry.snapshot.object == receipt {
+                    return Ok(());
+                }
+                let mut updated = entry.snapshot.clone();
+                updated.object = receipt;
+                self.store.write(&updated)?;
+                entry.snapshot = updated;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn wake_publication_recovery(&self) {
+        self.retry_wake.notify_one();
+    }
+    pub(super) fn publishable(
+        &self,
+        id: Uuid,
+    ) -> Option<(super::publication::Publication, Artifact)> {
+        let mut state = self.state();
+        self.prune(&mut state, chrono::Utc::now().timestamp());
+        let entry = state.entries.get(&id)?;
+        let artifact = entry.artifact()?;
+        Some((entry.publication.clone(), artifact.clone()))
+    }
+
     pub(super) fn publication(&self, id: Uuid) -> Option<super::publication::Publication> {
         self.state()
             .entries
@@ -567,14 +740,11 @@ impl Registry {
     pub fn artifact(&self, id: Uuid) -> Option<Result<Artifact, Snapshot>> {
         let mut state = self.state();
         self.prune(&mut state, chrono::Utc::now().timestamp());
-        state.entries.get(&id).map(|entry| match &entry.outcome {
-            Some(Outcome::Stored(artifact))
-                if entry.snapshot.status == Status::Completed
-                    && !entry.snapshot.delete_requested =>
-            {
-                Ok(artifact.clone())
-            }
-            _ => Err(entry.snapshot.clone()),
+        state.entries.get(&id).map(|entry| {
+            entry
+                .artifact()
+                .cloned()
+                .ok_or_else(|| entry.snapshot.clone())
         })
     }
     pub fn delete(&self, id: Uuid) -> Result<Option<Snapshot>, ServerError> {
@@ -607,6 +777,7 @@ impl Registry {
     pub fn close(&self) -> Vec<JoinHandle<()>> {
         let mut state = self.state();
         state.closing = true;
+        self.retry_wake.notify_one();
         for entry in state.entries.values_mut() {
             if let Some(cancel) = &entry.cancel {
                 entry.snapshot.cancel_requested = true;

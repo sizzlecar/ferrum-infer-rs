@@ -15,6 +15,9 @@ pub(super) struct Presentation {
     model: String,
     size: String,
     seconds: String,
+    /// Stored inside extensible, non-wire metadata so older jobs-v1 readers can roll back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) publication: Option<super::registry::ObjectPublication>,
 }
 impl Presentation {
     pub(super) fn new(
@@ -35,6 +38,7 @@ impl Presentation {
             model: model.to_owned(),
             size: format!("{}x{}", output.width, output.height),
             seconds: seconds.to_string(),
+            publication: None,
         }
     }
 }

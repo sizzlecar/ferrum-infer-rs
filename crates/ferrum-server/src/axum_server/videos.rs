@@ -383,7 +383,18 @@ pub(super) async fn get(
     Ok(match snapshot {
         Some(value) => {
             let sdk = value.presentation.as_ref().is_some_and(|p| p.sdk);
-            Json(sdk::view(videos.with_output_url(value).await?, sdk)?).into_response()
+            Json(sdk::view(
+                videos
+                    .jobs
+                    .with_output_url(
+                        videos.storage.as_ref(),
+                        value,
+                        publication::UrlRead::Retrieve,
+                    )
+                    .await?,
+                sdk,
+            )?)
+            .into_response()
         }
         None => missing(),
     })
@@ -440,7 +451,17 @@ pub(super) async fn list(
     let last = snapshots.last().map(|s| s.id);
     let mut data = Vec::with_capacity(snapshots.len());
     for snapshot in snapshots {
-        data.push(sdk::view(videos.with_output_url(snapshot).await?, true)?);
+        data.push(sdk::view(
+            videos
+                .jobs
+                .with_output_url(
+                    videos.storage.as_ref(),
+                    snapshot,
+                    publication::UrlRead::List,
+                )
+                .await?,
+            true,
+        )?);
     }
     Ok(Json(serde_json::json!({"object":"list","data":data,"first_id":first,"last_id":last,"has_more":more})).into_response())
 }
