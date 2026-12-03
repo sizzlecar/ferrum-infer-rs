@@ -117,6 +117,7 @@
   - 长片分段续接：`video_frame_offset` 与 `continue_motion`（上一段生成末帧通过显式类型化角色字段传入，区别于角色 `reference_image`；画面帧解码、重叠帧回退与透传音轨起止采样点必须共用同一段源时间区间）；
   - 音轨策略：显式 `audio_policy: "passthrough_driving" | "none"`，透传与当前片段源时间区间严格对齐的驱动视频音轨（明确标注为透传，绝不冒充模型生成音频）。
 - **CLI 与 HTTP 统一合同**（沿用 [视频指南](video-generation.md)）：
+  - 最终 HTTP 交付按 OpenAI Videos API 验收。先完成性能优化，再用官方 SDK 指向 `ferrum serve`，以参考图、提示词和 10 秒驱动视频创建任务、轮询至完成并下载 5 秒横屏 MP4。驱动视频按 Wan 扩展传入。现有 `ferrum-video-jobs-v1` 的整片测速记录用于性能比较，SDK 兼容性单独实测。
   - `ferrum run --video-config wan-animate-2-rtx5090.json --reference image=char.png --reference video=drive.mp4 --prompt '...' --width 1024 --height 576 --num-frames 121 --fps 24 --seed 1101 --output out.mp4`
   - `ferrum serve --video-config wan-animate-2-rtx5090.json`：`POST /v1/videos`、`GET /v1/videos/{id}`、`GET /v1/videos/{id}/content`、`DELETE /v1/videos/{id}`、`/health`。
   - 宽高非 `16` 倍数、帧数非 `4n+1`、`pose_start_percent > pose_end_percent`、非法分窗参数或超预算规格在入队/加载前 fail-closed 显式拒绝；配置与能力声明反映运行中的实际模型与后端，禁用隐含环境变量组合。
