@@ -69,34 +69,60 @@ fn enqueue_rows(
     let bias = storage.uses_bias().then(|| regions[3].device_ptr());
     let group_count = m * k / 256;
     let output_count = m * n;
-    let mut rotate = stream.launch_builder(kernels.comfy_convrot_function(
-        if storage.f32() || matches!(storage, Storage::F32InputBiasedRotatedI8) {
-            5
-        } else if matches!(storage, Storage::GeluTanhBiasedRotatedI8) {
-            12
-        } else if storage.swiglu() {
-            4
+    // An entire row fits in the portable 48 KiB shared-memory limit. Only
+    // BF16 H256 input profiles use the fused arithmetic.
+    if storage.fused_activation(k) {
+        let function = if matches!(storage, Storage::GeluTanhBiasedRotatedI8) {
+            14
         } else {
-            0
-        },
-    ));
-    rotate.arg(&x).arg(&rotated).arg(&group_count);
-    if storage.swiglu() {
-        rotate.arg(&k);
+            13
+        };
+        let threads = if k <= 6144 { 256 } else { 512 };
+        let mut launch = stream.launch_builder(kernels.comfy_convrot_function(function));
+        launch
+            .arg(&x)
+            .arg(&quantized)
+            .arg(&row_scales)
+            .arg(&m)
+            .arg(&k);
+        let config = LaunchConfig {
+            grid_dim: (m.min(65_535) as u32, 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: (k * 2) as u32,
+        };
+        unsafe { launch.launch(config) }.map_err(|error| {
+            CudaDeviceRuntimeError::driver("rowwise BF16 ConvRot INT8 preparation", error)
+        })?;
+    } else {
+        let mut rotate = stream.launch_builder(kernels.comfy_convrot_function(
+            if storage.f32() || matches!(storage, Storage::F32InputBiasedRotatedI8) {
+                5
+            } else if matches!(storage, Storage::GeluTanhBiasedRotatedI8) {
+                12
+            } else if storage.swiglu() {
+                4
+            } else {
+                0
+            },
+        ));
+        rotate.arg(&x).arg(&rotated).arg(&group_count);
+        if storage.swiglu() {
+            rotate.arg(&k);
+        }
+        unsafe { rotate.launch(groups(group_count)) }
+            .map_err(|error| CudaDeviceRuntimeError::driver("ConvRot regular H256", error))?;
+        let mut quantize = stream
+            .launch_builder(kernels.comfy_convrot_function(if storage.f32() { 6 } else { 1 }));
+        quantize
+            .arg(&rotated)
+            .arg(&quantized)
+            .arg(&row_scales)
+            .arg(&m)
+            .arg(&k);
+        unsafe { quantize.launch(groups(m)) }.map_err(|error| {
+            CudaDeviceRuntimeError::driver("ConvRot activation INT8 quantization", error)
+        })?;
     }
-    unsafe { rotate.launch(groups(group_count)) }
-        .map_err(|error| CudaDeviceRuntimeError::driver("ConvRot regular H256", error))?;
-    let mut quantize =
-        stream.launch_builder(kernels.comfy_convrot_function(if storage.f32() { 6 } else { 1 }));
-    quantize
-        .arg(&rotated)
-        .arg(&quantized)
-        .arg(&row_scales)
-        .arg(&m)
-        .arg(&k);
-    unsafe { quantize.launch(groups(m)) }.map_err(|error| {
-        CudaDeviceRuntimeError::driver("ConvRot activation INT8 quantization", error)
-    })?;
     if storage.codebook() {
         let packed = regions[1].device_ptr();
         let relative = regions[2].device_ptr();

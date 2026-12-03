@@ -13,6 +13,20 @@ __device__ __forceinline__ float ferrum_comfy_h4(
     }
 }
 
+__device__ __forceinline__ float ferrum_comfy_gelu_tanh(float value) {
+    // Frozen comfy-kitchen SM120 fast-math GELU: ((kappa*x)*x)*x+x
+    // with final FMA contraction and the hardware approximate tanh.
+    const float kxx = __fmul_rn(__fmul_rn(__uint_as_float(0x3d372713u), value), value);
+    const float inner = __fmul_rn(__uint_as_float(0x3f4c422au), __fmaf_rn(kxx, value, value));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    float t;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(inner));
+#else
+    const float t = tanhf(inner);
+#endif
+    return __fmul_rn(__fmul_rn(0.5f, value), __fadd_rn(1.0f, t));
+}
+
 // Each block rotates a complete 256-element group, with a 1/2 multiplication
 // after every H4 stage. This is the regular Kronecker H4, not Sylvester H256.
 template<bool Gelu>
@@ -23,19 +37,7 @@ __device__ __forceinline__ void ferrum_comfy_rotate_bf16(
     const unsigned i = threadIdx.x;
     for (uint64_t group = blockIdx.x; group < groups; group += gridDim.x) {
         float value = ferrum_bf16_decode(input[group * 256 + i]);
-        if constexpr (Gelu) {
-            // Frozen comfy-kitchen SM120 fast-math GELU: ((kappa*x)*x)*x+x
-            // with final FMA contraction and the hardware approximate tanh.
-            const float kxx = __fmul_rn(__fmul_rn(__uint_as_float(0x3d372713u), value), value);
-            const float inner = __fmul_rn(__uint_as_float(0x3f4c422au), __fmaf_rn(kxx, value, value));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-            float t;
-            asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(inner));
-#else
-            const float t = tanhf(inner);
-#endif
-            value = __fmul_rn(__fmul_rn(0.5f, value), __fadd_rn(1.0f, t));
-        }
+        if constexpr (Gelu) value = ferrum_comfy_gelu_tanh(value);
         left[i] = value;
         __syncthreads();
         float* source = left;
@@ -62,6 +64,119 @@ extern "C" __global__ void ferrum_comfy_gelu_tanh_convrot_bf16_f32(
     ferrum_comfy_rotate_bf16<true>(input, rotated, groups);
 }
 
+
+// A thread owns four adjacent radix-4 digits. Transposing this register
+// group with two chosen lane bits makes all four operands local for the next
+// H4. Each butterfly swaps two register pairs across neighboring lanes.
+template<unsigned Shift>
+__device__ __forceinline__ void ferrum_comfy_transpose4(float (&v)[4], unsigned lane) {
+#pragma unroll
+    for (unsigned bit = 1; bit < 4; bit *= 2) {
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            if (j & bit) continue;
+            const bool high = (lane & (bit << Shift)) != 0;
+            const float other = __shfl_xor_sync(0xffffffffu, high ? v[j] : v[j | bit], bit << Shift);
+            if (high) v[j] = other;
+            else v[j | bit] = other;
+        }
+    }
+}
+
+__device__ __forceinline__ void ferrum_comfy_h4_registers(float (&v)[4]) {
+    const float a = v[0], b = v[1], c = v[2], d = v[3];
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j)
+        v[j] = __fmul_rn(0.5f, ferrum_comfy_h4(j, a, b, c, d));
+}
+
+template<bool Gelu>
+__device__ __forceinline__ float ferrum_comfy_rotate_group(
+    const uint16_t* x, uint16_t* rounded, unsigned lane) {
+    float values[2][4];
+#pragma unroll
+    for (unsigned h = 0; h < 2; ++h) {
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            float v = ferrum_bf16_decode(x[128 * h + 4 * lane + j]);
+            if constexpr (Gelu) v = ferrum_comfy_gelu_tanh(v);
+            values[h][j] = v;
+        }
+        ferrum_comfy_h4_registers(values[h]);
+        ferrum_comfy_transpose4<0>(values[h], lane);
+        ferrum_comfy_h4_registers(values[h]);
+        ferrum_comfy_transpose4<2>(values[h], lane);
+        ferrum_comfy_h4_registers(values[h]);
+    }
+    float maximum = 0.f;
+    const unsigned hi = lane >> 4;
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        const float a = __shfl_sync(0xffffffffu, values[0][j], lane & 15u);
+        const float b = __shfl_sync(0xffffffffu, values[0][j], lane | 16u);
+        const float c = __shfl_sync(0xffffffffu, values[1][j], lane & 15u);
+        const float d = __shfl_sync(0xffffffffu, values[1][j], lane | 16u);
+#pragma unroll
+        for (unsigned h = 0; h < 2; ++h) {
+            const float v = __fmul_rn(0.5f, ferrum_comfy_h4(2 * h + hi, a, b, c, d));
+            maximum = fmaxf(maximum, fabsf(v));
+            rounded[(lane & 15) + 16 * j + 64 * hi + 128 * h] = ferrum_bf16_rne(v);
+        }
+    }
+    return maximum;
+}
+
+// Keep only the rounded numerator in shared memory. The scale comes from the
+// pre-rounding FP32 maximum, matching the original two-kernel path.
+template<bool Gelu>
+__device__ __forceinline__ void ferrum_comfy_rotate_quantize_rows(
+    const uint16_t* input, int8_t* codes, float* scales, uint64_t rows, uint64_t k) {
+    extern __shared__ uint16_t rounded[];
+    __shared__ float warp_maxima[32];
+    const unsigned thread = threadIdx.x, lane = thread & 31, warp = thread / 32;
+    for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const uint64_t base = row * k;
+        float maximum = 0.f;
+        for (unsigned col = warp * 256; col < k; col += 8 * blockDim.x)
+            maximum = fmaxf(maximum, ferrum_comfy_rotate_group<Gelu>(
+                input + base + col, rounded + col, lane));
+#pragma unroll
+        for (unsigned step = 16; step; step /= 2)
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, step));
+        if (!lane) warp_maxima[warp] = maximum;
+        __syncthreads();
+        if (!warp) {
+            float block_maximum = lane < blockDim.x / 32 ? warp_maxima[lane] : 0.f;
+#pragma unroll
+            for (unsigned step = 16; step; step /= 2)
+                block_maximum = fmaxf(block_maximum, __shfl_xor_sync(0xffffffffu, block_maximum, step));
+            if (!lane) {
+                const float scale = fmaxf(__fmul_rn(fminf(block_maximum,
+                    ferrum_bf16_decode(0x7f7f)), 1.f / 127.f), 1.e-30f);
+                scales[row] = scale;
+                warp_maxima[0] = ferrum_bf16_decode(ferrum_bf16_rne(scale));
+            }
+        }
+        __syncthreads();
+        const float denominator = warp_maxima[0];
+        for (unsigned col = thread; col < k; col += blockDim.x) {
+            const float numerator = ferrum_bf16_decode(rounded[col]);
+            const float quotient = ferrum_bf16_decode(ferrum_bf16_rne(__fdiv_rn(numerator, denominator)));
+            codes[base + col] = static_cast<int8_t>(fminf(127.f, fmaxf(-128.f, nearbyintf(quotient))));
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void ferrum_comfy_convrot_quantize_bf16_i8(
+    const uint16_t* x, int8_t* codes, float* scales, uint64_t rows, uint64_t k) {
+    ferrum_comfy_rotate_quantize_rows<false>(x, codes, scales, rows, k);
+}
+
+extern "C" __global__ void ferrum_comfy_gelu_convrot_quantize_bf16_i8(
+    const uint16_t* x, int8_t* codes, float* scales, uint64_t rows, uint64_t k) {
+    ferrum_comfy_rotate_quantize_rows<true>(x, codes, scales, rows, k);
+}
 
 // A separately declared activation profile: libdevice expf with precise RN32
 // add/divide/multiply, no FMA/FTZ. Gate|up are BF16 but SiLU and the product

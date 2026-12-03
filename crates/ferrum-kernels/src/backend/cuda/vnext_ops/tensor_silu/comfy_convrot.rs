@@ -125,6 +125,14 @@ enum Storage {
     F32RotatedI8,
 }
 impl Storage {
+    fn fused_activation(self, width: u64) -> bool {
+        width <= 16_384
+            && matches!(
+                self,
+                Self::RotatedI8 | Self::BiasedRotatedI8 | Self::GeluTanhBiasedRotatedI8
+            )
+    }
+
     fn codebook(self) -> bool {
         matches!(
             self,
@@ -667,7 +675,9 @@ impl Provider {
             command.with_tensor_work(
                 shape.output_elements(),
                 shape.arithmetic(),
-                ((if storage.codebook() { 5 } else { 4 }) - u64::from(fused))
+                ((if storage.codebook() { 5 } else { 4 })
+                    - u64::from(fused)
+                    - u64::from(storage.fused_activation(shape.inputs)))
                     * shape.rows.div_ceil(shape.launch_rows),
                 0,
             )
@@ -770,18 +780,24 @@ fn geometry(
             let scratch = geometry
                 .scratch_for_row_limit(limit)
                 .map_err(|e| e.to_string())?;
+            // A fused row never materializes the leading F32 rotation buffer.
+            let skipped = if storage.fused_activation(k) {
+                scratch.quantized_activation
+            } else {
+                0
+            };
             Ok(Shape {
                 rows: geometry.rows(),
                 launch_rows,
                 inputs: k,
                 outputs: n,
                 rotated_activation: scratch.rotated_activation,
-                quantized_activation: scratch.quantized_activation,
-                row_scales: scratch.row_scales,
+                quantized_activation: scratch.quantized_activation - skipped,
+                row_scales: scratch.row_scales - skipped,
                 decoded_weight: None,
-                accumulator: scratch.accumulator,
-                fused_scratch_bytes: scratch.accumulator,
-                scratch_bytes: scratch.total_bytes,
+                accumulator: scratch.accumulator - skipped,
+                fused_scratch_bytes: scratch.accumulator - skipped,
+                scratch_bytes: scratch.total_bytes - skipped,
                 arithmetic,
             })
         }

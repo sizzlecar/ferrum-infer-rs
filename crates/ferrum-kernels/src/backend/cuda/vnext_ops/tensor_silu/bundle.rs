@@ -29,7 +29,7 @@ pub(super) struct RetainedFunctions {
     philox_f32_function: CudaFunction,
     primitive_function: CudaFunction,
     block_decode_function: CudaFunction,
-    comfy_convrot_functions: [CudaFunction; 13],
+    comfy_convrot_functions: [CudaFunction; 15],
     head_axis_pack_function: CudaFunction,
     head_fp8_roundtrip_bf16_function: CudaFunction,
     float_cast_function: CudaFunction,
@@ -258,6 +258,8 @@ impl RetainedFunctions {
                 "ferrum_comfy_pack_rows_bf16",
                 "ferrum_comfy_unpack_rows_bf16",
                 "ferrum_comfy_gelu_tanh_convrot_bf16_f32",
+                "ferrum_comfy_convrot_quantize_bf16_i8",
+                "ferrum_comfy_gelu_convrot_quantize_bf16_i8",
             ]
             .map(|name| module.load_function(name));
             let comfy_convrot_functions = comfy_convrot_functions
@@ -266,7 +268,7 @@ impl RetainedFunctions {
                 .map_err(|error| {
                     CudaDeviceRuntimeError::driver("ConvRot W4A8 function load", error)
                 })?;
-            let comfy_convrot_functions: [CudaFunction; 13] =
+            let comfy_convrot_functions: [CudaFunction; 15] =
                 comfy_convrot_functions.try_into().map_err(|_| {
                     CudaDeviceRuntimeError::contract(
                         "ConvRot function list differs from its module ABI",
