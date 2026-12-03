@@ -78,7 +78,10 @@ pub(super) fn readback(
     runtime.validate_stream(stream)?;
     runtime.validate_buffer(source)?;
     if layout.element_type() != source.descriptor.element_type
-        || destination.class() != HostMemoryClass::Output
+        || !matches!(
+            destination.class(),
+            HostMemoryClass::Output | HostMemoryClass::InputPreprocess
+        )
     {
         return Err(MetalDeviceRuntimeError::contract(
             "Metal managed readback class or dtype differs",

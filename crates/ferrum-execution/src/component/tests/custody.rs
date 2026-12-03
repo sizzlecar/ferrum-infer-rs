@@ -392,16 +392,32 @@ fn component_retained_unknown_execution_keeps_phase_until_original_fence_and_clo
             .freeze(),
     )
     .unwrap();
+    let mut slab = host
+        .allocate_zeroed(HostMemoryClass::InputPreprocess, 24)
+        .unwrap();
+    slab.as_mut().fill(0xa5);
+    let mut actor = crate::TensorSerialActor::new(runtime.clone()).unwrap();
     runtime.unknown.store(true, Ordering::SeqCst);
     let error = session
         .session_mut()
-        .execute(
+        .execute_with_readback_target_on_actor(
+            &mut actor,
             f::id("run.custody.unknown"),
             f::id("request.custody.unknown"),
             vec![input],
+            &mut [],
+            crate::TensorHostReadbackTarget {
+                buffer: &mut slab,
+                mappings: &[crate::TensorHostReadbackMapping {
+                    source_output: f::id("value.output"),
+                    destination_offset_bytes: 4,
+                }],
+            },
         )
         .err()
         .unwrap();
+    assert_eq!(slab.as_ref(), &[0xa5; 24]);
+    drop(slab);
     let TensorExecutionError::NonTerminal {
         completion,
         mut retirement,

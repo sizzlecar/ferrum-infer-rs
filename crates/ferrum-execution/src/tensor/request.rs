@@ -169,6 +169,7 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
                 mappings,
             }],
             lane,
+            None,
         )
     }
 
@@ -187,6 +188,30 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
                 inputs,
                 destinations,
                 Some(lane),
+                None,
+            )
+        })
+    }
+
+    /// Write selected outputs into one existing Host allocation while publishing
+    /// any device successors on the very same fence.
+    pub fn execute_with_readback_target_on_actor(
+        &mut self,
+        actor: &mut TensorSerialActor<R>,
+        run_id: RunId,
+        request_id: RequestIdentity,
+        inputs: Vec<ManagedHostTensor>,
+        destinations: &mut [TensorRequestInitialization<'_, R>],
+        target: TensorHostReadbackTarget<'_>,
+    ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
+        actor.execute(|lane| {
+            self.execute_initializing_requests_with_lane(
+                run_id,
+                request_id,
+                inputs,
+                destinations,
+                Some(lane),
+                Some(target),
             )
         })
     }
@@ -198,8 +223,9 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
         inputs: Vec<ManagedHostTensor>,
         destinations: &mut [TensorRequestInitialization<'_, R>],
         lane: Option<&Arc<ExecutionLane<R>>>,
+        readback_target: Option<TensorHostReadbackTarget<'_>>,
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
-        if destinations.is_empty()
+        if (destinations.is_empty() && readback_target.is_none())
             || destinations
                 .iter()
                 .any(|d| d.request.failed || d.request.session.is_none())
@@ -216,8 +242,9 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
             request_id,
             work,
             None,
-            Some(StatePublication::Initialize(&targets)),
+            (!targets.is_empty()).then_some(StatePublication::Initialize(&targets)),
             lane,
+            readback_target,
         );
         if result.is_err() {
             for destination in destinations {
@@ -256,7 +283,7 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
         &mut self,
         inputs: Vec<ManagedHostTensor>,
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
-        self.execute_with_lane(inputs, None, FrameOutput::Host)
+        self.execute_with_lane(inputs, None, FrameOutput::Host, None)
     }
 
     pub fn execute_on_actor(
@@ -264,7 +291,7 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
         actor: &mut TensorSerialActor<R>,
         inputs: Vec<ManagedHostTensor>,
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
-        actor.execute(|lane| self.execute_with_lane(inputs, Some(lane), FrameOutput::Host))
+        actor.execute(|lane| self.execute_with_lane(inputs, Some(lane), FrameOutput::Host, None))
     }
 
     /// Feed the complete set of recurrent outputs back into this request's
@@ -276,7 +303,7 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
         mappings: &[TensorRequestStateMapping],
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
         actor.execute(|lane| {
-            self.execute_with_lane(inputs, Some(lane), FrameOutput::Recurrent(mappings))
+            self.execute_with_lane(inputs, Some(lane), FrameOutput::Recurrent(mappings), None)
         })
     }
 
@@ -297,6 +324,7 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
                 inputs,
                 Some(lane),
                 FrameOutput::Successors(&[(&destination.target, mappings)]),
+                None,
             )
         });
         if result.is_err() {
@@ -313,7 +341,30 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
         inputs: Vec<ManagedHostTensor>,
         destinations: &mut [TensorRequestInitialization<'_, R>],
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
-        if destinations.is_empty()
+        self.execute_destinations_on_actor(actor, inputs, destinations, None)
+    }
+
+    /// Write selected outputs of this fixed request into the caller's existing
+    /// allocation and return only ordinary Host outputs. Device mappings retain
+    /// their normal initialization and failure rules.
+    pub fn execute_with_readback_target_on_actor(
+        &mut self,
+        actor: &mut TensorSerialActor<R>,
+        inputs: Vec<ManagedHostTensor>,
+        destinations: &mut [TensorRequestInitialization<'_, R>],
+        target: TensorHostReadbackTarget<'_>,
+    ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
+        self.execute_destinations_on_actor(actor, inputs, destinations, Some(target))
+    }
+
+    fn execute_destinations_on_actor(
+        &mut self,
+        actor: &mut TensorSerialActor<R>,
+        inputs: Vec<ManagedHostTensor>,
+        destinations: &mut [TensorRequestInitialization<'_, R>],
+        readback_target: Option<TensorHostReadbackTarget<'_>>,
+    ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
+        if (destinations.is_empty() && readback_target.is_none())
             || destinations
                 .iter()
                 .any(|d| d.request.failed || d.request.session.is_none())
@@ -325,7 +376,12 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
             .map(|d| (&d.request.target, d.mappings))
             .collect();
         let result = actor.execute(|lane| {
-            self.execute_with_lane(inputs, Some(lane), FrameOutput::Successors(&targets))
+            let output = if targets.is_empty() {
+                FrameOutput::Host
+            } else {
+                FrameOutput::Successors(&targets)
+            };
+            self.execute_with_lane(inputs, Some(lane), output, readback_target)
         });
         if result.is_err() {
             for dest in destinations {
@@ -340,6 +396,7 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
         inputs: Vec<ManagedHostTensor>,
         lane: Option<&Arc<ExecutionLane<R>>>,
         output: FrameOutput<'_, R>,
+        readback_target: Option<TensorHostReadbackTarget<'_>>,
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
         if self.failed {
             return Err(invalid("failed fixed request cannot execute again").into());
@@ -365,6 +422,7 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
             Some(session),
             publication,
             lane,
+            readback_target,
         );
         if result.is_err() {
             self.failed = true;

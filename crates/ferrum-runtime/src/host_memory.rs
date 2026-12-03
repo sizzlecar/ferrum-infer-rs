@@ -271,6 +271,11 @@ impl HostMemoryAccount {
         Arc::ptr_eq(&self.0, &bytes.backing.charge.account.0)
     }
 
+    /// Whether an exclusive buffer was charged to this parent Host account.
+    pub fn owns_buffer(&self, buffer: &ManagedHostBuffer) -> bool {
+        self.same_parent(&buffer.charge.account)
+    }
+
     /// Exact admission provenance for borrowing an allocation in an operation
     /// whose peak was reserved from this view. Parent identity alone cannot
     /// authorize spending a sibling phase's backing allowance.

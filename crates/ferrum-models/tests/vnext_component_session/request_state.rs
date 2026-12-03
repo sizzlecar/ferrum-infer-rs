@@ -773,3 +773,6 @@ fn request_wrong_mapping_and_foreign_runtime_reject_before_submission() {
         assert_eq!(other.runtime().snapshot().live_allocations, 0);
     }
 }
+
+#[path = "request_state/host_target.rs"]
+mod host_target;

@@ -679,6 +679,30 @@ impl<R: DeviceRuntime> TensorComponentSession<R> {
             .execute_initializing_requests_on_actor(actor, run_id, request_id, inputs, destinations)
     }
 
+    /// Synchronously fill caller-owned Host ranges alongside any device
+    /// successor initializations and return the remaining Host outputs.
+    pub fn execute_with_readback_target_on_actor(
+        &mut self,
+        actor: &mut crate::TensorSerialActor<R>,
+        run_id: RunId,
+        request_id: RequestIdentity,
+        inputs: Vec<ManagedHostTensor>,
+        destinations: &mut [crate::TensorRequestInitialization<'_, R>],
+        target: crate::TensorHostReadbackTarget<'_>,
+    ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
+        self.executor
+            .as_mut()
+            .expect("live session owns executor")
+            .execute_with_readback_target_on_actor(
+                actor,
+                run_id,
+                request_id,
+                inputs,
+                destinations,
+                target,
+            )
+    }
+
     pub fn executable(&self) -> &ExecutablePlan {
         &self.executable
     }

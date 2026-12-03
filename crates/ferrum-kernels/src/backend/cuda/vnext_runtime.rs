@@ -6960,7 +6960,11 @@ impl DeviceRuntime for CudaDeviceRuntime {
         self.validate_stream(stream)?;
         self.validate_buffer(source)?;
         if layout.element_type() != source.descriptor.element_type
-            || destination.class() != ferrum_runtime::HostMemoryClass::Output
+            || !matches!(
+                destination.class(),
+                ferrum_runtime::HostMemoryClass::Output
+                    | ferrum_runtime::HostMemoryClass::InputPreprocess
+            )
         {
             return Err(CudaDeviceRuntimeError::contract(
                 "managed CUDA readback dtype or host class differs",

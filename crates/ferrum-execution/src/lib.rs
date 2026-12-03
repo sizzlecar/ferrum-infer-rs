@@ -22,9 +22,10 @@ pub mod token_execution;
 pub use tensor::{
     PreparedTensorExecutor, TensorAdmissionFailure, TensorAdmissionStage,
     TensorDynamicPreparationOutcome, TensorExecutionError, TensorExecutionOutput,
-    TensorExecutionRetirement, TensorExecutorConfig, TensorRequestCloseFailure,
-    TensorRequestInitialization, TensorRequestSession, TensorRequestStateMapping,
-    TensorSerialActor, TensorSerialActorStreamRequirements,
+    TensorExecutionRetirement, TensorExecutorConfig, TensorHostReadbackMapping,
+    TensorHostReadbackTarget, TensorRequestCloseFailure, TensorRequestInitialization,
+    TensorRequestSession, TensorRequestStateMapping, TensorSerialActor,
+    TensorSerialActorStreamRequirements,
 };
 
 #[cfg(any(test, feature = "test-support"))]
