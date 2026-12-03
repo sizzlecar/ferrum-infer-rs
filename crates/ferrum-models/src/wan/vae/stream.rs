@@ -184,8 +184,9 @@ mod tests {
                 assert_eq!(&state.tensor, &head.cache_outputs[id]);
                 let readers: Vec<_> = resident
                     .program
-                    .nodes()
+                    .blocks()
                     .iter()
+                    .flat_map(|b| &b.nodes)
                     .filter(|node| node.inputs.contains(&previous))
                     .collect();
                 assert_eq!(readers.len(), 1);

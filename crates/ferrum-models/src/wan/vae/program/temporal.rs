@@ -142,7 +142,7 @@ impl Graph {
             ])?,
         )
     }
-    fn gather_planes(
+    pub(super) fn gather_planes(
         &mut self,
         n: &str,
         x: &FrameTensor,
