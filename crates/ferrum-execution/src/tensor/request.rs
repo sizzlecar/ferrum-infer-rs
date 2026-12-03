@@ -195,7 +195,7 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
         &mut self,
         inputs: Vec<ManagedHostTensor>,
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
-        self.execute_with_lane(inputs, None)
+        self.execute_with_lane(inputs, None, None)
     }
 
     pub fn execute_on_actor(
@@ -203,13 +203,25 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
         actor: &mut TensorSerialActor<R>,
         inputs: Vec<ManagedHostTensor>,
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
-        actor.execute(|lane| self.execute_with_lane(inputs, Some(lane)))
+        actor.execute(|lane| self.execute_with_lane(inputs, Some(lane), None))
+    }
+
+    /// Feed the complete set of recurrent outputs back into this request's
+    /// device state. Only the remaining declared outputs cross to the Host.
+    pub fn execute_recurrent_on_actor(
+        &mut self,
+        actor: &mut TensorSerialActor<R>,
+        inputs: Vec<ManagedHostTensor>,
+        mappings: &[TensorRequestStateMapping],
+    ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
+        actor.execute(|lane| self.execute_with_lane(inputs, Some(lane), Some(mappings)))
     }
 
     fn execute_with_lane(
         &mut self,
         inputs: Vec<ManagedHostTensor>,
         lane: Option<&Arc<ExecutionLane<R>>>,
+        mappings: Option<&[TensorRequestStateMapping]>,
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
         if self.failed {
             return Err(invalid("failed fixed request cannot execute again").into());
@@ -221,12 +233,13 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
             .as_ref()
             .ok_or_else(|| invalid("fixed request is closed"))?
             .clone();
+        let advance = mappings.map(|mappings| [(&self.target, mappings)]);
         let result = self.executor.execute_bound(
             self.run_id.clone(),
             self.request_id.clone(),
             work,
             Some(session),
-            None,
+            advance.as_ref().map(|one| one.as_slice()),
             lane,
         );
         if result.is_err() {

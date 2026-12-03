@@ -239,6 +239,51 @@ fn mappings() -> Vec<TensorRequestStateMapping> {
     }]
 }
 
+#[test]
+fn recurrent_fixed_request_publishes_each_new_state_after_its_own_frame() {
+    let c = ReferenceVNextComposition::create_with_capacity(id("device.recurrent"), 4096).unwrap();
+    let host = host();
+    let mut producer = component(&c, &host, true);
+    let consumer = component(&c, &host, false);
+    let mut actor = TensorSerialActor::new(c.runtime().clone()).unwrap();
+    let run: RunId = id("run.recurrent");
+    let request_id: RequestIdentity = id("request.recurrent");
+    let mut request = consumer
+        .begin_request(run.clone(), request_id.clone(), vec![input(&host, [0.; 4])])
+        .unwrap();
+    producer
+        .execute_initializing_request_on_actor(
+            &mut actor,
+            run,
+            request_id,
+            vec![input(&host, [1., 2., 3., 4.])],
+            &mut request,
+            &mappings(),
+        )
+        .unwrap();
+    close(producer);
+    let recurrence = [TensorRequestStateMapping {
+        source_output: id(Y),
+        destination_state: id(CACHE),
+        selection: TensorOutputSelection::Whole,
+    }];
+    let before = c.runtime().snapshot().readback_bytes;
+    for value in [1., 2., 3.] {
+        let outputs = request
+            .execute_recurrent_on_actor(&mut actor, vec![input(&host, [value; 4])], &recurrence)
+            .unwrap();
+        assert!(outputs.is_empty());
+    }
+    assert_eq!(c.runtime().snapshot().readback_bytes, before);
+    let last = request
+        .execute_on_actor(&mut actor, vec![input(&host, [-1.; 4])])
+        .unwrap();
+    assert_eq!(last[0].bytes().bytes(), bytes(&[7., 9., 11., 13.]));
+    request.close().unwrap();
+    close(consumer);
+    assert_eq!(c.runtime().snapshot().live_allocations, 0);
+}
+
 #[path = "request_state/partition.rs"]
 mod partition;
 

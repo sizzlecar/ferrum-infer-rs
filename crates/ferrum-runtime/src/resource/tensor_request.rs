@@ -191,12 +191,19 @@ struct StateCopy {
     destination: StatePort,
 }
 
+enum StatePublication<R: DeviceRuntime> {
+    /// Cold handoff into a distinct idle request.
+    Initialize(PreparedSequenceStateTransfer<R>),
+    /// The current request's exclusive step already holds its frame and backing.
+    AdvanceOwnFrame,
+}
+
 struct PreparedTargetInitialization<R: DeviceRuntime> {
     copies: Vec<StateCopy>,
     // Physical segment retentions defend against a backend forgetting to retain
     // its borrowed views; the wave itself holds this through fence retirement.
     retentions: Mutex<Vec<DeviceBufferRetention>>,
-    reservation: Option<PreparedSequenceStateTransfer<R>>,
+    publication: Option<StatePublication<R>>,
     target: Arc<Target<R>>,
     settled: AtomicBool,
 }
@@ -249,11 +256,42 @@ impl<R: DeviceRuntime> PreparedStepSubmissionWave<R> {
         let targets = destinations
             .iter()
             .map(|(destination, mappings)| {
-                self.prepare_tensor_request_state(source_plan, destination, mappings)
+                self.prepare_tensor_request_state(source_plan, destination, mappings, false)
             })
             .collect::<Result<Vec<_>, _>>()?;
         self.tensor_state_initialization =
             Some(PreparedTensorRequestStateInitialization { targets });
+        Ok(())
+    }
+
+    /// Publish a recurrent step's terminal outputs into its own fixed request
+    /// after the final graph command. That step's single fence governs both.
+    pub fn advance_tensor_request_state(
+        &mut self,
+        source_plan: &ExecutionPlan,
+        destination: &TensorRequestStateTarget<R>,
+        mappings: &[TensorRequestStateMapping],
+    ) -> Result<(), VNextError> {
+        let owner = &destination.inner.session;
+        let node = self
+            .nodes()
+            .first()
+            .ok_or_else(|| invalid_resource("empty recurrent wave"))?;
+        if node.participant_count() != 1
+            || !node
+                .participants()
+                .any(|p| Arc::ptr_eq(p, owner.resources()))
+            || node.participant_session_identities().next()
+                != Some((owner.epoch(), owner.fingerprint()))
+        {
+            return Err(invalid_resource(
+                "recurrent state requires the owning request's exclusive frame",
+            ));
+        }
+        let target = self.prepare_tensor_request_state(source_plan, destination, mappings, true)?;
+        self.tensor_state_initialization = Some(PreparedTensorRequestStateInitialization {
+            targets: vec![target],
+        });
         Ok(())
     }
 
@@ -262,6 +300,7 @@ impl<R: DeviceRuntime> PreparedStepSubmissionWave<R> {
         source_plan: &ExecutionPlan,
         destination: &TensorRequestStateTarget<R>,
         mappings: &[TensorRequestStateMapping],
+        advance: bool,
     ) -> Result<PreparedTargetInitialization<R>, VNextError> {
         let target = &destination.inner;
         let destination_runtime = &target
@@ -350,32 +389,41 @@ impl<R: DeviceRuntime> PreparedStepSubmissionWave<R> {
                 destination: destination.clone(),
             });
         }
+        let expected = if advance { READY } else { FRESH };
         target
             .status
-            .compare_exchange(FRESH, COPYING, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| invalid_resource("request state initialization is one-shot"))?;
-        let reservation = target
-            .session
-            .resources()
-            .backing_generation()
-            .and_then(|generation| {
+            .compare_exchange(expected, COPYING, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| invalid_resource("request state is unavailable for this handoff"))?;
+        let publication = if advance {
+            StatePublication::AdvanceOwnFrame
+        } else {
+            let reservation =
                 target
                     .session
-                    .try_prepare_state_transfer(SequenceStateTransferKind::RestoreWrite, generation)
-            });
-        let reservation = match reservation {
-            Ok(SequenceStateTransferPreparation::Prepared(guard)) => guard,
-            _ => {
-                target.status.store(FAILED, Ordering::Release);
-                return Err(invalid_resource(
-                    "request state initialization target is busy or stale",
-                ));
+                    .resources()
+                    .backing_generation()
+                    .and_then(|generation| {
+                        target.session.try_prepare_state_transfer(
+                            SequenceStateTransferKind::RestoreWrite,
+                            generation,
+                        )
+                    });
+            match reservation {
+                Ok(SequenceStateTransferPreparation::Prepared(guard)) => {
+                    StatePublication::Initialize(guard)
+                }
+                _ => {
+                    target.status.store(FAILED, Ordering::Release);
+                    return Err(invalid_resource(
+                        "request state initialization target is busy or stale",
+                    ));
+                }
             }
         };
         Ok(PreparedTargetInitialization {
             copies,
             retentions: Mutex::new(Vec::new()),
-            reservation: Some(reservation),
+            publication: Some(publication),
             target: target.clone(),
             settled: AtomicBool::new(false),
         })
@@ -489,16 +537,18 @@ impl<R: DeviceRuntime> PreparedStepSubmissionWave<R> {
         init: &mut PreparedTargetInitialization<R>,
         success: bool,
     ) -> Result<(), VNextError> {
-        let guard = init
-            .reservation
+        let publication = init
+            .publication
             .take()
             .ok_or_else(|| invalid_resource("state initialization already settled"))?;
         if success {
-            guard.finish_fixed_tensor_initialization()?;
+            if let StatePublication::Initialize(guard) = publication {
+                guard.finish_fixed_tensor_initialization()?;
+            }
             init.target.status.store(READY, Ordering::Release);
         } else {
             init.target.status.store(FAILED, Ordering::Release);
-            drop(guard);
+            drop(publication);
         }
         init.settled.store(true, Ordering::Release);
         Ok(())

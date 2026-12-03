@@ -441,7 +441,21 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
         let wave_started = trace_enabled.then(Instant::now);
         let mut wave = self.prepare_wave(&step)?;
         if let Some(destinations) = initialize {
-            wave.initialize_tensor_request_states(self.executable.execution_plan(), destinations)?;
+            if persistent_request {
+                let [(target, mappings)] = destinations else {
+                    return Err(invalid("a recurrent step must advance one fixed request").into());
+                };
+                wave.advance_tensor_request_state(
+                    self.executable.execution_plan(),
+                    target,
+                    mappings,
+                )?;
+            } else {
+                wave.initialize_tensor_request_states(
+                    self.executable.execution_plan(),
+                    destinations,
+                )?;
+            }
         }
         drop(step);
         let wave_prepare_us = host_wall_us(wave_started);
