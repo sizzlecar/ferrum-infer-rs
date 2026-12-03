@@ -1,6 +1,6 @@
 //! Assemble the same iterative worker for CLI generation and HTTP jobs.
 use super::{
-    assets::{WanAssets, WanPipelineOptions, WanPoseCacheConfig},
+    assets::{WanAssets, WanGeometryProfiles, WanPipelineOptions, WanPoseCacheConfig},
     cuda::WanCudaComposition,
     dit::{WanDit, WanDitCache, WanDitContext, WanDitPoseWindow, WanDitWindow, WanTextInput},
     noise::WanStepNoise,
@@ -37,10 +37,12 @@ use std::{
 };
 
 struct Prepared {
+    options: WanPipelineOptions,
     init: ComponentInitializationConfig,
     media: WanMediaPlan,
 }
 struct ContextData {
+    options: WanPipelineOptions,
     media: WanMediaPlan,
     latents: WanVaeConditioningLatents,
     context: WanDitContext,
@@ -137,8 +139,23 @@ pub fn open(
     options: WanPipelineOptions,
     codec: VideoInputCodec,
 ) -> Result<VideoPipeline, ConditioningFailure> {
-    options.validate()?;
-    let config = options.pose_cache.cuda_config(config)?;
+    open_with_profiles(
+        assets,
+        config,
+        options,
+        WanGeometryProfiles::default(),
+        codec,
+    )
+}
+
+pub fn open_with_profiles(
+    assets: Arc<WanAssets>,
+    config: &VideoCudaRuntimeConfig,
+    options: WanPipelineOptions,
+    profiles: WanGeometryProfiles,
+    codec: VideoInputCodec,
+) -> Result<VideoPipeline, ConditioningFailure> {
+    let config = profiles.cuda_config(options, config)?;
     let mut cuda = WanCudaComposition::with_attention(&config, options.attention)?;
     cuda.feed_forward_chunk_rows = options.feed_forward_chunk_rows;
     let cuda = Arc::new(cuda);
@@ -149,7 +166,8 @@ pub fn open(
     let resolver = Arc::new(move |request: &VideoGenerationRequest| {
         Ok(WanMediaPlan::inspect(request, &inspect_codec, &AtomicBool::new(false))?.output_spec())
     });
-    let worker = IterativeVideoWorker::new(actor, stages::build(assets, cuda, codec, options));
+    let worker =
+        IterativeVideoWorker::new(actor, stages::build(assets, cuda, codec, options, profiles));
     Ok(VideoPipeline {
         worker: Box::new(worker),
         host,

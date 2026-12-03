@@ -6,7 +6,7 @@ Animate a character from a reference PNG, a driving video and a text prompt. Fer
 
 Build the CLI with `--features cuda` and the pinned native operator set for SM120. Install cuDNN 9, FFmpeg with an H.264 encoder and ffprobe. Copy the [5090 configuration](../crates/ferrum-cli/examples/config/wan-animate-2-rtx5090.json) and set its four `source` paths to the original safetensors files. Set `output.directory` to an absolute writable directory. Use a separate output directory for each service instance.
 
-The example selects 10 LCM steps, shift 5, BF16 attention and a 7 GiB GPU cache of INT8 pose inputs. It admits one active denoising request. The example sets a 29 GiB managed device budget. Whole-device VRAM and process RSS require separate measurements. The [qualification log](goal-wan-animate-2-5090.zh.md) records the measured component accuracy and the status of end-to-end qualification.
+The example selects 10 LCM steps, shift 5, BF16 attention and a 7 GiB GPU cache of INT8 pose inputs for the default geometry. It admits one active denoising request. The example sets a 29 GiB managed device budget and a 28 GiB managed host budget. Whole-device VRAM and process RSS require separate measurements. The [qualification log](goal-wan-animate-2-5090.zh.md) records the measured component accuracy and the status of end-to-end qualification.
 
 ## Build the CUDA attention profile
 
@@ -42,7 +42,15 @@ ferrum run --video-config wan-animate-2-rtx5090.json \
   --num-frames 81 --fps 24 --seed 1101 --output clip.mp4
 ```
 
-The default geometry is 480 × 832 at 24 fps for 81 frames. Width and height must be positive multiples of 16. Frame counts must be of the form `4n+1`. Static temporal windows use latent-frame units. For the 1024 × 576, 121-frame profile, set `inference.sampling.context_window` to `{"length":9,"overlap":3}` and select a CPU INT8 pose cache. The 480 × 832, 121-frame profile uses length 21 and overlap 8. Size `inference.pose_cache.capacity_bytes` and the managed Host budget for the selected workload.
+The default geometry is 480 × 832 at 24 fps for 81 frames. Width and height must be positive multiples of 16. Frame counts must be of the form `4n+1`. The example configuration selects a temporal window and pose cache for each request by its exact width, height and frame count. One server can accept all three geometries.
+
+| Width × height | Frames | Window length / overlap (latent frames) | INT8 pose cache | Keep DiT resident through decode |
+| --- | ---: | --- | --- | --- |
+| 480 × 832 | 81 | Full clip | GPU, 7 GiB | Yes |
+| 1024 × 576 | 121 | 9 / 3 | CPU, 20 GiB | No |
+| 480 × 832 | 121 | 21 / 8 | CPU, 13 GiB | No |
+
+To declare another geometry, add a `geometry_profiles` entry. Other geometries use `inference`. The server sizes its shared host registration budget for the largest declared CPU pose cache. Each request allocates its own cache as it runs. Attention, LCM steps and shift apply to every geometry.
 
 Use `--motion-control` to set a separate pose prompt and its active interval, or to continue a segment. For example, `--motion-control '{"pose_prompt":"Raise both hands","pose_start_percent":0.0,"pose_end_percent":1.0,"audio_policy":"none"}'` produces a silent clip. The default audio policy, `passthrough_driving`, encodes the matching driving soundtrack as AAC when one is present. `video_frame_offset` selects a position on the driving video's frame clock. `continue_motion` takes a PNG of the previous segment's last generated frame. Supply the original character PNG as the image reference for both segments. A continuation with `num_frames=9` delivers eight new frames. For a 24 fps source, `video_frame_offset=81` uses source frame 80 for the overlap and retains frames 81 through 88 with the corresponding audio.
 

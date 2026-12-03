@@ -39,6 +39,8 @@ pub(super) struct WanAnimate2Configuration {
     source: ferrum_engine::video_generation::wan_animate2::assets::WanAssetPaths,
     #[serde(default)]
     inference: ferrum_engine::video_generation::wan_animate2::assets::WanPipelineOptions,
+    #[serde(default)]
+    geometry_profiles: ferrum_engine::video_generation::wan_animate2::assets::WanGeometryProfiles,
     cuda: ferrum_engine::video_generation::VideoCudaRuntimeConfig,
     #[serde(default)]
     serving: Serving,
@@ -56,7 +58,7 @@ impl WanAnimate2Configuration {
             "video model name must be nonempty"
         );
         config.source.validate()?;
-        config.inference.validate()?;
+        config.geometry_profiles.validate(config.inference)?;
         config.output.validate()?;
         Ok(config)
     }
@@ -115,7 +117,8 @@ impl VideoProductDocument {
             Self::WanAnimate2(c) => {
                 c.cuda
                     .resolve_cudnn(|| crate::commands::cudnn_library::resolve(None))?;
-                c.cuda.validate()
+                c.cuda = c.geometry_profiles.cuda_config(c.inference, &c.cuda)?;
+                Ok(())
             }
             #[cfg(not(feature = "cuda"))]
             Self::WanAnimate2(_) => {
@@ -159,8 +162,14 @@ impl VideoProductDocument {
             Self::WanAnimate2(c) => {
                 use ferrum_engine::video_generation::wan_animate2::{assets::WanAssets, pipeline};
                 let assets = std::sync::Arc::new(WanAssets::open(&c.source)?);
-                pipeline::open(assets, &c.cuda, c.inference, input)
-                    .map_err(|e| VideoProductError::retain_error("Wan Animate-2 startup", e))
+                pipeline::open_with_profiles(
+                    assets,
+                    &c.cuda,
+                    c.inference,
+                    c.geometry_profiles.clone(),
+                    input,
+                )
+                .map_err(|e| VideoProductError::retain_error("Wan Animate-2 startup", e))
             }
             #[cfg(not(feature = "cuda"))]
             Self::WanAnimate2(_) => {
@@ -208,6 +217,78 @@ fn open_fast_h3(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wan_profiles_follow_request_geometry_on_a_shared_registration_budget() {
+        use ferrum_engine::video_generation::wan_animate2::assets::WanPoseCacheConfig;
+        let mut document: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../examples/config/wan-animate-2-rtx5090.json"
+        ))
+        .unwrap();
+        document["cuda"]["cudnn_library"] = "/fixture/libcudnn.so".into();
+        let parse = |value: &serde_json::Value| {
+            WanAnimate2Configuration::parse(&serde_json::to_vec(value).unwrap())
+        };
+        let config = parse(&document).unwrap();
+        let profile = |w, h, f| config.geometry_profiles.select(config.inference, w, h, f);
+        for (w, h, f, window, bytes, resident) in [
+            (480, 832, 81, None, 7usize << 30, true),
+            (1024, 576, 121, Some((9, 3)), 20 << 30, false),
+            (480, 832, 121, Some((21, 8)), 13 << 30, false),
+            (480, 832, 9, None, 7 << 30, true),
+            (480, 832, 81, None, 7 << 30, true),
+        ] {
+            let options = profile(w, h, f);
+            assert_eq!(
+                options
+                    .sampling
+                    .context_window
+                    .map(|w| (w.length, w.overlap)),
+                window
+            );
+            assert_eq!(options.retain_dit_between_requests, resident);
+            match options.pose_cache {
+                WanPoseCacheConfig::Cpu { capacity_bytes, .. } if window.is_some() => {
+                    assert_eq!(capacity_bytes, bytes)
+                }
+                WanPoseCacheConfig::Gpu { capacity_bytes, .. } if window.is_none() => {
+                    assert_eq!(capacity_bytes, bytes)
+                }
+                other => panic!("unexpected pose cache {other:?}"),
+            }
+        }
+        let mut cuda = config
+            .geometry_profiles
+            .cuda_config(config.inference, &config.cuda)
+            .unwrap();
+        assert_eq!(cuda.pinned_tensor_input_bytes.unwrap().get(), 20usize << 30);
+        cuda.pinned_tensor_input_bytes = std::num::NonZeroUsize::new((20usize << 30) - 1);
+        assert!(config
+            .geometry_profiles
+            .cuda_config(config.inference, &cuda)
+            .is_err());
+
+        let entry = document["geometry_profiles"][0].clone();
+        document["geometry_profiles"] = serde_json::json!([entry, entry]);
+        assert!(parse(&document).is_err());
+        document["geometry_profiles"] = serde_json::json!([entry]);
+        document["geometry_profiles"][0]["num_frames"] = 120.into();
+        assert!(parse(&document).is_err());
+        document["geometry_profiles"][0]["num_frames"] = 121.into();
+        document["geometry_profiles"][0]["context_window"]["overlap"] = 9.into();
+        assert!(parse(&document).is_err());
+        document
+            .as_object_mut()
+            .unwrap()
+            .remove("geometry_profiles");
+        let legacy = parse(&document).unwrap();
+        assert!(legacy
+            .geometry_profiles
+            .select(legacy.inference, 1024, 576, 121)
+            .sampling
+            .context_window
+            .is_none());
+    }
+
     #[test]
     fn architecture_selects_geometry_and_requires_its_own_source_schema() {
         let dir = tempfile::tempdir().unwrap();

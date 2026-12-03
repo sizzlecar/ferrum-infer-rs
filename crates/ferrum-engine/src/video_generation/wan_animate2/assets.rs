@@ -152,6 +152,85 @@ impl WanPipelineOptions {
     }
 }
 
+/// Memory and temporal policy for requests matching one output geometry.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WanGeometryProfile {
+    width: u32,
+    height: u32,
+    num_frames: u32,
+    context_window: Option<ferrum_models::wan::animate2::sampling::WanContextWindow>,
+    pose_cache: WanPoseCacheConfig,
+    retain_dit_between_requests: bool,
+}
+
+impl WanGeometryProfile {
+    fn geometry(self) -> (u32, u32, u32) {
+        (self.width, self.height, self.num_frames)
+    }
+
+    fn apply(self, mut options: WanPipelineOptions) -> WanPipelineOptions {
+        options.sampling.context_window = self.context_window;
+        options.pose_cache = self.pose_cache;
+        options.retain_dit_between_requests = self.retain_dit_between_requests;
+        options
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(transparent)]
+pub struct WanGeometryProfiles(Vec<WanGeometryProfile>);
+
+impl WanGeometryProfiles {
+    pub fn validate(&self, base: WanPipelineOptions) -> Result<()> {
+        use ferrum_models::wan::animate2::conditioning::Animate2LatentLayout;
+        base.validate()?;
+        let mut seen = std::collections::HashSet::new();
+        for profile in &self.0 {
+            let (width, height, frames) = profile.geometry();
+            ensure!(
+                seen.insert(profile.geometry()),
+                "duplicate Wan geometry profile {width}x{height}x{frames}"
+            );
+            Animate2LatentLayout::from_video(width as usize, height as usize, frames as usize)?;
+            profile.apply(base).validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn select(
+        &self,
+        base: WanPipelineOptions,
+        width: u32,
+        height: u32,
+        frames: u32,
+    ) -> WanPipelineOptions {
+        self.0
+            .iter()
+            .find(|profile| profile.geometry() == (width, height, frames))
+            .map_or(base, |profile| profile.apply(base))
+    }
+
+    /// One serial lane shares the registration budget across request-local CPU stores.
+    pub fn cuda_config(
+        &self,
+        base: WanPipelineOptions,
+        cuda: &crate::video_generation::VideoCudaRuntimeConfig,
+    ) -> Result<crate::video_generation::VideoCudaRuntimeConfig> {
+        self.validate(base)?;
+        let largest_cpu = std::iter::once(base.pose_cache)
+            .chain(self.0.iter().map(|profile| profile.pose_cache))
+            .filter_map(|policy| match policy {
+                WanPoseCacheConfig::Cpu { capacity_bytes, .. } => Some((capacity_bytes, policy)),
+                _ => None,
+            })
+            .max_by_key(|(bytes, _)| *bytes);
+        largest_cpu
+            .map_or(WanPoseCacheConfig::Off, |(_, policy)| policy)
+            .cuda_config(cuda)
+    }
+}
+
 #[cfg(test)]
 mod pin_tests {
     use super::*;

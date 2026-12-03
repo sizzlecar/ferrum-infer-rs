@@ -21,9 +21,41 @@
     "feed_forward_chunk_rows": null,
     "retain_dit_between_requests": true
   },
+  "geometry_profiles": [
+    {
+      "width": 1024,
+      "height": 576,
+      "num_frames": 121,
+      "context_window": {
+        "length": 9,
+        "overlap": 3
+      },
+      "pose_cache": {
+        "store": "cpu",
+        "dtype": "int8_convrot",
+        "capacity_bytes": 21474836480
+      },
+      "retain_dit_between_requests": false
+    },
+    {
+      "width": 480,
+      "height": 832,
+      "num_frames": 121,
+      "context_window": {
+        "length": 21,
+        "overlap": 8
+      },
+      "pose_cache": {
+        "store": "cpu",
+        "dtype": "int8_convrot",
+        "capacity_bytes": 13958643712
+      },
+      "retain_dit_between_requests": false
+    }
+  ],
   "cuda": {
     "device": 0,
-    "host_bytes": 17179869184,
+    "host_bytes": 30064771072,
     "device_bytes": 31138512896,
     "bootstrap_bytes": 402653184,
     "stream_bytes": 16777216,

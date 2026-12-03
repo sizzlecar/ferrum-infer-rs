@@ -49,14 +49,17 @@ type Outcome = ConditioningOutcome<ContextData, Continuation>;
 fn condition(
     cuda: &WanCudaComposition,
     assets: &WanAssets,
-    options: WanPipelineOptions,
     limits: ImageInputLimits,
     prepared: Prepared,
     request: &VideoGenerationRequest,
     cancelled: &Arc<AtomicBool>,
     lane: &mut TensorSerialActor<Device>,
 ) -> Result<Outcome, BatchError> {
-    let Prepared { media, init } = prepared;
+    let Prepared {
+        media,
+        init,
+        options,
+    } = prepared;
     let host = &cuda.device.host;
     let motion = request.motion_control.as_ref();
     if cancelled.load(Ordering::Acquire) {
@@ -188,6 +191,7 @@ fn condition(
         parameters: request.parameters.clone(),
         host: host.clone(),
         context: ContextData {
+            options,
             media,
             latents,
             context,
@@ -207,7 +211,6 @@ fn clean_cancel(error: &anyhow::Error) -> bool {
 
 fn advance(
     cuda: &WanCudaComposition,
-    options: WanPipelineOptions,
     stage: &mut Stage,
     lane: &mut TensorSerialActor<Device>,
     scope: &HostMemoryAccount,
@@ -223,7 +226,8 @@ fn advance(
         .latents
         .conditioning(&context.media)
         .map_err(invalid)?;
-    let use_pose = options
+    let use_pose = context
+        .options
         .sampling
         .pose_active(step, cont.pose_start, cont.pose_end);
     let denoised =
@@ -366,6 +370,7 @@ pub(super) fn build(
     cuda: Arc<WanCudaComposition>,
     codec: VideoInputCodec,
     options: WanPipelineOptions,
+    profiles: WanGeometryProfiles,
 ) -> VideoWorkerStages<Device, Prepared, ContextData, Stage> {
     let mut sequence = 0u64;
     let image_limits = codec.config().image;
@@ -386,7 +391,9 @@ pub(super) fn build(
             sequence = sequence
                 .checked_add(1)
                 .ok_or_else(|| invalid("Wan request identity exhausted"))?;
+            let p = &request.parameters;
             Ok(Prepared {
+                options: profiles.select(options, p.width, p.height, p.num_frames),
                 init: init(sequence).map_err(invalid)?,
                 media,
             })
@@ -409,9 +416,9 @@ pub(super) fn build(
                 .map_err(|e| scope_error(&admit_host, e))?;
             Ok(true)
         }),
-        needs_auxiliary_model: Box::new(move |_| !options.retain_dit_between_requests),
+        needs_auxiliary_model: Box::new(|p| !p.options.retain_dit_between_requests),
         condition: Box::new(move |p, r, c, l| {
-            condition(&cond_cuda, &cond_assets, options, image_limits, p, r, c, l)
+            condition(&cond_cuda, &cond_assets, image_limits, p, r, c, l)
         }),
         create_stage: Box::new(move |_| {
             Ok(Stage(
@@ -437,9 +444,9 @@ pub(super) fn build(
             let [r] = r else {
                 return Err(invalid("Wan requires one active request"));
             };
-            Ok(vec![advance(&step_cuda, options, s, l, h, r)?])
+            Ok(vec![advance(&step_cuda, s, l, h, r)?])
         }),
-        can_retain_for_decode: Box::new(move |_| Ok(options.retain_dit_between_requests)),
+        can_retain_for_decode: Box::new(|r| Ok(r.context.options.retain_dit_between_requests)),
         decode: Box::new(move |r, c, _| decode(&cuda, &assets, r, c)),
     }
 }
