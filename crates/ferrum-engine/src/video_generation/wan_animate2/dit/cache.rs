@@ -439,8 +439,6 @@ impl PoseStep<'_> {
                         let warm_ports = warm
                             .resident_pose_inputs(lane.checkpoint, &lane.cuda.device.host, time)
                             .map_err(prep)?;
-                        let mut producer = lane.open(cold, "pose.fill")?;
-                        let consumer = lane.open(warm, "pose.cached")?;
                         let run = RunId::new(format!(
                             "{}.pose.publish.{}",
                             lane.init.run_id.as_str(),
@@ -448,12 +446,17 @@ impl PoseStep<'_> {
                         ))
                         .map_err(prep)?;
                         let id = lane.init.request_id.clone();
+                        let maps = device_pose_mappings(*dtype).map_err(prep)?;
+                        let mut producer = lane.open(cold, "pose.fill")?;
+                        let consumer = match lane.open(warm, "pose.cached") {
+                            Ok(session) => session,
+                            Err(e) => return Err(retain(e, producer)),
+                        };
                         let mut request =
                             match consumer.begin_request(run.clone(), id.clone(), warm_ports) {
                                 Ok(r) => r,
                                 Err(e) => return Err(retain(e, (producer, consumer))),
                             };
-                        let maps = device_pose_mappings(*dtype).map_err(prep)?;
                         let cache_ports = TensorRequestInitialization {
                             request: &mut request,
                             mappings: &maps,
@@ -471,7 +474,9 @@ impl PoseStep<'_> {
                             Ok(o) => o,
                             Err(e) => return Err(retain(e, (request, consumer, producer))),
                         };
-                        close_session(producer)?;
+                        if let Err(e) = close_session(producer) {
+                            return Err(retain(e, (request, consumer)));
+                        }
                         let entry = GpuEntry {
                             index: lane.index,
                             dtype: *dtype,
@@ -481,7 +486,7 @@ impl PoseStep<'_> {
                                 session: consumer,
                             })),
                         };
-                        fill.put(lane.index, &entry).map_err(prep)?;
+                        fill.put(lane.index, &entry).map_err(|e| retain(e, entry))?;
                         outputs
                     }
                     Route::HostFill(PoseCacheDtype::Int8ConvRot, fill) => {
