@@ -7,13 +7,11 @@
 #include <initializer_list>
 #include <limits>
 #include <math_constants.h>
-#include <mma.h>
 
 namespace {
-namespace wmma = nvcuda::wmma;
 using Request = FerrumSageDenseRequestV1;
 using Span = FerrumSageDenseSpanV1;
-constexpr unsigned D = 128, QB = 128, KB = 64, M = 64, THREADS = 256;
+constexpr unsigned D = 128, QB = 128, KB = 64, M = 128, THREADS = 256;
 
 struct Layout {
   uint64_t qblocks, kblocks, q_bytes, k_bytes, v_bytes, q_scale_bytes,
@@ -135,144 +133,197 @@ __global__ void quantize(const __nv_bfloat16 *input, const __nv_bfloat16 *value,
   }
 }
 
-// Each warp subsequently reads the same K/V block for a different query
-// tile. Cooperatively load one packed copy per CTA before the MMA phase.
-template <typename T, unsigned STRIDE>
-__device__ __forceinline__ void stage_kv(const T *source, T (&tile)[KB][STRIDE]) {
-  constexpr unsigned elements = sizeof(uint4) / sizeof(T);
-  constexpr unsigned chunks = D / elements;
-  static_assert(D % elements == 0 && STRIDE % elements == 0);
+// Shared banks hold identical packed K/V blocks for eight independent query
+// warps. Swizzle 16-byte sectors by row for both cp.async and fragment reads.
+struct __align__(16) PackedTile {
+  signed char key[KB][D];
+  __half value[KB][D];
+};
+
+template <typename T>
+__device__ __forceinline__ unsigned physical_column(unsigned row, unsigned col) {
+  constexpr unsigned elements = 16 / sizeof(T);
+  constexpr unsigned sectors = D / elements;
+  return col ^ ((row & (sectors - 1)) * elements);
+}
+
+template <typename T>
+__device__ __forceinline__ void copy_tile(const T *src, T (&dst)[KB][D]) {
+  constexpr unsigned elements = 16 / sizeof(T);
 #pragma unroll
-  for (unsigned i = threadIdx.x; i < KB * chunks; i += THREADS) {
-    const unsigned row = i / chunks, column = (i % chunks) * elements;
-    *reinterpret_cast<uint4 *>(&tile[row][column]) =
-        *reinterpret_cast<const uint4 *>(source + row * D + column);
+  for (unsigned v = threadIdx.x; v < KB * D / elements; v += THREADS) {
+    const unsigned row = v / (D / elements), col = (v * elements) % D;
+    const unsigned address = __cvta_generic_to_shared(
+        &dst[row][physical_column<T>(row, col)]);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"(address), "l"(src + v * elements) : "memory");
   }
 }
 
-// Sage 1.0.6 noncausal attention: INT8 MMA to INT32, block-scaled FP32
-// exp2 softmax, FP16 P/V MMA result per 64 keys, FP32 across key blocks.
-// Query quantization granularity (128) is independent of this CTA tile (64).
-template <bool GROUPED = false>
-__global__ void
-attention(const signed char *q, const signed char *k, const __half *v,
-          const float *qs, const float *ks, __nv_bfloat16 *out,
-          unsigned queries, unsigned heads, unsigned qblocks, unsigned kblocks,
-          unsigned full_prefix_blocks = 0, unsigned tail_blocks = 0) {
-  const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-  const uint64_t bh = uint64_t(blockIdx.z) * heads + blockIdx.y;
-  const unsigned first = blockIdx.x * M;
-  q += (bh * qblocks * QB + first) * D;
-  const unsigned group = blockIdx.z;
-  const unsigned visible_blocks =
-      (GROUPED && group > 0) ? full_prefix_blocks + tail_blocks : kblocks;
-  const float qscale = qs[bh * qblocks + first / QB];
-  __shared__ __align__(32) union {
-    int logits[M][KB];
-    __half product[M][D];
-  } tile;
-  __shared__ __align__(32) __half probability[M][KB];
-  __shared__ float maxima[M], denominator[M], alpha[M];
-  if (threadIdx.x < M) {
-    maxima[threadIdx.x] = -CUDART_INF_F;
-    denominator[threadIdx.x] = 1.f;
-  }
-  // Every adjacent pair of warps owns 16 query rows. Their two disjoint
-  // key-column tiles share the same query fragments for every key block.
-  constexpr unsigned K_STRIDE = D + 32, V_STRIDE = D + 16;
-  __shared__ __align__(32) union {
-    signed char key[KB][K_STRIDE];
-    __half value[KB][V_STRIDE];
-  } staged;
-  const unsigned query_row = (warp / 2) * 16;
-  wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::row_major>
-      query[D / 16];
-#pragma unroll
-  for (unsigned d = 0; d < D; d += 16)
-    wmma::load_matrix_sync(query[d / 16], q + query_row * D + d, D);
-  float carry[M * D / THREADS] = {};
-  __syncthreads();
-  for (unsigned block = 0; block < visible_blocks; block++) {
-    uint64_t tile_index = bh * kblocks + block;
-    if constexpr (GROUPED) {
-      if (group == 0 || block < full_prefix_blocks) {
-        tile_index = uint64_t(blockIdx.y) * kblocks + block;
-      } else {
-        tile_index = uint64_t(heads) * kblocks +
-                     (uint64_t(group - 1) * heads + blockIdx.y) * tail_blocks +
-                     (block - full_prefix_blocks);
-      }
-    }
+__device__ __forceinline__ unsigned half_pair(float lo, float hi) {
+  unsigned pair;
+  asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(pair) : "f"(lo), "f"(hi));
+  return pair;
+}
 
-    stage_kv(k + tile_index * KB * D, staged.key);
+__device__ __forceinline__ void dot_qk(int (&c)[4], const unsigned (&a)[4],
+                                       unsigned b0, unsigned b1) {
+  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void dot_pv(unsigned (&c)[2], const unsigned (&a)[4],
+                                       const __half *row) {
+  unsigned b0, b1;
+  const unsigned address = __cvta_generic_to_shared(row);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+               : "=r"(b0), "=r"(b1) : "r"(address) : "memory");
+  asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+      "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+      : "+r"(c[0]), "+r"(c[1])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Each warp owns 16 query rows. The PTX accumulator layout places adjacent
+// columns in pairs and the same row across four lanes. The QK accumulators
+// are already in the order needed for the next FP16 MMA's A operand.
+template <bool GROUPED = false>
+__global__ void attention(const signed char *q, const signed char *k, const __half *v,
+                          const float *qs, const float *ks, __nv_bfloat16 *out,
+                          unsigned queries, unsigned heads, unsigned qblocks,
+                          unsigned kblocks, unsigned full_prefix_blocks = 0,
+                          unsigned tail_blocks = 0) {
+  const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  const unsigned quad = lane >> 2, lane_in_quad = lane & 3;
+  const unsigned group = blockIdx.z, head = blockIdx.y;
+  const uint64_t bh = uint64_t(group) * heads + head;
+  const unsigned first = blockIdx.x * M;
+  const unsigned query_row = warp * 16 + quad;
+  const uint64_t qbase = (bh * qblocks * QB + first + query_row) * D;
+  const float qscale = qs[bh * qblocks + first / QB];
+  unsigned query[D / 32][4];
+#pragma unroll
+  for (unsigned d = 0; d < D / 32; ++d) {
+#pragma unroll
+    for (unsigned a = 0; a < 4; ++a) {
+      const unsigned offset = (a & 1) * 8 * D + d * 32 +
+                              (a / 2) * 16 + lane_in_quad * 4;
+      query[d][a] = *reinterpret_cast<const unsigned *>(q + qbase + offset);
+    }
+  }
+
+  const unsigned blocks = GROUPED && group ? full_prefix_blocks + tail_blocks : kblocks;
+  auto tile_index = [&](unsigned b) -> uint64_t {
+    if constexpr (GROUPED) {
+      if (group && b >= full_prefix_blocks)
+        return uint64_t(heads) * kblocks + (bh - heads) * tail_blocks +
+               (b - full_prefix_blocks);
+      return uint64_t(head) * kblocks + b;
+    }
+    return bh * kblocks + b;
+  };
+  __shared__ PackedTile shared[2];
+  auto prefetch = [&](unsigned b) {
+    const uint64_t off = tile_index(b) * KB * D;
+    copy_tile(k + off, shared[b & 1].key);
+    copy_tile(v + off, shared[b & 1].value);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+  };
+  prefetch(0);
+  float maxima[2] = {-CUDART_INF_F, -CUDART_INF_F};
+  float denominator[2] = {1.f, 1.f};
+  float carry[D / 8][2][2] = {};
+  for (unsigned b = 0; b < blocks; ++b) {
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
+    if (b + 1 < blocks) prefetch(b + 1);
+    const PackedTile &tile = shared[b & 1];
+    const float kscale = ks[tile_index(b)];
+    float logits[2][KB / 8][2];
 #pragma unroll
-    for (unsigned part = 0; part < KB / 32; ++part) {
-      const unsigned col = (warp % 2 + 2 * part) * 16;
-      wmma::fragment<wmma::accumulator, 16, 16, 16, int> acc;
-      wmma::fill_fragment(acc, 0);
+    for (unsigned n = 0; n < KB / 8; ++n) {
+      int score[4] = {};
+      const unsigned kr = n * 8 + quad;
 #pragma unroll
-      for (unsigned d = 0; d < D; d += 16) {
-        wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::col_major>
-            keys;
-        wmma::load_matrix_sync(keys, &staged.key[col][d], K_STRIDE);
-        wmma::mma_sync(acc, query[d / 16], keys, acc);
+      for (unsigned d = 0; d < D / 32; ++d) {
+        const unsigned col = d * 32 + lane_in_quad * 4;
+        const unsigned k0 = *reinterpret_cast<const unsigned *>(
+            &tile.key[kr][physical_column<signed char>(kr, col)]);
+        const unsigned k1 = *reinterpret_cast<const unsigned *>(
+            &tile.key[kr][physical_column<signed char>(kr, col + 16)]);
+        dot_qk(score, query[d], k0, k1);
       }
-      wmma::store_matrix_sync(&tile.logits[query_row][col], acc, KB,
-                              wmma::mem_row_major);
-    }
-    __syncthreads();
-    stage_kv(v + tile_index * KB * D, staged.value);
-    for (unsigned row = warp; row < M; row += THREADS / 32) {
-      float a =
-          __int2float_rn(tile.logits[row][lane]) * qscale * ks[tile_index];
-      float b =
-          __int2float_rn(tile.logits[row][32 + lane]) * qscale * ks[tile_index];
-      float m = fmaxf(maxima[row], warp_max(fmaxf(a, b)));
-      a = exp2f(a - m);
-      b = exp2f(b - m);
-      const float prior = exp2f(maxima[row] - m);
-      const float sum = warp_sum(a + b);
-      if (!lane) {
-        maxima[row] = m;
-        alpha[row] = prior;
-        denominator[row] = denominator[row] * prior + sum;
-      }
-      probability[row][lane] = __float2half_rn(a);
-      probability[row][32 + lane] = __float2half_rn(b);
-    }
-    __syncthreads();
-    for (unsigned task = warp; task < (M / 16) * (D / 16);
-         task += THREADS / 32) {
-      const unsigned row = (task / (D / 16)) * 16, col = (task % (D / 16)) * 16;
-      wmma::fragment<wmma::accumulator, 16, 16, 16, __half> acc;
-      wmma::fill_fragment(acc, __float2half(0.f));
 #pragma unroll
-      for (unsigned i = 0; i < KB; i += 16) {
-        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
-        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b;
-        wmma::load_matrix_sync(a, &probability[row][i], KB);
-        wmma::load_matrix_sync(b, &staged.value[i][col], V_STRIDE);
-        wmma::mma_sync(acc, a, b, acc);
-      }
-      wmma::store_matrix_sync(&tile.product[row][col], acc, D,
-                              wmma::mem_row_major);
+      for (unsigned j = 0; j < 4; ++j)
+        logits[j / 2][n][j & 1] = __int2float_rn(score[j]) * qscale * kscale;
     }
-    __syncthreads();
+    unsigned probability[KB / 16][4];
+    float alpha[2];
 #pragma unroll
-    for (unsigned i = 0; i < M * D / THREADS; ++i) {
-      const unsigned j = threadIdx.x + i * THREADS;
-      carry[i] =
-          carry[i] * alpha[j / D] + __half2float(tile.product[j / D][j % D]);
+    for (unsigned r = 0; r < 2; ++r) {
+      float m = maxima[r];
+#pragma unroll
+      for (unsigned n = 0; n < KB / 8; ++n)
+        m = fmaxf(m, fmaxf(logits[r][n][0], logits[r][n][1]));
+      m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+      m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+      alpha[r] = exp2f(maxima[r] - m);
+      maxima[r] = m;
+#pragma unroll
+      for (unsigned n = 0; n < KB / 8; ++n) {
+        logits[r][n][0] = exp2f(logits[r][n][0] - m);
+        logits[r][n][1] = exp2f(logits[r][n][1] - m);
+        probability[n / 2][(n & 1) * 2 + r] =
+            half_pair(logits[r][n][0], logits[r][n][1]);
+      }
+      // Match the original 64-key reduction, adding positions separated by
+      // 32, 16, 8, 4, 2 and finally 1, independently in every query row.
+      float partial[2];
+#pragma unroll
+      for (unsigned j = 0; j < 2; ++j) {
+        const float even = (logits[r][0][j] + logits[r][4][j]) +
+                           (logits[r][2][j] + logits[r][6][j]);
+        const float odd = (logits[r][1][j] + logits[r][5][j]) +
+                          (logits[r][3][j] + logits[r][7][j]);
+        float sum = even + odd;
+        sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+        partial[j] = sum + __shfl_xor_sync(0xffffffffu, sum, 1);
+      }
+      denominator[r] = denominator[r] * alpha[r] + (partial[0] + partial[1]);
     }
-    __syncthreads();
+#pragma unroll
+    for (unsigned n = 0; n < D / 8; ++n) {
+      unsigned product[2] = {};
+#pragma unroll
+      for (unsigned d = 0; d < KB / 16; ++d) {
+        const unsigned vr = d * 16 + (lane & 15);
+        dot_pv(product, probability[d],
+               &tile.value[vr][physical_column<__half>(vr, n * 8)]);
+      }
+#pragma unroll
+      for (unsigned r = 0; r < 2; ++r) {
+        carry[n][r][0] = carry[n][r][0] * alpha[r] +
+                          __half2float(__ushort_as_half(product[r] & 0xffffu));
+        carry[n][r][1] = carry[n][r][1] * alpha[r] +
+                          __half2float(__ushort_as_half(product[r] >> 16));
+      }
+    }
   }
 #pragma unroll
-  for (unsigned i = 0; i < M * D / THREADS; ++i) {
-    const unsigned j = threadIdx.x + i * THREADS, row = first + j / D;
-    if (row < queries)
-      out[((uint64_t(blockIdx.z) * queries + row) * heads + blockIdx.y) * D +
-          j % D] = __float2bfloat16_rn(div_full(carry[i], denominator[j / D]));
+  for (unsigned r = 0; r < 2; ++r) {
+    const unsigned row = first + query_row + r * 8;
+    if (row < queries) {
+      const uint64_t base = ((uint64_t(group) * queries + row) * heads + head) * D;
+#pragma unroll
+      for (unsigned n = 0; n < D / 8; ++n) {
+#pragma unroll
+        for (unsigned j = 0; j < 2; ++j)
+          out[base + n * 8 + lane_in_quad * 2 + j] =
+              __float2bfloat16_rn(div_full(carry[n][r][j], denominator[r]));
+      }
+    }
   }
 }
 } // namespace
