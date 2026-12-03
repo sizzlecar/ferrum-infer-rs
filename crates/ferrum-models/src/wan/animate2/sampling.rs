@@ -118,13 +118,14 @@ impl WanSamplingState {
         &self.plan
     }
     /// A window failure leaves the current latent, step and CUDA RNG offset intact.
-    pub fn predict<E: From<anyhow::Error>>(
+    pub fn predict_denoised<E: From<anyhow::Error>>(
         &self,
         host: &HostMemoryAccount,
         mut window_velocity: impl FnMut(StaticContextWindow<'_>, &[f32], &mut [f32]) -> Result<(), E>,
     ) -> Result<WanLatentBuffer, E> {
         let shape = self.latent.shape();
-        let [n, c, t, h, w] = shape.ncthw_dims();
+        let [_, _, t, h, w] = shape.ncthw_dims();
+        let step = self.step().context("Wan sampling has completed")?;
         let mut weights = host
             .allocate_zeroed(HostMemoryClass::InputPreprocess, t * size_of::<f32>())
             .map_err(anyhow::Error::from)?;
@@ -141,8 +142,28 @@ impl WanSamplingState {
                     .map_err(anyhow::Error::from)?;
                 let values = bytemuck::try_cast_slice_mut(bytes.as_mut())
                     .map_err(|_| anyhow::anyhow!("Wan velocity window alignment"))?;
-                debug_assert_eq!(values.len(), n * c * window.forward_frames() * h * w);
                 window_velocity(window, self.latent.values(), values)?;
+                // Comfy calc_cond_batch returns calculate_denoised on each
+                // window; its pyramid handler accumulates those F32 results.
+                let plane = h * w;
+                for (channel, prediction) in self
+                    .latent
+                    .values()
+                    .chunks_exact(t * plane)
+                    .zip(values.chunks_exact_mut(window.forward_frames() * plane))
+                {
+                    for (frame, pred) in window
+                        .latent_indices()
+                        .zip(prediction.chunks_exact_mut(plane))
+                    {
+                        for (value, x) in pred
+                            .iter_mut()
+                            .zip(&channel[frame * plane..(frame + 1) * plane])
+                        {
+                            *value = *x - step.sigma() * *value;
+                        }
+                    }
+                }
                 fusion.accumulate(values).map_err(anyhow::Error::from)?;
             }
             fusion.finish().map_err(anyhow::Error::from)?;
@@ -153,16 +174,16 @@ impl WanSamplingState {
         &mut self,
         host: &HostMemoryAccount,
         step: LcmStep,
-        velocity: &WanLatentBuffer,
+        denoised: &WanLatentBuffer,
         noise: Option<&[f32]>,
     ) -> Result<()> {
         ensure!(
-            self.step() == Some(step) && velocity.shape() == self.latent.shape(),
+            self.step() == Some(step) && denoised.shape() == self.latent.shape(),
             "stale or misshaped Wan prediction"
         );
         let updated = WanLatentBuffer::fill(host, self.latent.shape(), |out| {
-            out.copy_from_slice(self.latent.values());
-            step.advance_f32(out, velocity.values(), noise)?;
+            out.copy_from_slice(denoised.values());
+            step.advance_denoised_f32(out, noise)?;
             Ok(())
         })?;
         self.solver.commit(step)?;
@@ -202,7 +223,7 @@ mod tests {
         let mut sampler = WanSamplingState::new(cfg, &host, layout, 1101, 4).unwrap();
         let before = sampler.latent().values().to_vec();
         let first = sampler.step().unwrap();
-        let result = sampler.predict::<anyhow::Error>(&host, |w, _, out| {
+        let result = sampler.predict_denoised::<anyhow::Error>(&host, |w, _, out| {
             if w.output_frames().start > 0 {
                 anyhow::bail!("window cancelled");
             }
@@ -212,26 +233,30 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(sampler.step(), Some(first));
         assert_eq!(sampler.latent().values(), before);
-        let velocity = sampler
-            .predict::<anyhow::Error>(&host, |_, _, out| {
+        let prediction = sampler
+            .predict_denoised::<anyhow::Error>(&host, |_, _, out| {
                 out.fill(1.0);
                 Ok(())
             })
             .unwrap();
-        assert!(velocity.values().iter().all(|x| *x == 1.0));
-        assert!(sampler.advance(&host, first, &velocity, None).is_err());
+        assert!(prediction
+            .values()
+            .iter()
+            .zip(&before)
+            .all(|(x, b)| (*x - (*b - first.sigma())).abs() < 2e-6));
+        assert!(sampler.advance(&host, first, &prediction, None).is_err());
         let noise = vec![0.0; before.len()];
         sampler
-            .advance(&host, first, &velocity, Some(&noise))
+            .advance(&host, first, &prediction, Some(&noise))
             .unwrap();
         assert_eq!(sampler.remaining_evaluations(), 1);
         let last = sampler.step().unwrap();
         assert!(last.noise_state().is_none());
         assert!(!cfg.pose_active(first, 0.5, 1.0));
         assert!(cfg.pose_active(first, 0.0, 0.5));
-        sampler.advance(&host, last, &velocity, None).unwrap();
+        sampler.advance(&host, last, &prediction, None).unwrap();
         assert_eq!(sampler.remaining_evaluations(), 0);
-        drop((sampler, velocity));
+        drop((sampler, prediction));
         assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
     }
 }

@@ -4,6 +4,9 @@ use anyhow::{ensure, Context, Result};
 use ferrum_diffusion::{temporal_context::StaticContextWindow, SpatiotemporalLatentShape};
 use std::num::NonZeroUsize;
 
+mod window;
+pub use window::WanWindowPatches;
+
 const LATENT_CHANNELS: usize = 16;
 const MASK_CHANNELS: usize = 4;
 const PATCH_CHANNELS: usize = 2 * LATENT_CHANNELS + MASK_CHANNELS;

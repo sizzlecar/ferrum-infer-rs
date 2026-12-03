@@ -134,6 +134,36 @@ impl LcmStep {
         self.noise
     }
 
+    /// Mix a denoised prediction with this step's continuous noise draw. A
+    /// windowed caller has already fused predictions in denoised space.
+    pub fn advance_denoised_f32(
+        self,
+        denoised: &mut [f32],
+        noise: Option<&[f32]>,
+    ) -> Result<(), LcmError> {
+        if denoised.is_empty()
+            || noise.is_some() != self.noise.is_some()
+            || noise.is_some_and(|values| values.len() != denoised.len())
+        {
+            return Err(LcmError::InvalidOperands);
+        }
+        let mix = |i: usize, x: f32| match noise {
+            Some(z) => self.next_sigma * z[i] + (1.0 - self.next_sigma) * x,
+            None => x,
+        };
+        if denoised
+            .iter()
+            .enumerate()
+            .any(|(i, &x)| !mix(i, x).is_finite())
+        {
+            return Err(LcmError::NonFinite);
+        }
+        for (i, x) in denoised.iter_mut().enumerate() {
+            *x = mix(i, *x);
+        }
+        Ok(())
+    }
+
     /// Update the FP32 latent in place. Invalid operands leave it intact.
     pub fn advance_f32(
         self,
