@@ -8,7 +8,30 @@ Build the CLI with `--features cuda` and the pinned native operator set for SM12
 
 The example selects 10 LCM steps, shift 5, BF16 attention and a 7 GiB GPU cache of INT8 pose inputs. It admits one active denoising request. The example sets a 29 GiB managed device budget. Whole-device VRAM and process RSS require separate measurements. The [qualification log](goal-wan-animate-2-5090.zh.md) records the measured component accuracy and the status of end-to-end qualification.
 
-For dense Sage attention, build the CLI with the `cuda-sage-dense-attention` feature and a native operator lock that includes the matching SM120 dense Sage package. Set `inference.attention` to `sage_dense_v1` for that binary. Self-attention and text cross-attention use Sage. Image cross-attention uses BF16 SDPA in both profiles. `inference.feed_forward_chunk_rows` controls the row count of each DiT feed-forward tile.
+## Build the CUDA attention profile
+
+For BF16 SDPA, build the CLI against the pinned SM120 native operator set used for the ConvRot weights. The same CLI supports FastH3 when built with its existing CUDA feature.
+
+```sh
+FERRUM_NATIVE_OPERATOR_SET_LOCK=/absolute/path/to/13-package/native-operator-set.lock.json \
+  cargo build --locked --release -p ferrum-cli --bin ferrum --features cuda,cuda-fast-h3
+```
+
+For `sage_dense_v1`, build against a set that also contains `ferrum.cuda.sage_dense_attention`. The release catalog must bind both the rectangular and shared-prefix operations to the same SM120 Sage package. The extra package uses the pinned SageAttention 1.0.6 profile with INT8 Q/K and FP16 P/V. The model always sends image cross-attention through cuDNN BF16.
+
+```sh
+FERRUM_NATIVE_OPERATOR_SET_LOCK=/absolute/path/to/14-package/native-operator-set.lock.json \
+  cargo build --locked --release -p ferrum-cli --bin ferrum --features cuda-sage-dense-attention
+```
+
+For release packaging, emit the two Sage provider declarations from the same checkout as the executable and the native package. Supply the released BF16 catalog as the optional second input. This command writes a new catalog file. Rebuild the artifact set against its canonical hash so that every package in the set identifies the same catalog.
+
+```sh
+cargo run --locked -p ferrum-kernels --example sage_dense_catalog_declaration -- \
+  /absolute/path/to/new-sage-catalog.json /absolute/path/to/bf16-catalog.json
+```
+
+Set `inference.attention` to `sage_dense_v1` for the Sage build. Self-attention and text cross-attention use Sage. Image cross-attention uses BF16 SDPA in both profiles. `inference.feed_forward_chunk_rows` controls the row count of each DiT feed-forward tile.
 
 ## Generate a clip
 
