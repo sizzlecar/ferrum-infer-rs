@@ -127,7 +127,11 @@ impl<'a> WanDitLayer<'a> {
                 Err(e) => {
                     return Err(ConditioningFailure::retain(
                         "Wan DiT layer forward",
-                        format!("layer {} {label}: {e:?}", self.index),
+                        format!(
+                            "{} layer {} {label}: {e:?}",
+                            self.init.run_id.as_str(),
+                            self.index
+                        ),
                         (e, session, self.checkpoint.clone()),
                     ))
                 }
