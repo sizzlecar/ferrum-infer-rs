@@ -9,14 +9,28 @@ mod cuda;
 #[cfg(any(feature = "cuda", test))]
 #[path = "verify_wan21_vae/metrics.rs"]
 mod metrics;
+#[path = "verify_wan21_vae/per_frame.rs"]
+mod per_frame;
 use anyhow::Result;
 
 const USAGE:&str="verify_wan21_vae WEIGHTS.safetensors CAPTURE.safetensors CUDNN_LIBRARY [--cudnn-dependency FILE] [--device-gib N] [--direction both|encode|decode] [--execution whole|stream|compare] [--output DIRECTORY]";
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|s| s == "--check-rgb") {
+        anyhow::ensure!(
+            args.len() == 3,
+            "--check-rgb requires CAPTURE.safetensors and ACTUAL_RGB.safetensors"
+        );
+        return per_frame::archived(
+            std::path::Path::new(&args[1]),
+            std::path::Path::new(&args[2]),
+        );
+    }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("{USAGE}");
+        println!(
+            "{USAGE}\nverify_wan21_vae --check-rgb CAPTURE.safetensors ACTUAL_RGB.safetensors"
+        );
         return Ok(());
     }
     #[cfg(feature = "cuda")]

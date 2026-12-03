@@ -74,7 +74,9 @@ impl LatentFrames {
         );
         for (ch, input) in bytes.chunks_exact(self.plane * 2).enumerate() {
             for (src, dst) in input.chunks_exact(2).zip(&mut dest[self.indices(ch, t)]) {
-                *dst = bf16::from_le_bytes([src[0], src[1]]).to_f32();
+                let value = bf16::from_le_bytes([src[0], src[1]]).to_f32();
+                ensure!(value.is_finite(), "nonfinite Wan VAE posterior mean");
+                *dst = value;
             }
         }
         Ok(())
@@ -112,6 +114,7 @@ impl<'a> WanDecodedFrame<'a> {
             for (ch, out) in pixel.iter_mut().enumerate() {
                 let i = 2 * (ch * plane + p);
                 let value = bf16::from_le_bytes([self.bytes[i], self.bytes[i + 1]]).to_f32();
+                ensure!(value.is_finite(), "nonfinite Wan VAE decoded pixel");
                 *out = convert(((value + 1.) / 2.).clamp(0., 1.))
             }
         }

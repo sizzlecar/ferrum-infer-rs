@@ -205,6 +205,13 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
         pass &= paths_pass;
         let metric = Comparison::new(&actual, &expected)?;
         report["decode"] = json!({"passed":metric.decoder_pass(),"input":"captured encode_mu_ncthw","metrics":metric.report(),"core":plan});
+        let (frame_pass, frame_report) =
+            super::per_frame::scan(usize::try_from(frames)?, usize::try_from(3 * h * w)?, |i| {
+                (actual[i], expected[i])
+            })?;
+        report["decode"]["per_frame"] = frame_report;
+        report["decode"]["passed"] = json!(metric.decoder_pass() && frame_pass);
+        pass &= frame_pass;
         pass &= metric.decoder_pass();
         if let Some(d) = &output {
             save(d, "actual_decode_rgb_nthwc", &rgb_dims, &actual)?
