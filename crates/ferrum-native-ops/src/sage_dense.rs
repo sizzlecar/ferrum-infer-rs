@@ -9,6 +9,44 @@ pub const EXPORTS: [&str; 4] = [
     "ferrum_sage_dense_run_v1",
 ];
 
+/// Validate the independently selectable Sage artifact at packaging and resolution.
+/// Its optional Cargo selector is separate from the original CUDA build-unit set.
+pub fn validate_package_contract(
+    abi: &str,
+    exports: &[String],
+) -> Result<(), crate::CudaNativeBuildCoverageError> {
+    use crate::CudaNativeBuildCoverageError::{MissingExport, WrongOperatorAbi};
+    if abi != "1" {
+        return Err(WrongOperatorAbi {
+            unit: OPERATOR,
+            expected: "1",
+            actual: abi.into(),
+        });
+    }
+    for export in EXPORTS {
+        if !exports.iter().any(|item| item == export) {
+            return Err(MissingExport {
+                unit: OPERATOR,
+                export,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod package_tests {
+    use super::*;
+    #[test]
+    fn optional_package_requires_both_rectangular_and_shared_prefix_abis() {
+        let mut exports = EXPORTS.map(String::from).to_vec();
+        validate_package_contract("1", &exports).unwrap();
+        assert!(validate_package_contract("2", &exports).is_err());
+        exports.remove(0);
+        assert!(validate_package_contract("1", &exports).is_err());
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Request {

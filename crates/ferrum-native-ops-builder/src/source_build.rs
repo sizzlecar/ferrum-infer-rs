@@ -2285,7 +2285,9 @@ fn validate_common(
     archive_file: &str,
 ) -> Result<()> {
     symbol_slug(operator)?;
-    if CudaNativeBuildUnit::from_artifact_operator(operator).is_none() {
+    if CudaNativeBuildUnit::from_artifact_operator(operator).is_none()
+        && operator != ferrum_native_ops::sage_dense::OPERATOR
+    {
         return Err(NativeOperatorBuilderError::Invalid(format!(
             "source build operator is not a registered CUDA build unit: {operator}"
         )));

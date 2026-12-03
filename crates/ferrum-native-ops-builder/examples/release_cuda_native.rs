@@ -54,6 +54,9 @@ enum Command {
     Build(Box<Build>),
     /// Resolve bytes/ABI/evidence and require complete architecture-specific coverage.
     Verify {
+        /// Require both SM120 dense SageAttention entrypoint pairs in this release.
+        #[arg(long)]
+        require_dense_sage: bool,
         #[arg(long, value_enum, default_value = "sm120")]
         architecture: Architecture,
         #[arg(long)]
@@ -176,8 +179,21 @@ fn main() -> Result<()> {
             write_new(&catalog_output, &catalog.canonical_json_bytes()?)?;
         }
         Command::Build(arguments) => build(&arguments)?,
-        Command::Verify { lock, architecture } => {
+        Command::Verify {
+            lock,
+            architecture,
+            require_dense_sage,
+        } => {
             let set = resolve(&lock, architecture, true)?;
+            if require_dense_sage
+                && (!matches!(architecture, Architecture::Sm120)
+                    || !set
+                        .artifacts
+                        .iter()
+                        .any(|a| a.lock.operator == ferrum_native_ops::sage_dense::OPERATOR))
+            {
+                return Err("this profile requires the SM120 dense SageAttention artifact".into());
+            }
             println!(
                 "verified {} native artifacts; complete architecture-specific release coverage",
                 set.artifacts.len()

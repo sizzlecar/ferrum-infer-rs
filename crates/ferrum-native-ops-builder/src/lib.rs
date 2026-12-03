@@ -2346,6 +2346,12 @@ fn validate_package_spec(spec: &NativeOperatorPackageSpec) -> Result<()> {
     if let Some(unit) = CudaNativeBuildUnit::from_artifact_operator(&spec.operator) {
         unit.validate_package_contract(&spec.operator_abi_version, &spec.required_exports)
             .map_err(|error| NativeOperatorBuilderError::Invalid(error.to_string()))?;
+    } else if spec.operator == ferrum_native_ops::sage_dense::OPERATOR {
+        ferrum_native_ops::sage_dense::validate_package_contract(
+            &spec.operator_abi_version,
+            &spec.required_exports,
+        )
+        .map_err(|error| NativeOperatorBuilderError::Invalid(error.to_string()))?;
     }
     if spec.license_files.is_empty() {
         return Err(NativeOperatorBuilderError::Invalid(

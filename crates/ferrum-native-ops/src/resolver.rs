@@ -294,6 +294,11 @@ impl NativeOperatorResolver {
         let build_unit = CudaNativeBuildUnit::from_artifact_operator(&manifest.operator);
         if let Some(unit) = build_unit {
             unit.validate_package_contract(&manifest.operator_abi_version, &manifest.exports)?;
+        } else if manifest.operator == crate::sage_dense::OPERATOR {
+            crate::sage_dense::validate_package_contract(
+                &manifest.operator_abi_version,
+                &manifest.exports,
+            )?;
         }
 
         let artifact_sha256 = file_sha256(&request.artifact_path)?;
