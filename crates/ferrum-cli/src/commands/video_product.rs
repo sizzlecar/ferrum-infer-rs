@@ -152,7 +152,22 @@ pub async fn execute_serve(
     aliases: Vec<String>,
     api_key: Option<ferrum_server::ApiKey>,
 ) -> Result<(), VideoProductError> {
-    execution::serve(config, host, port, aliases, api_key).await
+    execute_serve_with_storage(config, host, port, aliases, api_key, None).await
+}
+
+pub(super) async fn execute_serve_with_storage(
+    config: PathBuf,
+    host: String,
+    port: u16,
+    aliases: Vec<String>,
+    api_key: Option<ferrum_server::ApiKey>,
+    storage: Option<&ferrum_server::storage::S3StorageConfig>,
+) -> Result<(), VideoProductError> {
+    let storage = storage
+        .map(ferrum_server::storage::S3ObjectStore::new)
+        .transpose()
+        .map_err(anyhow::Error::from)?;
+    execution::serve(config, host, port, aliases, api_key, storage).await
 }
 
 /// Keep original model/worker/codec retirement owners alive through reporting.

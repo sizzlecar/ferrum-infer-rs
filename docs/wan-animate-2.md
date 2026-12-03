@@ -46,6 +46,28 @@ Set `inference.reuse_worker_for_vae_decode` to `true` to run the output VAE on t
 
 For CPU INT8 ConvRot pose caching, `pose_cache.readback_layout` selects how cold windows are archived. The RTX 5090 preset uses `window` for 1024×576, 121-frame requests. It registers one buffer per window and copies each layer's codes and scales directly into it. Omitting the field selects `per_layer`, which registers each layer's outputs. Set the field on the selected geometry's CPU pose cache when a geometry profile overrides the base inference configuration. Both layouts use the configured host and pinned-memory budgets.
 
+## Store generated images and videos in S3
+
+Start `ferrum serve` in the directory containing your private `ferrum.toml`. Both the image server and the video server read the same storage configuration. Use a dedicated object prefix. Give the server credentials for PutObject, GetObject and DeleteObject in that prefix. Replace the example credential values before starting the service.
+
+```toml
+[server.s3]
+endpoint = "https://<account-id>.r2.cloudflarestorage.com"
+region = "auto"
+bucket = "my-media"
+prefix = "ferrum"
+access_key_id = "<access-key-id>"
+secret_access_key = "<secret-access-key>"
+
+[server.s3.delivery]
+kind = "public"
+base_url = "https://media.example.com/"
+```
+
+For private delivery, omit `server.s3.delivery` and set `presign_ttl_seconds` under `server.s3` (default 3600). Public delivery requires the base URL to serve the configured bucket. Objects are written under `<prefix>/images/<uuid>.png` and `<prefix>/videos/<uuid>.mp4`. Configure a bucket lifecycle rule for the desired object retention period.
+
+With storage configured, image generations and edits return `data[0].url` by default. An explicit `response_format="b64_json"` selects inline PNG. Completed video jobs return a top-level `url`. The standard `GET /v1/videos/{id}/content` route also serves the MP4. The JSON video endpoint accepts ordered remote references such as `{"type":"image","url":"https://media.example.com/reference.png"}` and `{"type":"video","url":"https://media.example.com/drive.mp4"}`.
+
 ## Generate a clip
 
 With the `cuda-layer-norm-f32-affine-bf16-io` feature and its SM120 package, wide DiT blocks read and write BF16 activations in one F32 affine LayerNorm kernel. Set `inference.fuse_modulation_layer_norm` to `false` to use separate casts with the same executable. Builds without this feature default to separate casts.

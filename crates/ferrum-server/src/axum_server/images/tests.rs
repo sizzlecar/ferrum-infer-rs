@@ -121,10 +121,14 @@ fn image_wire_has_explicit_defaults_and_rejects_unsupported_controls() {
         input[key] = value;
         assert!(serde_json::from_value::<ImageRequest>(input).is_err());
     }
+    let url: ImageRequest = serde_json::from_value(
+        serde_json::json!({"model":"image","prompt":"cloud","response_format":"url"}),
+    )
+    .unwrap();
+    assert!(url.output_store(None).is_err());
     for patch in [
         serde_json::json!({"n":0}),
         serde_json::json!({"n":2}),
-        serde_json::json!({"response_format":"url"}),
         serde_json::json!({"model":"other"}),
         serde_json::json!({"size":"0x512"}),
         serde_json::json!({"size":"+512x512"}),

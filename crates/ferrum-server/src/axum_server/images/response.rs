@@ -42,6 +42,7 @@ pub(super) struct ResponseGate {
     scratch_bytes: usize,
     created: i64,
     count: usize,
+    png: bool,
     physical_bytes: usize,
     /// Original pipeline-owned physical Output, such as a bounded trace. It
     /// cannot be released by draining client responses and is already charged.
@@ -49,6 +50,7 @@ pub(super) struct ResponseGate {
 }
 
 impl ResponseGate {
+    #[cfg(test)]
     pub(super) fn new(
         session: OutputSession,
         host: HostMemoryAccount,
@@ -57,10 +59,34 @@ impl ResponseGate {
         scratch_bytes: usize,
         retained_output_bytes: u64,
     ) -> Result<Self, ServerError> {
+        Self::for_delivery(
+            session,
+            host,
+            dimensions,
+            limits,
+            scratch_bytes,
+            retained_output_bytes,
+            false,
+        )
+    }
+
+    pub(super) fn for_delivery(
+        session: OutputSession,
+        host: HostMemoryAccount,
+        dimensions: PngDimensions,
+        limits: PngLimits,
+        scratch_bytes: usize,
+        retained_output_bytes: u64,
+        png: bool,
+    ) -> Result<Self, ServerError> {
         let png_bytes = encoded_rgba8_png_bytes(dimensions, limits).map_err(internal)?;
         let created = chrono::Utc::now().timestamp();
-        let count = response_bytes(png_bytes, created)
-            .ok_or_else(|| capacity("encoded image length exceeds the host address space"))?;
+        let count = if png {
+            usize::try_from(png_bytes).ok()
+        } else {
+            response_bytes(png_bytes, created)
+        }
+        .ok_or_else(|| capacity("encoded image length exceeds the host address space"))?;
         if count > session.config().max_event_bytes || count > session.config().encoded_bytes_total
         {
             return Err(capacity("encoded image exceeds configured output limit"));
@@ -80,6 +106,7 @@ impl ResponseGate {
             scratch_bytes,
             created,
             count,
+            png,
             physical_bytes: physical,
             retained_output_bytes,
         })
@@ -115,6 +142,7 @@ impl ResponseGate {
             scratch_bytes: self.scratch_bytes,
             created: self.created,
             count: self.count,
+            png: self.png,
         }))
     }
 
@@ -170,6 +198,7 @@ pub(super) struct Admission {
     scratch_bytes: usize,
     created: i64,
     count: usize,
+    png: bool,
 }
 
 impl Admission {
@@ -184,6 +213,10 @@ impl Admission {
         ResponseGate::new(session, host, dimensions, limits, scratch_bytes, 0)?
             .try_admit()?
             .ok_or_else(|| capacity("selected test request has no current output grant"))
+    }
+
+    pub(super) fn created(&self) -> i64 {
+        self.created
     }
 
     pub(super) fn session(&self) -> OutputSession {
@@ -247,13 +280,9 @@ impl PreparedEncoding {
             .pixels
             .view(&self.admission.scope.account())
             .map_err(io::Error::other)?;
-        sink.write_all(JSON_PREFIX)?;
-        write!(sink, "{}", self.admission.created)?;
-        sink.write_all(JSON_DATA)?;
-        {
-            let mut base64 = EncoderWriter::new(&mut *sink, &STANDARD);
+        let mut write_png = |target: &mut dyn Write| {
             write_rgba8_png(
-                &mut base64,
+                target,
                 self.admission.dimensions,
                 self.admission.limits,
                 |stream| {
@@ -261,7 +290,18 @@ impl PreparedEncoding {
                         .map_err(io::Error::other)
                 },
             )
-            .map_err(io::Error::other)?;
+            .map(|_| ())
+            .map_err(io::Error::other)
+        };
+        if self.admission.png {
+            return write_png(sink);
+        }
+        sink.write_all(JSON_PREFIX)?;
+        write!(sink, "{}", self.admission.created)?;
+        sink.write_all(JSON_DATA)?;
+        {
+            let mut base64 = EncoderWriter::new(&mut *sink, &STANDARD);
+            write_png(&mut base64)?;
             base64.finish()?;
         }
         sink.write_all(JSON_SUFFIX)?;

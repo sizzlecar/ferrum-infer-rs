@@ -464,12 +464,13 @@ pub async fn execute_cli(
 ) -> std::result::Result<(), super::image_product::CommandError> {
     if let Some(path) = cmd.video.video_config {
         let api_key = resolve_api_key(cmd.command.api_key, config.server.api_key.clone())?;
-        return super::video_product::execute_serve(
+        return super::video_product::execute_serve_with_storage(
             path,
             cmd.command.host.unwrap_or(config.server.host),
             cmd.command.port.unwrap_or(config.server.port),
             cmd.command.served_model_name,
             api_key,
+            config.server.s3.as_ref(),
         )
         .await
         .map_err(Into::into);
@@ -490,12 +491,13 @@ pub async fn execute_cli(
         .map_err(super::image_product::ImageProductError::from)?;
     if let Some(source) = source {
         let api_key = resolve_api_key(cmd.command.api_key, config.server.api_key.clone())?;
-        return super::image_product::execute_serve_source_with_api_key(
+        return super::image_product::execute_serve_source_with_storage(
             source,
             cmd.command.host.unwrap_or(config.server.host),
             cmd.command.port.unwrap_or(config.server.port),
             cmd.command.served_model_name,
             api_key,
+            config.server.s3.as_ref(),
         )
         .await
         .map_err(Into::into);

@@ -32,12 +32,27 @@ pub(crate) async fn execute_serve_source_with_api_key(
     aliases: Vec<String>,
     api_key: Option<ferrum_server::ApiKey>,
 ) -> Result<(), ImageProductError> {
+    execute_serve_source_with_storage(source, host, port, aliases, api_key, None).await
+}
+
+pub(crate) async fn execute_serve_source_with_storage(
+    source: ImageProductSource,
+    host: String,
+    port: u16,
+    aliases: Vec<String>,
+    api_key: Option<ferrum_server::ApiKey>,
+    storage: Option<&ferrum_server::storage::S3StorageConfig>,
+) -> Result<(), ImageProductError> {
     if let Some(key) = &api_key {
         key.validate().map_err(anyhow::Error::from)?;
     }
+    let storage = storage
+        .map(ferrum_server::storage::S3ObjectStore::new)
+        .transpose()
+        .map_err(anyhow::Error::from)?;
     #[cfg(not(any(feature = "cuda", all(feature = "metal", target_os = "macos"))))]
     {
-        let _ = (source, host, port, aliases, api_key);
+        let _ = (source, host, port, aliases, api_key, storage);
         Err(ImageProductError::Unsupported(
             "image serving requires the cuda feature or the metal feature on macOS",
         ))
@@ -52,7 +67,10 @@ pub(crate) async fn execute_serve_source_with_api_key(
             .map_err(anyhow::Error::from)?;
         let prepared = prepare_http(source, aliases)?;
         let trace = prepared.continuous_trace;
-        let images = prepared.images;
+        let images = match storage {
+            Some(store) => prepared.images.with_s3(store)?,
+            None => prepared.images,
+        };
         let server = Arc::new(AxumServer::from_state(
             AppState::default().with_images(images.clone()),
         ));

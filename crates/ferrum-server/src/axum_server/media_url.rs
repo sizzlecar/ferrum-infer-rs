@@ -18,6 +18,14 @@ pub struct MediaUrlPolicy {
 }
 
 impl MediaUrlPolicy {
+    pub(crate) fn for_storage(storage: &crate::storage::S3ObjectStore) -> anyhow::Result<Self> {
+        let policy = Self::default().with_trusted_endpoint(storage.endpoint())?;
+        match storage.public_base() {
+            Some(base) => policy.with_trusted_endpoint(base),
+            None => Ok(policy),
+        }
+    }
+
     /// Permits private addresses only for the configured endpoint's origin and
     /// optional path prefix. Presigned request queries are never logged.
     pub fn with_trusted_endpoint(mut self, endpoint: &Url) -> anyhow::Result<Self> {

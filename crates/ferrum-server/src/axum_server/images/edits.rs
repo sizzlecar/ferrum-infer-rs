@@ -54,6 +54,7 @@ pub(in crate::axum_server) async fn edits_handler(
         &images.media_urls,
     )
     .await?;
+    let storage = wire.output_store(images.storage.as_ref())?;
     let image = inputs.remove(0);
     let request = ImageEditRequest {
         references: inputs,
@@ -64,7 +65,7 @@ pub(in crate::axum_server) async fn edits_handler(
         .service
         .validate_edit_request(&request)
         .map_err(service_error)?;
-    let response = admit_response(images, session, &request.generation)?;
+    let response = admit_response(images, session, &request.generation, storage.is_some())?;
     let started = Instant::now();
     let job = images
         .service
@@ -81,7 +82,7 @@ pub(in crate::axum_server) async fn edits_handler(
             "image edit response grant belongs to another output gate".into(),
         ))
     })?;
-    encode_result(admission, result, elapsed)
+    encode_result(admission, result, elapsed, storage.as_ref())
         .await
         .map(|response| correlation.response(response))
         .map_err(|error| correlation.error(error))
@@ -99,7 +100,7 @@ async fn parse_images(
     let mut prompt = None;
     let mut n = 1;
     let mut size = None;
-    let mut response_format = b64_json();
+    let mut response_format = None;
     let mut seed = None;
     let mut images = Vec::new();
     while let Some(mut field) = multipart.next_field().await.map_err(invalid)? {
@@ -150,7 +151,7 @@ async fn parse_images(
                 "model" => model = Some(value),
                 "prompt" => prompt = Some(value),
                 "size" => size = Some(value),
-                "response_format" => response_format = value,
+                "response_format" => response_format = Some(value),
                 "n" => n = decimal(&value, "n")?,
                 "seed" => seed = Some(decimal(&value, "seed")?),
                 _ => unreachable!(),

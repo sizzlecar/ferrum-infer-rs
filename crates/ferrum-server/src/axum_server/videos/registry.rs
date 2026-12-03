@@ -45,6 +45,7 @@ impl CancellationTiming {
     }
 }
 struct Entry {
+    publication: super::publication::Publication,
     timing: CancellationTiming,
     snapshot: Snapshot,
     cancel: Option<VideoCancellationHandle>,
@@ -88,6 +89,9 @@ pub(super) struct Snapshot {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encoded_bytes: Option<u64>,
+    /// Attached to an HTTP snapshot after the object is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 impl Registry {
     pub fn new(
@@ -112,6 +116,7 @@ impl Registry {
             state.entries.insert(
                 snapshot.id,
                 Entry {
+                    publication: Default::default(),
                     snapshot,
                     timing: Default::default(),
                     cancel: None,
@@ -183,6 +188,7 @@ impl Registry {
         self: &Arc<Self>,
         slot: Arc<OwnedSemaphorePermit>,
         seed: u64,
+        storage: Option<crate::storage::S3ObjectStore>,
         submit: impl FnOnce() -> Result<VideoJob, ServiceError>,
     ) -> Result<Snapshot, ServerError> {
         let mut state = self.state();
@@ -200,6 +206,7 @@ impl Registry {
             delete_requested: false,
             error: None,
             encoded_bytes: None,
+            url: None,
         };
         // Recording failure after engine acceptance cancels the actual job but
         // still installs its original waiter before returning an HTTP error.
@@ -208,9 +215,11 @@ impl Registry {
             cancel.cancel();
             state.drain_error = Some(format!("video job persistence failed: {error}"));
         }
+        let publication = super::publication::Publication::default();
         state.entries.insert(
             id,
             Entry {
+                publication: publication.clone(),
                 snapshot: snapshot.clone(),
                 timing: Default::default(),
                 cancel: Some(cancel),
@@ -227,6 +236,34 @@ impl Registry {
                 Ok(result) => Outcome::Finished(result),
                 Err(_payload) => Outcome::Panicked { _payload },
             };
+            if let (Some(storage), Outcome::Finished(Ok(result))) = (&storage, &outcome) {
+                let artifact = result.artifact.clone();
+                let length = artifact.receipt().encoded_bytes;
+                if let Err(error) = publication
+                    .ensure(storage, id, length, move || {
+                        artifact.open().map_err(internal)
+                    })
+                    .await
+                {
+                    tracing::warn!(job_id=%id, ?error, "video object upload failed");
+                    let finishing = registry.clone();
+                    if let Err(error) = tokio::task::spawn_blocking(move || {
+                        finishing.record_completion(
+                            id,
+                            Outcome::Retired,
+                            Some("video upload to object storage failed".into()),
+                            None,
+                        );
+                    })
+                    .await
+                    {
+                        registry.record_drain_error(format!(
+                            "video persistence worker failed: {error}"
+                        ));
+                    }
+                    return;
+                }
+            }
             if matches!(&outcome, Outcome::Finished(Err(e)) if e.is_cancelled())
                 && !outcome.requires_retention()
             {
@@ -472,6 +509,12 @@ impl Registry {
                 false
             }
         }
+    }
+    pub(super) fn publication(&self, id: Uuid) -> Option<super::publication::Publication> {
+        self.state()
+            .entries
+            .get(&id)
+            .map(|entry| entry.publication.clone())
     }
     pub fn get(&self, id: Uuid) -> Option<Snapshot> {
         let mut state = self.state();

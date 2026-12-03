@@ -35,6 +35,7 @@ use ferrum_models::image_input::ImageInputLimits;
 use std::sync::Arc;
 
 pub(super) mod content;
+mod publication;
 mod registry;
 mod request;
 #[cfg(test)]
@@ -166,6 +167,7 @@ pub struct VideoHttpService {
     output_plan: VideoOutputPlanResolver,
     registry: ServedModelRegistry,
     jobs: Arc<registry::Registry>,
+    storage: Option<crate::storage::S3ObjectStore>,
     readers: Arc<tokio::sync::Semaphore>,
     shutdown_signal: tokio::sync::watch::Sender<bool>,
     shutdown: Arc<tokio::sync::Mutex<Shutdown>>,
@@ -211,6 +213,7 @@ impl VideoHttpService {
                 config.retention,
                 config.maximum_readers as usize,
             )?),
+            storage: None,
             readers: Arc::new(tokio::sync::Semaphore::new(config.maximum_readers as usize)),
             shutdown_signal,
             shutdown: Default::default(),
@@ -349,9 +352,11 @@ pub(super) async fn create(
     // installs its independent waiter even if its HTTP observer disconnects.
     let videos = videos.clone();
     let response = tokio::task::spawn_blocking(move || {
-        videos.jobs.submit(reservation, seed, || {
-            videos.service.try_submit(input, output)
-        })
+        videos
+            .jobs
+            .submit(reservation, seed, videos.storage.clone(), || {
+                videos.service.try_submit(input, output)
+            })
     })
     .await
     .map_err(internal)??;

@@ -52,7 +52,9 @@ pub use run::execute_run_source;
 pub use run::{execute_run_source_with_image, execute_run_source_with_images};
 pub use serve::execute_serve;
 pub use serve::execute_serve_source;
+#[cfg(test)]
 pub(crate) use serve::execute_serve_source_with_api_key;
+pub(crate) use serve::execute_serve_source_with_storage;
 
 use clap::{parser::ValueSource, ArgMatches, Args};
 use std::{fmt, path::PathBuf};

@@ -249,6 +249,7 @@ pub(super) async fn serve(
     port: u16,
     aliases: Vec<String>,
     api_key: Option<ferrum_server::ApiKey>,
+    storage: Option<ferrum_server::storage::S3ObjectStore>,
 ) -> Result<(), VideoProductError> {
     use ferrum_server::{
         axum_server::AppState, AxumServer, BoundHttpListener, ServerConfig, VideoHttpConfig,
@@ -328,7 +329,11 @@ pub(super) async fn serve(
             read_buffer_bytes: 64 << 10,
         },
         resolve,
-    ) {
+    )
+    .and_then(|service| match storage {
+        Some(store) => service.with_s3(store),
+        None => Ok(service),
+    }) {
         Ok(videos) => videos,
         Err(error) => {
             let shutdown = service.shutdown().await;

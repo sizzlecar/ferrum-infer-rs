@@ -25,6 +25,7 @@ pub(super) fn pending(id: Uuid) -> Snapshot {
         delete_requested: false,
         error: None,
         encoded_bytes: None,
+        url: None,
     }
 }
 fn install_pending(registry: &Registry, id: Uuid, slot: Arc<OwnedSemaphorePermit>) {
@@ -33,6 +34,7 @@ fn install_pending(registry: &Registry, id: Uuid, slot: Arc<OwnedSemaphorePermit
     registry.state().entries.insert(
         id,
         Entry {
+            publication: Default::default(),
             snapshot,
             timing: Default::default(),
             cancel: None,
