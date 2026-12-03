@@ -76,9 +76,9 @@ impl Transfer {
         };
         Ok(())
     }
-    fn read_pageable(device: u64, dst: &mut [u8]) -> Result<()> {
-        // The product's generic pageable tensor-output path is a synchronous
-        // D2H after its producer fence (cuMemcpyDtoH_v2 in the B trace).
+    fn read_sync(device: u64, dst: &mut [u8]) -> Result<()> {
+        // Both product publications use synchronous D2H after the producer
+        // fence. Their destinations differ in prior page registration.
         unsafe { sys::cuMemcpyDtoH_v2(dst.as_mut_ptr().cast(), device, dst.len()).result()? };
         Ok(())
     }
@@ -178,11 +178,11 @@ fn archive(
 pub(super) fn run() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let [mode, rows, width, layers, limit_mib, touch] = args.as_slice() else {
-        return Err("usage: qualify_pose_archive_slab per-layer|slab ROWS WIDTH LAYERS HOST_LIMIT_MIB demand|pretouch".into());
+        return Err("usage: qualify_pose_archive_slab per-layer|slab|slab-async ROWS WIDTH LAYERS HOST_LIMIT_MIB demand|pretouch".into());
     };
     let slab = match mode.as_str() {
         "per-layer" => false,
-        "slab" => true,
+        "slab" | "slab-async" => true,
         _ => return Err("unknown registration mode".into()),
     };
     let pretouch = match touch.as_str() {
@@ -190,6 +190,7 @@ pub(super) fn run() -> Result<()> {
         "pretouch" => true,
         _ => return Err("unknown first-touch mode".into()),
     };
+    let async_publication = mode == "slab-async";
     let limit = limit_mib
         .parse::<usize>()?
         .checked_mul(1 << 20)
@@ -276,13 +277,13 @@ pub(super) fn run() -> Result<()> {
         let elapsed = transfer.measure(|| {
             transfer.device_copy(marker + (8 * i) as u64, ptr, 4)?;
             transfer.device_copy(marker + (8 * i + 4) as u64, ptr + g.codes as u64, 4)?;
-            if slab {
+            if async_publication {
                 transfer.read(ptr, codes)?;
                 transfer.read(ptr + g.codes as u64, scales)
             } else {
                 stream.synchronize()?;
-                Transfer::read_pageable(ptr, codes)?;
-                Transfer::read_pageable(ptr + g.codes as u64, scales)
+                Transfer::read_sync(ptr, codes)?;
+                Transfer::read_sync(ptr + g.codes as u64, scales)
             }
         })?;
         t.cold += wall.elapsed();
@@ -349,7 +350,7 @@ pub(super) fn run() -> Result<()> {
     let registration_extent = registered - (page - 1) * t.registers;
     println!(
         "{}",
-        json!({"mode":mode,"first_touch_mode":touch,"rows":g.rows,"width":g.width,"layers":g.layers,"logical_bytes":g.payload,
+        json!({"mode":mode,"cold_copy":if async_publication {"cuMemcpyDtoHAsync_v2"} else {"cuMemcpyDtoH_v2"},"first_touch_mode":touch,"rows":g.rows,"width":g.width,"layers":g.layers,"logical_bytes":g.payload,
             "diagnostic_host_layer_bytes":layer_bytes, "registration_page":page,"packed_layer_stride":g.stride,"native_registered_span_bytes":registration_extent,"host_limit_bytes":limit,"registry_peak_bytes":registered,"charged_peak_bytes":allocated,"registered_after_retire":0,
         "register_calls":t.registers,"first_touch_ms":ms(t.touch),"allocation_ms":ms(t.alloc),"register_ms":ms(t.pin),
         "cold_d2h_fenced_wall_ms":ms(t.cold),"cold_d2h_with_device_marker_event_ms":t.cold_event_ms,"cold_archive_wall_ms":ms(cold_lifecycle),
