@@ -225,9 +225,11 @@ mod tests {
         doc["architecture"] = "wan_animate_2".into();
         write(&doc);
         assert!(VideoProductDocument::load(&path).is_err());
-        let wan = serde_json::json!({"architecture":"wan_animate_2", "model":"arbitrary-alias", "cuda":doc["cuda"],
-            "source":{"diffusion_model":"dit", "text_encoder":"text", "clip_vision":"clip", "vae":"vae"},
-            "output":doc["output"], "serving":{}});
+        let mut wan: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../examples/config/wan-animate-2-rtx5090.json"
+        ))
+        .unwrap();
+        wan["model"] = "arbitrary-alias".into();
         write(&wan);
         let wan = VideoProductDocument::load(&path).unwrap();
         let settings = wan.product().unwrap();
