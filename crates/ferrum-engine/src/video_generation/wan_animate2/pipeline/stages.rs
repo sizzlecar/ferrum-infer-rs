@@ -164,7 +164,10 @@ fn condition(
         return Ok(Outcome::Cancelled);
     }
     let vae = WanVaeCheckpoint::new(assets.vae()).map_err(invalid)?;
-    let latents = match encode_conditioning(&media, &cuda.vae(), &vae, &init, limits, cancelled) {
+    let execution = cuda
+        .vae_with_workspace(options.vae_convolution_workspace_bytes)
+        .map_err(invalid)?;
+    let latents = match encode_conditioning(&media, &execution, &vae, &init, limits, cancelled) {
         Ok(v) => v,
         Err(e) if cancelled.load(Ordering::Acquire) && clean_cancel(&e) => {
             return Ok(Outcome::Cancelled)
@@ -330,7 +333,9 @@ fn decode(
     let vae = WanVaeCheckpoint::new(assets.vae()).map_err(invalid)?;
     let decoded = decode_output(
         media,
-        &cuda.vae(),
+        &cuda
+            .vae_with_workspace(ready.context.options.vae_convolution_workspace_bytes)
+            .map_err(invalid)?,
         &vae,
         &ready.context.init,
         ready.continuation.sampling.latent().values(),

@@ -8,13 +8,22 @@ use ferrum_kernels::backend::cuda::{vnext_ops::*, vnext_runtime::*};
 use ferrum_models::wan::vae::{WanVaeExecution, WanVaePlanCache};
 use ferrum_runtime::*;
 use ferrum_types::WanAttentionProfile;
+use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
 mod operations;
+
+struct VaeRegistry {
+    registry: OperationRuntimeRegistry<CudaDeviceRuntime>,
+    plans: WanVaePlanCache<CudaDeviceRuntime>,
+    catalog: CapabilityCatalog,
+}
 
 pub struct WanCudaComposition {
     pub device: VideoCudaRuntime,
     pub(super) feed_forward_chunk_rows: Option<std::num::NonZeroU32>,
     pub registry: OperationRuntimeRegistry<CudaDeviceRuntime>,
     vae_plans: WanVaePlanCache<CudaDeviceRuntime>,
+    vae_alternatives: BTreeMap<u64, VaeRegistry>,
+    default_vae_workspace: u64,
     pub(super) encoder_plans: super::conditioning::EncoderPlans,
     pub(super) projection_plans: super::dit::ProjectionPlans,
     pub(super) block_plans: super::dit::BlockPlans,
@@ -28,7 +37,7 @@ impl VideoCudaFamily for WanCudaComposition {
         Ok(())
     }
     fn register_providers(device: VideoCudaRuntime, c: &VideoCudaRuntimeConfig) -> Result<Self> {
-        Self::assemble(device, c, WanAttentionProfile::Bf16Sdpa, false)
+        Self::assemble(device, c, WanAttentionProfile::Bf16Sdpa, false, &[])
     }
 }
 
@@ -38,6 +47,7 @@ impl WanCudaComposition {
         c: &VideoCudaRuntimeConfig,
         profile: WanAttentionProfile,
         fused: bool,
+        conv_workspaces: &[u64],
     ) -> Result<Self> {
         let cudnn = CudaCudnnConfig {
             library_path: c.library()?.to_owned(),
@@ -66,13 +76,14 @@ impl WanCudaComposition {
             opaque_memory_bytes: crate::ConvRotOutputPolicy::CutlassFused.additional_opaque_bytes(),
             opaque_memory_profile: "cutlass_int8_fused_output_v1".into(),
         });
-        let mut providers = cuda_vnext_tensor_providers_with_cudnn_and_fused_convrot(
+        let (mut providers, conv_providers) = cuda_vnext_providers_with_conv_workspaces(
             &device.runtime,
             library,
             sdpa,
             &vendor,
             operations::ORDINARY,
             convrot.as_ref(),
+            conv_workspaces,
         )?;
         providers.push(cuda_vnext_dense_f32_provider(&device.runtime)?);
         let mut contracts = operations::contracts()?;
@@ -89,7 +100,10 @@ impl WanCudaComposition {
             contracts.push(Box::new(sage_dense_attention_bf16_contract()?));
             contracts.push(Box::new(sage_dense_shared_prefix_attention_bf16_contract()?));
         }
-        let registry = OperationRuntimeRegistry::new(contracts, providers)?;
+        let providers: Vec<Arc<dyn OperationProvider<CudaDeviceRuntime>>> =
+            providers.into_iter().map(Arc::from).collect();
+        let registry =
+            OperationRuntimeRegistry::from_shared_providers(contracts, providers.clone())?;
         let descriptor = device.runtime.descriptor();
         let engine = EngineProviderDescriptor::new(
             ProviderId::new("provider.engine.wan.animate2.product")?,
@@ -98,12 +112,41 @@ impl WanCudaComposition {
             descriptor.id.clone(),
             descriptor.capabilities.clone(),
         )?;
+        let mut vae_alternatives = BTreeMap::new();
+        for (&limit, conv) in conv_workspaces.iter().zip(conv_providers) {
+            let contracts = operations::vae_contracts()?;
+            let mut selected: Vec<_> = providers
+                .iter()
+                .filter(|provider| {
+                    let id = provider.descriptor().operation_id();
+                    id.as_str() != CONV2D_BF16_OPERATION_ID
+                        && contracts.iter().any(|c| &c.descriptor().id == id)
+                })
+                .cloned()
+                .collect();
+            selected.push(Arc::from(conv));
+            let registry = OperationRuntimeRegistry::from_shared_providers(contracts, selected)?;
+            let catalog = device.materializers.augment_catalog(
+                registry.capability_catalog(descriptor.clone(), vec![engine.clone()])?,
+            )?;
+            let plans = WanVaePlanCache::new(&device.runtime, &catalog, &device.policy);
+            vae_alternatives.insert(
+                limit,
+                VaeRegistry {
+                    registry,
+                    catalog,
+                    plans,
+                },
+            );
+        }
         let catalog = device
             .materializers
             .augment_catalog(registry.capability_catalog(descriptor.clone(), vec![engine])?)?;
         let vae_plans = WanVaePlanCache::new(&device.runtime, &catalog, &device.policy);
         Ok(Self {
             vae_plans,
+            vae_alternatives,
+            default_vae_workspace: c.workspace_bytes,
             device,
             registry,
             feed_forward_chunk_rows: None,
@@ -126,9 +169,17 @@ impl WanCudaComposition {
         attention: WanAttentionProfile,
         output: crate::ConvRotOutputPolicy,
     ) -> Result<Self> {
+        Self::with_geometry_workspaces(c, attention, output, &[])
+    }
+    pub(super) fn with_geometry_workspaces(
+        c: &VideoCudaRuntimeConfig,
+        attention: WanAttentionProfile,
+        output: crate::ConvRotOutputPolicy,
+        conv_workspaces: &[u64],
+    ) -> Result<Self> {
         let fused = output.resolve(cuda_cutlass_int8_fused_output_has_bias())?;
         let opaque = match (attention, fused) {
-            (WanAttentionProfile::Bf16Sdpa, false) => return Self::new(c),
+            (WanAttentionProfile::Bf16Sdpa, false, &[]) => return Self::new(c),
             (WanAttentionProfile::Bf16Sdpa, true) => "wan.animate2.product.cuda.cutlass_w8",
             (WanAttentionProfile::SageDenseV1, false) => "wan.animate2.product.cuda.sage_dense_v1",
             (WanAttentionProfile::SageDenseV1, true) => {
@@ -153,22 +204,42 @@ impl WanCudaComposition {
                 }
                 Ok(())
             },
-            |device, c| Self::assemble(device, c, attention, fused),
+            |device, c| Self::assemble(device, c, attention, fused, conv_workspaces),
         )
     }
     pub fn new(c: &VideoCudaRuntimeConfig) -> Result<Self> {
         VideoCudaRuntime::open(c)
     }
     pub fn vae(&self) -> WanVaeExecution<'_, CudaDeviceRuntime> {
+        self.vae_execution(None)
+    }
+    pub(super) fn vae_with_workspace(
+        &self,
+        limit: Option<NonZeroU64>,
+    ) -> Result<WanVaeExecution<'_, CudaDeviceRuntime>> {
+        let selected = match limit.map(NonZeroU64::get) {
+            Some(n) if n != self.default_vae_workspace => {
+                Some(self.vae_alternatives.get(&n).ok_or_else(|| {
+                    anyhow::anyhow!("unregistered Wan VAE convolution workspace {n}")
+                })?)
+            }
+            _ => None,
+        };
+        Ok(self.vae_execution(selected))
+    }
+    fn vae_execution(
+        &self,
+        alternate: Option<&VaeRegistry>,
+    ) -> WanVaeExecution<'_, CudaDeviceRuntime> {
         let device = &self.device;
         WanVaeExecution {
             runtime: &device.runtime,
-            registry: &self.registry,
-            catalog: &self.catalog,
+            registry: alternate.map_or(&self.registry, |v| &v.registry),
+            catalog: alternate.map_or(&self.catalog, |v| &v.catalog),
             policy: &device.policy,
             materializers: &device.materializers,
             host: &device.host,
-            plans: &self.vae_plans,
+            plans: alternate.map_or(&self.vae_plans, |v| &v.plans),
         }
     }
 }

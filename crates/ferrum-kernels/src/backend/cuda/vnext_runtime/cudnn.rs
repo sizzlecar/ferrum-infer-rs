@@ -163,6 +163,7 @@ impl ConvolutionAlgorithm {
 /// each encoded command retain this exact selection and its native owner.
 /// There is no separate convolution cache or limit on retained shape records.
 pub(crate) struct PreparedConv {
+    workspace_limit_bytes: u64,
     owner: Arc<CudaCudnnOwner>,
     shape: ConvolutionDimensions,
     direction: ConvolutionDirection,
@@ -222,7 +223,7 @@ impl PreparedConv {
             return Err("cuDNN convolution owner/shape/prepared identity mismatch".into());
         }
         self.selected.validate_direction(
-            self.owner.workspace_limit_bytes as usize,
+            self.workspace_limit_bytes as usize,
             self.shape.scalar(),
             direction,
         )
@@ -290,7 +291,7 @@ impl PreparedConv {
         }
         self.selected
             .validate_direction(
-                self.owner.workspace_limit_bytes as usize,
+                self.workspace_limit_bytes as usize,
                 self.shape.scalar(),
                 direction,
             )
@@ -552,7 +553,19 @@ impl CudaCudnnOwner {
         self: &Arc<Self>,
         shape: impl Into<ConvolutionDimensions>,
     ) -> Result<Arc<PreparedConv>, CudaDeviceRuntimeError> {
-        self.prepare_convolution_direction(shape.into(), ConvolutionDirection::Forward)
+        self.prepare_convolution_with_limit(shape, self.workspace_limit_bytes())
+    }
+
+    pub(crate) fn prepare_convolution_with_limit(
+        self: &Arc<Self>,
+        shape: impl Into<ConvolutionDimensions>,
+        workspace_limit_bytes: u64,
+    ) -> Result<Arc<PreparedConv>, CudaDeviceRuntimeError> {
+        self.prepare_convolution_direction(
+            shape.into(),
+            ConvolutionDirection::Forward,
+            workspace_limit_bytes,
+        )
     }
 
     /// Prepare backward-data as a transposed convolution using the same native
@@ -561,13 +574,18 @@ impl CudaCudnnOwner {
         self: &Arc<Self>,
         shape: CudnnConv2dDescriptor,
     ) -> Result<Arc<PreparedConv>, CudaDeviceRuntimeError> {
-        self.prepare_convolution_direction(shape.into(), ConvolutionDirection::BackwardData)
+        self.prepare_convolution_direction(
+            shape.into(),
+            ConvolutionDirection::BackwardData,
+            self.workspace_limit_bytes(),
+        )
     }
 
     fn prepare_convolution_direction(
         self: &Arc<Self>,
         shape: ConvolutionDimensions,
         direction: ConvolutionDirection,
+        workspace_limit_bytes: u64,
     ) -> Result<Arc<PreparedConv>, CudaDeviceRuntimeError> {
         if let ConvolutionDimensions::Spatial3(s) = shape {
             s.validate().map_err(CudaDeviceRuntimeError::contract)?;
@@ -588,11 +606,11 @@ impl CudaCudnnOwner {
             .context
             .bind_to_thread()
             .map_err(|e| CudaDeviceRuntimeError::driver("cuDNN preparation context bind", e))?;
-        let selected = unsafe {
-            native.prepare_convolution(shape, direction, self.workspace_limit_bytes() as usize)
-        }
-        .map_err(CudaDeviceRuntimeError::contract)?;
+        let selected =
+            unsafe { native.prepare_convolution(shape, direction, workspace_limit_bytes as usize) }
+                .map_err(CudaDeviceRuntimeError::contract)?;
         Ok(Arc::new(PreparedConv {
+            workspace_limit_bytes,
             owner: Arc::clone(self),
             shape,
             direction,
@@ -600,7 +618,7 @@ impl CudaCudnnOwner {
             fingerprint: convolution_direction_fingerprint(
                 self.fingerprint(),
                 shape,
-                self.workspace_limit_bytes(),
+                workspace_limit_bytes,
                 selected,
                 direction,
             ),

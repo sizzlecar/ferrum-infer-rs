@@ -942,7 +942,9 @@ pub fn cuda_vnext_tensor_providers_with_cudnn(
     tensor_silu::providers_with_cudnn(runtime, config, selected)
 }
 
-pub use tensor_silu::CudaCudnnOperation;
+pub use tensor_silu::{
+    cuda_vnext_providers_with_conv_workspaces, CudaCudnnOperation, CudaTensorProviders,
+};
 /// Select original convolution and attention providers for multiple phases
 /// sharing one tensor module, cuDNN owner and optional bounded SDPA cache.
 /// Register only the explicitly selected contracts. Vendor segmented attention

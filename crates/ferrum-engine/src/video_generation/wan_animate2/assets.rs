@@ -147,6 +147,8 @@ pub struct WanPipelineOptions {
     pub retain_dit_between_requests: bool,
     /// Maximum token rows processed by each feed-forward projection tile.
     pub feed_forward_chunk_rows: Option<std::num::NonZeroU32>,
+    /// cuDNN BF16 VAE convolution search limit. Omission inherits CUDA workspace_bytes.
+    pub vae_convolution_workspace_bytes: Option<std::num::NonZeroU64>,
 }
 impl Default for WanPipelineOptions {
     fn default() -> Self {
@@ -157,6 +159,7 @@ impl Default for WanPipelineOptions {
             pose_cache: Default::default(),
             retain_dit_between_requests: true,
             feed_forward_chunk_rows: None,
+            vae_convolution_workspace_bytes: None,
         }
     }
 }
@@ -182,6 +185,7 @@ struct WanGeometryProfile {
     width: u32,
     height: u32,
     num_frames: u32,
+    vae_convolution_workspace_bytes: Option<std::num::NonZeroU64>,
     context_window: Option<ferrum_models::wan::animate2::sampling::WanContextWindow>,
     pose_cache: WanPoseCacheConfig,
     retain_dit_between_requests: bool,
@@ -193,6 +197,9 @@ impl WanGeometryProfile {
     }
 
     fn apply(self, mut options: WanPipelineOptions) -> WanPipelineOptions {
+        options.vae_convolution_workspace_bytes = self
+            .vae_convolution_workspace_bytes
+            .or(options.vae_convolution_workspace_bytes);
         options.sampling.context_window = self.context_window;
         options.pose_cache = self.pose_cache;
         options.retain_dit_between_requests = self.retain_dit_between_requests;
@@ -234,6 +241,20 @@ impl WanGeometryProfiles {
             .map_or(base, |profile| profile.apply(base))
     }
 
+    pub(super) fn convolution_workspace_limits(&self, base: WanPipelineOptions) -> Vec<u64> {
+        let limits: std::collections::BTreeSet<_> =
+            std::iter::once(base.vae_convolution_workspace_bytes)
+                .chain(
+                    self.0
+                        .iter()
+                        .map(|profile| profile.vae_convolution_workspace_bytes),
+                )
+                .flatten()
+                .map(std::num::NonZeroU64::get)
+                .collect();
+        limits.into_iter().collect()
+    }
+
     /// One serial lane shares the registration budget across request-local CPU stores.
     pub fn cuda_config(
         &self,
@@ -241,6 +262,13 @@ impl WanGeometryProfiles {
         cuda: &crate::video_generation::VideoCudaRuntimeConfig,
     ) -> Result<crate::video_generation::VideoCudaRuntimeConfig> {
         self.validate(base)?;
+        for limit in self.convolution_workspace_limits(base) {
+            ensure!(
+                limit < cuda.device_bytes && limit < isize::MAX as u64,
+                "Wan VAE convolution workspace {limit} must fit within the CUDA device budget {}",
+                cuda.device_bytes
+            );
+        }
         let largest_cpu = std::iter::once(base.pose_cache)
             .chain(self.0.iter().map(|profile| profile.pose_cache))
             .filter_map(|policy| match policy {
@@ -270,6 +298,51 @@ mod pin_tests {
             fused.convrot_output_policy,
             crate::ConvRotOutputPolicy::CutlassFused
         );
+    }
+
+    #[test]
+    fn geometry_convolution_workspace_preserves_attention_and_total_capacity() {
+        let profiles = |limit: u64| {
+            serde_json::from_value::<WanGeometryProfiles>(serde_json::json!([{
+                "width": 1024, "height": 576, "num_frames": 121,
+                "pose_cache": {"store": "off"}, "retain_dit_between_requests": false,
+                "vae_convolution_workspace_bytes": limit
+            }]))
+        };
+        let mut cuda = crate::video_generation::VideoCudaRuntimeConfig::rtx5090(
+            "/fixture/cudnn".into(),
+            vec![],
+        );
+        cuda.workspace_bytes = 512 << 20;
+        let base: WanPipelineOptions = serde_json::from_str("{}").unwrap();
+        let selected = profiles(2 << 30).unwrap();
+        let derived = selected.cuda_config(base, &cuda).unwrap();
+        assert_eq!(derived.workspace_bytes, cuda.workspace_bytes);
+        assert_eq!(derived.device_bytes, cuda.device_bytes);
+        assert_eq!(
+            selected
+                .select(base, 1024, 576, 121)
+                .vae_convolution_workspace_bytes
+                .unwrap()
+                .get(),
+            2 << 30
+        );
+        assert!(selected
+            .select(base, 480, 832, 81)
+            .vae_convolution_workspace_bytes
+            .is_none());
+        assert_eq!(selected.convolution_workspace_limits(base), vec![2 << 30]);
+        assert_eq!(
+            profiles(cuda.workspace_bytes)
+                .unwrap()
+                .convolution_workspace_limits(base),
+            vec![cuda.workspace_bytes]
+        );
+        assert!(profiles(cuda.device_bytes)
+            .unwrap()
+            .cuda_config(base, &cuda)
+            .is_err());
+        assert!(profiles(0).is_err());
     }
 
     #[test]

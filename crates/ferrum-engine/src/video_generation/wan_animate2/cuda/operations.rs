@@ -45,26 +45,21 @@ pub(super) const ORDINARY: &[Op] = &[
 ];
 
 pub(super) fn contracts() -> Result<Vec<Box<dyn OperationContract>>, VNextError> {
-    Ok(vec![
+    let mut contracts = vae_contracts()?;
+    let product: Vec<Box<dyn OperationContract>> = vec![
         Box::new(ComfyConvRotRowOperation::Pack.contract()?),
         Box::new(ComfyConvRotRowOperation::Unpack.contract()?),
-        Box::new(LeadingBatchBf16Kind::Merge.contract()?),
-        Box::new(LeadingBatchBf16Kind::Split.contract()?),
         Box::new(addcmul_fma_bf16_contract()?),
         Box::new(adjacent_rope_bf16_contract()?),
         Box::new(affine_layer_norm_bf16_contract()?),
         Box::new(affine_linear_bf16_contract()?),
         Box::new(affine_linear_f32_contract()?),
         Box::new(affine_linear_f32_to_bf16_contract()?),
-        Box::new(batched_row_concat_bf16_contract()?),
         Box::new(batched_suffix_append_f32_contract()?),
         Box::new(cast_bf16_to_f32_contract()?),
         Box::new(cast_f32_to_bf16_contract()?),
-        Box::new(channel_l2_norm_bf16_contract()?),
-        Box::new(channel_l2_norm_image_bf16_contract()?),
         Box::new(comfy_convrot_gelu_tanh_w8a8_bias_bf16_contract()?),
         Box::new(comfy_convrot_w8a8_bias_bf16_contract()?),
-        Box::new(conv2d_bf16_contract()?),
         Box::new(cross_attention_fused_bf16_contract()?),
         Box::new(shared_prefix_attention_bf16_contract()?),
         Box::new(dense_linear_f32_contract()?),
@@ -74,20 +69,33 @@ pub(super) fn contracts() -> Result<Vec<Box<dyn OperationContract>>, VNextError>
         Box::new(head_rms_norm_f32_contract()?),
         Box::new(layer_norm_f32_contract()?),
         Box::new(multiply_f32_contract()?),
-        Box::new(nchw_to_plane_rows_bf16_contract()?),
         Box::new(plain_residual_add_bf16_contract()?),
         Box::new(plain_residual_add_f32_contract()?),
-        Box::new(plain_residual_add_nchw_bf16_contract()?),
-        Box::new(plane_rows_to_nchw_bf16_contract()?),
         Box::new(philox_normal_f32_contract()?),
         Box::new(relative_bias_gqa_f32_contract()?),
         Box::new(row_gather_bf16_contract()?),
-        Box::new(row_index_gather_or_zero_bf16_contract()?),
         Box::new(row_rms_norm_single_round_bf16_contract()?),
         Box::new(silu_f32_contract()?),
+        Box::new(structured_gqa_attention_f32_contract()?),
+    ];
+    contracts.extend(product);
+    Ok(contracts)
+}
+
+pub(super) fn vae_contracts() -> Result<Vec<Box<dyn OperationContract>>, VNextError> {
+    Ok(vec![
+        Box::new(LeadingBatchBf16Kind::Merge.contract()?),
+        Box::new(LeadingBatchBf16Kind::Split.contract()?),
+        Box::new(batched_row_concat_bf16_contract()?),
+        Box::new(channel_l2_norm_bf16_contract()?),
+        Box::new(channel_l2_norm_image_bf16_contract()?),
+        Box::new(conv2d_bf16_contract()?),
+        Box::new(nchw_to_plane_rows_bf16_contract()?),
+        Box::new(plain_residual_add_nchw_bf16_contract()?),
+        Box::new(plane_rows_to_nchw_bf16_contract()?),
+        Box::new(row_index_gather_or_zero_bf16_contract()?),
         Box::new(silu_nchw_bf16_contract()?),
         Box::new(spatial_attention_bf16_contract()?),
         Box::new(spatial_upsample_gather_bf16_contract()?),
-        Box::new(structured_gqa_attention_f32_contract()?),
     ])
 }

@@ -105,6 +105,29 @@ pub(crate) fn providers(
     selected: &[CudaTensorOperation],
     convrot: Option<&CudaConvRotFusedOutputConfig>,
 ) -> Result<Vec<Box<dyn OperationProvider<CudaDeviceRuntime>>>, CudaDeviceRuntimeError> {
+    providers_with_conv_workspaces(runtime, config, policy, vendor, selected, convrot, &[])
+        .map(|(providers, _)| providers)
+}
+
+pub type CudaTensorProviders = Vec<Box<dyn OperationProvider<CudaDeviceRuntime>>>;
+
+/// Alternative convolution providers borrow the same cuDNN owner and PTX module.
+/// Each is intended to replace the default convolution in a separate graph registry.
+pub fn providers_with_conv_workspaces(
+    runtime: &CudaDeviceRuntime,
+    config: CudnnLibrarySelection<'_>,
+    policy: Option<CudnnSdpaPlanPolicy>,
+    vendor: &[CudaCudnnOperation],
+    selected: &[CudaTensorOperation],
+    convrot: Option<&CudaConvRotFusedOutputConfig>,
+    convolution_workspace_limits: &[u64],
+) -> Result<(CudaTensorProviders, CudaTensorProviders), CudaDeviceRuntimeError> {
+    if !convolution_workspace_limits.is_empty() && !vendor.contains(&CudaCudnnOperation::Conv2dBf16)
+    {
+        return Err(CudaDeviceRuntimeError::contract(
+            "alternative convolution limits require BF16 Conv2d",
+        ));
+    }
     validate(runtime.descriptor(), policy, vendor, selected)?;
     if let Some(config) = convrot {
         config.validate()?;
@@ -170,7 +193,11 @@ pub(crate) fn providers(
             }
         });
     }
-    Ok(providers)
+    let alternatives = convolution_workspace_limits
+        .iter()
+        .map(|&limit| conv2d::provider_with_limit(runtime, kernels.clone(), owner.clone(), limit))
+        .collect::<Result<_, _>>()?;
+    Ok((providers, alternatives))
 }
 
 #[cfg(test)]
