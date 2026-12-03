@@ -193,13 +193,16 @@ mod gqa;
 mod gqa_f32;
 mod gqa_fused_f32;
 mod sage_dense;
-pub use sage_dense::{cuda_vnext_sage_dense_provider, cuda_vnext_sage_dense_shared_prefix_provider, CudaSageDenseConfig};
 pub use gqa_f32::{
     NUMERICAL_IDENTITY as GQA_F32_NUMERICAL_IDENTITY,
     NUMERICAL_PROFILE_ID as GQA_F32_NUMERICAL_PROFILE_ID,
 };
 pub(super) use gqa_fused_f32::source_fingerprint as fused_f32_source_fingerprint;
 pub use gqa_fused_f32::CudaCutlassFusedF32Config;
+pub use sage_dense::{
+    cuda_vnext_sage_dense_provider, cuda_vnext_sage_dense_shared_prefix_provider,
+    CudaSageDenseConfig,
+};
 mod half_split_rope;
 pub use fused_head_rms_partial_rope::NUMERICAL_PROFILE_ID as FUSED_HEAD_RMS_PARTIAL_ROPE_NUMERICAL_PROFILE_ID;
 mod norm;
