@@ -40,22 +40,15 @@ pub(super) struct WanAnimate2Configuration {
     #[serde(rename = "architecture")]
     _architecture: WanArchitecture,
     model: String,
-    source: WanSource,
+    source: ferrum_engine::video_generation::wan_animate2::assets::WanAssetPaths,
+    #[serde(default)]
+    inference: ferrum_engine::video_generation::wan_animate2::assets::WanPipelineOptions,
     cuda: ferrum_engine::video_generation::VideoCudaRuntimeConfig,
     #[serde(default)]
     serving: Serving,
     #[serde(default)]
     input: Input,
     output: Output,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WanSource {
-    diffusion_model: PathBuf,
-    text_encoder: PathBuf,
-    clip_vision: PathBuf,
-    vae: PathBuf,
 }
 
 impl WanAnimate2Configuration {
@@ -66,18 +59,8 @@ impl WanAnimate2Configuration {
             !config.model.trim().is_empty(),
             "video model name must be nonempty"
         );
-        let source = &config.source;
-        ensure!(
-            [
-                &source.diffusion_model,
-                &source.text_encoder,
-                &source.clip_vision,
-                &source.vae
-            ]
-            .iter()
-            .all(|p| !p.as_os_str().is_empty()),
-            "Wan component paths must be nonempty"
-        );
+        config.source.validate()?;
+        config.inference.validate()?;
         config.output.validate()?;
         Ok(config)
     }
@@ -132,8 +115,15 @@ impl VideoProductDocument {
             }
             #[cfg(not(feature = "cuda-fast-h3"))]
             Self::FastH3(_) => anyhow::bail!("FastH3 video requires the cuda-fast-h3 feature"),
+            #[cfg(feature = "cuda")]
+            Self::WanAnimate2(c) => {
+                c.cuda
+                    .resolve_cudnn(|| crate::commands::cudnn_library::resolve(None))?;
+                c.cuda.validate()
+            }
+            #[cfg(not(feature = "cuda"))]
             Self::WanAnimate2(_) => {
-                anyhow::bail!("Wan Animate-2 inference is unavailable in this build")
+                anyhow::bail!("Wan Animate-2 requires the cuda feature")
             }
         }
     }
@@ -169,8 +159,16 @@ impl VideoProductDocument {
     }
     pub(super) fn open(&self, input: VideoInputCodec) -> Result<VideoPipeline, VideoProductError> {
         match self {
+            #[cfg(feature = "cuda")]
+            Self::WanAnimate2(c) => {
+                use ferrum_engine::video_generation::wan_animate2::{assets::WanAssets, pipeline};
+                let assets = std::sync::Arc::new(WanAssets::open(&c.source)?);
+                pipeline::open(assets, &c.cuda, c.inference, input)
+                    .map_err(|e| VideoProductError::retain_error("Wan Animate-2 startup", e))
+            }
+            #[cfg(not(feature = "cuda"))]
             Self::WanAnimate2(_) => {
-                Err(anyhow::anyhow!("Wan Animate-2 inference is unavailable in this build").into())
+                Err(anyhow::anyhow!("Wan Animate-2 requires the cuda feature").into())
             }
             #[cfg(feature = "cuda-fast-h3")]
             Self::FastH3(c) => open_fast_h3(c, input),

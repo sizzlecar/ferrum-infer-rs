@@ -8,6 +8,7 @@ use ferrum_runtime::{
 #[serde(rename_all = "snake_case")]
 pub enum PoseCacheDtype {
     Bf16,
+    #[serde(rename = "int8_convrot", alias = "int8_conv_rot")]
     Int8ConvRot,
 }
 impl PoseCacheDtype {

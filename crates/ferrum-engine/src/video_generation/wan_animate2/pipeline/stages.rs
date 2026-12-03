@@ -1,0 +1,382 @@
+use super::*;
+use ferrum_models::wan::vae::WanVaeRunFailure;
+
+fn scope_error(host: &HostMemoryAccount, e: HostMemoryError) -> BatchError {
+    if e.is_temporary_capacity() {
+        BatchError::AwaitHostCapacity {
+            account: host.clone(),
+            pressure: e,
+        }
+    } else {
+        BatchError::Overloaded(e.to_string())
+    }
+}
+fn make_cache(
+    cuda: &WanCudaComposition,
+    policy: WanPoseCacheConfig,
+) -> Result<WanDitCache, ConditioningFailure> {
+    match policy {
+        WanPoseCacheConfig::Off => Ok(WanDitCache::off()),
+        WanPoseCacheConfig::Cpu {
+            dtype,
+            capacity_bytes,
+        } => WanDitCache::host(cuda, dtype, capacity_bytes),
+        WanPoseCacheConfig::Gpu {
+            dtype,
+            capacity_bytes,
+        } => WanDitCache::device(dtype, capacity_bytes),
+    }
+}
+fn init(n: u64) -> Result<ComponentInitializationConfig> {
+    Ok(ComponentInitializationConfig {
+        request_id: RequestIdentity::new(format!("request.wan.animate2.{n}"))?,
+        run_id: RunId::new(format!("run.wan.animate2.{n}"))?,
+        transaction_id: TransactionId::new(format!("transaction.wan.animate2.{n}"))?,
+        static_policy: StaticInitializationPolicy::new(8 << 20, 64)?,
+        executor: TensorExecutorConfig::default(),
+    })
+}
+type Outcome = ConditioningOutcome<ContextData, Continuation>;
+fn condition(
+    cuda: &WanCudaComposition,
+    assets: &WanAssets,
+    options: WanPipelineOptions,
+    prepared: Prepared,
+    request: &VideoGenerationRequest,
+    cancelled: &Arc<AtomicBool>,
+    lane: &mut TensorSerialActor<Device>,
+) -> Result<Outcome, BatchError> {
+    let Prepared { media, init } = prepared;
+    let host = &cuda.device.host;
+    let motion = request.motion_control.as_ref();
+    let limits = ImageInputLimits::default();
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(Outcome::Cancelled);
+    }
+    let text = match cuda.encode_text(
+        &assets.text,
+        &request.parameters.prompt,
+        &init,
+        lane,
+        cancelled,
+    ) {
+        Err(e) if cancelled.load(Ordering::Acquire) && !e.has_retirement_owner() => {
+            return Ok(Outcome::Cancelled)
+        }
+        result => result.map_err(fatal)?,
+    };
+    let pose = if let Some(prompt) = motion
+        .and_then(|m| m.pose_prompt.as_deref())
+        .filter(|p| *p != request.parameters.prompt)
+    {
+        match cuda.encode_text(&assets.text, prompt, &init, lane, cancelled) {
+            Err(e) if cancelled.load(Ordering::Acquire) && !e.has_retirement_owner() => {
+                return Ok(Outcome::Cancelled)
+            }
+            result => Some(result.map_err(fatal)?),
+        }
+    } else {
+        None
+    };
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(Outcome::Cancelled);
+    }
+    let image = media.reference_image(host, limits).map_err(invalid)?;
+    let vision = cuda
+        .encode_image(&assets.vision, &image, &init, lane)
+        .map_err(fatal)?;
+    drop(image);
+    let project = WanDit::new(assets.dit.clone());
+    let context = project
+        .prepare_context(
+            cuda,
+            &init,
+            lane,
+            WanTextInput {
+                rows: text.0,
+                hidden: &text.1,
+            },
+            &vision,
+            pose.as_ref().map(|(n, h)| WanTextInput {
+                rows: *n,
+                hidden: h,
+            }),
+            None,
+        )
+        .map_err(fatal)?;
+    drop((text, pose, vision));
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(Outcome::Cancelled);
+    }
+    let vae = WanVaeCheckpoint::new(&assets.vae).map_err(invalid)?;
+    let latents = match encode_conditioning(&media, &cuda.vae(), &vae, &init, limits, cancelled) {
+        Ok(v) => v,
+        Err(e) if cancelled.load(Ordering::Acquire) && clean_cancel(&e) => {
+            return Ok(Outcome::Cancelled)
+        }
+        Err(e) => return Err(BatchError::Fatal(e.into_boxed_dyn_error())),
+    };
+    let layout = media.latent_layout();
+    let noise = WanStepNoise::prepare(cuda, layout.denoise()).map_err(invalid)?;
+    let sampling = WanSamplingState::new(
+        options.sampling,
+        host,
+        layout,
+        request.parameters.seed,
+        noise.offset_advance(),
+    )
+    .map_err(invalid)?;
+    let cache = make_cache(cuda, options.pose_cache).map_err(fatal)?;
+    let continuation = Continuation {
+        id: init.request_id.clone(),
+        sampling,
+        noise,
+        cache,
+        pose_start: motion.and_then(|m| m.pose_start_percent).unwrap_or(0.),
+        pose_end: motion.and_then(|m| m.pose_end_percent).unwrap_or(1.),
+        pose_strength: motion.and_then(|m| m.pose_strength).unwrap_or(1.),
+        reference_strength: motion
+            .and_then(|m| m.reference_image_strength)
+            .unwrap_or(1.),
+    };
+    Ok(Outcome::Ready(ReadyVideoRequest {
+        continuation,
+        parameters: request.parameters.clone(),
+        host: host.clone(),
+        context: ContextData {
+            media,
+            latents,
+            context,
+            init,
+            cancelled: cancelled.clone(),
+        },
+    }))
+}
+
+fn clean_cancel(error: &anyhow::Error) -> bool {
+    let native = error.downcast_ref::<WanVaeRunFailure>();
+    matches!(
+        error.downcast_ref::<ferrum_models::video_input::VideoInputInterruption>(),
+        Some(ferrum_models::video_input::VideoInputInterruption::Cancelled)
+    ) && native.is_none_or(|e| e.close_error.is_none())
+}
+
+fn advance(
+    cuda: &WanCudaComposition,
+    options: WanPipelineOptions,
+    stage: &mut Stage,
+    lane: &mut TensorSerialActor<Device>,
+    scope: &HostMemoryAccount,
+    ready: &mut Ready,
+) -> Result<bool, BatchError> {
+    let cont = &mut ready.continuation;
+    let step = cont
+        .sampling
+        .step()
+        .ok_or_else(|| invalid("Wan request already completed"))?;
+    let context = &ready.context;
+    let cond = context
+        .latents
+        .conditioning(&context.media)
+        .map_err(invalid)?;
+    let use_pose = options
+        .sampling
+        .pose_active(step, cont.pose_start, cont.pose_end);
+    let denoised =
+        cont.sampling
+            .predict_denoised::<ConditioningFailure>(scope, |window, latent, out| {
+                if context.cancelled.load(Ordering::Acquire) {
+                    return Err(ConditioningFailure::preparation(
+                        "Wan DiT",
+                        "cancelled at window boundary",
+                    ));
+                }
+                let patches = cond.window_patches(scope, latent, window, use_pose)?;
+                let frames: Vec<_> = window
+                    .offset_conditioning_indices(NonZeroUsize::MIN)
+                    .collect();
+                let pose = patches.pose().map(|ncthw| WanDitPoseWindow {
+                    frame_indices: &frames,
+                    ncthw,
+                });
+                let window = WanDitWindow {
+                    grid: patches.grid,
+                    generation: patches.generation(),
+                    pose,
+                    timestep: step.timestep(),
+                    pose_strength: cont.pose_strength,
+                    reference_strength: cont.reference_strength,
+                };
+                stage.0.velocity(
+                    cuda,
+                    &context.init,
+                    lane,
+                    &context.context,
+                    window,
+                    &mut cont.cache,
+                    out,
+                    &context.cancelled,
+                )?;
+                Ok(())
+            });
+    let denoised = match denoised {
+        Err(e) if context.cancelled.load(Ordering::Acquire) && !e.has_retirement_owner() => {
+            return Ok(false)
+        }
+        result => result.map_err(fatal)?,
+    };
+    let noise = step
+        .noise_state()
+        .map(|state| cont.noise.draw(cuda, &context.init, lane, state))
+        .transpose()
+        .map_err(fatal)?;
+    cont.sampling
+        .advance(
+            &ready.host,
+            step,
+            &denoised,
+            noise.as_ref().map(|n| n.values()),
+        )
+        .map_err(invalid)?;
+    let done = cont.is_complete();
+    if done {
+        cont.cache = WanDitCache::off();
+    }
+    Ok(done)
+}
+fn decode(
+    cuda: &WanCudaComposition,
+    assets: &WanAssets,
+    ready: &mut Ready,
+    cancelled: &AtomicBool,
+) -> Result<Option<RawVideoOutput>, BatchError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let media = &ready.context.media;
+    let spec = media.output_spec();
+    let mut rgb = ready
+        .host
+        .allocate_zeroed(HostMemoryClass::Output, spec.rgb_bytes().map_err(invalid)?)
+        .map_err(|e| scope_error(&ready.host, e))?;
+    let frame_bytes = spec.width as usize * spec.height as usize * 3;
+    let vae = WanVaeCheckpoint::new(&assets.vae).map_err(invalid)?;
+    let decoded = decode_output(
+        media,
+        &cuda.vae(),
+        &vae,
+        &ready.context.init,
+        ready.continuation.sampling.latent().values(),
+        cancelled,
+        |index, frame| {
+            let n = index * frame_bytes;
+            rgb.as_mut()
+                .get_mut(n..n + frame_bytes)
+                .context("Wan decoder exceeded output extent")?
+                .copy_from_slice(frame);
+            Ok(())
+        },
+    );
+    match decoded {
+        Err(e) if cancelled.load(Ordering::Acquire) && clean_cancel(&e) => return Ok(None),
+        Err(e) => return Err(BatchError::Fatal(e.into_boxed_dyn_error())),
+        Ok(_) => {}
+    }
+    let audio = match media.driving_audio(&ready.host, cancelled) {
+        Err(_) if cancelled.load(Ordering::Acquire) => return Ok(None),
+        result => result.map_err(invalid)?,
+    };
+    let audio = audio
+        .map(|a| -> Result<ManagedHostBytes, BatchError> {
+            if a.bytes().class() == HostMemoryClass::Output {
+                return Ok(a.bytes().clone());
+            }
+            let mut out = ready
+                .host
+                .allocate_zeroed(HostMemoryClass::Output, a.bytes().len())
+                .map_err(|e| scope_error(&ready.host, e))?;
+            out.as_mut().copy_from_slice(a.bytes().bytes());
+            Ok(out.freeze())
+        })
+        .transpose()?;
+    RawVideoOutput::new(spec, rgb.freeze(), audio, &ready.host)
+        .map(Some)
+        .map_err(invalid)
+}
+pub(super) fn build(
+    assets: Arc<WanAssets>,
+    cuda: Arc<WanCudaComposition>,
+    codec: VideoInputCodec,
+    options: WanPipelineOptions,
+) -> VideoWorkerStages<Device, Prepared, ContextData, Stage> {
+    let mut sequence = 0u64;
+    let cond_cuda = cuda.clone();
+    let cond_assets = assets.clone();
+    let dit = assets.dit.clone();
+    let restore_cuda = cuda.clone();
+    let step_cuda = cuda.clone();
+    let batch_host = cuda.device.host.clone();
+    let admit_host = batch_host.clone();
+    VideoWorkerStages {
+        maximum_batch_size: NonZeroUsize::MIN,
+        references: REFERENCE_LIMITS,
+        compatible: |_, _| false,
+        prepare: Box::new(move |request| {
+            let media =
+                WanMediaPlan::inspect(request, &codec, &AtomicBool::new(false)).map_err(invalid)?;
+            sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| invalid("Wan request identity exhausted"))?;
+            Ok(Prepared {
+                init: init(sequence).map_err(invalid)?,
+                media,
+            })
+        }),
+        admit: Box::new(move |p, _| {
+            let spec = p.media.output_spec();
+            let backing = admit_host
+                .backing_bytes(spec.rgb_bytes().map_err(invalid)?)
+                .map_err(invalid)?;
+            let pcm = spec.pcm_bytes().map_err(invalid)?;
+            let output = if pcm > 0 {
+                backing
+                    .checked_add(admit_host.backing_bytes(pcm).map_err(invalid)?)
+                    .ok_or_else(|| invalid("Wan output overflow"))?
+            } else {
+                backing
+            };
+            admit_host
+                .check_scope_capacity(&[(HostMemoryClass::Output, output)])
+                .map_err(|e| scope_error(&admit_host, e))?;
+            Ok(true)
+        }),
+        needs_auxiliary_model: Box::new(move |_| !options.retain_dit_between_requests),
+        condition: Box::new(move |p, r, c, l| {
+            condition(&cond_cuda, &cond_assets, options, p, r, c, l)
+        }),
+        create_stage: Box::new(move |_| Ok(Stage(WanDit::new(dit.clone())))),
+        batch_capacity: Box::new(|_, n, _| Ok(n == 1)),
+        extend_stage: Box::new(|_, _, _| Err(invalid("Wan supports one active denoising request"))),
+        restore: Box::new(move |s, r| s.0.install(&restore_cuda, &r.context.init).map_err(fatal)),
+        batch_scope: Box::new(move |members, scope| {
+            let [r] = members else { return Ok(false) };
+            if scope.is_none() {
+                *scope = Some(
+                    batch_host
+                        .reserve_scope(&scope_claims(r, &batch_host).map_err(invalid)?)
+                        .map_err(|e| scope_error(&batch_host, e))?,
+                );
+            }
+            Ok(true)
+        }),
+        preflight: Box::new(|stage, _, _, r| Ok(stage.is_resident() && r.len() == 1)),
+        advance: Box::new(move |s, l, h, r| {
+            let [r] = r else {
+                return Err(invalid("Wan requires one active request"));
+            };
+            Ok(vec![advance(&step_cuda, options, s, l, h, r)?])
+        }),
+        can_retain_for_decode: Box::new(move |_| Ok(options.retain_dit_between_requests)),
+        decode: Box::new(move |r, c, _| decode(&cuda, &assets, r, c)),
+    }
+}

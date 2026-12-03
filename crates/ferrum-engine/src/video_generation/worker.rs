@@ -85,7 +85,7 @@ pub(super) struct VideoWorkerStages<R: DeviceRuntime, P, C, S: VideoDenoisingSta
         dyn FnMut(
                 P,
                 &VideoGenerationRequest,
-                &AtomicBool,
+                &Arc<AtomicBool>,
                 &mut TensorSerialActor<R>,
             ) -> Result<ConditioningOutcome<C, S::Continuation>>
             + Send,

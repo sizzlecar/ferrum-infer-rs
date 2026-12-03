@@ -1,4 +1,5 @@
 //! Animate-2 media selection and output geometry for the shared video pipeline.
+pub mod assets;
 #[cfg(feature = "cuda")]
 mod conditioning;
 #[cfg(feature = "cuda")]
@@ -7,6 +8,8 @@ pub mod cuda;
 pub mod dit;
 #[cfg(feature = "cuda")]
 pub mod noise;
+#[cfg(feature = "cuda")]
+pub mod pipeline;
 pub mod vae;
 
 use super::{
