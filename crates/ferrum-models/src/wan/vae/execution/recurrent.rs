@@ -42,13 +42,10 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
         let mut report = WanVaeRunReport::default();
         let mut actor = None;
         let result = (|| {
-            let mut buffered = None;
             while let Some(chunk) = clock.next_chunk() {
                 let start = Instant::now();
-                let (input, bind_us) = match buffered.take() {
-                    Some(bound) => bound,
-                    None => (bind(chunk)?, elapsed(start)),
-                };
+                let input = bind(chunk)?;
+                let bind_us = elapsed(start);
                 let start = Instant::now();
                 let (outputs, setup_us, forward_us, core, bytes) = if chunk.latent_index == 0 {
                     // A single-frame graph has no observable temporal history.
@@ -56,35 +53,28 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
                     first = Some(self.install(config, weights, init)?);
                     let head = first.as_mut().unwrap();
                     let input = ports(head, input);
-                    let mut lookahead_us = 0;
                     if let Some(pending) = clock.continuation() {
                         let mut config = pending.config;
                         config.device_history = true;
                         tail = Some(self.install(&config, weights, init)?);
                         let consumer = tail.as_ref().unwrap();
-                        let reading = Instant::now();
-                        let next_input = bind(pending)?;
-                        let reading_us = elapsed(reading);
-                        lookahead_us = reading_us;
                         request = Some(
                             consumer
                                 .session
                                 .session()
-                                .begin_request(
+                                .begin_request_from_compiled_shape(
                                     init.run_id.clone(),
                                     init.request_id.clone(),
-                                    ports(consumer, next_input.clone()),
                                 )
                                 .map_err(WanVaeNativeError::new)?,
                         );
-                        buffered = Some((next_input, reading_us));
                     }
                     // Both static installations finish before the execution lane is retained.
                     let lane = actor.insert(
                         TensorSerialActor::new(self.runtime.clone())
                             .map_err(WanVaeNativeError::new)?,
                     );
-                    let setup = elapsed(start).saturating_sub(lookahead_us);
+                    let setup = elapsed(start);
                     let forward = Instant::now();
                     let session = head.session.session_mut();
                     let out = if let Some(receiver) = &mut request {

@@ -249,7 +249,7 @@ fn recurrent_fixed_request_publishes_each_new_state_after_its_own_frame() {
     let run: RunId = id("run.recurrent");
     let request_id: RequestIdentity = id("request.recurrent");
     let mut request = consumer
-        .begin_request(run.clone(), request_id.clone(), vec![input(&host, [0.; 4])])
+        .begin_request_from_compiled_shape(run.clone(), request_id.clone())
         .unwrap();
     producer
         .execute_initializing_request_on_actor(

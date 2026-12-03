@@ -590,6 +590,18 @@ impl<R: DeviceRuntime> TensorComponentSession<R> {
             .begin_request(run_id, request_id, initial_inputs)
     }
 
+    /// Reserve readonly fixed state using this component's compiled input shape.
+    pub fn begin_request_from_compiled_shape(
+        &self,
+        run_id: RunId,
+        request_id: RequestIdentity,
+    ) -> Result<crate::TensorRequestSession<R>, TensorExecutionError<R>> {
+        self.executor
+            .as_ref()
+            .expect("live session owns executor")
+            .begin_request_from_compiled_shape(run_id, request_id)
+    }
+
     pub fn execute_initializing_request(
         &mut self,
         run_id: RunId,

@@ -41,6 +41,22 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
         request_id: RequestIdentity,
         initial_inputs: Vec<ManagedHostTensor>,
     ) -> Result<TensorRequestSession<R>, TensorExecutionError<R>> {
+        self.begin_fixed_request(run_id, request_id, Some(initial_inputs))
+    }
+    /// Admit the fixed compiled shape before any stream input has been read.
+    pub fn begin_request_from_compiled_shape(
+        &self,
+        run_id: RunId,
+        request_id: RequestIdentity,
+    ) -> Result<TensorRequestSession<R>, TensorExecutionError<R>> {
+        self.begin_fixed_request(run_id, request_id, None)
+    }
+    fn begin_fixed_request(
+        &self,
+        run_id: RunId,
+        request_id: RequestIdentity,
+        initial_inputs: Option<Vec<ManagedHostTensor>>,
+    ) -> Result<TensorRequestSession<R>, TensorExecutionError<R>> {
         let mut executor = Self::new(
             self.executable.clone(),
             self.providers.clone(),
@@ -52,7 +68,10 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
         // output view even when the component is rebound for a later request.
         executor.set_output_host_account(self.output_host.clone())?;
         let inputs = executor.binding.request_input_binding()?;
-        let work = inputs.admission_work(initial_inputs)?;
+        let work = match initial_inputs {
+            Some(values) => inputs.admission_work(values)?,
+            None => inputs.admission_from_compiled_shape()?,
+        };
         let sequence = executor.admit_sequence(&work, run_id.clone(), request_id.clone())?;
         let session = sequence.open_session()?;
         let target =

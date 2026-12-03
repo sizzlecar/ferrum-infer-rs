@@ -168,6 +168,8 @@ pub struct TensorWorkEvidence {
     /// successive steps without equating their individual invocation identities.
     #[serde(skip)]
     request_scope: Option<Arc<()>>,
+    #[serde(skip)]
+    capacity_only: bool,
 }
 
 impl std::fmt::Debug for TensorWorkEvidence {
@@ -210,9 +212,6 @@ impl TensorWorkEvidence {
         {
             return Err(invalid_plan("tensor input set is incomplete or duplicated"));
         }
-        let mut digest = Sha256::new();
-        digest.update(b"ferrum.tensor-work.v1\0");
-        digest.update(plan.plan_hash().as_str().as_bytes());
         for port in &ports.inputs {
             let input = inputs
                 .iter()
@@ -223,6 +222,31 @@ impl TensorWorkEvidence {
                     "tensor input axes, dtype or layout differ from compiled port",
                 ));
             }
+        }
+        Self::for_ports(root, plan, ports, inputs, request_scope, false)
+    }
+
+    pub(crate) fn exact_request_anchor(
+        root: Arc<dyn Any + Send + Sync>,
+        plan: TrustedPlanRuntimeEvidence,
+        ports: &CompiledTensorPorts,
+        scope: Arc<()>,
+    ) -> Result<Self, VNextError> {
+        Self::for_ports(root, plan, ports, Vec::new(), Some(scope), true)
+    }
+
+    fn for_ports(
+        root: Arc<dyn Any + Send + Sync>,
+        plan: TrustedPlanRuntimeEvidence,
+        ports: &CompiledTensorPorts,
+        inputs: Vec<ManagedHostTensor>,
+        request_scope: Option<Arc<()>>,
+        capacity_only: bool,
+    ) -> Result<Self, VNextError> {
+        let mut digest = Sha256::new();
+        digest.update(b"ferrum.tensor-work.v1\0");
+        digest.update(plan.plan_hash().as_str().as_bytes());
+        for port in &ports.inputs {
             digest.update(port.value_id.as_str().as_bytes());
         }
         static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
@@ -236,6 +260,7 @@ impl TensorWorkEvidence {
             root,
             inputs,
             request_scope,
+            capacity_only,
         })
     }
     pub fn fingerprint(&self) -> &str {
@@ -257,9 +282,14 @@ impl TensorWorkEvidence {
                 })
     }
 
+    pub(crate) fn capacity_only(&self) -> bool {
+        self.capacity_only
+    }
+
     pub(crate) fn capacity_anchor(&self) -> Self {
         let mut anchor = self.clone();
         anchor.inputs.clear();
+        anchor.capacity_only = true;
         anchor
     }
 }
