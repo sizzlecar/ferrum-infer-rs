@@ -92,51 +92,14 @@ impl<'a> WanDitLayer<'a> {
         label: &str,
     ) -> Result<TensorComponentSession<CudaDeviceRuntime>> {
         let stage = format!("layer.{}.{label}", self.index);
-        let config = scoped_init(self.init, &stage)?;
-        let plan = plan.with_shared_layer_weights().map_err(invalid)?;
-        let device = &self.cuda.device;
-        let compiled = CompiledTensorComponent::compile(
-            plan.family().clone(),
-            &self.cuda.registry,
-            &self.cuda.catalog,
-            &device.policy,
-            &device.materializers,
-            plan.compile_options(),
+        open_layer(
+            self.cuda,
+            self.checkpoint,
+            self.init,
+            self.weight,
+            plan,
+            &stage,
         )
-        .map_err(invalid)?;
-        if let Some(weights) = &*self.weight {
-            return compiled
-                .initialize_with_shared_weights(
-                    device.runtime.clone(),
-                    device.host.clone(),
-                    weights,
-                    config,
-                )
-                .map_err(|e| {
-                    ConditioningFailure::retain(
-                        "Wan DiT resident attachment",
-                        format!("{stage}: {e:?}"),
-                        (e, compiled, self.checkpoint.clone()),
-                    )
-                });
-        }
-        let (session, weights) = compiled
-            .initialize_shared_weights_with_pool_policy(
-                device.runtime.clone(),
-                device.host.clone(),
-                ComponentWeightSource::Stored(self.checkpoint.weight_source()),
-                config,
-                ColdPoolInitializationPolicy::OnExecutionAdmission,
-            )
-            .map_err(|e| {
-                ConditioningFailure::retain(
-                    "Wan DiT resident installation",
-                    format!("{stage}: {e:?}"),
-                    (e, compiled, self.checkpoint.clone()),
-                )
-            })?;
-        *self.weight = Some(weights);
-        Ok(session)
     }
 
     pub(super) fn run(
@@ -166,4 +129,61 @@ impl<'a> WanDitLayer<'a> {
         close_session(session)?;
         Ok(out)
     }
+}
+
+/// Install one immutable full-layer owner or attach it to an alternate execution plan.
+/// The runtime defers dynamic pool backing until a real invocation is admitted.
+pub(super) fn open_layer(
+    cuda: &WanCudaComposition,
+    checkpoint: &Arc<WanAnimate2Checkpoint>,
+    init: &ComponentInitializationConfig,
+    slot: &mut Option<SharedComponentWeights<CudaDeviceRuntime>>,
+    plan: WanBlockPlan,
+    stage: &str,
+) -> Result<TensorComponentSession<CudaDeviceRuntime>> {
+    let config = scoped_init(init, stage)?;
+    let plan = plan.with_shared_layer_weights().map_err(invalid)?;
+    let device = &cuda.device;
+    let compiled = CompiledTensorComponent::compile(
+        plan.family().clone(),
+        &cuda.registry,
+        &cuda.catalog,
+        &device.policy,
+        &device.materializers,
+        plan.compile_options(),
+    )
+    .map_err(invalid)?;
+    if let Some(weights) = &*slot {
+        return compiled
+            .initialize_with_shared_weights(
+                device.runtime.clone(),
+                device.host.clone(),
+                weights,
+                config,
+            )
+            .map_err(|e| {
+                ConditioningFailure::retain(
+                    "Wan DiT resident attachment",
+                    format!("{stage}: {e:?}"),
+                    (e, compiled, checkpoint.clone()),
+                )
+            });
+    }
+    let (session, weights) = compiled
+        .initialize_shared_weights_with_pool_policy(
+            device.runtime.clone(),
+            device.host.clone(),
+            ComponentWeightSource::Stored(checkpoint.weight_source()),
+            config,
+            ColdPoolInitializationPolicy::OnExecutionAdmission,
+        )
+        .map_err(|e| {
+            ConditioningFailure::retain(
+                "Wan DiT resident installation",
+                format!("{stage}: {e:?}"),
+                (e, compiled, checkpoint.clone()),
+            )
+        })?;
+    *slot = Some(weights);
+    Ok(session)
 }

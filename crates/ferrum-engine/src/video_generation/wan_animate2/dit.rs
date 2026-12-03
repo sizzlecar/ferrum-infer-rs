@@ -82,6 +82,42 @@ impl WanDit {
         }
     }
 
+    /// Restore all immutable block weights without allocating a production window's dynamic pools.
+    pub fn install(
+        &mut self,
+        cuda: &WanCudaComposition,
+        init: &ComponentInitializationConfig,
+    ) -> Result<()> {
+        let grid = WanPatchGrid {
+            frames: 1,
+            height: 1,
+            width: 1,
+        };
+        for (index, slot) in self.weights.iter_mut().enumerate() {
+            if slot.is_none() {
+                let plan = block::kv_from_input(index, grid).map_err(invalid)?;
+                let session = execution::open_layer(
+                    cuda,
+                    &self.checkpoint,
+                    init,
+                    slot,
+                    plan,
+                    &format!("layer.{index}.install"),
+                )?;
+                close_session(session)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn installed_layers(&self) -> usize {
+        self.weights.iter().flatten().count()
+    }
+
+    pub fn first_weight(&self) -> Option<&SharedComponentWeights<CudaDeviceRuntime>> {
+        self.weights.iter().flatten().next()
+    }
+
     /// Retire request caches before suspending the pipeline weight owners.
     /// Referenced weights remain accessible here for a later shutdown retry.
     pub fn suspend(&mut self) -> Result<()> {
