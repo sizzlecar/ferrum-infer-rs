@@ -1,6 +1,9 @@
 use super::*;
-use crate::video_generation::conditioning::forward;
-use ferrum_execution::{component::CompiledTensorComponent, TensorExecutionOutput};
+use crate::video_generation::conditioning::with_retained_session;
+use ferrum_execution::{
+    component::{CompiledTensorComponent, ComponentWeightSource},
+    TensorExecutionOutput, TensorRequestInitialization,
+};
 
 /// A request's pose projection uses timestep 1. Generation windows at the same
 /// denoising step share both the head embedding and the block modulation.
@@ -176,6 +179,7 @@ impl WanDit {
                 WanProjection::Context { text_rows },
                 ports,
                 label,
+                None,
             )?;
             Ok(WanProjectedContext {
                 bytes: output(&out, projection::CONTEXT_OUTPUT)?,
@@ -211,6 +215,7 @@ impl WanDit {
         p: WanProjection,
         ports: Vec<ManagedHostTensor>,
         label: &str,
+        destination: Option<TensorRequestInitialization<'_, CudaDeviceRuntime>>,
     ) -> Result<Vec<TensorExecutionOutput>> {
         let device = &cuda.device;
         let compiled = cuda.projection_plans.get(cuda, p)?;
@@ -219,17 +224,25 @@ impl WanDit {
             .map_err(invalid)?;
         let config = execution::scoped_init(init, label)?;
         let run = RunId::new(format!("{}.forward", config.run_id.as_str())).map_err(invalid)?;
-        forward(
+        let request = init.request_id.clone();
+        with_retained_session(
             compiled,
             device.runtime.clone(),
             &device.host,
-            actor,
             config,
-            run,
-            init.request_id.clone(),
-            &source,
-            self.checkpoint.clone(),
-            ports,
+            ComponentWeightSource::Stored(&source),
+            (self.checkpoint.clone(), ports.clone()),
+            |session| match destination {
+                Some(target) => session.execute_initializing_request_on_actor(
+                    actor,
+                    run,
+                    request,
+                    ports,
+                    target.request,
+                    target.mappings,
+                ),
+                None => session.execute_on_actor(actor, run, request, ports),
+            },
         )
     }
     pub(super) fn patch(
@@ -250,6 +263,7 @@ impl WanDit {
                 WanProjection::Patch { grid },
                 vec![port],
                 label,
+                None,
             )?,
             projection::PATCH_OUTPUT,
         )
@@ -270,6 +284,7 @@ impl WanDit {
             WanProjection::Timestep,
             vec![port],
             label,
+            None,
         )?;
         Ok((
             output(&out, projection::TIME_EMBEDDING)?,

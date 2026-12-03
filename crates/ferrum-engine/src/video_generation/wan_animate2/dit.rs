@@ -317,19 +317,10 @@ impl WanDit {
         pose_wall += segment.elapsed();
         segment = Instant::now();
         let cache_hit = selection.as_ref().is_some_and(|c| c.hit());
-        let mut generation = generation::GenerationResidual::new(self.patch(
-            cuda,
-            init,
-            actor,
-            g,
-            window.generation,
-            "gen.patch",
-        )?);
         let (head_time, gen_time) = times.generation(window.timestep, || {
             self.project_time(cuda, init, actor, window.timestep, "gen.time")
         })?;
         let gen_time = io::bf16_values(&gen_time).map_err(invalid)?;
-        gen_wall += segment.elapsed();
         let gen_window = generation::GenerationWindow {
             cuda,
             init,
@@ -340,11 +331,23 @@ impl WanDit {
             device_pose: selection.is_some() && window.pose_strength == 1.0,
             reference_strength: window.reference_strength,
         };
+        let mut generation = generation::GenerationResidual::from_patch(
+            self,
+            &gen_window,
+            actor,
+            window.generation,
+            selection.is_some(),
+        )?;
+        gen_wall += segment.elapsed();
         let layers = (|| -> Result<()> {
             for index in 0..BLOCKS {
                 check_cancelled()?;
                 segment = Instant::now();
-                let destination = generation.pose_destination(self, &gen_window, index)?;
+                let destination = if gen_window.device_pose {
+                    generation.pose_destination()
+                } else {
+                    None
+                };
                 gen_wall += segment.elapsed();
                 segment = Instant::now();
                 let mut layer = WanDitLayer::new(
@@ -420,6 +423,7 @@ impl WanDit {
             WanProjection::Head { grid: g },
             head_inputs,
             "head",
+            None,
         )?;
         let bytes = output(&head, projection::HEAD_OUTPUT)?;
         io::unpack_velocity(g, io::bf16_values(&bytes).map_err(invalid)?, dst).map_err(invalid)?;

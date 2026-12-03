@@ -544,6 +544,10 @@ mod tests {
         };
         let spec = WanBlockSpec::generation(0, grid, context, true, 1.0)
             .resident(WanAttentionProfile::Bf16Sdpa);
+        use crate::wan::animate2::projections::{WanProjection, PATCH_OUTPUT};
+        let (patch, patch_options) = (WanProjection::Patch { grid }).prepare().unwrap();
+        let patch_output = ProgramValueId::new(PATCH_OUTPUT).unwrap();
+        assert!(patch.program().outputs().contains(&patch_output));
         assert_ne!(
             spec,
             WanBlockSpec::generation(0, grid, context, true, 0.5)
@@ -645,6 +649,9 @@ mod tests {
                     .find(|s| s.value_id.as_str() == port)
                     .unwrap();
                 assert_eq!(state.tensor, original.input_tensor_specs()[&state.value_id]);
+                if port == X {
+                    assert_eq!(state.tensor, patch_options.tensor_specs()[&patch_output]);
+                }
                 assert_eq!(
                     state.tensor.dimensions,
                     [if port == X { 24 } else { 18 }, WIDTH]
