@@ -70,6 +70,8 @@ With storage configured, image generations and edits return `data[0].url` by def
 
 ## Generate a clip
 
+Choose a reference PNG that keeps the character in frame at the requested aspect ratio. The input VAE center-crops the reference before resizing it to the output dimensions. For a 1024 × 576 clip, a 128 × 128 portrait contributes only its central 128 × 72 pixels, enlarged eightfold. A sharp 16:9 reference at or above the output resolution preserves more detail. Choose a driving clip that shows the intended character movement during the requested interval.
+
 With the `cuda-layer-norm-f32-affine-bf16-io` feature and its SM120 package, wide DiT blocks read and write BF16 activations in one F32 affine LayerNorm kernel. Set `inference.fuse_modulation_layer_norm` to `false` to use separate casts with the same executable. Builds without this feature default to separate casts.
 
 ```sh
