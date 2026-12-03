@@ -1,4 +1,5 @@
 //! Shared device, component catalog and admission policy for Animate-2 inference.
+use super::assets::{WanPipelineOptions, WanVaePolicy};
 use crate::video_generation::{
     cuda::{VideoCudaFamily, VideoCudaRuntime},
     VideoCudaRuntimeConfig,
@@ -8,7 +9,10 @@ use ferrum_kernels::backend::cuda::{vnext_ops::*, vnext_runtime::*};
 use ferrum_models::wan::vae::{WanVaeExecution, WanVaePlanCache};
 use ferrum_runtime::*;
 use ferrum_types::{SpatialAttentionProfile, WanAttentionProfile};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 mod operations;
 
 struct VaeRegistry {
@@ -22,8 +26,8 @@ pub struct WanCudaComposition {
     pub(super) feed_forward_chunk_rows: Option<std::num::NonZeroU32>,
     pub registry: OperationRuntimeRegistry<CudaDeviceRuntime>,
     vae_plans: WanVaePlanCache<CudaDeviceRuntime>,
-    vae_alternatives: BTreeMap<u64, VaeRegistry>,
-    default_vae_workspace: u64,
+    vae_alternatives: BTreeMap<WanVaePolicy, VaeRegistry>,
+    default_vae_policy: WanVaePolicy,
     pub(super) encoder_plans: super::conditioning::EncoderPlans,
     pub(super) projection_plans: super::dit::ProjectionPlans,
     pub(super) block_plans: super::dit::BlockPlans,
@@ -55,7 +59,7 @@ impl WanCudaComposition {
         profile: WanAttentionProfile,
         fused: bool,
         vae_spatial_attention: SpatialAttentionProfile,
-        conv_workspaces: &[u64],
+        vae_policies: &[WanVaePolicy],
     ) -> Result<Self> {
         let cudnn = CudaCudnnConfig {
             library_path: c.library()?.to_owned(),
@@ -84,18 +88,38 @@ impl WanCudaComposition {
             opaque_memory_bytes: crate::ConvRotOutputPolicy::CutlassFused.additional_opaque_bytes(),
             opaque_memory_profile: "cutlass_int8_fused_output_v1".into(),
         });
-        let (mut providers, conv_providers) = cuda_vnext_providers_with_policies(
-            &device.runtime,
-            library,
-            sdpa,
-            &vendor,
-            operations::ORDINARY,
-            CudaTensorProviderPolicies {
-                convrot: convrot.as_ref(),
-                convolution_workspace_limits: conv_workspaces,
-                spatial_attention: vae_spatial_attention,
-            },
-        )?;
+        let default_vae_policy = WanVaePolicy {
+            workspace_bytes: c.workspace_bytes,
+            spatial_attention: vae_spatial_attention,
+        };
+        let conv_limits: Vec<_> = vae_policies
+            .iter()
+            .map(|p| p.workspace_bytes)
+            .filter(|&n| n != c.workspace_bytes)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let spatial_profiles: Vec<_> = vae_policies
+            .iter()
+            .map(|p| p.spatial_attention)
+            .filter(|&p| p != vae_spatial_attention)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let (mut providers, conv_providers, spatial_providers) =
+            cuda_vnext_providers_with_spatial_alternatives(
+                &device.runtime,
+                library,
+                sdpa,
+                &vendor,
+                operations::ORDINARY,
+                CudaTensorProviderPolicies {
+                    convrot: convrot.as_ref(),
+                    convolution_workspace_limits: &conv_limits,
+                    spatial_attention: vae_spatial_attention,
+                },
+                &spatial_profiles,
+            )?;
         providers.push(cuda_vnext_dense_f32_provider(&device.runtime)?);
         let mut contracts = operations::contracts()?;
         if profile == WanAttentionProfile::SageDenseV1 {
@@ -124,25 +148,42 @@ impl WanCudaComposition {
             descriptor.capabilities.clone(),
         )?;
         let mut vae_alternatives = BTreeMap::new();
-        for (&limit, conv) in conv_workspaces.iter().zip(conv_providers) {
+        let conv_by_limit: BTreeMap<_, Arc<dyn OperationProvider<CudaDeviceRuntime>>> = conv_limits
+            .into_iter()
+            .zip(conv_providers.into_iter().map(Arc::from))
+            .collect();
+        let spatial_by_profile: BTreeMap<_, Arc<dyn OperationProvider<CudaDeviceRuntime>>> =
+            spatial_profiles
+                .into_iter()
+                .zip(spatial_providers.into_iter().map(Arc::from))
+                .collect();
+        for &policy in vae_policies.iter().filter(|&&p| p != default_vae_policy) {
             let contracts = operations::vae_contracts()?;
-            let mut selected: Vec<_> = providers
+            let selected = providers
                 .iter()
                 .filter(|provider| {
-                    let id = provider.descriptor().operation_id();
-                    id.as_str() != CONV2D_BF16_OPERATION_ID
-                        && contracts.iter().any(|c| &c.descriptor().id == id)
+                    contracts
+                        .iter()
+                        .any(|c| &c.descriptor().id == provider.descriptor().operation_id())
                 })
-                .cloned()
+                .map(|provider| {
+                    let replacement = match provider.descriptor().operation_id().as_str() {
+                        CONV2D_BF16_OPERATION_ID => conv_by_limit.get(&policy.workspace_bytes),
+                        SPATIAL_ATTENTION_BF16_OPERATION_ID => {
+                            spatial_by_profile.get(&policy.spatial_attention)
+                        }
+                        _ => None,
+                    };
+                    Arc::clone(replacement.unwrap_or(provider))
+                })
                 .collect();
-            selected.push(Arc::from(conv));
             let registry = OperationRuntimeRegistry::from_shared_providers(contracts, selected)?;
             let catalog = device.materializers.augment_catalog(
                 registry.capability_catalog(descriptor.clone(), vec![engine.clone()])?,
             )?;
             let plans = WanVaePlanCache::new(&device.runtime, &catalog, &device.policy);
             vae_alternatives.insert(
-                limit,
+                policy,
                 VaeRegistry {
                     registry,
                     catalog,
@@ -157,7 +198,7 @@ impl WanCudaComposition {
         Ok(Self {
             vae_plans,
             vae_alternatives,
-            default_vae_workspace: c.workspace_bytes,
+            default_vae_policy,
             device,
             registry,
             feed_forward_chunk_rows: None,
@@ -180,7 +221,7 @@ impl WanCudaComposition {
         attention: WanAttentionProfile,
         output: crate::ConvRotOutputPolicy,
     ) -> Result<Self> {
-        Self::with_geometry_workspaces(
+        Self::with_vae_policies(
             c,
             attention,
             output,
@@ -188,12 +229,12 @@ impl WanCudaComposition {
             &[],
         )
     }
-    pub(super) fn with_geometry_workspaces(
+    pub(super) fn with_vae_policies(
         c: &VideoCudaRuntimeConfig,
         attention: WanAttentionProfile,
         output: crate::ConvRotOutputPolicy,
         vae_spatial_attention: SpatialAttentionProfile,
-        conv_workspaces: &[u64],
+        vae_policies: &[WanVaePolicy],
     ) -> Result<Self> {
         let fused = output.resolve(cuda_cutlass_int8_fused_output_has_bias())?;
         let opaque = match (attention, fused) {
@@ -229,7 +270,7 @@ impl WanCudaComposition {
                     attention,
                     fused,
                     vae_spatial_attention,
-                    conv_workspaces,
+                    vae_policies,
                 )
             },
         )
@@ -240,17 +281,19 @@ impl WanCudaComposition {
     pub fn vae(&self) -> WanVaeExecution<'_, CudaDeviceRuntime> {
         self.vae_execution(None)
     }
-    pub(super) fn vae_with_workspace(
+    pub(super) fn vae_for(
         &self,
-        limit: Option<u64>,
+        options: WanPipelineOptions,
     ) -> Result<WanVaeExecution<'_, CudaDeviceRuntime>> {
-        let selected = match limit {
-            Some(n) if n != self.default_vae_workspace => {
-                Some(self.vae_alternatives.get(&n).ok_or_else(|| {
-                    anyhow::anyhow!("unregistered Wan VAE convolution workspace {n}")
-                })?)
-            }
-            _ => None,
+        let policy = options.vae_policy(self.default_vae_policy.workspace_bytes);
+        let selected = if policy == self.default_vae_policy {
+            None
+        } else {
+            Some(
+                self.vae_alternatives
+                    .get(&policy)
+                    .ok_or_else(|| anyhow::anyhow!("unregistered Wan VAE policy {policy:?}"))?,
+            )
         };
         Ok(self.vae_execution(selected))
     }

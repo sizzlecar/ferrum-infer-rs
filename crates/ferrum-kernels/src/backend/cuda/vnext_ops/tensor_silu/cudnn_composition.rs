@@ -152,15 +152,46 @@ pub fn providers_with_policies(
     selected: &[CudaTensorOperation],
     choices: CudaTensorProviderPolicies<'_>,
 ) -> Result<(CudaTensorProviders, CudaTensorProviders), CudaDeviceRuntimeError> {
+    let (providers, conv, _) = providers_with_spatial_alternatives(
+        runtime,
+        config,
+        policy,
+        vendor,
+        selected,
+        choices,
+        &[],
+    )?;
+    Ok((providers, conv))
+}
+
+/// Prepare the requested spatial variants using the same retained tensor module as the base providers.
+pub fn providers_with_spatial_alternatives(
+    runtime: &CudaDeviceRuntime,
+    config: CudnnLibrarySelection<'_>,
+    policy: Option<CudnnSdpaPlanPolicy>,
+    vendor: &[CudaCudnnOperation],
+    selected: &[CudaTensorOperation],
+    choices: CudaTensorProviderPolicies<'_>,
+    alternate_spatial: &[ferrum_types::SpatialAttentionProfile],
+) -> Result<
+    (
+        CudaTensorProviders,
+        CudaTensorProviders,
+        CudaTensorProviders,
+    ),
+    CudaDeviceRuntimeError,
+> {
     let CudaTensorProviderPolicies {
         convrot,
         convolution_workspace_limits,
         spatial_attention,
     } = choices;
     let spatial_blas = spatial_attention == ferrum_types::SpatialAttentionProfile::CublasF32;
-    if spatial_blas && !selected.contains(&CudaTensorOperation::SpatialAttention) {
+    if (spatial_blas || !alternate_spatial.is_empty())
+        && !selected.contains(&CudaTensorOperation::SpatialAttention)
+    {
         return Err(CudaDeviceRuntimeError::contract(
-            "cuBLAS spatial attention requires selection of the spatial BF16 operation",
+            "a spatial profile requires selection of the spatial BF16 operation",
         ));
     }
     if !convolution_workspace_limits.is_empty() && !vendor.contains(&CudaCudnnOperation::Conv2dBf16)
@@ -242,7 +273,23 @@ pub fn providers_with_policies(
         .iter()
         .map(|&limit| conv2d::provider_with_limit(runtime, kernels.clone(), owner.clone(), limit))
         .collect::<Result<_, _>>()?;
-    Ok((providers, alternatives))
+    let spatial = alternate_spatial
+        .iter()
+        .map(|profile| match profile {
+            ferrum_types::SpatialAttentionProfile::CublasF32 => {
+                spatial_matmul::provider(runtime, &kernels)
+            }
+            ferrum_types::SpatialAttentionProfile::OnlineF32 => {
+                let kind = spatial_extended::Kind::Attention;
+                Ok(spatial_extended::provider(
+                    kind,
+                    spatial_extended::descriptor(runtime.descriptor(), kind)?,
+                    &kernels,
+                ))
+            }
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((providers, alternatives, spatial))
 }
 
 #[cfg(test)]

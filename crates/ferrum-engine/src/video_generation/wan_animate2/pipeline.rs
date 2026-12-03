@@ -165,14 +165,16 @@ pub fn open_with_profiles(
     codec: VideoInputCodec,
 ) -> Result<VideoPipeline, ConditioningFailure> {
     let config = profiles.cuda_config(options, config)?;
-    let mut conv_limits = profiles.convolution_workspace_limits(options);
-    conv_limits.retain(|&limit| limit != config.workspace_bytes);
-    let mut cuda = WanCudaComposition::with_geometry_workspaces(
+    let vae_policies: Vec<_> = profiles
+        .vae_policies(options, config.workspace_bytes)
+        .into_iter()
+        .collect();
+    let mut cuda = WanCudaComposition::with_vae_policies(
         &config,
         options.attention,
         options.convrot_output_policy,
         options.vae_spatial_attention,
-        &conv_limits,
+        &vae_policies,
     )?;
     cuda.feed_forward_chunk_rows = options.feed_forward_chunk_rows;
     let cuda = Arc::new(cuda);

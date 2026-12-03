@@ -944,7 +944,8 @@ pub fn cuda_vnext_tensor_providers_with_cudnn(
 
 pub use tensor_silu::{
     cuda_vnext_providers_with_conv_workspaces, cuda_vnext_providers_with_policies,
-    CudaCudnnOperation, CudaTensorProviderPolicies, CudaTensorProviders,
+    cuda_vnext_providers_with_spatial_alternatives, CudaCudnnOperation, CudaTensorProviderPolicies,
+    CudaTensorProviders,
 };
 /// Select original convolution and attention providers for multiple phases
 /// sharing one tensor module, cuDNN owner and optional bounded SDPA cache.

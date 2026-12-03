@@ -168,7 +168,22 @@ impl Default for WanPipelineOptions {
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct WanVaePolicy {
+    pub workspace_bytes: u64,
+    pub spatial_attention: ferrum_types::SpatialAttentionProfile,
+}
+
 impl WanPipelineOptions {
+    pub(super) fn vae_policy(self, default_workspace: u64) -> WanVaePolicy {
+        WanVaePolicy {
+            workspace_bytes: self
+                .vae_convolution_workspace_bytes
+                .unwrap_or(default_workspace),
+            spatial_attention: self.vae_spatial_attention,
+        }
+    }
+
     pub fn validate(self) -> Result<()> {
         self.sampling.validate()?;
         if let WanPoseCacheConfig::Cpu { capacity_bytes, .. }
@@ -190,6 +205,7 @@ struct WanGeometryProfile {
     width: u32,
     height: u32,
     num_frames: u32,
+    vae_spatial_attention: Option<ferrum_types::SpatialAttentionProfile>,
     vae_convolution_workspace_bytes: Option<u64>,
     context_window: Option<ferrum_models::wan::animate2::sampling::WanContextWindow>,
     pose_cache: WanPoseCacheConfig,
@@ -205,6 +221,9 @@ impl WanGeometryProfile {
         options.vae_convolution_workspace_bytes = self
             .vae_convolution_workspace_bytes
             .or(options.vae_convolution_workspace_bytes);
+        options.vae_spatial_attention = self
+            .vae_spatial_attention
+            .unwrap_or(options.vae_spatial_attention);
         options.sampling.context_window = self.context_window;
         options.pose_cache = self.pose_cache;
         options.retain_dit_between_requests = self.retain_dit_between_requests;
@@ -244,6 +263,17 @@ impl WanGeometryProfiles {
             .iter()
             .find(|profile| profile.geometry() == (width, height, frames))
             .map_or(base, |profile| profile.apply(base))
+    }
+
+    pub(super) fn vae_policies(
+        &self,
+        base: WanPipelineOptions,
+        default_workspace: u64,
+    ) -> std::collections::BTreeSet<WanVaePolicy> {
+        std::iter::once(base)
+            .chain(self.0.iter().map(|profile| profile.apply(base)))
+            .map(|options| options.vae_policy(default_workspace))
+            .collect()
     }
 
     pub(super) fn convolution_workspace_limits(&self, base: WanPipelineOptions) -> Vec<u64> {
@@ -372,6 +402,35 @@ mod pin_tests {
             zero.cuda_config(base, &cuda).unwrap().workspace_bytes,
             cuda.workspace_bytes
         );
+    }
+
+    #[test]
+    fn geometry_spatial_policy_inherits_each_unspecified_setting() {
+        use ferrum_types::SpatialAttentionProfile::{CublasF32, OnlineF32};
+        let base: WanPipelineOptions = serde_json::from_value(serde_json::json!({
+            "vae_spatial_attention": "cublas_f32", "vae_convolution_workspace_bytes": 128
+        }))
+        .unwrap();
+        let profiles: WanGeometryProfiles = serde_json::from_value(serde_json::json!([
+            {"width": 32, "height": 32, "num_frames": 5, "pose_cache": {"store": "off"}, "retain_dit_between_requests": false, "vae_spatial_attention": "online_f32"},
+            {"width": 32, "height": 48, "num_frames": 5, "pose_cache": {"store": "off"}, "retain_dit_between_requests": false, "vae_convolution_workspace_bytes": 0}
+        ])).unwrap();
+        let policies = profiles.vae_policies(base, 64);
+        for (height, workspace_bytes, spatial_attention) in [
+            (32, 128, OnlineF32),
+            (48, 0, CublasF32),
+            (64, 128, CublasF32),
+        ] {
+            let selected = profiles.select(base, 32, height, 5).vae_policy(64);
+            assert_eq!(
+                selected,
+                WanVaePolicy {
+                    workspace_bytes,
+                    spatial_attention
+                }
+            );
+            assert!(policies.contains(&selected));
+        }
     }
 
     #[test]

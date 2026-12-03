@@ -253,6 +253,19 @@ mod tests {
                 window
             );
             assert_eq!(options.retain_dit_between_requests, resident);
+            let landscape = (w, h, f) == (1024, 576, 121);
+            assert_eq!(
+                options.vae_convolution_workspace_bytes,
+                landscape.then_some(2 << 30)
+            );
+            assert_eq!(
+                options.vae_spatial_attention,
+                if landscape {
+                    ferrum_types::SpatialAttentionProfile::CublasF32
+                } else {
+                    ferrum_types::SpatialAttentionProfile::OnlineF32
+                }
+            );
             match options.pose_cache {
                 WanPoseCacheConfig::Cpu { capacity_bytes, .. } if window.is_some() => {
                     assert_eq!(capacity_bytes, bytes)

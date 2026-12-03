@@ -45,8 +45,9 @@ pub use conv_transpose2d_f32::NUMERICAL_PROFILE_ID as CONV_TRANSPOSE2D_F32_NUMER
 pub(super) use cudnn_composition::providers as providers_with_cudnn_selection;
 pub use cudnn_composition::{
     providers_with_conv_workspaces as cuda_vnext_providers_with_conv_workspaces,
-    providers_with_policies as cuda_vnext_providers_with_policies, CudaCudnnOperation,
-    CudaTensorProviderPolicies, CudaTensorProviders,
+    providers_with_policies as cuda_vnext_providers_with_policies,
+    providers_with_spatial_alternatives as cuda_vnext_providers_with_spatial_alternatives,
+    CudaCudnnOperation, CudaTensorProviderPolicies, CudaTensorProviders,
 };
 mod head_axis_pack;
 mod head_fp8_roundtrip_bf16;
