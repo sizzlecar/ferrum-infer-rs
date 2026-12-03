@@ -6,7 +6,7 @@ use ferrum_runtime::{
 use std::{ops::Range, sync::Arc};
 mod readbacks;
 mod window;
-pub use window::HostPoseWindowFill;
+pub use window::{HostPoseWindowFill, HostWindowPreparation, PreparedHostWindow};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PackedLayout {
@@ -24,14 +24,19 @@ pub enum PoseCacheDtype {
 }
 impl PoseCacheDtype {
     pub fn block_bytes(self, window: &PoseWindowKey) -> Result<usize, VNextError> {
+        self.bytes_for_rows(window.rows, window.hidden)
+    }
+
+    fn bytes_for_rows(self, rows: usize, hidden: usize) -> Result<usize, VNextError> {
+        let elements = rows
+            .checked_mul(hidden)
+            .ok_or_else(|| invalid("pose size overflow"))?;
         let bytes = match self {
-            Self::Bf16 => window.elements.checked_mul(2),
+            Self::Bf16 => elements.checked_mul(2),
             Self::Int8ConvRot => {
-                ComfyConvRotRowCodec::new(window.hidden).map_err(invalid)?;
-                window
-                    .rows
-                    .checked_mul(4)
-                    .and_then(|scales| window.elements.checked_add(scales))
+                ComfyConvRotRowCodec::new(hidden).map_err(invalid)?;
+                rows.checked_mul(4)
+                    .and_then(|scales| elements.checked_add(scales))
             }
         };
         bytes.ok_or_else(|| invalid("encoded block byte extent overflow"))
@@ -41,8 +46,9 @@ impl PoseCacheDtype {
 /// Host storage retains accounted BF16 blocks or INT8 codes with per-token scales.
 /// A BF16 read shares its backing. An INT8 read decodes into an admitted projection
 /// input. A GPU upload can borrow both encoded payloads directly.
+#[derive(Clone)]
 pub struct HostPoseStorage {
-    host: HostMemoryAccount,
+    host: Arc<HostMemoryAccount>,
     projection_input: ProgramValueId,
     pub(super) dtype: PoseCacheDtype,
     layout: PackedLayout,
@@ -56,7 +62,7 @@ impl HostPoseStorage {
         dtype: PoseCacheDtype,
     ) -> Self {
         Self {
-            host,
+            host: Arc::new(host),
             projection_input,
             dtype,
             layout: PackedLayout::Block,

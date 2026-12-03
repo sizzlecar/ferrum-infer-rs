@@ -11,6 +11,89 @@ pub struct HostPoseWindowFill<'a> {
     stride: usize,
     completed: usize,
     selected: bool,
+    next_preparation_issued: bool,
+}
+
+/// An empty transfer destination for one actual upcoming window. It carries no
+/// cache identity: only the normal selection with a content hash can publish it.
+pub struct HostWindowPreparation {
+    storage: HostPoseStorage,
+    frames: Range<usize>,
+    tokens_per_frame: usize,
+    hidden: usize,
+    layers: usize,
+    rows: usize,
+    length: usize,
+    physical: usize,
+}
+
+pub struct PreparedHostWindow {
+    plan: HostWindowPreparation,
+    buffer: ManagedHostBuffer,
+}
+
+impl PreparedHostWindow {
+    pub fn physical_bytes(&self) -> usize {
+        self.plan.physical
+    }
+
+    pub fn matches(&self, key: &PoseWindowKey) -> bool {
+        self.plan.tokens_per_frame == key.tokens_per_frame
+            && self.plan.hidden == key.hidden
+            && key.frames.iter().copied().eq(self.plan.frames.clone())
+    }
+
+    pub fn into_retirement(self) -> HostPoseBlock {
+        HostPoseBlock(HostPoseAllocation::Block(self.buffer.freeze()))
+    }
+}
+
+impl HostWindowPreparation {
+    pub fn prepare(self) -> Result<PreparedHostWindow, VNextError> {
+        self.prepare_with(HostPoseStorage::finish)
+    }
+
+    fn prepare_with(
+        self,
+        register: impl FnOnce(
+            &HostPoseStorage,
+            ManagedHostBytes,
+        ) -> Result<ManagedHostBytes, VNextError>,
+    ) -> Result<PreparedHostWindow, VNextError> {
+        let buffer = self
+            .storage
+            .allocate_window(self.rows, self.layers, self.length, register)?;
+        Ok(PreparedHostWindow { plan: self, buffer })
+    }
+}
+
+impl HostPoseStorage {
+    fn allocate_window(
+        &self,
+        rows: usize,
+        layers: usize,
+        length: usize,
+        register: impl FnOnce(
+            &HostPoseStorage,
+            ManagedHostBytes,
+        ) -> Result<ManagedHostBytes, VNextError>,
+    ) -> Result<ManagedHostBuffer, VNextError> {
+        let start =
+            tracing::enabled!(target: "ferrum_models::wan::pose_archive", tracing::Level::DEBUG)
+                .then(std::time::Instant::now);
+        let target = self
+            .host
+            .allocate_zeroed(HostMemoryClass::InputPreprocess, length)
+            .map_err(invalid)?;
+        if let Some(start) = start {
+            tracing::debug!(target: "ferrum_models::wan::pose_archive",
+                rows, layers, bytes = length, allocate_zeroed_us = start.elapsed().as_micros(),
+                "allocated cold Wan pose window before registration");
+        }
+        register(self, target.freeze())?
+            .try_thaw()
+            .map_err(|_| invalid("new pose window has shared ownership"))
+    }
 }
 
 impl<'a> PoseCacheFill<'a, HostPoseStorage> {
@@ -20,6 +103,24 @@ impl<'a> PoseCacheFill<'a, HostPoseStorage> {
 
     fn begin_window_with(
         self,
+        register: impl FnOnce(
+            &HostPoseStorage,
+            ManagedHostBytes,
+        ) -> Result<ManagedHostBytes, VNextError>,
+    ) -> Result<HostPoseWindowFill<'a>, VNextError> {
+        self.begin_window_with_preparation(&mut None, register)
+    }
+
+    pub fn begin_prepared_window(
+        self,
+        prepared: &mut Option<PreparedHostWindow>,
+    ) -> Result<HostPoseWindowFill<'a>, VNextError> {
+        self.begin_window_with_preparation(prepared, HostPoseStorage::finish)
+    }
+
+    fn begin_window_with_preparation(
+        self,
+        prepared: &mut Option<PreparedHostWindow>,
         register: impl FnOnce(
             &HostPoseStorage,
             ManagedHostBytes,
@@ -35,24 +136,31 @@ impl<'a> PoseCacheFill<'a, HostPoseStorage> {
             .checked_mul(layers)
             .ok_or_else(|| invalid("window size overflow"))?;
         let codes = self.window.key.elements();
-        let start =
-            tracing::enabled!(target: "ferrum_models::wan::pose_archive", tracing::Level::DEBUG)
-                .then(std::time::Instant::now);
-        let target = storage
-            .host
-            .allocate_zeroed(HostMemoryClass::InputPreprocess, length)
-            .map_err(invalid)?;
-        if let Some(start) = start {
+        let target = if let Some(ready) = prepared.as_ref() {
+            if !ready.matches(&self.window.key)
+                || ready.plan.layers != layers
+                || ready.buffer.len() != length
+                || !Arc::ptr_eq(&storage.host, &ready.plan.storage.host)
+            {
+                return Err(invalid("prepared window does not match the selected fill"));
+            }
+            #[cfg(feature = "cuda")]
+            match (&storage.pin, &ready.plan.storage.pin) {
+                (None, None) => {}
+                (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+                _ => {
+                    return Err(invalid(
+                        "prepared window belongs to a different CUDA runtime",
+                    ))
+                }
+            }
             tracing::debug!(target: "ferrum_models::wan::pose_archive",
-                rows = self.window.key.rows(), layers, bytes = length,
-                allocate_zeroed_us = start.elapsed().as_micros(),
-                "allocated cold Wan pose window before registration");
-        }
-        // Registration attaches to this allocation but does not hold a byte view.
-        // No layer target or external view has been published yet.
-        let target = register(storage, target.freeze())?
-            .try_thaw()
-            .map_err(|_| invalid("new pose window has shared ownership"))?;
+                first_frame = ready.plan.frames.start, end_frame = ready.plan.frames.end,
+                physical_bytes = ready.physical_bytes(), "adopted prepared Wan pose window");
+            prepared.take().expect("selected preparation").buffer
+        } else {
+            storage.allocate_window(self.window.key.rows, layers, length, register)?
+        };
         Ok(HostPoseWindowFill {
             fill: Some(self),
             target: Some(target),
@@ -61,11 +169,58 @@ impl<'a> PoseCacheFill<'a, HostPoseStorage> {
             stride,
             completed: 0,
             selected: false,
+            next_preparation_issued: false,
         })
     }
 }
 
 impl HostPoseWindowFill<'_> {
+    /// Schedule at most one additional owner, only after this writer has its
+    /// own allocation. No speculative LRU change or eviction is permitted.
+    pub fn next_window_preparation(
+        &mut self,
+        frames: Range<usize>,
+    ) -> Option<HostWindowPreparation> {
+        let fill = self.fill.as_ref()?;
+        let key = &fill.window.key;
+        let cache = &fill.cache;
+        let same_frames = |k: &PoseWindowKey| k.frames.iter().copied().eq(frames.clone());
+        if self.next_preparation_issued
+            || frames.is_empty()
+            || same_frames(key)
+            || cache.windows.iter().any(|w| same_frames(&w.key))
+        {
+            return None;
+        }
+        let rows = frames.len().checked_mul(key.tokens_per_frame)?;
+        let length = cache
+            .storage
+            .dtype
+            .bytes_for_rows(rows, key.hidden)
+            .ok()?
+            .checked_mul(self.layers)?;
+        let physical = cache.storage.host.backing_bytes(length).ok()?;
+        if cache
+            .used
+            .checked_add(fill.window.bytes)?
+            .checked_add(physical)?
+            > cache.capacity
+        {
+            return None;
+        }
+        self.next_preparation_issued = true;
+        Some(HostWindowPreparation {
+            storage: cache.storage.clone(),
+            frames,
+            tokens_per_frame: key.tokens_per_frame,
+            hidden: key.hidden,
+            layers: self.layers,
+            rows,
+            length,
+            physical,
+        })
+    }
+
     /// Both returned ranges are relative to this exclusive whole-window target.
     pub fn layer_target(
         &mut self,

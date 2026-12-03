@@ -213,6 +213,7 @@ impl WanDit {
             dst,
             cancelled,
             &mut RequestTimestepProjections::default(),
+            None,
         )
     }
 
@@ -228,6 +229,7 @@ impl WanDit {
         dst: &mut [f32],
         cancelled: &AtomicBool,
         times: &mut RequestTimestepProjections,
+        next_pose_frames: Option<std::ops::Range<usize>>,
     ) -> Result<WanDitStep> {
         let g = window.grid;
         let rows = g.rows()?;
@@ -312,7 +314,7 @@ impl WanDit {
             let select_start =
                 tracing::enabled!(target: "ferrum_engine::wan_stages", tracing::Level::DEBUG)
                     .then(Instant::now);
-            let selected = cache.select(key, raw.windowed)?;
+            let selected = cache.select(key, raw.windowed, next_pose_frames)?;
             trace_cold_setup = select_start.is_some() && !selected.hit();
             let selected_at = trace_cold_setup.then(Instant::now);
             if !selected.hit() {

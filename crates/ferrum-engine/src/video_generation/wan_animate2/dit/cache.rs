@@ -27,7 +27,9 @@ use half::bf16;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 mod cold;
+mod lookahead;
 mod uploads;
+use lookahead::WindowRegistration;
 use uploads::HostUploads;
 type Failure = ConditioningFailure;
 type Result<T> = std::result::Result<T, Failure>;
@@ -57,6 +59,7 @@ pub struct WanDitCache {
     storage: Storage,
     pending_retirement: Vec<Retirement>,
     uploads: HostUploads,
+    prepared_window: Option<PreparedHostWindow>,
 }
 enum Storage {
     Off,
@@ -81,6 +84,7 @@ impl WanDitCache {
             storage: Storage::Off,
             pending_retirement: vec![],
             uploads: HostUploads::default(),
+            prepared_window: None,
             transfers: WanPoseTransferTimings::default(),
         }
     }
@@ -111,11 +115,14 @@ impl WanDitCache {
         .map_err(prep)?;
         let store = match layout {
             WanPoseReadbackLayout::PerLayer => store.retain_packed_readbacks(),
-            WanPoseReadbackLayout::Window => store.packed_windows(),
+            WanPoseReadbackLayout::Window | WanPoseReadbackLayout::WindowLookahead => {
+                store.packed_windows()
+            }
         };
         Ok(Self {
             pending_retirement: vec![],
             uploads: HostUploads::default(),
+            prepared_window: None,
             transfers: WanPoseTransferTimings::default(),
             storage: Storage::Host(
                 dtype,
@@ -128,6 +135,7 @@ impl WanDitCache {
         Ok(Self {
             pending_retirement: vec![],
             uploads: HostUploads::default(),
+            prepared_window: None,
             transfers: WanPoseTransferTimings::default(),
             storage: Storage::Gpu(
                 dtype,
@@ -136,12 +144,17 @@ impl WanDitCache {
         })
     }
     pub fn resident_bytes(&self) -> usize {
-        match &self.storage {
-            Storage::Off => 0,
-            Storage::Failed(bytes, ..) => *bytes,
-            Storage::Host(.., c) => c.resident_bytes(),
-            Storage::Gpu(_, c) => c.resident_bytes(),
-        }
+        let ready = self
+            .prepared_window
+            .as_ref()
+            .map_or(0, PreparedHostWindow::physical_bytes);
+        ready
+            + match &self.storage {
+                Storage::Off => 0,
+                Storage::Failed(bytes, ..) => *bytes,
+                Storage::Host(.., c) => c.resident_bytes(),
+                Storage::Gpu(_, c) => c.resident_bytes(),
+            }
     }
     fn drain_retirements(&mut self, before: usize) -> Result<()> {
         if let Storage::Failed(_, msg, owner) = &self.storage {
@@ -152,6 +165,10 @@ impl WanDitCache {
                 let msg = e.to_string();
                 self.pending_retirement
                     .push(Retirement::Uploads(std::mem::take(&mut self.uploads)));
+                if let Some(prepared) = self.prepared_window.take() {
+                    self.pending_retirement
+                        .push(Retirement::Host(vec![prepared.into_retirement()]));
+                }
                 let rest = std::mem::take(&mut self.pending_retirement);
                 let active = std::mem::replace(&mut self.storage, Storage::Off);
                 let owner = Arc::new(Mutex::new((e, rest, active)));
@@ -166,6 +183,10 @@ impl WanDitCache {
     /// entries and any contexts or pinned Host allocations they still own.
     pub fn retire(&mut self) -> Result<()> {
         let bytes = self.resident_bytes();
+        if let Some(window) = self.prepared_window.take() {
+            self.pending_retirement
+                .push(Retirement::Host(vec![window.into_retirement()]));
+        }
         if let Storage::Failed(_, msg, owner) = &self.storage {
             return Err(retain(msg.clone(), owner.clone()));
         }
@@ -183,8 +204,22 @@ impl WanDitCache {
             .push(Retirement::Uploads(std::mem::take(&mut self.uploads)));
         self.drain_retirements(bytes)
     }
-    pub(super) fn select(&mut self, key: PoseWindowKey, windowed: bool) -> Result<PoseStep<'_>> {
+    pub(super) fn select(
+        &mut self,
+        key: PoseWindowKey,
+        windowed: bool,
+        next_frames: Option<std::ops::Range<usize>>,
+    ) -> Result<PoseStep<'_>> {
         let before = self.resident_bytes();
+        if self
+            .prepared_window
+            .as_ref()
+            .is_some_and(|w| !w.matches(&key))
+        {
+            let window = self.prepared_window.take().expect("mismatched preparation");
+            self.pending_retirement
+                .push(Retirement::Host(vec![window.into_retirement()]));
+        }
         match &mut self.storage {
             Storage::Host(.., c) => {
                 let blocks = c.take_evictions(&key).map_err(prep)?;
@@ -201,6 +236,7 @@ impl WanDitCache {
             _ => {}
         }
         self.drain_retirements(before)?;
+        let mut registration = None;
         let route = match &mut self.storage {
             Storage::Failed(..) => unreachable!("failed retirement blocks selection"),
             Storage::Off => Route::Off,
@@ -210,6 +246,17 @@ impl WanDitCache {
                     h,
                     pending: None,
                 },
+                PoseCacheSelection::Miss(fill)
+                    if *layout == WanPoseReadbackLayout::WindowLookahead =>
+                {
+                    let mut writer = fill
+                        .begin_prepared_window(&mut self.prepared_window)
+                        .map_err(prep)?;
+                    registration = next_frames
+                        .and_then(|frames| writer.next_window_preparation(frames))
+                        .and_then(WindowRegistration::start);
+                    Route::HostWindow(writer)
+                }
                 PoseCacheSelection::Miss(fill) if *layout == WanPoseReadbackLayout::Window => {
                     Route::HostWindow(fill.begin_window().map_err(prep)?)
                 }
@@ -223,6 +270,9 @@ impl WanDitCache {
                 },
             },
         };
+        if let Some(unused) = self.prepared_window.take() {
+            Retirement::Host(vec![unused.into_retirement()]).close()?;
+        }
         let fill_phase = match &route {
             Route::HostWindow(_) => {
                 DevicePosePhase::populate_for_context(PoseCacheDtype::Int8ConvRot, windowed)
@@ -239,6 +289,8 @@ impl WanDitCache {
             abandoned: &mut self.pending_retirement,
             transfers: &mut self.transfers,
             uploads: &mut self.uploads,
+            registration,
+            prepared_window: &mut self.prepared_window,
         })
     }
 }
@@ -249,6 +301,8 @@ pub(super) struct PoseStep<'a> {
     abandoned: &'a mut Vec<Retirement>,
     transfers: &'a mut WanPoseTransferTimings,
     uploads: &'a mut HostUploads,
+    registration: Option<WindowRegistration>,
+    prepared_window: &'a mut Option<PreparedHostWindow>,
 }
 enum Route<'a> {
     Off,
@@ -585,7 +639,11 @@ impl PoseStep<'_> {
     }
     pub(super) fn commit(mut self) -> Result<()> {
         if let Route::HostWindow(fill) = &mut self.route {
-            return fill.commit().map_err(prep);
+            fill.commit().map_err(prep)?;
+            if let Some(registration) = self.registration.take() {
+                *self.prepared_window = registration.finish()?;
+            }
+            return Ok(());
         }
         let complete = match &self.route {
             Route::GpuFill { fill, .. } => fill.is_complete(),
@@ -607,6 +665,15 @@ impl PoseStep<'_> {
 }
 impl Drop for PoseStep<'_> {
     fn drop(&mut self) {
+        if let Some(registration) = self.registration.take() {
+            match registration.finish() {
+                Ok(Some(window)) => self
+                    .abandoned
+                    .push(Retirement::Host(vec![window.into_retirement()])),
+                Ok(None) => {}
+                Err(error) => self.abandoned.push(Retirement::Failed(error)),
+            }
+        }
         if let Err(e) = self.cold.close() {
             self.abandoned.push(Retirement::Failed(e));
         }

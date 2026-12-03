@@ -253,6 +253,7 @@ fn advance(
         .options
         .sampling
         .pose_active(step, cont.pose_start, cont.pose_end);
+    let mut following_windows = cont.sampling.plan().windows().skip(1);
     let denoised =
         cont.sampling
             .predict_denoised::<ConditioningFailure>(scope, |window, latent, out| {
@@ -289,6 +290,9 @@ fn advance(
                     out,
                     &context.cancelled,
                     &mut cont.timesteps,
+                    following_windows
+                        .next()
+                        .map(|w| w.offset_conditioning_indices(NonZeroUsize::MIN)),
                 )?;
                 Ok(())
             });

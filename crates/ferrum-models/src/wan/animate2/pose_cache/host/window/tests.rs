@@ -153,3 +153,185 @@ fn cancel_incomplete_directed_readback_withdraws_the_entire_owner() {
     retained.pop().unwrap().try_retire_native().unwrap();
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }
+
+fn write_layer(writer: &mut HostPoseWindowFill<'_>, index: usize, marker: u8) {
+    let (buf, codes, scales) = writer.layer_target(index).unwrap();
+    buf.as_mut()[codes].fill(marker);
+    buf.as_mut()[scales].fill(marker + 1);
+    writer.complete_layer(index).unwrap();
+}
+
+#[test]
+fn upcoming_window_is_accounted_once_and_committed_under_its_actual_key() {
+    let host = host();
+    let a = PoseWindowKey::new([7; 32], vec![0], 1, 256).unwrap();
+    let b = PoseWindowKey::new([8; 32], vec![1, 2], 1, 256).unwrap();
+    let layers = 2;
+    let physical = |key: &PoseWindowKey| {
+        host.backing_bytes(layers * PoseCacheDtype::Int8ConvRot.block_bytes(key).unwrap())
+            .unwrap()
+    };
+    let capacity = physical(&a) + physical(&b);
+    let mut cache = cache(&host, layers, capacity);
+    let PoseCacheSelection::Miss(fill) = cache.select(a.clone()).unwrap() else {
+        panic!()
+    };
+    let mut writer = fill.begin_window().unwrap();
+    assert!(writer.next_window_preparation(0..1).is_none());
+    assert!(writer.next_window_preparation(2..2).is_none());
+    assert!(writer.next_window_preparation(1..100).is_none());
+    let plan = writer.next_window_preparation(1..3).unwrap();
+    assert!(writer.next_window_preparation(1..3).is_none());
+    let registrations = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let (ready, registered) = std::sync::mpsc::sync_channel(0);
+    let (resume, computing) = std::sync::mpsc::sync_channel(0);
+    let task = {
+        let registrations = registrations.clone();
+        let releases = releases.clone();
+        std::thread::spawn(move || {
+            plan.prepare_with(|_, bytes| {
+                bytes.try_register_native(1, |_, _| {
+                    registrations.fetch_add(1, Ordering::SeqCst);
+                    ready.send(()).unwrap();
+                    computing.recv().unwrap();
+                    Ok(Releases(releases))
+                })?;
+                Ok(bytes)
+            })
+        })
+    };
+    registered.recv().unwrap();
+    assert_eq!(host.usage().unwrap().allocated_bytes(), capacity);
+    for i in 0..layers {
+        write_layer(&mut writer, i, 8);
+    }
+    writer.commit().unwrap();
+    drop(writer);
+    resume.send(()).unwrap();
+    let mut prepared = Some(task.join().unwrap().unwrap());
+    assert_eq!(cache.resident_bytes(), physical(&a));
+    assert!(prepared.as_ref().unwrap().matches(&b));
+    let PoseCacheSelection::Miss(fill) = cache.select(b.clone()).unwrap() else {
+        panic!()
+    };
+    let mut writer = fill.begin_prepared_window(&mut prepared).unwrap();
+    assert!(prepared.is_none());
+    assert!(writer.next_window_preparation(0..1).is_none());
+    assert!(writer.next_window_preparation(3..4).is_none()); // Would require eviction.
+    for i in 0..layers {
+        write_layer(&mut writer, i, 10 + i as u8);
+    }
+    writer.commit().unwrap();
+    drop(writer);
+    assert_eq!(cache.resident_bytes(), capacity);
+    assert_eq!(host.usage().unwrap().allocated_bytes(), capacity);
+    let PoseCacheSelection::Hit(hit) = cache.select(b.clone()).unwrap() else {
+        panic!()
+    };
+    for i in 0..layers {
+        let data = hit.encoded(i).unwrap();
+        assert_eq!(data.codes().bytes(), vec![10 + i as u8; b.elements()]);
+        assert_eq!(data.scales().bytes(), vec![11 + i as u8; b.rows() * 4]);
+    }
+    assert_eq!(registrations.load(Ordering::SeqCst), 1);
+    for owner in cache.into_blocks() {
+        owner.try_retire_native().unwrap();
+    }
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
+fn failed_or_unused_preparation_preserves_selection_and_refunds_native_owner() {
+    let host = host();
+    let key = PoseWindowKey::new([7; 32], vec![0], 1, 256).unwrap();
+    let mut cache = cache(&host, 2, 32 << 10);
+    let PoseCacheSelection::Miss(fill) = cache.select(key.clone()).unwrap() else {
+        panic!()
+    };
+    let mut writer = fill.begin_window().unwrap();
+    let one = host.usage().unwrap().allocated_bytes();
+    let plan = writer.next_window_preparation(2..4).unwrap();
+    assert!(plan
+        .prepare_with(|_, _| Err(invalid("registration failed")))
+        .is_err());
+    assert_eq!(host.usage().unwrap().allocated_bytes(), one);
+    for owner in writer.into_uncommitted_blocks() {
+        owner.try_retire_native().unwrap();
+    }
+    let PoseCacheSelection::Miss(fill) = cache.select(key.clone()).unwrap() else {
+        panic!()
+    };
+    let mut writer = fill.begin_window().unwrap();
+    let plan = writer.next_window_preparation(2..4).unwrap();
+    let releases = Arc::new(AtomicUsize::new(0));
+    let future = plan
+        .prepare_with(|_, bytes| {
+            bytes.try_register_native(1, |_, _| Ok(Releases(releases.clone())))?;
+            Ok(bytes)
+        })
+        .unwrap();
+    assert!(!future.matches(&key));
+    for owner in writer.into_uncommitted_blocks() {
+        owner.try_retire_native().unwrap();
+    }
+    assert_eq!(cache.resident_bytes(), 0);
+    let mut pending = Some(future);
+    let mut other = self::cache(&host, 2, 32 << 10);
+    let matching_frames = PoseWindowKey::new([8; 32], vec![2, 3], 1, 256).unwrap();
+    let PoseCacheSelection::Miss(foreign) = other.select(matching_frames).unwrap() else {
+        panic!()
+    };
+    assert!(foreign.begin_prepared_window(&mut pending).is_err());
+    let PoseCacheSelection::Miss(wrong) = cache.select(key).unwrap() else {
+        panic!()
+    };
+    assert!(wrong.begin_prepared_window(&mut pending).is_err());
+    pending
+        .take()
+        .unwrap()
+        .into_retirement()
+        .try_retire_native()
+        .unwrap();
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
+fn exhausted_host_budget_defers_the_next_window_without_displacing_current() {
+    let host = host();
+    let mut cache = cache(&host, 2, 32 << 10);
+    let key = PoseWindowKey::new([1; 32], vec![0], 1, 256).unwrap();
+    let PoseCacheSelection::Miss(fill) = cache.select(key).unwrap() else {
+        panic!()
+    };
+    let mut writer = fill.begin_window().unwrap();
+    let current = host.usage().unwrap().allocated_bytes();
+    let reserved = host
+        .reserve(HostMemoryClass::InputPreprocess, 52 << 10)
+        .unwrap();
+    let planned = writer.next_window_preparation(1..3).unwrap();
+    assert!(planned.prepare().is_err());
+    assert_eq!(host.usage().unwrap().allocated_bytes(), current);
+    drop(reserved);
+    for i in 0..2 {
+        write_layer(&mut writer, i, 5);
+    }
+    writer.commit().unwrap();
+    drop(writer);
+    let next = PoseWindowKey::new([2; 32], vec![1, 2], 1, 256).unwrap();
+    let PoseCacheSelection::Miss(fill) = cache.select(next).unwrap() else {
+        panic!()
+    };
+    for owner in fill
+        .begin_window()
+        .unwrap()
+        .into_uncommitted_blocks()
+        .into_iter()
+        .chain(cache.into_blocks())
+    {
+        owner.try_retire_native().unwrap();
+    }
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}

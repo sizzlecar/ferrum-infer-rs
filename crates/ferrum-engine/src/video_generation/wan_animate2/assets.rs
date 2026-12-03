@@ -104,6 +104,7 @@ pub enum WanPoseReadbackLayout {
     #[default]
     PerLayer,
     Window,
+    WindowLookahead,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -213,7 +214,7 @@ impl WanPipelineOptions {
             "fused Wan modulation LayerNorm requires feature cuda-layer-norm-f32-affine-bf16-io"
         );
         if let WanPoseCacheConfig::Cpu {
-            readback_layout: WanPoseReadbackLayout::Window,
+            readback_layout: WanPoseReadbackLayout::Window | WanPoseReadbackLayout::WindowLookahead,
             dtype,
             ..
         } = self.pose_cache
@@ -467,10 +468,13 @@ mod pin_tests {
                 ..
             }
         ));
-        cache["readback_layout"] = "window".into();
-        config(cache.clone()).unwrap().validate().unwrap();
-        cache["dtype"] = "bf16".into();
-        assert!(config(cache.clone()).unwrap().validate().is_err());
+        for layout in ["window", "window_lookahead"] {
+            cache["readback_layout"] = layout.into();
+            config(cache.clone()).unwrap().validate().unwrap();
+            let mut bf16 = cache.clone();
+            bf16["dtype"] = "bf16".into();
+            assert!(config(bf16).unwrap().validate().is_err());
+        }
         cache["store"] = "gpu".into();
         assert!(config(cache).is_err());
     }
