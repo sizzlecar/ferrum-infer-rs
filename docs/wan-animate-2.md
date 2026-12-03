@@ -50,7 +50,7 @@ The default geometry is 480 × 832 at 24 fps for 81 frames. Width and height mus
 | 1024 × 576 | 121 | 9 / 3 | CPU, 20 GiB | No |
 | 480 × 832 | 121 | 21 / 8 | CPU, 13 GiB | No |
 
-All three geometries produced full-length decodable H.264/AAC clips on the RTX 5090. At 480 × 832, BF16 CLI and HTTP outputs matched byte for byte for both 81 and 121 frames. For 81 frames, peak process RSS reached 25.94 GiB in the CLI and 24.29 GiB in the server, above the 20 GiB target. The 1024 × 576 release CLI used 25.70 GiB against a 32 GiB target, with HTTP parity pending.
+All three geometries produced full-length decodable H.264/AAC clips on the RTX 5090. At 480 × 832, BF16 CLI and HTTP outputs matched byte for byte for both 81 and 121 frames. Limiting each DiT weight mapping to its materialization reduced peak server RSS from 24.29 to 11.48 GiB on the same 81-frame request, within the 20 GiB target. The 1024 × 576 release CLI used 25.70 GiB against a 32 GiB target, with HTTP parity pending.
 
 Comparison with the original driving soundtracks found a stereo sample-ordering error in the initial clips from all three geometries. The correction passed a real-media PCM regression. Full CLI and HTTP renders with corrected driving and continuation audio, paired performance measurements and repeated-request tests are still in progress. See the [qualification log](goal-wan-animate-2-5090.zh.md).
 
