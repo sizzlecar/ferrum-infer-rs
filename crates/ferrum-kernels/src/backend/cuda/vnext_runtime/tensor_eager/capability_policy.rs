@@ -92,6 +92,7 @@ pub(crate) fn validate(capabilities: &BTreeSet<CapabilityId>) -> Result<(), Stri
                 | ferrum_runtime::ROW_SELECTED_ADDCMUL_FMA_BF16_CAPABILITY_ID
                 | ferrum_runtime::BATCHED_SUFFIX_APPEND_F32_CAPABILITY_ID
                 | ferrum_runtime::LAYER_NORM_F32_CAPABILITY_ID
+                | ferrum_runtime::LAYER_NORM_F32_AFFINE_BF16_IO_CAPABILITY_ID
                 | ferrum_runtime::CONV2D_F32_CAPABILITY_ID
                 | ferrum_runtime::CONV3D_F32_CAPABILITY_ID
                 | ferrum_runtime::CONV_TRANSPOSE2D_F32_CAPABILITY_ID

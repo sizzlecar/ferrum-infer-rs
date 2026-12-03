@@ -129,6 +129,8 @@ pub use tensor_dense_bf16::{
     NUMERICAL_PROFILE_ID as CUDA_DENSE_BF16_NUMERICAL_PROFILE_ID,
     NUMERICAL_PROFILE_IDENTITY as CUDA_DENSE_BF16_NUMERICAL_PROFILE_IDENTITY,
 };
+#[cfg(feature = "cuda-layer-norm-f32-affine-bf16-io")]
+pub use tensor_silu::cuda_vnext_layer_norm_f32_affine_bf16_io_provider;
 pub use tensor_silu::{
     channelwise_f32_numerical_profile, cnn_f32_numerical_profile, cuda_vnext_cnn_f32_providers,
     cuda_vnext_cnn_f32_providers_with_fused_f32, cuda_vnext_cnn_f32_providers_with_native_options,

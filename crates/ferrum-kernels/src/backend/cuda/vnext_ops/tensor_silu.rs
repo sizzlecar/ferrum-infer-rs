@@ -68,6 +68,10 @@ mod signal_f32;
 pub use signal_f32::NUMERICAL_PROFILE as SIGNAL_F32_NUMERICAL_PROFILE_ID;
 mod head_rms_partial_rope_single_round_bf16;
 mod layer_norm_f32;
+#[cfg(feature = "cuda-layer-norm-f32-affine-bf16-io")]
+mod layer_norm_f32_affine_bf16_io;
+#[cfg(feature = "cuda-layer-norm-f32-affine-bf16-io")]
+pub use layer_norm_f32_affine_bf16_io::cuda_vnext_layer_norm_f32_affine_bf16_io_provider;
 mod packed_swiglu_bf16;
 mod row_selected_rms_modulation_bf16;
 pub use cnn_f32::numerical_profile as cnn_f32_numerical_profile;

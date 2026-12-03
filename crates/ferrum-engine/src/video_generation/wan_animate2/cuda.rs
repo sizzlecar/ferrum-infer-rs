@@ -37,7 +37,12 @@ impl VideoCudaFamily for WanCudaComposition {
     const OPAQUE_MEMORY_PROFILE: &'static str = "wan.animate2.product.cuda.v1";
     // Generation, cache transfer and weight initialization can overlap.
     const MAXIMUM_STREAMS: usize = 3;
-    fn configure_device(_: &mut CudaDeviceRuntimeConfig) -> Result<()> {
+    fn configure_device(config: &mut CudaDeviceRuntimeConfig) -> Result<()> {
+        if cfg!(feature = "cuda-layer-norm-f32-affine-bf16-io") {
+            config.capabilities.insert(CapabilityId::new(
+                LAYER_NORM_F32_AFFINE_BF16_IO_CAPABILITY_ID,
+            )?);
+        }
         Ok(())
     }
     fn register_providers(device: VideoCudaRuntime, c: &VideoCudaRuntimeConfig) -> Result<Self> {
@@ -123,6 +128,14 @@ impl WanCudaComposition {
             )?;
         providers.push(cuda_vnext_dense_f32_provider(&device.runtime)?);
         let mut contracts = operations::contracts()?;
+        #[cfg(feature = "cuda-layer-norm-f32-affine-bf16-io")]
+        {
+            providers.push(cuda_vnext_layer_norm_f32_affine_bf16_io_provider(
+                &device.runtime,
+                c.native_bytes,
+            )?);
+            contracts.push(Box::new(layer_norm_f32_affine_bf16_io_contract()?));
+        }
         if Self::needs_fused_spatial(vae_spatial_attention, vae_policies) {
             providers.push(cuda_vnext_cutlass_spatial_bf16_provider(
                 &device.runtime,
@@ -275,6 +288,7 @@ impl WanCudaComposition {
             opaque,
             Self::MAXIMUM_STREAMS,
             |d| {
+                Self::configure_device(d)?;
                 if Self::needs_fused_spatial(vae_spatial_attention, vae_policies) {
                     anyhow::ensure!(cfg!(feature = "cuda-cutlass-spatial-bf16-attention"), "cutlass_bf16 requires the cuda-cutlass-spatial-bf16-attention build and its pinned native artifact");
                     d.capabilities.insert(CapabilityId::new(
