@@ -268,7 +268,7 @@ fn time_projection(reference: &SafetensorsArchive, branch: &str) -> Result<Vec<b
         .map(|b| bf16::from_le_bytes([b[0], b[1]]))
         .collect())
 }
-fn close(session: TensorComponentSession<CudaDeviceRuntime>) -> Result<()> {
+pub(super) fn close(session: TensorComponentSession<CudaDeviceRuntime>) -> Result<()> {
     ensure!(
         matches!(
             session

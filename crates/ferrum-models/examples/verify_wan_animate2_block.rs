@@ -28,6 +28,23 @@ fn open(path: &Path) -> Result<SafetensorsArchive> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(feature = "cuda")]
+    if args.first().is_some_and(|a| a == "--windowed-int8-fill") {
+        let [_, model, cold, hit, cudnn] = args.as_slice() else {
+            anyhow::bail!("usage: --windowed-int8-fill MODEL COLD_CAPTURE HIT_CAPTURE CUDNN")
+        };
+        let cp = WanAnimate2Checkpoint::new(Arc::new(open(Path::new(model))?))?;
+        println!(
+            "{}",
+            full::verify_window_fill(
+                &cp,
+                &open(Path::new(cold))?,
+                &open(Path::new(hit))?,
+                Path::new(cudnn)
+            )?
+        );
+        return Ok(());
+    }
+    #[cfg(feature = "cuda")]
     if args.first().is_some_and(|a| a == "--cache-retirement") {
         use ferrum_models::wan::animate2::pose_cache::PoseCacheDtype;
         let [_, model, source, cudnn, mode] = args.as_slice() else {
