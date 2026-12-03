@@ -26,6 +26,7 @@ syn = { version = "2", features = ["full", "visit-mut"] }
 quote = "1"
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 half = { workspace = true }
 tempfile = "3"
 serde_yaml = "0.9"

@@ -204,26 +204,33 @@ async fn timeout_delete_does_not_claim_remote_gpu_is_terminal() {
             r#"{"id":"job_1","status":"queued"}"#,
             Duration::ZERO,
         ),
-        (
-            "200 OK",
-            r#"{"id":"job_1","status":"in_progress"}"#,
-            Duration::from_millis(100),
-        ),
         ("200 OK", r#"{"id":"job_1","deleted":true}"#, Duration::ZERO),
     ])
     .await;
-    client.timeout = Duration::from_millis(30);
+    client.timeout = Duration::from_secs(300);
+    client.poll_interval = Duration::from_secs(600);
     client.cancel_on_timeout = true;
     let directory = tempfile::tempdir().unwrap();
-    let observation = client
-        .request(
-            &request(),
-            directory.path().join("out.mp4"),
-            0,
-            0,
-            Instant::now(),
-        )
-        .await;
+    let output = directory.path().join("out.mp4");
+    let receipt = output.with_extension("submission.json");
+    let pending = tokio::spawn(async move {
+        client
+            .request(&request(), output, 0, 0, Instant::now())
+            .await
+    });
+    // A timeout after the server accepts a job must issue DELETE with its ID.
+    // Wait for that receipt before advancing the timer, even under build/test load.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !tokio::fs::try_exists(&receipt).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
+    let observation = pending.await.unwrap();
     assert!(observation.error.is_some());
     assert!(observation.remote_terminal_unknown);
     assert_eq!(observation.cancellation.unwrap()["deleted"], true);
