@@ -279,6 +279,16 @@ fn recurrent_fixed_request_publishes_each_new_state_after_its_own_frame() {
         .execute_on_actor(&mut actor, vec![input(&host, [-1.; 4])])
         .unwrap();
     assert_eq!(last[0].bytes().bytes(), bytes(&[7., 9., 11., 13.]));
+    let invalid = [TensorRequestStateMapping {
+        source_output: id(X),
+        ..recurrence[0].clone()
+    }];
+    let before_refusal = c.runtime().snapshot().readback_bytes;
+    assert!(request
+        .execute_recurrent_on_actor(&mut actor, vec![input(&host, [9.; 4])], &invalid)
+        .is_err());
+    assert!(request.execute(vec![input(&host, [9.; 4])]).is_err());
+    assert_eq!(c.runtime().snapshot().readback_bytes, before_refusal);
     request.close().unwrap();
     close(consumer);
     assert_eq!(c.runtime().snapshot().live_allocations, 0);

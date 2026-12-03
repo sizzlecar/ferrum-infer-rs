@@ -142,13 +142,18 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
                 consume(chunk, &outputs[0])?;
                 report.chunks += 1;
                 report.max_retained_history_bytes = report.max_retained_history_bytes.max(bytes);
+                let publish_us = elapsed(publication);
+                tracing::debug!(target: "ferrum_models::wan::vae", request = %init.request_id, direction = ?full.direction,
+                    phase = ?chunk.config.phase, latent_index = chunk.latent_index,
+                    input_bind_us = bind_us, setup_us, forward_us, publish_us, history_device_bytes = bytes,
+                    "completed Wan VAE chunk");
                 report.chunk_timings.push(WanVaeChunkTiming {
                     latent_index: chunk.latent_index,
                     phase: chunk.config.phase,
                     input_bind_us: bind_us,
                     setup_us,
                     forward_us,
-                    publish_us: elapsed(publication),
+                    publish_us,
                     history_device_bytes: bytes,
                     core,
                 });
