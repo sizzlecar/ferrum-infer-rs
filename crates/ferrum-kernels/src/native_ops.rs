@@ -14,6 +14,7 @@ pub mod cutlass_int8_fused_output;
 pub mod cutlass_nvfp4;
 pub mod flashinfer_xqa;
 pub mod nvfp4_reference;
+pub mod sage_dense;
 pub mod sage_vsa_fp4;
 pub mod upstream_linear;
 pub mod upstream_q6_f16_linear;

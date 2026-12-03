@@ -41,6 +41,28 @@ pub fn shared_prefix_attention_bf16_contract() -> Result<StandardOperationContra
     Ok(StandardOperationContract { descriptor })
 }
 
+pub const SAGE_DENSE_SHARED_PREFIX_ATTENTION_BF16_OPERATION_ID: &str =
+    "operation.sage_dense_shared_prefix_attention.bf16";
+pub const SAGE_DENSE_SHARED_PREFIX_ATTENTION_BF16_CAPABILITY_ID: &str =
+    "capability.operation.sage_dense_shared_prefix_attention.bf16";
+
+/// Five-port dense Sage profile. Each group's Q128 and K64 tiles are
+/// logically reset at its start. Full common K64 blocks have the same
+/// codes/scales in every group. A trailing partial prefix block must be
+/// requantized with each group's first suffix rows.
+pub fn sage_dense_shared_prefix_attention_bf16_contract(
+) -> Result<StandardOperationContract, VNextError> {
+    let mut descriptor = shared_prefix_attention_bf16_contract()?.descriptor;
+    descriptor.id = OperationId::new(SAGE_DENSE_SHARED_PREFIX_ATTENTION_BF16_OPERATION_ID)?;
+    descriptor.provider = provider_requirement(
+        SAGE_DENSE_SHARED_PREFIX_ATTENTION_BF16_CAPABILITY_ID,
+        ContractVersion::new(1, 0),
+    )?;
+    descriptor.resources.scratch = ResourcePresenceRequirement::Required;
+    descriptor.validate()?;
+    Ok(StandardOperationContract { descriptor })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SharedPrefixAttentionBf16Geometry {
     groups: u32,

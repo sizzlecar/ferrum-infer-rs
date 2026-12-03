@@ -103,7 +103,8 @@ pub use tensor_eager::{
     CUDA_TENSOR_MAX_COMMANDS_PER_SUBMISSION,
 };
 pub(crate) use tensor_eager::{
-    CudaTensorNativeModuleRetention, CudaTensorProviderRetention, StaticNativeModule,
+    CudaOptionalModuleRetention, CudaTensorNativeModuleRetention, CudaTensorProviderRetention,
+    StaticNativeModule,
 };
 use tensor_io::validate_tensor_command;
 

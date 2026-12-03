@@ -36,6 +36,7 @@ fn epsilon() -> Result<(&'static str, SemanticValue), VNextError> {
 struct Builder {
     layer: usize,
     shared_prefix_attention: bool,
+    attention_profile: WanAttentionProfile,
     inputs: Specs,
     specs: Specs,
     nodes: Vec<ProgramNode>,
@@ -295,6 +296,7 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
     let mut g = Builder {
         layer: c.layer,
         shared_prefix_attention: c.shared_prefix_attention,
+        attention_profile: c.attention,
         inputs: BTreeMap::new(),
         specs: BTreeMap::new(),
         nodes: vec![],

@@ -9,12 +9,28 @@ impl Builder {
         query: u64,
         keys: u64,
     ) -> Result<Id, VNextError> {
+        self.attention_with(self.attention_profile, label, q, k, v, query, keys)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn attention_with(
+        &mut self,
+        profile: WanAttentionProfile,
+        label: &str,
+        q: Id,
+        k: Id,
+        v: Id,
+        query: u64,
+        keys: u64,
+    ) -> Result<Id, VNextError> {
         let scale = CanonicalRational::from_decimal_str(
             &((1. / (HEAD_DIM as f64).sqrt()) as f32).to_string(),
         )?;
         self.emit(
             label,
-            CROSS_ATTENTION_FUSED_BF16_OPERATION_ID,
+            match profile {
+                WanAttentionProfile::Bf16Sdpa => CROSS_ATTENTION_FUSED_BF16_OPERATION_ID,
+                WanAttentionProfile::SageDenseV1 => SAGE_DENSE_ATTENTION_BF16_OPERATION_ID,
+            },
             vec![q, k, v],
             &[query, WIDTH],
             vec![
@@ -115,7 +131,12 @@ impl Builder {
             )?;
             return self.emit(
                 "grouped_self_attention",
-                SHARED_PREFIX_ATTENTION_BF16_OPERATION_ID,
+                match self.attention_profile {
+                    WanAttentionProfile::Bf16Sdpa => SHARED_PREFIX_ATTENTION_BF16_OPERATION_ID,
+                    WanAttentionProfile::SageDenseV1 => {
+                        SAGE_DENSE_SHARED_PREFIX_ATTENTION_BF16_OPERATION_ID
+                    }
+                },
                 vec![q, k, v, pk, pv],
                 &[rows, WIDTH],
                 vec![
@@ -188,7 +209,10 @@ impl Builder {
         let q = self.w8("cross_raw_q", "cross_attn.q", &norm, rows, WIDTH, WIDTH)?;
         let q = self.norm_rms("cross_q", "cross_attn.norm_q", q, rows)?;
         let mut attends = Vec::new();
-        for (tag, suffix, c, n) in [("image", "_img", img, ni), ("text", "", text, nt)] {
+        for (tag, suffix, c, n, profile) in [
+            ("image", "_img", img, ni, WanAttentionProfile::Bf16Sdpa),
+            ("text", "", text, nt, self.attention_profile),
+        ] {
             let k = self.w8(
                 &format!("{tag}.raw_k"),
                 &format!("cross_attn.k{suffix}"),
@@ -211,7 +235,15 @@ impl Builder {
                 WIDTH,
                 WIDTH,
             )?;
-            attends.push(self.attention(&format!("{tag}.attention"), q.clone(), k, v, rows, n)?);
+            attends.push(self.attention_with(
+                profile,
+                &format!("{tag}.attention"),
+                q.clone(),
+                k,
+                v,
+                rows,
+                n,
+            )?);
         }
         let a = self.emit(
             "joint_cross",

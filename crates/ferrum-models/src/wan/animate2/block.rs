@@ -3,6 +3,7 @@ use super::super::rope::WanPatchGrid;
 use super::pose_cache::DevicePosePhase;
 use super::{BLOCKS, HEAD_DIM, WIDTH};
 use ferrum_runtime::*;
+use ferrum_types::WanAttentionProfile;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,6 +12,10 @@ mod inputs;
 const VERSION: ContractVersion = ContractVersion::new(1, 0);
 const FAMILY: &str = "family.wan.animate2.block";
 const PROFILE: &str = "wan.animate2.block.convrot_bf16.v1";
+const SAGE_PROFILE: &str = "wan.animate2.block.convrot_sage_dense_v1";
+fn exact_attention(p: &WanAttentionProfile) -> bool {
+    *p == WanAttentionProfile::Bf16Sdpa
+}
 const METADATA: &str = "metadata.wan.animate2.block";
 pub const X: &str = "value.wan.block.x";
 pub const PARAMS: &str = "value.wan.block.parameters";
@@ -73,8 +78,16 @@ struct Configuration {
     shared_prefix_attention: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     feed_forward_chunk_rows: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "exact_attention")]
+    attention: WanAttentionProfile,
 }
 impl Configuration {
+    fn profile_id(&self) -> &'static str {
+        match self.attention {
+            WanAttentionProfile::Bf16Sdpa => PROFILE,
+            WanAttentionProfile::SageDenseV1 => SAGE_PROFILE,
+        }
+    }
     fn build(&self) -> Result<graph::Built, VNextError> {
         let mut g = graph::build(self)?;
         if self.share_layer_weights {
@@ -126,6 +139,7 @@ impl WanBlockSpec {
             share_layer_weights: false,
             shared_prefix_attention: false,
             feed_forward_chunk_rows: None,
+            attention: WanAttentionProfile::Bf16Sdpa,
         })
     }
     pub fn reproject(layer: usize, grid: WanPatchGrid, phase: DevicePosePhase) -> Self {
@@ -158,7 +172,8 @@ impl WanBlockSpec {
         )
     }
     /// Whole-layer immutable owner, grouped generation queries and the requested numerical profile.
-    pub fn resident(mut self) -> Self {
+    pub fn resident(mut self, attention: WanAttentionProfile) -> Self {
+        self.0.attention = attention;
         self.0.share_layer_weights = true;
         self.0.shared_prefix_attention =
             matches!(self.0.branch, Branch::Generation { pose: true, .. });
@@ -184,9 +199,7 @@ pub struct WanBlockPlan {
     options: ProgramPlanCompileOptions,
 }
 impl WanBlockPlan {
-    /// Prepare for an explicitly owned shared installation of this full layer.
-    /// All window geometries and both branches retain the original checked
-    /// component IDs; a caller still must bind the matching live weight owner.
+    /// Lower grouped queries in one operation with a shared immutable K/V prefix.
     pub fn with_shared_prefix_attention(self) -> Result<Self, VNextError> {
         if !matches!(self.config.branch, Branch::Generation { pose: true, .. })
             || self.config.shared_prefix_attention
@@ -199,6 +212,16 @@ impl WanBlockPlan {
         })
     }
 
+    pub fn with_attention(self, attention: WanAttentionProfile) -> Result<Self, VNextError> {
+        if self.config.attention == attention {
+            return Ok(self);
+        }
+        prepare(Configuration {
+            attention,
+            ..self.config
+        })
+    }
+    /// Attach either branch or a K/V-only plan to the full layer's immutable weight schema.
     pub fn with_shared_layer_weights(self) -> Result<Self, VNextError> {
         prepare(Configuration {
             share_layer_weights: true,
@@ -284,7 +307,7 @@ fn prepare(config: Configuration) -> Result<WanBlockPlan, VNextError> {
     let family = TypedFamilyRegistration::new(Family(ModelFamilyId::new(FAMILY)?))
         .prepare_with_profile(
             &serde_json::to_value(&config).map_err(invalid)?,
-            &NumericalProfileId::new(PROFILE).map_err(invalid)?,
+            &NumericalProfileId::new(config.profile_id()).map_err(invalid)?,
         )?;
     let options = ProgramPlanCompileOptions::new(config.build()?.specs)?;
     Ok(WanBlockPlan {
@@ -345,6 +368,10 @@ impl ModelFamilyProvider for Family {
                 COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID => {
                     Some(StagedNumericalArithmetic::comfy_convrot_gelu_tanh_w8a8_bias_bf16())
                 }
+                SAGE_DENSE_ATTENTION_BF16_OPERATION_ID
+                | SAGE_DENSE_SHARED_PREFIX_ATTENTION_BF16_OPERATION_ID => {
+                    Some(StagedNumericalArithmetic::sage_dense_attention_bf16())
+                }
                 _ => None,
             };
             let float = op.as_str() != ROW_GATHER_BF16_OPERATION_ID && staged.is_none();
@@ -364,7 +391,7 @@ impl ModelFamilyProvider for Family {
                     .map(|id| (id.clone(), graph.specs[id].element_type)),
             );
         }
-        let id = NumericalProfileId::new(PROFILE).map_err(invalid)?;
+        let id = NumericalProfileId::new(c.profile_id()).map_err(invalid)?;
         FamilyNumericalProfiles::new(
             &self.0,
             VERSION,
@@ -445,14 +472,17 @@ mod tests {
             image: 257,
             text: 512,
         };
-        let spec = WanBlockSpec::generation(0, grid, context, true, 1.0).resident();
+        let spec = WanBlockSpec::generation(0, grid, context, true, 1.0)
+            .resident(WanAttentionProfile::Bf16Sdpa);
         assert_ne!(
             spec,
-            WanBlockSpec::generation(0, grid, context, true, 0.5).resident()
+            WanBlockSpec::generation(0, grid, context, true, 0.5)
+                .resident(WanAttentionProfile::Bf16Sdpa)
         );
         assert_ne!(
             spec,
-            WanBlockSpec::generation(1, grid, context, true, 1.0).resident()
+            WanBlockSpec::generation(1, grid, context, true, 1.0)
+                .resident(WanAttentionProfile::Bf16Sdpa)
         );
         let plan = spec.prepare().unwrap();
         let nodes = &plan.family().program().blocks()[0].nodes;
@@ -473,6 +503,89 @@ mod tests {
                 CROSS_ATTENTION_FUSED_BF16_OPERATION_ID
             );
         }
+        assert!(!nodes
+            .iter()
+            .any(|n| n.id.as_str().starts_with("node.wan.block.frame.")));
+    }
+    #[test]
+    fn sage_uses_its_own_profile_and_keeps_image_attention_in_bf16() {
+        let g = WanPatchGrid {
+            frames: 3,
+            height: 2,
+            width: 2,
+        };
+        let plan = forward_gen(
+            0,
+            g,
+            ContextLengths {
+                image: 257,
+                text: 512,
+            },
+            true,
+            1.0,
+        )
+        .unwrap()
+        .with_attention(WanAttentionProfile::SageDenseV1)
+        .unwrap();
+        let family = plan.family();
+        assert_eq!(family.numerical_profile().id.as_str(), SAGE_PROFILE);
+        let nodes = &family.program().blocks()[0].nodes;
+        let operation = |id: &str| {
+            nodes
+                .iter()
+                .find(|n| n.id.as_str() == id)
+                .unwrap()
+                .operation_id
+                .as_str()
+        };
+        assert_eq!(
+            operation("node.wan.block.image.attention"),
+            CROSS_ATTENTION_FUSED_BF16_OPERATION_ID
+        );
+        assert_eq!(
+            operation("node.wan.block.text.attention"),
+            SAGE_DENSE_ATTENTION_BF16_OPERATION_ID
+        );
+        assert_eq!(
+            operation("node.wan.block.frame.1.attention"),
+            SAGE_DENSE_ATTENTION_BF16_OPERATION_ID
+        );
+        let sage_grouped = WanBlockSpec::generation(
+            0,
+            g,
+            ContextLengths {
+                image: 257,
+                text: 512,
+            },
+            true,
+            1.0,
+        )
+        .resident(WanAttentionProfile::SageDenseV1)
+        .prepare()
+        .unwrap();
+        assert!(sage_grouped.family().program().blocks()[0]
+            .nodes
+            .iter()
+            .any(|n| n.operation_id.as_str()
+                == SAGE_DENSE_SHARED_PREFIX_ATTENTION_BF16_OPERATION_ID
+                && n.inputs.len() == 5));
+        let grouped = forward_gen(
+            0,
+            g,
+            ContextLengths {
+                image: 257,
+                text: 512,
+            },
+            true,
+            1.0,
+        )
+        .unwrap()
+        .with_shared_prefix_attention()
+        .unwrap();
+        let nodes = &grouped.family().program().blocks()[0].nodes;
+        assert!(nodes.iter().any(|n| n.operation_id.as_str()
+            == SHARED_PREFIX_ATTENTION_BF16_OPERATION_ID
+            && n.inputs.len() == 5));
         assert!(!nodes
             .iter()
             .any(|n| n.id.as_str().starts_with("node.wan.block.frame.")));

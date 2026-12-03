@@ -1517,6 +1517,7 @@ dependencies = [
  "libm",
  "metal 0.31.0",
  "rayon",
+ "safetensors 0.4.5",
  "serde",
  "serde_json",
  "sha2",

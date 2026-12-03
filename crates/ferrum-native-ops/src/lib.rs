@@ -17,6 +17,7 @@ pub mod flashinfer_xqa;
 pub mod manifest;
 pub mod registry;
 pub mod resolver;
+pub mod sage_dense;
 pub mod sage_vsa_fp4;
 pub mod source_material;
 pub mod upstream_extra_linear;

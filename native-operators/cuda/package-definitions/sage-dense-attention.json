@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "operator": "ferrum.cuda.sage_dense_attention",
+  "operator_abi_version": "1",
+  "backend": "cuda",
+  "compute_capabilities": [
+    "sm_120"
+  ],
+  "provider_bindings": [
+    {
+      "operation_id": "operation.sage_dense_attention.bf16",
+      "provider_id": "provider.cuda.sage_dense_attention.bf16",
+      "entrypoints": [
+        "ferrum_sage_dense_prepare_v1",
+        "ferrum_sage_dense_run_v1"
+      ]
+    },
+    {
+      "operation_id": "operation.sage_dense_shared_prefix_attention.bf16",
+      "provider_id": "provider.cuda.sage_dense_shared_prefix_attention.bf16",
+      "entrypoints": [
+        "ferrum_sage_dense_group_prepare_v1",
+        "ferrum_sage_dense_group_run_v1"
+      ]
+    }
+  ],
+  "required_exports": [
+    "ferrum_sage_dense_group_prepare_v1",
+    "ferrum_sage_dense_group_run_v1",
+    "ferrum_sage_dense_prepare_v1",
+    "ferrum_sage_dense_run_v1"
+  ],
+  "license_files": [
+    {
+      "source_path": "LICENSE",
+      "output_path": "licenses/Ferrum-MIT.txt"
+    }
+  ],
+  "cuda_toolkit": "12.8",
+  "cuda_runtime_min": "12.8",
+  "system_libraries": [
+    "cuda_runtime",
+    "std_cxx"
+  ]
+}

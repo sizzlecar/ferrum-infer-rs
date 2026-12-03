@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "operator": "ferrum.cuda.sage_dense_attention",
+  "source_package_kind": "ferrum-native-sage-dense",
+  "source_package_revision": "ferrum-sage-dense-v1+sageattention-1.0.6",
+  "upstream_sources": [
+    {
+      "repository": "https://pypi.org/project/sageattention/1.0.6/",
+      "revision": "sha256:b0398a5877222ee1abaeccd27d1029309c8b57994794a11c1278e0bfd176512c",
+      "license": "BSD-3-Clause"
+    }
+  ],
+  "translation_units": [
+    "kernels/boundary.cu"
+  ],
+  "headers": [
+    "kernels/abi.h"
+  ],
+  "dependency_closures": [
+    {
+      "translation_unit": "kernels/boundary.cu",
+      "headers": [
+        "kernels/abi.h"
+      ]
+    }
+  ],
+  "include_dirs": [
+    "kernels"
+  ],
+  "defines": [],
+  "nvcc_policy": {
+    "cpp_standard": "cpp17",
+    "optimization": "o3",
+    "use_fast_math": false,
+    "relaxed_constexpr": true,
+    "extended_lambda": true,
+    "host_position_independent_code": true,
+    "host_default_visibility": false
+  },
+  "architecture": "device_compute_capability",
+  "archive_file": "libferrum_sage_dense_attention.a"
+}

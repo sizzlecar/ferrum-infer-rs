@@ -192,6 +192,8 @@ mod geometry;
 mod gqa;
 mod gqa_f32;
 mod gqa_fused_f32;
+mod sage_dense;
+pub use sage_dense::{cuda_vnext_sage_dense_provider, cuda_vnext_sage_dense_shared_prefix_provider, CudaSageDenseConfig};
 pub use gqa_f32::{
     NUMERICAL_IDENTITY as GQA_F32_NUMERICAL_IDENTITY,
     NUMERICAL_PROFILE_ID as GQA_F32_NUMERICAL_PROFILE_ID,

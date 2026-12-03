@@ -62,6 +62,7 @@ pub(super) struct WanDitLayer<'a> {
     pub(super) init: &'a ComponentInitializationConfig,
     pub(super) actor: &'a mut TensorSerialActor<CudaDeviceRuntime>,
     weight: &'a mut Option<SharedComponentWeights<CudaDeviceRuntime>>,
+    attention: WanAttentionProfile,
 }
 
 impl<'a> WanDitLayer<'a> {
@@ -72,6 +73,7 @@ impl<'a> WanDitLayer<'a> {
         actor: &'a mut TensorSerialActor<CudaDeviceRuntime>,
         index: usize,
         weight: &'a mut Option<SharedComponentWeights<CudaDeviceRuntime>>,
+        attention: WanAttentionProfile,
     ) -> Self {
         Self {
             cuda,
@@ -80,11 +82,14 @@ impl<'a> WanDitLayer<'a> {
             init,
             actor,
             weight,
+            attention,
         }
     }
 
     pub(super) fn prepare(&self, spec: WanBlockSpec) -> Result<Arc<CachedBlock>> {
-        self.cuda.block_plans.get(self.cuda, spec.resident())
+        self.cuda
+            .block_plans
+            .get(self.cuda, spec.resident(self.attention))
     }
 
     pub(super) fn open(

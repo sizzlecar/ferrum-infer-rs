@@ -17,8 +17,10 @@ mod cache_preparation;
 pub use cache_preparation::CudaTensorCachePreparation;
 mod causal_commands;
 mod native_module_owner;
+mod optional_module;
 use crate::backend::cuda_static_native_module_capacity::StaticNativeModuleCapacity;
 pub(crate) use native_module_owner::{CudaTensorNativeModuleRetention, StaticNativeModule};
+pub(crate) use optional_module::CudaOptionalModuleRetention;
 
 /// Default bound, including uploads, initialization and compute commands.
 /// The actual bound is explicitly configured and enters runtime identity.
@@ -83,6 +85,7 @@ pub(super) struct TensorEagerState {
     streams: AtomicUsize,
     provider_live: AtomicBool,
     native_modules: StaticNativeModuleCapacity,
+    sage_module: Mutex<Option<Arc<CudaOptionalModuleRetention>>>,
     causal_profile: Option<CudaDenseF16CausalProfile>,
     causal_modules: Mutex<std::sync::Weak<CudaCausalProviderRetention>>,
 }
@@ -716,6 +719,7 @@ impl CudaDeviceRuntime {
             streams: AtomicUsize::new(0),
             provider_live: AtomicBool::new(false),
             native_modules: StaticNativeModuleCapacity::default(),
+            sage_module: Mutex::default(),
             causal_profile: causal,
             causal_modules: Mutex::new(std::sync::Weak::new()),
         });
@@ -1018,6 +1022,7 @@ mod tests {
             streams: AtomicUsize::new(0),
             provider_live: AtomicBool::new(false),
             native_modules: StaticNativeModuleCapacity::default(),
+            sage_module: Mutex::default(),
             causal_profile: None,
             causal_modules: Mutex::new(std::sync::Weak::new()),
         });
@@ -1074,6 +1079,7 @@ mod tests {
             streams: AtomicUsize::new(0),
             provider_live: AtomicBool::new(false),
             native_modules: StaticNativeModuleCapacity::default(),
+            sage_module: Mutex::default(),
             causal_profile: Some(
                 CudaDenseF16CausalProfile::new(32, "test-declaration-v1").unwrap(),
             ),

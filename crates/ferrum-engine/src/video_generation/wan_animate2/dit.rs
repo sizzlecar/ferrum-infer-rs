@@ -13,6 +13,7 @@ use ferrum_models::wan::{
     rope::WanPatchGrid,
 };
 use ferrum_runtime::*;
+use ferrum_types::WanAttentionProfile;
 use half::bf16;
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -75,6 +76,7 @@ pub struct WanDit {
     checkpoint: Arc<WanAnimate2Checkpoint>,
     weights: [Option<SharedComponentWeights<CudaDeviceRuntime>>; BLOCKS],
     window_sequence: u64,
+    attention: WanAttentionProfile,
 }
 impl WanDit {
     pub fn new(checkpoint: Arc<WanAnimate2Checkpoint>) -> Self {
@@ -82,7 +84,13 @@ impl WanDit {
             checkpoint,
             weights: std::array::from_fn(|_| None),
             window_sequence: 0,
+            attention: WanAttentionProfile::Bf16Sdpa,
         }
+    }
+
+    pub fn with_attention(mut self, attention: WanAttentionProfile) -> Self {
+        self.attention = attention;
+        self
     }
 
     /// Restore all immutable block weights without allocating a production window's dynamic pools.
@@ -109,7 +117,7 @@ impl WanDit {
                         },
                         ferrum_models::wan::animate2::pose_cache::DevicePosePhase::Direct,
                     )
-                    .resident(),
+                    .resident(self.attention),
                 )?;
                 let session = execution::open_layer(
                     cuda,
@@ -238,6 +246,10 @@ impl WanDit {
             }
             let mut identity = Sha256::new();
             identity.update(context.pose_identity);
+            identity.update(match self.attention {
+                WanAttentionProfile::Bf16Sdpa => b"bf16_sdpa".as_slice(),
+                WanAttentionProfile::SageDenseV1 => b"sage_dense_v1".as_slice(),
+            });
             identity.update(pose_grid.height.to_le_bytes());
             identity.update(pose_grid.width.to_le_bytes());
             identity.update(io::bf16_bytes(raw.ncthw));
@@ -269,6 +281,7 @@ impl WanDit {
                 actor,
                 index,
                 &mut self.weights[index],
+                self.attention,
             );
             let pose_kv = if let (Some(pass), Some(time)) = (&mut selection, &pose_time) {
                 Some(pass.pose(
@@ -284,8 +297,15 @@ impl WanDit {
             if let (Some(pass), Some(time), Some(owner)) =
                 (&mut selection, &pose_time, self.weights.get_mut(index + 1))
             {
-                let mut next =
-                    WanDitLayer::new(cuda, &self.checkpoint, init, actor, index + 1, owner);
+                let mut next = WanDitLayer::new(
+                    cuda,
+                    &self.checkpoint,
+                    init,
+                    actor,
+                    index + 1,
+                    owner,
+                    self.attention,
+                );
                 pass.prefetch(
                     &mut next,
                     pose_grid,
@@ -299,7 +319,7 @@ impl WanDit {
                 pose_kv.is_some(),
                 window.reference_strength,
             );
-            let plan = cuda.block_plans.get(cuda, spec.resident())?;
+            let plan = cuda.block_plans.get(cuda, spec.resident(self.attention))?;
             let ports = plan.generation_inputs(
                 &self.checkpoint,
                 host,
@@ -316,6 +336,7 @@ impl WanDit {
                 actor,
                 index,
                 &mut self.weights[index],
+                self.attention,
             );
             generation = output(&layer.run(plan, ports, "gen")?, block::OUTPUT)?;
         }
