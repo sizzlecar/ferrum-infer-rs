@@ -39,9 +39,20 @@ fn composition(
     CapabilityCatalog,
     WeightMaterializerRegistry,
 ) {
+    let device = cuda_tensor_runtime_config(0, fixture::id("device.cuda.0")).unwrap();
+    #[cfg(feature = "cuda-layer-norm-f32-affine-bf16-io")]
+    let device = {
+        let mut device = device;
+        if mixed {
+            device
+                .capabilities
+                .insert(CapabilityId::new(LAYER_NORM_F32_AFFINE_BF16_IO_CAPABILITY_ID).unwrap());
+        }
+        device
+    };
     let runtime = Arc::new(
         CudaDeviceRuntime::new_tensor_eager(CudaTensorRuntimeConfig {
-            device: cuda_tensor_runtime_config(0, fixture::id("device.cuda.0")).unwrap(),
+            device,
             usable_memory_bytes: 1 << 30,
             bootstrap_memory_bytes: 256 << 20,
             stream_memory_bytes: 16 << 20,
