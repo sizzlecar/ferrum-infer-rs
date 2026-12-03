@@ -264,7 +264,10 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
             // consumer ever executes a frame. An unused request closes by
             // quiescent abort; only a completed frame can be terminalized.
             if self.failed || !self.executed || self.target.ensure_ready().is_err() {
-                session.try_abort_if_quiescent().map(|_| ())
+                session
+                    .try_abort_if_quiescent()
+                    .or_else(|e| confirmed_abort(session, e))
+                    .map(|_| ())
             } else {
                 session.try_complete().map(|_| ())
             }

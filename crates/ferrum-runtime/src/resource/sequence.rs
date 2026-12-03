@@ -846,13 +846,7 @@ pub(super) enum SequenceSessionSlotState {
         next_epoch: Option<SequenceSessionEpoch>,
     },
     Active(ActiveSequenceSessionState),
-    Terminal(
-        #[allow(
-            dead_code,
-            reason = "Retains terminal provenance in the session slot until reuse or drop"
-        )]
-        SequenceSessionTerminalReceipt,
-    ),
+    Terminal(SequenceSessionTerminalReceipt),
     FailClosed,
 }
 
@@ -1334,6 +1328,26 @@ where
                 .map_err(|_| invalid_resource("participant flight count exceeds u64"))?,
             state_transfer_pending: active.state_transfer.is_reserved(),
         })
+    }
+
+    /// Observe the existing terminal proof for exactly this session. Another
+    /// owner may have retired the same frame while unwinding a failed step.
+    pub fn confirmed_terminal_receipt(
+        &self,
+    ) -> Result<Option<SequenceSessionTerminalReceipt>, VNextError> {
+        let slot = self
+            .slot
+            .state
+            .lock()
+            .map_err(|_| invalid_resource("sequence session state mutex is poisoned"))?;
+        match &*slot {
+            SequenceSessionSlotState::Terminal(receipt)
+                if receipt.epoch == self.epoch && receipt.fingerprint == self.fingerprint =>
+            {
+                Ok(Some(receipt.clone()))
+            }
+            _ => Ok(None),
+        }
     }
 
     pub fn try_complete(&self) -> Result<SequenceSessionTerminalReceipt, VNextError> {

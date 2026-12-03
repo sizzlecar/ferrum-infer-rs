@@ -672,6 +672,16 @@ fn host_wall_us(started: Option<Instant>) -> u64 {
     })
 }
 
+fn confirmed_abort<R: DeviceRuntime>(
+    session: &SequenceSession<R>,
+    error: VNextError,
+) -> Result<SequenceSessionTerminalReceipt, VNextError> {
+    session
+        .confirmed_terminal_receipt()?
+        .filter(|r| r.disposition() == SequenceSessionTerminalDisposition::Aborted)
+        .ok_or(error)
+}
+
 /// The exact step/session ownership of a failed or nonterminal job. After
 /// recovering its completion through the runtime, call try_abort to retire it.
 /// This supports safe cleanup, not resuming a failed job's output production.
@@ -690,7 +700,12 @@ impl<R: DeviceRuntime> TensorExecutionRetirement<R> {
         let Some(session) = self.session.as_ref() else {
             return Ok(());
         };
-        if self.step.is_none() && session.try_abort_if_quiescent().is_ok() {
+        if self.step.is_none()
+            && session
+                .try_abort_if_quiescent()
+                .or_else(|e| confirmed_abort(session, e))
+                .is_ok()
+        {
             self.session.take();
             return Ok(());
         }
@@ -709,7 +724,9 @@ impl<R: DeviceRuntime> TensorExecutionRetirement<R> {
                 return Err(error);
             }
         }
-        session.try_abort()?;
+        session
+            .try_abort()
+            .or_else(|e| confirmed_abort(session, e))?;
         self.session.take();
         Ok(())
     }
