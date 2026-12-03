@@ -30,6 +30,10 @@ struct Arguments {
     /// Ordered request JSON files. The same sequence is replayed in every cell.
     #[arg(long, required = true)]
     request_json: Vec<PathBuf>,
+    /// ComfyUI API workflow documents in request-json order. Each declares request_sha256,
+    /// prompt, upload_ports (node/input per media reference) and output_node (SaveVideo).
+    #[arg(long, conflicts_with_all = ["lifecycle_plan", "cancel_on_timeout"])]
+    comfy_workflow: Vec<PathBuf>,
     /// Human-supplied hardware, model/precision/revision, server version and workload provenance.
     #[arg(long)]
     provenance: PathBuf,

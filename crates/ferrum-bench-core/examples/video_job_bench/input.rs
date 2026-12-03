@@ -97,6 +97,8 @@ pub struct Request {
     pub sha256: String,
     pub body: Value,
     pub expected: Expected,
+    #[serde(skip)]
+    pub comfy: Option<super::client::comfy::Workflow>,
 }
 
 #[derive(Serialize)]
@@ -132,15 +134,30 @@ impl Inputs {
         let requests = arguments
             .request_json
             .iter()
-            .map(|path| {
+            .enumerate()
+            .map(|(index, path)| {
                 let bytes = read_bounded(path, arguments.maximum_json_bytes)?;
                 let body: Value = serde_json::from_slice(&bytes)?;
                 if !body.is_object() {
                     return Err("request JSON must be an object".into());
                 }
+                let identity = sha256(&bytes);
+                let comfy = arguments
+                    .comfy_workflow
+                    .get(index)
+                    .map(|path| {
+                        super::client::comfy::Workflow::load(
+                            path,
+                            &identity,
+                            &body,
+                            arguments.maximum_json_bytes,
+                        )
+                    })
+                    .transpose()?;
                 Ok(Request {
+                    comfy,
                     path: path.clone(),
-                    sha256: sha256(&bytes),
+                    sha256: identity,
                     expected: Expected::from_request(&body)?,
                     body,
                 })
@@ -149,6 +166,7 @@ impl Inputs {
         let configurations = arguments
             .server_config
             .iter()
+            .chain(&arguments.comfy_workflow)
             .map(|path| {
                 let bytes = read_bounded(path, arguments.maximum_json_bytes)?;
                 Ok(ConfigIdentity {
@@ -182,6 +200,11 @@ impl Arguments {
             || self.latency_slo_p99_seconds <= 0.0
         {
             return Err("counts, limits and SLO must be positive and finite".into());
+        }
+        if !self.comfy_workflow.is_empty() && self.comfy_workflow.len() != self.request_json.len() {
+            return Err(
+                "pass one ComfyUI workflow for each request-json, in the same order".into(),
+            );
         }
         if self.output.exists() {
             return Err(

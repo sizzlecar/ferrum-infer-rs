@@ -1,0 +1,197 @@
+use super::{Client, Instant, Observation, Request, Result};
+use crate::input::{read_bounded, sha256, write_json_atomic};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use reqwest::multipart::{Form, Part};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{collections::BTreeSet, path::Path};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workflow {
+    request_sha256: String,
+    prompt: Value,
+    upload_ports: Vec<Port>,
+    output_node: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Port {
+    node: String,
+    input: String,
+}
+
+impl Workflow {
+    pub fn load(path: &Path, identity: &str, request: &Value, limit: usize) -> Result<Self> {
+        let flow: Self = serde_json::from_slice(&read_bounded(path, limit)?)?;
+        let references = media_references(request)?;
+        if flow.request_sha256 != identity || flow.upload_ports.len() != references.len() {
+            return Err("ComfyUI workflow request hash or number of upload ports differs".into());
+        }
+        let outputs = flow
+            .prompt
+            .as_object()
+            .ok_or("expected ComfyUI API prompt nodes")?;
+        if !outputs.contains_key(&flow.output_node) {
+            return Err("ComfyUI output node missing from prompt".into());
+        }
+        let mut ports = BTreeSet::new();
+        for (port, reference) in flow.upload_ports.iter().zip(references) {
+            if !ports.insert((&port.node, &port.input))
+                || !flow.prompt[&port.node]["inputs"][&port.input].is_string()
+            {
+                return Err("ComfyUI media port is absent, duplicated or not a filename".into());
+            }
+            media_data(reference)?;
+        }
+        Ok(flow)
+    }
+
+    pub(super) async fn execute(
+        &self,
+        client: &Client,
+        request: &Request,
+        output: &Path,
+        start: Instant,
+        observation: &mut Observation,
+    ) -> Result<()> {
+        let mut prompt = self.prompt.clone();
+        for (reference, port) in media_references(&request.body)?
+            .iter()
+            .zip(&self.upload_ports)
+        {
+            let (mime, ext, encoded) = media_data(reference)?;
+            let bytes = STANDARD.decode(encoded)?;
+            let name = format!("{}.{}", sha256(&bytes), ext);
+            let part = Part::bytes(bytes).file_name(name).mime_str(mime)?;
+            let form = Form::new()
+                .part("image", part)
+                .text("type", "input")
+                .text("subfolder", "ferrum-benchmark");
+            let response = client
+                .http
+                .post(client.endpoint.join("/upload/image")?)
+                .multipart(form)
+                .send()
+                .await?;
+            let upload = client.json(response).await?;
+            let name = upload["name"]
+                .as_str()
+                .ok_or("missing uploaded media name")?;
+            let folder = upload["subfolder"]
+                .as_str()
+                .ok_or("missing uploaded media subfolder")?;
+            if name.is_empty()
+                || name.contains(['/', '\\'])
+                || upload["type"] != "input"
+                || folder != "ferrum-benchmark"
+            {
+                return Err("ComfyUI upload receipt differs from input destination".into());
+            }
+            prompt[&port.node]["inputs"][&port.input] = json!(format!("{folder}/{name}"));
+        }
+        observation.remote_terminal_unknown = true;
+        let response = client
+            .http
+            .post(client.endpoint.join("/prompt")?)
+            .json(&json!({"prompt":prompt}))
+            .send()
+            .await?;
+        if response.status().is_client_error() {
+            observation.remote_terminal_unknown = false;
+        }
+        let receipt = client.json(response).await?;
+        observation.submission_seconds = Some(start.elapsed().as_secs_f64());
+        observation.last_job = Some(receipt.clone());
+        let id = receipt["prompt_id"]
+            .as_str()
+            .ok_or("ComfyUI returned no prompt ID")?;
+        let mut history_url = client.endpoint.join("/history/")?;
+        history_url
+            .path_segments_mut()
+            .map_err(|_| "invalid history endpoint")?
+            .pop_if_empty()
+            .push(id);
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("ComfyUI returned an invalid prompt ID".into());
+        }
+        observation.job_id = Some(id.to_owned());
+        if let Err(error) =
+            write_json_atomic(&output.with_extension("submission.json"), &receipt).await
+        {
+            observation.evidence_error = Some(error.to_string());
+            return Err(error);
+        }
+        loop {
+            let history = client
+                .json(client.http.get(history_url.clone()).send().await?)
+                .await?;
+            observation.polls += 1;
+            if let Some(record) = history.get(id) {
+                let status = &record["status"];
+                observation.last_job = Some(status.clone());
+                if status["status_str"] == "error" || status["completed"] == true {
+                    observation.terminal_observed_seconds = Some(start.elapsed().as_secs_f64());
+                    observation.remote_terminal_unknown = false;
+                    if status["status_str"] != "success" {
+                        return Err(format!("ComfyUI execution failed: {status}").into());
+                    }
+                    let node = &record["outputs"][&self.output_node];
+                    let files = node["images"]
+                        .as_array()
+                        .ok_or("ComfyUI video output missing")?;
+                    let [file] = files.as_slice() else {
+                        return Err("expected one ComfyUI video output".into());
+                    };
+                    let filename = file["filename"].as_str().ok_or("output filename missing")?;
+                    let subfolder = file["subfolder"]
+                        .as_str()
+                        .ok_or("output subfolder missing")?;
+                    if file["type"] != "output" || !filename.to_ascii_lowercase().ends_with(".mp4")
+                    {
+                        return Err("ComfyUI output is not a saved MP4".into());
+                    }
+                    let mut url = client.endpoint.join("/view")?;
+                    url.query_pairs_mut()
+                        .append_pair("type", "output")
+                        .append_pair("filename", filename)
+                        .append_pair("subfolder", subfolder);
+                    return client.download_from(url, output, start, observation).await;
+                }
+            }
+            tokio::time::sleep(client.poll_interval).await;
+        }
+    }
+}
+
+fn media_references(request: &Value) -> Result<&[Value]> {
+    match request.get("references") {
+        None => Ok(&[]),
+        Some(references) => Ok(references
+            .as_array()
+            .ok_or("media references must be an array")?),
+    }
+}
+
+fn media_data(reference: &Value) -> Result<(&str, &str, &str)> {
+    let (mime, encoded) = reference["data_url"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("data:"))
+        .and_then(|s| s.split_once(";base64,"))
+        .ok_or("expected base64 data URL for ComfyUI upload")?;
+    let extension = match (reference["type"].as_str(), mime) {
+        (Some("image"), "image/png") => "png",
+        (Some("image"), "image/jpeg") => "jpg",
+        (Some("image"), "image/webp") => "webp",
+        (Some("video"), "video/mp4") => "mp4",
+        (Some("video"), "video/webm") => "webm",
+        (Some("video"), "video/quicktime") => "mov",
+        _ => return Err("unsupported or mismatched media type for ComfyUI upload".into()),
+    };
+    Ok((mime, extension, encoded))
+}

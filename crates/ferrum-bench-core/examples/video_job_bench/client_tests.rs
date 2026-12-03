@@ -65,6 +65,7 @@ pub(super) async fn mock(
 pub(super) fn request() -> Request {
     Request {
         path: PathBuf::from("fixture"),
+        comfy: None,
         sha256: String::new(),
         body: serde_json::json!({"size":"832x480", "num_frames":124, "fps":24}),
         expected: super::super::input::Expected {
@@ -74,6 +75,58 @@ pub(super) fn request() -> Request {
             fps: 24.0,
         },
     }
+}
+
+#[tokio::test]
+async fn comfy_timing_includes_shared_media_upload_queue_and_complete_artifact_receipt() {
+    let (client, server) = mock(vec![
+        ("200 OK", r#"{"name":"image.png","type":"input","subfolder":"ferrum-benchmark"}"#, Duration::ZERO),
+        ("200 OK", r#"{"name":"drive.mp4","type":"input","subfolder":"ferrum-benchmark"}"#, Duration::ZERO),
+        ("200 OK", r#"{"prompt_id":"p1"}"#, Duration::ZERO),
+        ("200 OK", "{}", Duration::ZERO),
+        ("200 OK", r#"{"p1":{"status":{"completed":true,"status_str":"success"},"outputs":{"s":{"images":[{"filename":"out.mp4","subfolder":"test","type":"output"}]}}}}"#, Duration::ZERO),
+        ("200 OK","video-bytes", Duration::ZERO),
+    ]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = request();
+    request.body["references"] = serde_json::json!([
+        {"type":"image","data_url":"data:image/png;base64,QQ=="},
+        {"type":"video","data_url":"data:video/mp4;base64,Qg=="}
+    ]);
+    let path = dir.path().join("workflow.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "request_sha256":"source","prompt":{
+                "i":{"class_type":"LoadImage","inputs":{"image":"ref.png"}},
+                "v":{"class_type":"LoadVideo","inputs":{"file":"drive.mp4"}},
+                "s":{"class_type":"SaveVideo","inputs":{}}
+            },
+            "upload_ports":[{"node":"i","input":"image"},{"node":"v","input":"file"}],
+            "output_node":"s"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(comfy::Workflow::load(&path, "other", &request.body, 4096).is_err());
+    request.comfy = Some(comfy::Workflow::load(&path, "source", &request.body, 4096).unwrap());
+    let observed = client
+        .request(&request, dir.path().join("movie.mp4"), 0, 0, Instant::now())
+        .await;
+    assert!(observed.error.is_none(), "{:?}", observed.error);
+    assert_eq!(observed.artifact_bytes, Some(11));
+    assert!(!observed.remote_terminal_unknown);
+    assert_eq!(
+        server.await.unwrap(),
+        [
+            "POST /upload/image HTTP/1.1",
+            "POST /upload/image HTTP/1.1",
+            "POST /prompt HTTP/1.1",
+            "GET /history/p1 HTTP/1.1",
+            "GET /history/p1 HTTP/1.1",
+            "GET /view?type=output&filename=out.mp4&subfolder=test HTTP/1.1"
+        ]
+    );
 }
 
 #[tokio::test]

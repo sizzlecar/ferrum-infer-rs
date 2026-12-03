@@ -18,6 +18,9 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, task::JoinSet};
 
+#[path = "comfy.rs"]
+pub(super) mod comfy;
+
 #[path = "lifecycle.rs"]
 pub(super) mod lifecycle;
 
@@ -159,6 +162,11 @@ impl Client {
         start: Instant,
         observation: &mut Observation,
     ) -> Result<()> {
+        if let Some(workflow) = &request.comfy {
+            return workflow
+                .execute(self, request, output, start, observation)
+                .await;
+        }
         let mut raw = self.submit(request, output, start, observation).await?;
         loop {
             observation.last_job = Some(raw.clone());
@@ -195,6 +203,16 @@ impl Client {
         observation: &mut Observation,
     ) -> Result<()> {
         let url = self.job_url(observation.job_id.as_deref().ok_or("missing job ID")?, true)?;
+        self.download_from(url, output, start, observation).await
+    }
+
+    async fn download_from(
+        &self,
+        url: Url,
+        output: &std::path::Path,
+        start: Instant,
+        observation: &mut Observation,
+    ) -> Result<()> {
         let mut response = self.http.get(url).send().await?.error_for_status()?;
         if response
             .content_length()
@@ -222,7 +240,7 @@ impl Client {
             return Err("downloaded artifact is empty".into());
         }
         observation.artifact_received_seconds = Some(start.elapsed().as_secs_f64());
-        observation.artifact = Some(output.clone());
+        observation.artifact = Some(output.to_owned());
         observation.artifact_bytes = Some(bytes);
         observation.artifact_sha256 = Some(format!("{:x}", hash.finalize()));
         Ok(())
@@ -398,7 +416,11 @@ pub async fn run_cell(
                 tokio::fs::read(directory.join(format!("request-{index}.submission.json"))).await
             {
                 if let Ok(raw) = serde_json::from_slice::<Value>(&bytes) {
-                    record.job_id = raw.get("id").and_then(Value::as_str).map(str::to_owned);
+                    record.job_id = raw
+                        .get("id")
+                        .or_else(|| raw.get("prompt_id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
                     record.last_job = Some(raw);
                 }
             }
