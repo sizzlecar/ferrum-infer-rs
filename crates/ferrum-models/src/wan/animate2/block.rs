@@ -77,6 +77,8 @@ struct Configuration {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     share_layer_weights: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bf16_io_layer_norm: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     shared_prefix_attention: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     feed_forward_chunk_rows: Option<std::num::NonZeroU32>,
@@ -212,6 +214,7 @@ impl WanBlockSpec {
             branch,
             cache_phase,
             share_layer_weights: false,
+            bf16_io_layer_norm: false,
             shared_prefix_attention: false,
             feed_forward_chunk_rows: None,
             attention: WanAttentionProfile::Bf16Sdpa,
@@ -255,6 +258,12 @@ impl WanBlockSpec {
         self.0.share_layer_weights = true;
         self.0.shared_prefix_attention =
             matches!(self.0.branch, Branch::Generation { pose: true, .. });
+        self
+    }
+    /// Keep wide modulation's F32 normalization and affine arithmetic inside
+    /// one provider call that reads and writes the original BF16 activation.
+    pub fn with_bf16_io_layer_norm(mut self) -> Self {
+        self.0.bf16_io_layer_norm = true;
         self
     }
     /// Partition the two per-row feed-forward projections. Each row retains its
@@ -1011,6 +1020,96 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn bf16_io_layer_norm_replaces_only_wide_explicit_modulation_casts() {
+        let grid = WanPatchGrid {
+            frames: 8,
+            height: 36,
+            width: 64,
+        };
+        let ctx = ContextLengths {
+            image: 257,
+            text: 512,
+        };
+        for (block, sites) in [
+            (
+                WanBlockSpec::pose(0, grid, ctx, DevicePosePhase::PopulateWindowInt8),
+                3,
+            ),
+            (WanBlockSpec::generation(0, grid, ctx, true, 1.), 2),
+            (
+                WanBlockSpec::reproject(0, grid, DevicePosePhase::Reproject),
+                1,
+            ),
+        ] {
+            let block = block.resident(WanAttentionProfile::Bf16Sdpa);
+            let original = block.prepare().unwrap();
+            let direct = block.with_bf16_io_layer_norm().prepare().unwrap();
+            let program = direct.family().program();
+            let old = original.family().program();
+            assert_eq!(old.input_tensor_specs(), program.input_tensor_specs());
+            assert_eq!(old.weights(), program.weights());
+            assert_eq!(old.outputs(), program.outputs());
+            let old_nodes = &old.blocks()[0].nodes;
+            let nodes = &program.blocks()[0].nodes;
+            assert_eq!(old_nodes.len(), nodes.len() + 2 * sites);
+            let norm = OperationId::new(LAYER_NORM_F32_AFFINE_BF16_IO_OPERATION_ID).unwrap();
+            assert_eq!(
+                nodes.iter().filter(|n| n.operation_id == norm).count(),
+                sites
+            );
+            assert_eq!(
+                old_nodes
+                    .iter()
+                    .filter(|n| n.operation_id.as_str() == LAYER_NORM_F32_OPERATION_ID)
+                    .count(),
+                sites
+            );
+            let profile = direct.family().numerical_profile();
+            let arithmetic = profile
+                .operations
+                .iter()
+                .find(|op| op.operation_id == norm)
+                .unwrap();
+            assert_eq!(arithmetic.multiplication_type, Some(ElementType::F32));
+            assert_eq!(arithmetic.accumulation_type, Some(ElementType::F32));
+            for n in nodes.iter().filter(|n| n.operation_id == norm) {
+                let cast = old_nodes.iter().find(|x| x.id == n.id).unwrap();
+                assert_eq!(cast.operation_id.as_str(), CAST_F32_TO_BF16_OPERATION_ID);
+                assert_eq!(cast.outputs, n.outputs);
+                let affine = old_nodes.iter().find(|x| x.outputs == cast.inputs).unwrap();
+                assert_eq!(affine.inputs[1..], n.inputs[1..]);
+                assert_eq!(affine.attributes, n.attributes);
+                let widen = old_nodes
+                    .iter()
+                    .find(|x| x.outputs[0] == affine.inputs[0])
+                    .unwrap();
+                assert_eq!(widen.operation_id.as_str(), CAST_BF16_TO_F32_OPERATION_ID);
+                assert_eq!(widen.inputs[0], n.inputs[0]);
+                assert_eq!(n.outputs.len(), 1);
+                assert_eq!(profile.boundaries[&n.outputs[0]], ElementType::Bf16);
+            }
+        }
+        let small = WanBlockSpec::reproject(
+            0,
+            WanPatchGrid {
+                frames: 1,
+                height: 1,
+                width: 32,
+            },
+            DevicePosePhase::Reproject,
+        )
+        .resident(WanAttentionProfile::Bf16Sdpa);
+        assert_eq!(
+            small.prepare().unwrap().family().program(),
+            small
+                .with_bf16_io_layer_norm()
+                .prepare()
+                .unwrap()
+                .family()
+                .program()
+        );
     }
     #[test]
     fn cache_reprojection_prepares_both_kv_ports_from_the_selected_original_layer() {

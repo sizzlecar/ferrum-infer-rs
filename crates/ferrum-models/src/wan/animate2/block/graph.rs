@@ -35,6 +35,7 @@ fn epsilon() -> Result<(&'static str, SemanticValue), VNextError> {
 }
 struct Builder {
     layer: usize,
+    bf16_io_layer_norm: bool,
     shared_prefix_attention: bool,
     attention_profile: WanAttentionProfile,
     inputs: Specs,
@@ -269,6 +270,15 @@ impl Builder {
             let (shift, factor) = MODULATION_PORTS[(offset / 3) as usize];
             let shift = self.input(shift, &[WIDTH], ElementType::F32)?;
             let factor = self.input(factor, &[WIDTH], ElementType::F32)?;
+            if self.bf16_io_layer_norm {
+                return self.emit(
+                    label,
+                    LAYER_NORM_F32_AFFINE_BF16_IO_OPERATION_ID,
+                    vec![x.clone(), factor, shift],
+                    &[rows, WIDTH],
+                    vec![epsilon()?],
+                );
+            }
             let x = self.emit_type(
                 &format!("{label}.float"),
                 CAST_BF16_TO_F32_OPERATION_ID,
@@ -359,6 +369,7 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
     let rows = c.grid.rows().map_err(invalid)?;
     let mut g = Builder {
         layer: c.layer,
+        bf16_io_layer_norm: c.bf16_io_layer_norm,
         shared_prefix_attention: c.shared_prefix_attention,
         attention_profile: c.attention,
         inputs: BTreeMap::new(),
