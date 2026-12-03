@@ -97,7 +97,14 @@ impl VideoDenoisingStage<Device> for Stage {
         r: &mut Continuation,
         _: &mut TensorSerialActor<Device>,
     ) -> Result<(), GeneratorError> {
-        r.cache.retire().map_err(|e| Box::new(e) as GeneratorError)
+        let bytes = r.cache.resident_bytes();
+        r.cache
+            .retire()
+            .map_err(|e| Box::new(e) as GeneratorError)?;
+        tracing::debug!(target: "ferrum_engine::request_retirement", model_request = %r.id,
+            retired_pose_cache_payload_bytes = bytes, remaining_evaluations = r.remaining_evaluations(),
+            "Wan pose cache owners retired at the denoising boundary");
+        Ok(())
     }
     fn resident_weights(&self) -> Option<&SharedComponentWeights<Device>> {
         self.0.first_weight()

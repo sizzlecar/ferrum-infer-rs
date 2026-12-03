@@ -1095,12 +1095,24 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                 survivor_forward_due = true;
                 continue;
             }
+            if tracing::enabled!(target: "ferrum_engine::request_retirement", tracing::Level::DEBUG)
+            {
+                for r in &running {
+                    tracing::debug!(target: "ferrum_engine::request_retirement", job_id = %r.job.trace.correlation.request_id, "denoising step entered");
+                }
+            }
             let result = worker.denoising_generator().unwrap().advance_batch(
                 batch.as_mut().unwrap(),
                 &mut running.iter_mut().map(|r| &mut r.state).collect::<Vec<_>>(),
             );
             match result {
                 Ok(flags) if flags.len() == running.len() => {
+                    if tracing::enabled!(target: "ferrum_engine::request_retirement", tracing::Level::DEBUG)
+                    {
+                        for r in &running {
+                            tracing::debug!(target: "ferrum_engine::request_retirement", job_id = %r.job.trace.correlation.request_id, "denoising step returned");
+                        }
+                    }
                     survivor_forward_due = false;
                     auxiliary_survivor_forward_due = false;
                     for (r, complete) in running.iter_mut().zip(flags) {

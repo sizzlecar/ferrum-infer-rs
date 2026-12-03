@@ -10,6 +10,8 @@ use std::sync::Arc;
 #[derive(Debug, Serialize)]
 pub struct VideoDeviceMemory {
     pub managed: DeviceCapacityUsage,
+    /// Native CUDA host registration still held by the configured uploader.
+    pub pinned_host_registered_bytes: Option<usize>,
     pub physical: Option<DeviceMemoryAvailability>,
 }
 pub(crate) type VideoDeviceMemoryProbe =

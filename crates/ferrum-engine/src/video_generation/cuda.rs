@@ -46,7 +46,11 @@ impl VideoCudaRuntime {
             } else {
                 None
             };
-            Ok(Some(super::VideoDeviceMemory { managed, physical }))
+            Ok(Some(super::VideoDeviceMemory {
+                managed,
+                physical,
+                pinned_host_registered_bytes: device.runtime.pinned_host_registered_bytes(),
+            }))
         })
     }
 
