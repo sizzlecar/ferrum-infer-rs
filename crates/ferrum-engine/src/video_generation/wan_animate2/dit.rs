@@ -228,7 +228,7 @@ impl WanDit {
         let mut pose_grid = g;
         let mut selection = None;
         let mut pose_time = None;
-        if let Some(raw) = window.pose {
+        if let Some(raw) = &window.pose {
             pose_grid.frames = g
                 .frames
                 .checked_sub(1)
@@ -361,6 +361,15 @@ impl WanDit {
         io::unpack_velocity(g, io::bf16_values(&bytes).map_err(invalid)?, dst).map_err(invalid)?;
         if let Some(pass) = selection {
             pass.commit()?;
+            tracing::debug!(
+                target: "ferrum_engine::wan_pose_cache",
+                run = %init.run_id.as_str(),
+                frame_indices = ?window.pose.as_ref().map(|pose| pose.frame_indices),
+                cache_hit,
+                resident_bytes = cache.resident_bytes(),
+                registered_host_bytes = cuda.device.runtime.pinned_host_registered_bytes(),
+                "pose window completed"
+            );
         }
         Ok(WanDitStep { cache_hit })
     }
