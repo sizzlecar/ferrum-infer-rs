@@ -33,10 +33,11 @@ pub(crate) fn run(
         cudnn,
         CudaTensorRuntimeOptions {
             pinned_weight_upload: Some(CudaPinnedWeightUploadConfig {
-                minimum_allocation_bytes: physical,
-                maximum_allocation_bytes: physical.try_into()?,
-                maximum_registered_bytes: two.try_into()?,
+                minimum_allocation_bytes: align,
+                maximum_allocation_bytes: align.try_into()?,
+                maximum_registered_bytes: (align * 2).try_into()?,
             }),
+            pinned_tensor_input_bytes: Some(two.try_into()?),
             ..Default::default()
         },
         8u64 << 30,

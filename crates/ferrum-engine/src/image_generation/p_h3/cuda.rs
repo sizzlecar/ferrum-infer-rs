@@ -423,6 +423,7 @@ impl PH3ImageCudaConfig {
             }
         }
         let runtime_options = CudaTensorRuntimeOptions {
+            pinned_tensor_input_bytes: None,
             native_lane_reuse: self.native_lane_reuse,
             native_allocation_reuse: self.native_allocation_reuse,
             pinned_weight_upload: self.pinned_weight_upload.map(|policy| {
