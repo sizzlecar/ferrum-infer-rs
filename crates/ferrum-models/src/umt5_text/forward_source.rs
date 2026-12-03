@@ -5,6 +5,7 @@ use ferrum_runtime::{
     WeightComponentPayload, WeightComponentSource, WeightComponentSpec,
 };
 use half::f16;
+use rayon::prelude::*;
 use safetensors::Dtype;
 
 /// A bidirectional encoder only attends to valid keys. Padded query rows
@@ -166,13 +167,18 @@ impl LayerSource<'_> {
                 let table: [[u8; 4]; 256] = std::array::from_fn(|code| {
                     (float8::F8E4M3::from_bits(code as u8).to_f32() * factor).to_le_bytes()
                 });
-                for (&code, dst) in source
-                    .bytes()
-                    .iter()
-                    .zip(bytes.as_mut().chunks_exact_mut(4))
-                {
-                    dst.copy_from_slice(&table[code as usize]);
-                }
+                // Assign disjoint contiguous regions of the accounted output
+                // to workers. Each source byte still uses its exact scaled F32.
+                const CODES_PER_CHUNK: usize = 64 * 1024;
+                bytes
+                    .as_mut()
+                    .par_chunks_mut(CODES_PER_CHUNK * 4)
+                    .zip(source.bytes().par_chunks(CODES_PER_CHUNK))
+                    .for_each(|(output, codes)| {
+                        for (dst, &code) in output.chunks_exact_mut(4).zip(codes) {
+                            dst.copy_from_slice(&table[code as usize]);
+                        }
+                    });
             }
             [table] if table.ends_with(".relative_attention_bias.weight") => {
                 let heads = XXL.heads as usize;

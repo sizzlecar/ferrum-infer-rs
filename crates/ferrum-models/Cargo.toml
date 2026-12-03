@@ -54,6 +54,7 @@ ferrum-kernels = { workspace = true }
 ferrum-quantization = { workspace = true }
 half = { workspace = true }
 float8 = { workspace = true }
+rayon = { workspace = true }
 # Deterministic CPU conditioning arithmetic; same small pin as ferrum-kernels.
 libm = "=0.2.15"
 # Bounded managed input-image decoding shared by CLI and HTTP editing.

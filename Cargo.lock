@@ -1582,6 +1582,7 @@ dependencies = [
  "pathdiff",
  "png",
  "rand 0.8.5",
+ "rayon",
  "reqwest",
  "safetensors 0.4.5",
  "sentencepiece-rs",
