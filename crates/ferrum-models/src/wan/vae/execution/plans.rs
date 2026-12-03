@@ -110,3 +110,49 @@ impl<R: DeviceRuntime> Prepared<R> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_kernels::backend::reference::ReferenceVNextComposition;
+
+    #[test]
+    fn core_binds_every_recurrent_state_in_both_vae_directions() -> anyhow::Result<()> {
+        let capacity = 28 << 30;
+        let device = ReferenceVNextComposition::create_with_capacity(
+            DeviceId::new("device.reference.wan.vae.recurrent")?,
+            capacity,
+        )?;
+        let policy = TensorComponentPolicy::new(
+            capacity,
+            device
+                .runtime()
+                .descriptor()
+                .dynamic_storage_profiles
+                .iter()
+                .copied()
+                .collect(),
+        )?;
+        let family = TypedFamilyRegistration::new(WanVaeFamily::new()?);
+        let profile =
+            NumericalProfileId::new(WanVaeFamily::PROFILE_ID).map_err(anyhow::Error::msg)?;
+        for direction in [WanVaeDirection::Encode, WanVaeDirection::Decode] {
+            for phase in [WanVaePhase::First, WanVaePhase::Continue] {
+                let mut config = WanVaeConfig::stream_chunk(direction, phase, 32, 32)?;
+                config.device_history = true;
+                let prepared =
+                    family.prepare_with_profile(&serde_json::to_value(config)?, &profile)?;
+                let built = program::build(&config)?;
+                CompiledTensorComponent::compile(
+                    prepared,
+                    device.registry(),
+                    device.catalog(),
+                    &policy,
+                    device.weight_materializers(),
+                    &ProgramPlanCompileOptions::new(built.specs)?,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
