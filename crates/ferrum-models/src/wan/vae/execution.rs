@@ -13,7 +13,7 @@ use ferrum_execution::{
 };
 use ferrum_runtime::*;
 use serde::Serialize;
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 mod plans;
 mod recurrent;
@@ -22,12 +22,19 @@ mod retirement;
 pub use recurrent::{WanVaeChunkTiming, WanVaeRetirementErrors};
 pub use retirement::{WanVaeNativeError, WanVaeRunFailure};
 
+fn elapsed(start: Instant) -> u64 {
+    start.elapsed().as_micros().try_into().unwrap_or(u64::MAX)
+}
+
 #[derive(Debug, Serialize)]
 pub struct WanVaePlanReceipt {
     pub phase: WanVaePhase,
     pub plan_hash: PlanHash,
     pub released_static_resources: usize,
     pub plan_cache_hit: bool,
+    pub plan_lookup_or_compile_us: u64,
+    pub static_initialization_us: u64,
+    pub close_us: u64,
     /// Actual Core close authority for this installed phase.
     pub core: PlanRuntimeCloseReceipt,
 }
@@ -56,6 +63,8 @@ struct Session<R: DeviceRuntime> {
     maps: Vec<ManagedHostTensor>,
     plan: Arc<plans::Prepared<R>>,
     cache_hit: bool,
+    plan_us: u64,
+    static_us: u64,
 }
 impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
     fn install(
@@ -64,7 +73,10 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
         weights: &WanVaeCheckpoint<'_>,
         init: &ComponentInitializationConfig,
     ) -> Result<Session<R>> {
+        let start = Instant::now();
         let (plan, cache_hit) = self.plans.get(self, c)?;
+        let plan_us = elapsed(start);
+        let static_start = Instant::now();
         let source = weights.weight_source(c, self.host)?;
         let suffix = match c.phase {
             WanVaePhase::Whole => "whole",
@@ -105,6 +117,8 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
             maps,
             plan,
             cache_hit,
+            plan_us,
+            static_us: elapsed(static_start),
         })
     }
     /// Execute one complete, directly compared graph. The returned primary
@@ -258,10 +272,14 @@ impl<R: DeviceRuntime> Session<R> {
             .with_context(|| format!("Wan VAE chunk {step}"))
     }
     fn close(self) -> Result<WanVaePlanReceipt> {
+        let start = Instant::now();
         let (phase, core) = self.session.close().map_err(WanVaeNativeError::new)?;
         Ok(WanVaePlanReceipt {
             phase,
             plan_cache_hit: self.cache_hit,
+            plan_lookup_or_compile_us: self.plan_us,
+            static_initialization_us: self.static_us,
+            close_us: elapsed(start),
             plan_hash: core.evidence().plan_hash().clone(),
             released_static_resources: core.released_static_resources(),
             core,

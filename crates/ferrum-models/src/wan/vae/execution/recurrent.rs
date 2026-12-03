@@ -1,6 +1,5 @@
 use super::*;
 use ferrum_execution::{tensor::TensorExecutionProfile, TensorRequestSession, TensorSerialActor};
-use std::time::Instant;
 
 #[derive(Debug, Serialize)]
 pub struct WanVaeChunkTiming {
@@ -13,9 +12,6 @@ pub struct WanVaeChunkTiming {
     pub publish_us: u64,
     pub history_device_bytes: usize,
     pub core: Option<TensorExecutionProfile>,
-}
-fn elapsed(start: Instant) -> u64 {
-    start.elapsed().as_micros().try_into().unwrap_or(u64::MAX)
 }
 fn ports<R: DeviceRuntime>(
     session: &Session<R>,
