@@ -3,6 +3,7 @@
 mod conditioning;
 #[cfg(feature = "cuda")]
 pub mod cuda;
+pub mod vae;
 
 use super::{
     VideoAudioPolicy, VideoGenerationRequest, VideoGeometryDefaults, VideoReference,

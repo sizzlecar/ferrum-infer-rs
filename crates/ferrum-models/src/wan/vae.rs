@@ -42,3 +42,6 @@ mod execution;
 mod frames;
 pub use execution::{WanVaeExecution, WanVaePlanReceipt, WanVaeRunReport};
 pub use frames::WanDecodedFrame;
+
+mod latent;
+pub use latent::WanLatentBuffer;
