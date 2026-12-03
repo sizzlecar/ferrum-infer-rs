@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 
 const X: &str = "value.request.x";
 const CACHE: &str = "value.request.cache";
+const SECOND: &str = "value.request.second";
+const MID: &str = "value.request.mid";
 const Y: &str = "value.request.y";
 const PROFILE: &str = "profile.request.d2d.bf16";
 
@@ -15,6 +17,7 @@ const PROFILE: &str = "profile.request.d2d.bf16";
 struct Config {
     producer: bool,
     rows: u64,
+    two_states: bool,
 }
 struct Family;
 fn spec_with_rows(rows: u64) -> ProgramTensorSpec {
@@ -28,15 +31,20 @@ fn states(config: &Config) -> Vec<StateSpec> {
     if config.producer {
         vec![]
     } else {
-        vec![StateSpec {
-            id: id("state.request.cache"),
-            value_id: id(CACHE),
+        let state = |name, value| StateSpec {
+            id: id(name),
+            value_id: id(value),
             tensor: spec_with_rows(config.rows),
             lifetime: StateLifetime::Request,
             capacity_demand: StateCapacityDemand::FixedPerScope,
             initialization: StateInitialization::None,
             checkpoint: StateCheckpointCapability::Unsupported,
-        }]
+        };
+        let mut ports = vec![state("state.request.cache", CACHE)];
+        if config.two_states {
+            ports.push(state("state.request.second", SECOND));
+        }
+        ports
     }
 }
 impl ModelFamilyProvider for Family {
@@ -75,6 +83,9 @@ impl ModelFamilyProvider for Family {
     fn numerical_profiles(&self, config: &Config) -> Result<FamilyNumericalProfiles, VNextError> {
         let profile = NumericalProfileId::new(PROFILE).unwrap();
         let mut boundaries = BTreeMap::from([(id(Y), ElementType::Bf16)]);
+        if config.two_states {
+            boundaries.insert(id(MID), ElementType::Bf16);
+        }
         if config.producer {
             // CACHE is a node output only in the producer. The consumer's
             // identical tensor is described by its readonly StateSpec instead.
@@ -121,7 +132,12 @@ impl ModelFamilyProvider for Family {
         if config.producer {
             nodes.push(add("node.request.cache", X, X, CACHE));
         }
-        nodes.push(add("node.request.output", X, CACHE, Y));
+        if config.two_states {
+            nodes.push(add("node.request.combine", X, CACHE, MID));
+            nodes.push(add("node.request.output", MID, SECOND, Y));
+        } else {
+            nodes.push(add("node.request.output", X, CACHE, Y));
+        }
         ModelProgram::new(
             self.family_id().clone(),
             vec![id(X)],
@@ -188,9 +204,25 @@ fn component_with_rows(
     producer: bool,
     rows: u64,
 ) -> TensorComponentSession<ReferenceDeviceRuntime> {
+    component_config(
+        c,
+        host,
+        Config {
+            producer,
+            rows,
+            two_states: false,
+        },
+    )
+}
+fn component_config(
+    c: &ReferenceVNextComposition,
+    host: &HostMemoryAccount,
+    config: Config,
+) -> TensorComponentSession<ReferenceDeviceRuntime> {
+    let Config { producer, rows, .. } = config;
     let family = TypedFamilyRegistration::new(Family)
         .prepare_with_profile(
-            &serde_json::to_value(Config { producer, rows }).unwrap(),
+            &serde_json::to_value(config).unwrap(),
             &NumericalProfileId::new(PROFILE).unwrap(),
         )
         .unwrap();
@@ -350,6 +382,9 @@ fn fixed_request_forwards_to_independent_consumer_without_host_readback() {
     close(second);
     assert_eq!(c.runtime().snapshot().live_allocations, 0);
 }
+
+#[path = "request_state/partial.rs"]
+mod partial;
 
 #[path = "request_state/partition.rs"]
 mod partition;

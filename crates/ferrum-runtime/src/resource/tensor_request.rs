@@ -75,6 +75,7 @@ impl TensorOutputSelection {
 
 #[derive(Clone)]
 struct StatePort {
+    index: usize,
     tensor: ResolvedTensorSpec,
     component: ResolvedStorageComponent,
 }
@@ -83,9 +84,11 @@ const FRESH: u8 = 0;
 const COPYING: u8 = 1;
 const READY: u8 = 2;
 const FAILED: u8 = 3;
+const PARTIAL: u8 = 4;
 
 struct Target<R: DeviceRuntime> {
     status: AtomicU8,
+    published_ports: Option<Box<[AtomicBool]>>,
     ports: BTreeMap<ProgramValueId, StatePort>,
     session: Arc<SequenceSession<R>>,
 }
@@ -99,6 +102,22 @@ pub struct TensorRequestStateTarget<R: DeviceRuntime> {
 
 impl<R: DeviceRuntime> TensorRequestStateTarget<R> {
     pub fn new(plan: &ExecutionPlan, session: Arc<SequenceSession<R>>) -> Result<Self, VNextError> {
+        Self::create(plan, session, false)
+    }
+
+    /// Each declared port is written once by one admitted producer. Execution
+    /// stays closed until a successful producer fence has covered every port.
+    pub fn new_partitioned(
+        plan: &ExecutionPlan,
+        session: Arc<SequenceSession<R>>,
+    ) -> Result<Self, VNextError> {
+        Self::create(plan, session, true)
+    }
+    fn create(
+        plan: &ExecutionPlan,
+        session: Arc<SequenceSession<R>>,
+        partitioned: bool,
+    ) -> Result<Self, VNextError> {
         if !plan.payload().work_limits().is_tensor()
             || plan.payload().memory().maximum_active_sequences() != 1
             || session.resources().plan_evidence().plan_hash() != plan.plan_hash()
@@ -141,6 +160,7 @@ impl<R: DeviceRuntime> TensorRequestStateTarget<R> {
                     return Err(invalid_resource("request initialization requires readonly contiguous fixed Request state with no implicit initializer"));
                 }
                 let port = StatePort {
+                    index: 0,
                     tensor: binding.tensor().clone(),
                     component: component.clone(),
                 };
@@ -156,6 +176,16 @@ impl<R: DeviceRuntime> TensorRequestStateTarget<R> {
                 "persistent tensor request requires declared readonly state",
             ));
         }
+        let published_ports = partitioned.then(|| {
+            ports
+                .values_mut()
+                .enumerate()
+                .map(|(index, port)| {
+                    port.index = index;
+                    AtomicBool::new(false)
+                })
+                .collect()
+        });
         session
             .resources()
             .request_resources()
@@ -165,6 +195,7 @@ impl<R: DeviceRuntime> TensorRequestStateTarget<R> {
         Ok(Self {
             inner: Arc::new(Target {
                 status: AtomicU8::new(FRESH),
+                published_ports,
                 ports,
                 session,
             }),
@@ -314,7 +345,8 @@ impl<R: DeviceRuntime> PreparedStepSubmissionWave<R> {
             || self.purpose() != SubmissionWavePurpose::FullPlan
             || !Arc::ptr_eq(self.runtime(), destination_runtime)
             || self.step_resources().plan_evidence().plan_hash() != source_plan.plan_hash()
-            || mappings.len() != target.ports.len()
+            || ((advance || target.published_ports.is_none())
+                && mappings.len() != target.ports.len())
             || mappings.is_empty()
         {
             return Err(invalid_resource(
@@ -389,11 +421,34 @@ impl<R: DeviceRuntime> PreparedStepSubmissionWave<R> {
                 destination: destination.clone(),
             });
         }
-        let expected = if advance { READY } else { FRESH };
+        let expected = match (advance, target.status.load(Ordering::Acquire)) {
+            (true, READY) => READY,
+            (false, FRESH) => FRESH,
+            (false, PARTIAL) if target.published_ports.is_some() => PARTIAL,
+            _ => {
+                return Err(invalid_resource(
+                    "request state is unavailable for this handoff",
+                ))
+            }
+        };
         target
             .status
             .compare_exchange(expected, COPYING, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| invalid_resource("request state is unavailable for this handoff"))?;
+        // COPYING excludes a second writer. Validate after claiming it so that
+        // a concurrent producer cannot re-enter a later PARTIAL generation.
+        if !advance
+            && target.published_ports.as_ref().is_some_and(|published| {
+                copies
+                    .iter()
+                    .any(|copy| published[copy.destination.index].load(Ordering::Acquire))
+            })
+        {
+            target.status.store(expected, Ordering::Release);
+            return Err(invalid_resource(
+                "request state port was already initialized",
+            ));
+        }
         let publication = if advance {
             StatePublication::AdvanceOwnFrame
         } else {
@@ -545,7 +600,19 @@ impl<R: DeviceRuntime> PreparedStepSubmissionWave<R> {
             if let StatePublication::Initialize(guard) = publication {
                 guard.finish_fixed_tensor_initialization()?;
             }
-            init.target.status.store(READY, Ordering::Release);
+            let status = if let Some(published) = &init.target.published_ports {
+                for copy in &init.copies {
+                    published[copy.destination.index].store(true, Ordering::Relaxed);
+                }
+                if published.iter().all(|done| done.load(Ordering::Relaxed)) {
+                    READY
+                } else {
+                    PARTIAL
+                }
+            } else {
+                READY
+            };
+            init.target.status.store(status, Ordering::Release);
         } else {
             init.target.status.store(FAILED, Ordering::Release);
             drop(publication);

@@ -602,6 +602,33 @@ impl<R: DeviceRuntime> TensorComponentSession<R> {
             .begin_request_from_compiled_shape(run_id, request_id)
     }
 
+    /// Admit a fixed request whose distinct device state inputs may arrive
+    /// from successive producer fences. A partially initialized request may
+    /// be retired but cannot execute.
+    pub fn begin_partitioned_request(
+        &self,
+        run_id: RunId,
+        request_id: RequestIdentity,
+        initial_inputs: Vec<ManagedHostTensor>,
+    ) -> Result<crate::TensorRequestSession<R>, TensorExecutionError<R>> {
+        self.executor
+            .as_ref()
+            .expect("live session owns executor")
+            .begin_partitioned_request(run_id, request_id, initial_inputs)
+    }
+
+    /// Admit the compiled fixed shape for separate, fenced device producers.
+    pub fn begin_partitioned_request_from_compiled_shape(
+        &self,
+        run_id: RunId,
+        request_id: RequestIdentity,
+    ) -> Result<crate::TensorRequestSession<R>, TensorExecutionError<R>> {
+        self.executor
+            .as_ref()
+            .expect("live session owns executor")
+            .begin_partitioned_request_from_compiled_shape(run_id, request_id)
+    }
+
     pub fn execute_initializing_request(
         &mut self,
         run_id: RunId,

@@ -41,21 +41,41 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
         request_id: RequestIdentity,
         initial_inputs: Vec<ManagedHostTensor>,
     ) -> Result<TensorRequestSession<R>, TensorExecutionError<R>> {
-        self.begin_fixed_request(run_id, request_id, Some(initial_inputs))
+        self.begin_fixed_request(run_id, request_id, Some(initial_inputs), false)
     }
+
     /// Admit the fixed compiled shape before any stream input has been read.
     pub fn begin_request_from_compiled_shape(
         &self,
         run_id: RunId,
         request_id: RequestIdentity,
     ) -> Result<TensorRequestSession<R>, TensorExecutionError<R>> {
-        self.begin_fixed_request(run_id, request_id, None)
+        self.begin_fixed_request(run_id, request_id, None, false)
     }
+
+    pub fn begin_partitioned_request(
+        &self,
+        run_id: RunId,
+        request_id: RequestIdentity,
+        initial_inputs: Vec<ManagedHostTensor>,
+    ) -> Result<TensorRequestSession<R>, TensorExecutionError<R>> {
+        self.begin_fixed_request(run_id, request_id, Some(initial_inputs), true)
+    }
+
+    pub fn begin_partitioned_request_from_compiled_shape(
+        &self,
+        run_id: RunId,
+        request_id: RequestIdentity,
+    ) -> Result<TensorRequestSession<R>, TensorExecutionError<R>> {
+        self.begin_fixed_request(run_id, request_id, None, true)
+    }
+
     fn begin_fixed_request(
         &self,
         run_id: RunId,
         request_id: RequestIdentity,
         initial_inputs: Option<Vec<ManagedHostTensor>>,
+        partitioned: bool,
     ) -> Result<TensorRequestSession<R>, TensorExecutionError<R>> {
         let mut executor = Self::new(
             self.executable.clone(),
@@ -74,8 +94,12 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
         };
         let sequence = executor.admit_sequence(&work, run_id.clone(), request_id.clone())?;
         let session = sequence.open_session()?;
-        let target =
-            TensorRequestStateTarget::new(executor.executable.execution_plan(), session.clone())?;
+        let plan = executor.executable.execution_plan();
+        let target = if partitioned {
+            TensorRequestStateTarget::new_partitioned(plan, session.clone())?
+        } else {
+            TensorRequestStateTarget::new(plan, session.clone())?
+        };
         Ok(TensorRequestSession {
             executor,
             inputs,
