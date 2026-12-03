@@ -10,6 +10,7 @@ pub(crate) fn run(
     frozen: &SafetensorsArchive,
     cudnn: &Path,
     repeats: usize,
+    adopt: bool,
 ) -> Result<Value> {
     ensure!(repeats > 0, "positive repetition count required");
     let latent = frozen.tensor("dit.pose_latents")?;
@@ -50,8 +51,13 @@ pub(crate) fn run(
         align,
     )?;
     let size = dtype.block_bytes(&key(0)?)?;
-    let registered = host
-        .backing_bytes(size)?
+    use ferrum_models::wan::animate2::pose_cache::PoseBlockStorage;
+    let mut store = HostPoseStorage::new(host.clone(), ProgramValueId::new(block::X)?, dtype);
+    if adopt {
+        store = store.retain_packed_readbacks();
+    }
+    let registered = store
+        .block_bytes(&key(0)?)?
         .checked_mul(repeats)
         .context("pin limit")?;
     ensure!(
@@ -72,8 +78,7 @@ pub(crate) fn run(
         28u64 << 30,
         2,
     )?;
-    let store = HostPoseStorage::new(host.clone(), ProgramValueId::new(block::X)?, dtype)
-        .with_cuda_pinning(runner.runtime.clone())?;
+    let store = store.with_cuda_pinning(runner.runtime.clone())?;
     let mut cache = PoseBranchCache::new(store, 1, registered)?;
     let x = owned(&host, frozen, "block0.pose.input", &[1, rows, WIDTH])?;
     let t = time(frozen, "block0.pose.time_projection")?;
@@ -83,14 +88,18 @@ pub(crate) fn run(
         let before_forward = pressure();
         let started = std::time::Instant::now();
         let ports = pp.pose_inputs(cp, &host, x.clone(), &t)?;
-        let outputs = runner.execute(cp, &pp, &host, ports)?;
+        let mut outputs = runner.execute(cp, &pp, &host, ports)?;
         let returned = std::time::Instant::now();
         let before_archive = pressure();
         let start_archive = std::time::Instant::now();
         let PoseCacheSelection::Miss(mut fill) = cache.select(key(i)?)? else {
             anyhow::bail!("duplicate probe window")
         };
-        fill.put_packed_outputs(0, &outputs)?;
+        if adopt {
+            fill.adopt_packed_outputs(0, &mut outputs)?;
+        } else {
+            fill.put_packed_outputs(0, &outputs)?;
+        }
         fill.commit()?;
         let archive_ms = start_archive.elapsed().as_secs_f64() * 1e3;
         points.push(json!({"index":i,"forward_and_readback_ms":(returned-started).as_secs_f64()*1e3,"archive_ms":archive_ms,"registered_bytes":runner.runtime.pinned_host_registered_bytes(),"before_forward":before_forward,"before_archive":before_archive,"after_archive":pressure()}));

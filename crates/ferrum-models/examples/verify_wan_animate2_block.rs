@@ -28,7 +28,10 @@ fn open(path: &Path) -> Result<SafetensorsArchive> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(feature = "cuda")]
-    if args.first().is_some_and(|a| a == "--profile-int8-archive") {
+    if args
+        .first()
+        .is_some_and(|a| a == "--profile-int8-archive" || a == "--profile-int8-adopted-archive")
+    {
         let [_, model, source, cudnn, repeats] = args.as_slice() else {
             anyhow::bail!("usage: --profile-int8-archive MODEL FROZEN_POSE CUDNN REPEATS")
         };
@@ -49,7 +52,8 @@ fn main() -> Result<()> {
                 repeats
                     .to_str()
                     .context("invalid repetition count")?
-                    .parse()?
+                    .parse()?,
+                args[0] == "--profile-int8-adopted-archive"
             )?
         );
         return Ok(());

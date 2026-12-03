@@ -3,6 +3,7 @@ use ferrum_quantization::comfy_convrot::ComfyConvRotRowCodec;
 use ferrum_runtime::{
     HostMemoryAccount, HostMemoryClass, ManagedHostBytes, ManagedHostTensor, ProgramValueId,
 };
+mod readbacks;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +35,7 @@ pub struct HostPoseStorage {
     host: HostMemoryAccount,
     projection_input: ProgramValueId,
     pub(super) dtype: PoseCacheDtype,
+    retain_readbacks: bool,
     #[cfg(feature = "cuda")]
     pin: Option<std::sync::Arc<ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime>>,
 }
@@ -47,9 +49,16 @@ impl HostPoseStorage {
             host,
             projection_input,
             dtype,
+            retain_readbacks: false,
             #[cfg(feature = "cuda")]
             pin: None,
         }
+    }
+    /// For an INT8 CUDA fill, retain each producer output's existing allocation.
+    /// Cache admission covers the aligned physical extents of both owners.
+    pub fn retain_packed_readbacks(mut self) -> Self {
+        self.retain_readbacks = self.dtype == PoseCacheDtype::Int8ConvRot;
+        self
     }
     #[cfg(feature = "cuda")]
     pub fn with_cuda_pinning(
@@ -75,12 +84,116 @@ impl HostPoseStorage {
     pub fn bf16(host: HostMemoryAccount, projection_input: ProgramValueId) -> Self {
         Self::new(host, projection_input, PoseCacheDtype::Bf16)
     }
+
+    fn write_separate_payloads(
+        &self,
+        key: &PoseWindowKey,
+        write: impl FnOnce(&mut [u8], &mut [u8]) -> Result<(), VNextError>,
+    ) -> Result<HostPoseBlock, VNextError> {
+        let scales_len = self.dtype.block_bytes(key)? - key.elements();
+        let mut budgets = self
+            .host
+            .reserve_many(&[
+                (HostMemoryClass::InputPreprocess, key.elements()),
+                (HostMemoryClass::InputPreprocess, scales_len),
+            ])
+            .map_err(invalid)?
+            .into_iter();
+        let mut codes = budgets
+            .next()
+            .expect("one code reservation")
+            .allocate_zeroed()
+            .map_err(invalid)?;
+        let mut scales = budgets
+            .next()
+            .expect("one scale reservation")
+            .allocate_zeroed()
+            .map_err(invalid)?;
+        write(codes.as_mut(), scales.as_mut())?;
+        Ok(HostPoseBlock {
+            bytes: self.finish(codes.freeze())?,
+            scales: Some(self.finish(scales.freeze())?),
+        })
+    }
+}
+
+fn encode_rows(
+    width: usize,
+    input: &[u8],
+    codes: &mut [u8],
+    scales: &mut [u8],
+) -> Result<(), VNextError> {
+    let codec = ComfyConvRotRowCodec::new(width).map_err(invalid)?;
+    for ((row, out), scale) in input
+        .chunks_exact(width * 2)
+        .zip(codes.chunks_exact_mut(width))
+        .zip(scales.chunks_exact_mut(4))
+    {
+        scale.copy_from_slice(
+            &codec
+                .encode_bf16_le(row, out)
+                .map_err(invalid)?
+                .to_le_bytes(),
+        );
+    }
+    Ok(())
+}
+
+/// Physical owners of one cached layer. CPU codec output is contiguous. Adopted
+/// CUDA code and scale tensors keep their distinct producer allocations.
+#[derive(Debug)]
+pub struct HostPoseBlock {
+    bytes: ManagedHostBytes,
+    scales: Option<ManagedHostBytes>,
+}
+impl HostPoseBlock {
+    fn encoded(&self, key: &PoseWindowKey) -> Result<EncodedHostPose, VNextError> {
+        let (codes, scales) = match &self.scales {
+            Some(scales) => (self.bytes.clone(), scales.clone()),
+            None => (
+                self.bytes.slice(0..key.elements).map_err(invalid)?,
+                self.bytes
+                    .slice(key.elements..self.bytes.len())
+                    .map_err(invalid)?,
+            ),
+        };
+        Ok(EncodedHostPose {
+            codes,
+            scales,
+            rows: key.rows as u64,
+            width: key.hidden as u64,
+        })
+    }
+    pub fn try_retire_native(self) -> Result<(), Vec<ManagedHostBytes>> {
+        let mut failed = Vec::new();
+        for owner in std::iter::once(self.bytes).chain(self.scales) {
+            if let Err(owner) = owner.try_retire_native() {
+                failed.push(owner);
+            }
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(failed)
+        }
+    }
 }
 impl PoseBlockStorage for HostPoseStorage {
     type Input = ManagedHostTensor;
-    type Block = ManagedHostBytes;
+    type Block = HostPoseBlock;
     type Read = ManagedHostTensor;
     fn block_bytes(&self, window: &PoseWindowKey) -> Result<usize, VNextError> {
+        if self.retain_readbacks {
+            let logical_bytes = self.dtype.block_bytes(window)?;
+            let codes = self.host.backing_bytes(window.elements).map_err(invalid)?;
+            let scales = self
+                .host
+                .backing_bytes(logical_bytes - window.elements)
+                .map_err(invalid)?;
+            return codes
+                .checked_add(scales)
+                .ok_or_else(|| invalid("packed backing extent overflow"));
+        }
         self.host
             .backing_bytes(self.dtype.block_bytes(window)?)
             .map_err(invalid)
@@ -96,6 +209,11 @@ impl PoseBlockStorage for HostPoseStorage {
                 "pose block input must be contiguous BF16 [tokens,hidden]",
             ));
         }
+        if self.retain_readbacks {
+            return self.write_separate_payloads(window, |codes, scales| {
+                encode_rows(window.hidden, input.bytes().bytes(), codes, scales)
+            });
+        }
         let mut owned = self
             .host
             .allocate_zeroed(
@@ -107,28 +225,18 @@ impl PoseBlockStorage for HostPoseStorage {
         match self.dtype {
             PoseCacheDtype::Bf16 => owned.as_mut().copy_from_slice(source),
             PoseCacheDtype::Int8ConvRot => {
-                let width = window.hidden;
-                let codec = ComfyConvRotRowCodec::new(width).map_err(invalid)?;
                 let (codes, scales) = owned.as_mut().split_at_mut(window.elements);
-                for ((row, out), scale) in source
-                    .chunks_exact(width * 2)
-                    .zip(codes.chunks_exact_mut(width))
-                    .zip(scales.chunks_exact_mut(4))
-                {
-                    scale.copy_from_slice(
-                        &codec
-                            .encode_bf16_le(row, out)
-                            .map_err(invalid)?
-                            .to_le_bytes(),
-                    );
-                }
+                encode_rows(window.hidden, source, codes, scales)?;
             }
         }
-        self.finish(owned.freeze())
+        Ok(HostPoseBlock {
+            bytes: self.finish(owned.freeze())?,
+            scales: None,
+        })
     }
     fn take(&self, window: &PoseWindowKey, block: &Self::Block) -> Result<Self::Read, VNextError> {
         let bytes = match self.dtype {
-            PoseCacheDtype::Bf16 => block.clone(),
+            PoseCacheDtype::Bf16 => block.bytes.clone(),
             PoseCacheDtype::Int8ConvRot => {
                 let width = window.hidden;
                 let codec = ComfyConvRotRowCodec::new(width).map_err(invalid)?;
@@ -139,10 +247,12 @@ impl PoseBlockStorage for HostPoseStorage {
                         PoseCacheDtype::Bf16.block_bytes(window)?,
                     )
                     .map_err(invalid)?;
-                let (codes, scales) = block.bytes().split_at(window.elements);
-                for ((row, scale), out) in codes
+                let encoded = block.encoded(window)?;
+                for ((row, scale), out) in encoded
+                    .codes
+                    .bytes()
                     .chunks_exact(width)
-                    .zip(scales.chunks_exact(4))
+                    .zip(encoded.scales.bytes().chunks_exact(4))
                     .zip(output.as_mut().chunks_exact_mut(width * 2))
                 {
                     let scale = f32::from_le_bytes(scale.try_into().expect("one F32 token scale"));
@@ -155,8 +265,7 @@ impl PoseBlockStorage for HostPoseStorage {
     }
 }
 
-/// Zero-copy logical views of the retained CPU cache, both sharing the same
-/// managed allocation and its optional page registration.
+/// Logical views of the retained CPU cache and its optional page registrations.
 pub struct EncodedHostPose {
     codes: ManagedHostBytes,
     scales: ManagedHostBytes,
@@ -187,13 +296,7 @@ impl PoseCacheHit<'_, HostPoseStorage> {
             .blocks
             .get(layer)
             .ok_or_else(|| invalid("block index outside cached window"))?;
-        let k = &self.window.key;
-        Ok(EncodedHostPose {
-            codes: block.slice(0..k.elements).map_err(invalid)?,
-            scales: block.slice(k.elements..block.len()).map_err(invalid)?,
-            rows: k.rows as u64,
-            width: k.hidden as u64,
-        })
+        block.encoded(&self.window.key)
     }
 }
 
@@ -229,6 +332,13 @@ impl PoseCacheFill<'_, HostPoseStorage> {
                 vec![key.rows() as u64, key.hidden() as u64],
             )?;
             let scales = read(SCALES, ElementType::F32, vec![key.rows() as u64])?;
+            if storage.retain_readbacks {
+                return storage.write_separate_payloads(key, |dst_codes, dst_scales| {
+                    dst_codes.copy_from_slice(codes);
+                    dst_scales.copy_from_slice(scales);
+                    Ok(())
+                });
+            }
             let trace = tracing::enabled!(target: "ferrum_models::wan::pose_archive", tracing::Level::DEBUG);
             let started = trace.then(std::time::Instant::now);
             let mut owned = storage
@@ -252,7 +362,7 @@ impl PoseCacheFill<'_, HostPoseStorage> {
                     finish_registration_us = copied.elapsed().as_micros(),
                     "stored packed pose block");
             }
-            Ok(archived)
+            Ok(HostPoseBlock { bytes: archived, scales: None })
         })
     }
 }

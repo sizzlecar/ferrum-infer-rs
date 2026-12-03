@@ -120,6 +120,8 @@ pub enum HostMemoryError {
     Poisoned,
     #[error("host byte slice is inverted or exceeds its retained owner")]
     InvalidSlice,
+    #[error("host backing must be exclusive, unregistered, and match the target reservation and parent account")]
+    IncompatibleBacking,
     #[error("host reservation scope is closed")]
     ScopeClosed,
     #[error(
@@ -513,6 +515,60 @@ impl HostMemoryReservation {
 
     pub fn allocate_zeroed(self) -> Result<ManagedHostBuffer, HostMemoryError> {
         self.allocate(None)
+    }
+
+    /// Transfer a fully owned allocation to this already admitted scope and class.
+    /// The physical bytes, alignment and address are preserved. Native registrations
+    /// must be retired first. On failure both the source and reservation retire normally.
+    pub fn adopt_buffer(
+        mut self,
+        mut source: ManagedHostBuffer,
+    ) -> Result<ManagedHostBuffer, HostMemoryError> {
+        if source.len() != self.logical_bytes
+            || source.charge.bytes != self.charge.bytes
+            || !source.charge.account.same_parent(&self.charge.account)
+            || !source
+                .registrations
+                .get_mut()
+                .map_err(|_| HostMemoryError::Poisoned)?
+                .is_empty()
+        {
+            return Err(HostMemoryError::IncompatibleBacking);
+        }
+        // Both commitments already exist. Move the one live physical charge
+        // under the ledger mutex, then refund the previous scope via normal Drop.
+        {
+            let mut state = self
+                .charge
+                .account
+                .0
+                .state
+                .lock()
+                .map_err(|_| HostMemoryError::Poisoned)?;
+            if state.fail_closed {
+                return Err(HostMemoryError::Poisoned);
+            }
+            let next = state
+                .allocated
+                .subtract(Counters::single(source.charge.class, source.charge.bytes))
+                .and_then(|v| v.add(Counters::single(self.charge.class, self.charge.bytes)));
+            let Some(next) = next.filter(|v| {
+                source.charge.allocated
+                    && !self.charge.allocated
+                    && v.classes
+                        .iter()
+                        .zip(state.committed.classes)
+                        .all(|(&allocated, committed)| allocated <= committed)
+            }) else {
+                state.fail_closed = true;
+                return Err(HostMemoryError::Poisoned);
+            };
+            state.allocated = next;
+            source.charge.allocated = false;
+            self.charge.allocated = true;
+        }
+        std::mem::swap(&mut *source.charge, &mut self.charge);
+        Ok(source)
     }
 
     fn allocate(mut self, source: Option<&[u8]>) -> Result<ManagedHostBuffer, HostMemoryError> {

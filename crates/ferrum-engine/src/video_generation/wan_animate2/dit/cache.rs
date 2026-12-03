@@ -88,6 +88,7 @@ impl WanDitCache {
             ProgramValueId::new(block::X).map_err(prep)?,
             dtype,
         )
+        .retain_packed_readbacks()
         .with_cuda_pinning(cuda.device.runtime.clone())
         .map_err(prep)?;
         Ok(Self {
@@ -371,10 +372,10 @@ impl PoseStep<'_> {
         self.prefetch(lane, grid, time)?;
         let outputs = match &mut self.route {
             Route::HostFill(PoseCacheDtype::Int8ConvRot, fill) => {
-                let outputs = self
+                let mut outputs = self
                     .cold
                     .execute(lane, grid, context, time, x, destination)?;
-                fill.put_packed_outputs(lane.index, &outputs)
+                fill.adopt_packed_outputs(lane.index, &mut outputs)
                     .map_err(prep)?;
                 outputs
             }
@@ -570,7 +571,7 @@ impl Drop for PoseStep<'_> {
 }
 enum Retirement {
     Uploads(HostUploads),
-    Host(Vec<ManagedHostBytes>),
+    Host(Vec<HostPoseBlock>),
     Gpu(Vec<GpuEntry>),
     Failed(Failure),
 }

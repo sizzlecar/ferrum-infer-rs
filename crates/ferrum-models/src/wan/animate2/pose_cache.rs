@@ -10,7 +10,7 @@ mod resident;
 mod upload_plan;
 pub use device_plan::{device_pose_input_mapping, device_pose_mappings, DevicePosePhase};
 pub(crate) use device_plan::{pose_codec_node, CODES, SCALES};
-pub use host::{EncodedHostPose, HostPoseStorage, PoseCacheDtype};
+pub use host::{EncodedHostPose, HostPoseBlock, HostPoseStorage, PoseCacheDtype};
 pub use prefetch::{
     PosePrefetchTicket, PoseTransferFailure, PoseUploadLane, PoseUploadTiming, PoseWindowUploads,
 };

@@ -64,7 +64,7 @@ pub(crate) fn run(
         runner.execute(cp, &plan, &host, ports)
     };
     let original = forward(DevicePosePhase::PopulateInt8)?;
-    let window = forward(DevicePosePhase::PopulateWindowInt8)?;
+    let mut window = forward(DevicePosePhase::PopulateWindowInt8)?;
     let dtype = PoseCacheDtype::Int8ConvRot;
     let key = crate::cache::window_key(
         &crate::cache::CacheProbe {
@@ -75,29 +75,30 @@ pub(crate) fn run(
         hot,
         grid,
     )?;
-    let store = HostPoseStorage::new(host.clone(), ProgramValueId::new(block::X)?, dtype);
+    let store = HostPoseStorage::new(host.clone(), ProgramValueId::new(block::X)?, dtype)
+        .retain_packed_readbacks();
     let mut cache = PoseBranchCache::new(store, 1, dtype.block_bytes(&key)?)?;
     let PoseCacheSelection::Miss(mut fill) = cache.select(key.clone())? else {
         anyhow::bail!("unexpected initial hit")
     };
-    fill.put_packed_outputs(0, &window)?;
+    fill.adopt_packed_outputs(0, &mut window)?;
     fill.commit()?;
     let PoseCacheSelection::Hit(hit) = cache.select(key.clone())? else {
         anyhow::bail!("window missing after fill")
     };
     let warm = block::kv_with_device_cache(0, grid, DevicePosePhase::UploadedInt8)?;
-    let ports = warm.uploaded_pose_inputs(cp, &host, hit.encoded(0)?, &t)?;
+    let encoded = hit.encoded(0)?;
+    ensure!(
+        read(&original, "value.wan.block.cache_codes")?.bytes() == encoded.codes().bytes()
+            && read(&original, "value.wan.block.cache_scales")?.bytes() == encoded.scales().bytes(),
+        "adopted producer codes or scales changed"
+    );
+    let ports = warm.uploaded_pose_inputs(cp, &host, encoded, &t)?;
     let reopened = runner.execute(cp, &warm, &host, ports)?;
-    for id in [
-        block::OUTPUT,
-        "value.wan.block.cache_codes",
-        "value.wan.block.cache_scales",
-    ] {
-        ensure!(
-            read(&original, id)?.bytes() == read(&window, id)?.bytes(),
-            "live residual or archived cache changed at {id}"
-        );
-    }
+    ensure!(
+        read(&original, block::OUTPUT)?.bytes() == read(&window, block::OUTPUT)?.bytes(),
+        "live residual changed"
+    );
     let mut report = json!({"grid":grid,"live_residual_exact":true,"packed_cache_exact":true});
     for (id, name) in [(block::K, "k"), (block::V, "v")] {
         let target = hot.tensor(&format!("block0.hit.{name}"))?;

@@ -171,6 +171,10 @@ pub struct TensorExecutionOutput {
 }
 
 impl TensorExecutionOutput {
+    /// Consume this output and transfer its exact managed backing to the caller.
+    pub fn into_bytes(self) -> ManagedHostBytes {
+        self.bytes
+    }
     pub fn value_id(&self) -> &ProgramValueId {
         &self.value_id
     }

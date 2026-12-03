@@ -133,6 +133,67 @@ fn int8_hit_uses_each_tokens_scale_and_inverse_rotation() {
 }
 
 #[test]
+fn retained_readback_storage_charges_both_aligned_owners_and_retires_them_independently() {
+    let limit = 64 << 10;
+    let host = HostMemoryAccount::with_allocation_alignment(
+        HostMemoryLimits::new(
+            limit,
+            HostMemoryClassLimits {
+                input_preprocess_bytes: limit,
+                transfer_staging_bytes: 0,
+                output_bytes: 0,
+                weight_backing_bytes: 0,
+            },
+        )
+        .unwrap(),
+        64,
+    )
+    .unwrap();
+    let key = PoseWindowKey::new([4; 32], vec![1], 1, 256).unwrap();
+    let store = || {
+        HostPoseStorage::new(
+            host.clone(),
+            ProgramValueId::new("pose.input").unwrap(),
+            PoseCacheDtype::Int8ConvRot,
+        )
+        .retain_packed_readbacks()
+    };
+    let physical = host.backing_bytes(256).unwrap() + host.backing_bytes(4).unwrap();
+    assert_eq!(store().block_bytes(&key).unwrap(), physical);
+    let mut small = PoseBranchCache::new(store(), 1, physical - 1).unwrap();
+    assert!(small.select(key.clone()).is_err());
+    let mut cache = PoseBranchCache::new(store(), 1, physical).unwrap();
+    let x = input(&host, &key, 0x3f80);
+    let PoseCacheSelection::Miss(mut fill) = cache.select(key.clone()).unwrap() else {
+        panic!()
+    };
+    fill.put(0, &x).unwrap();
+    fill.commit().unwrap();
+    let PoseCacheSelection::Hit(hit) = cache.select(key).unwrap() else {
+        panic!()
+    };
+    let codes = hit.encoded(0).unwrap().codes().clone();
+    assert!(hit.take(0).is_ok());
+    drop(x);
+    assert_eq!(host.usage().unwrap().allocated_bytes(), physical);
+    let mut retained = cache
+        .into_blocks()
+        .next()
+        .unwrap()
+        .try_retire_native()
+        .unwrap_err();
+    assert_eq!(retained.len(), 1);
+    assert!(retained[0].same_region(&codes));
+    assert_eq!(
+        host.usage().unwrap().allocated_bytes(),
+        codes.backing_bytes()
+    );
+    drop(codes);
+    retained.pop().unwrap().try_retire_native().unwrap();
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
 fn upload_slots_only_transfer_the_retained_cache_dtype_and_publish_bf16() {
     let key = PoseWindowKey::new([7; 32], vec![0, 4], 3, 256).unwrap();
     for dtype in [PoseCacheDtype::Bf16, PoseCacheDtype::Int8ConvRot] {
