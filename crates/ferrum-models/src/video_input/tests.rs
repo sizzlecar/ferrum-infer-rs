@@ -600,6 +600,7 @@ fn segmented_mp4_aligns_aac_edit_list_and_keeps_the_last_44100_hz_sample() {
 }
 
 #[test]
+#[ignore = "requires installed ffmpeg/ffprobe with FFV1 and PCM"]
 fn driving_tail_holds_last_rgb_and_preserves_sound_only_during_source_interval() {
     let directory = tempfile::tempdir().unwrap();
     let config = config(directory.path());
