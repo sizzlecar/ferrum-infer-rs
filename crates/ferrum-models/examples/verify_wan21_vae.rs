@@ -6,6 +6,9 @@ mod capture;
 #[cfg(feature = "cuda")]
 #[path = "verify_wan21_vae/cuda.rs"]
 mod cuda;
+#[cfg(feature = "cuda")]
+#[path = "verify_wan21_vae/media.rs"]
+mod media;
 #[cfg(any(feature = "cuda", test))]
 #[path = "verify_wan21_vae/metrics.rs"]
 mod metrics;
@@ -13,7 +16,7 @@ mod metrics;
 mod per_frame;
 use anyhow::Result;
 
-const USAGE:&str="verify_wan21_vae WEIGHTS.safetensors CAPTURE.safetensors CUDNN_LIBRARY [--cudnn-dependency FILE] [--device-gib N] [--direction both|encode|decode] [--execution whole|stream|compare] [--output DIRECTORY]";
+const USAGE:&str="verify_wan21_vae WEIGHTS.safetensors CAPTURE.safetensors CUDNN_LIBRARY [--cudnn-dependency FILE] [--device-gib N] [--direction both|encode|decode] [--execution whole|stream|compare] [--output DIRECTORY] [--media PNG_OR_MP4]";
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();

@@ -81,12 +81,14 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
     let mut device_gib = 28u64;
     let mut direction = String::from("both");
     let mut execution = String::from("whole");
+    let mut media = None;
     let mut output = None;
     while let Some(flag) = args.next() {
         let value = args.next().context("missing option value")?;
         match flag.to_str() {
             Some("--cudnn-dependency") => deps.push(PathBuf::from(value)),
             Some("--device-gib") => device_gib = value.to_str().context("device GiB")?.parse()?,
+            Some("--media") => media = Some(PathBuf::from(value)),
             Some("--execution") => {
                 execution = value
                     .into_string()
@@ -113,6 +115,10 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
             .checked_mul(1 << 30)
             .context("device byte count overflow")?,
     };
+    ensure!(
+        media.is_none() || (direction != "decode" && execution != "whole"),
+        "--media requires an encode stream or compare run"
+    );
     let source = archive(&weights_path)?;
     let checked = WanVaeCheckpoint::new(&source)?;
     let capture = archive(&capture_path)?;
@@ -178,6 +184,7 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
             input,
             &mu,
             &device,
+            media.as_deref(),
         )?;
         pass &= paths_pass;
         let metric = Comparison::new(&actual, &mu)?;
@@ -201,6 +208,7 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
             input,
             &expected,
             &device,
+            media.as_deref(),
         )?;
         pass &= paths_pass;
         let metric = Comparison::new(&actual, &expected)?;
@@ -238,6 +246,7 @@ fn run_paths(
     input: ferrum_runtime::ManagedHostTensor,
     expected: &[f32],
     device: &DeviceOptions,
+    media: Option<&Path>,
 ) -> Result<(Vec<f32>, serde_json::Value, bool)> {
     let composition = Composition::new(config, dir, device)?;
     let engine = composition.execution(host);
@@ -260,8 +269,11 @@ fn run_paths(
         None
     };
     let mut streamed = vec![0.; bytes];
-    let report = match dir {
-        WanVaeDirection::Encode => {
+    let report = match (dir, media) {
+        (WanVaeDirection::Encode, Some(path)) => {
+            super::media::encode(path, &engine, config, checked, &init, &mut streamed)?
+        }
+        (WanVaeDirection::Encode, None) => {
             let [_, _, h, w] = config.input_dims();
             let pixels = usize::try_from(3 * h * w)?;
             engine.encode_chunks(
@@ -278,7 +290,7 @@ fn run_paths(
                 &mut streamed,
             )?
         }
-        WanVaeDirection::Decode => {
+        (WanVaeDirection::Decode, _) => {
             engine.decode_latents(config, checked, &init, raw, |t, frame| {
                 let pixels = 3 * frame.width() * frame.height();
                 frame.write_rgb_f32(&mut streamed[t * pixels..(t + 1) * pixels])
@@ -286,6 +298,11 @@ fn run_paths(
         }
     };
     let mut plan = serde_json::to_value(report)?;
+    if let Some(path) = media {
+        if dir == WanVaeDirection::Encode {
+            plan["source_media_sha256"] = json!(sha256(path)?);
+        }
+    }
     plan["history_transfer"] = json!("managed_host_output_to_next_core_input");
     let mut passed = true;
     if let Some((output, whole_plan)) = whole {

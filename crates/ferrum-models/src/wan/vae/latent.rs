@@ -43,3 +43,40 @@ impl WanLatentBuffer {
         .context("denormalizing Wan diffusion latent")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_runtime::{HostMemoryClassLimits, HostMemoryLimits};
+    #[test]
+    fn accounted_posteriors_normalize_then_return_to_the_same_channel_mean() {
+        let limit = 4096;
+        let host = HostMemoryAccount::new(
+            HostMemoryLimits::new(
+                limit,
+                HostMemoryClassLimits {
+                    input_preprocess_bytes: limit,
+                    transfer_staging_bytes: limit,
+                    output_bytes: limit,
+                    weight_backing_bytes: limit,
+                },
+            )
+            .unwrap(),
+        );
+        let shape = SpatiotemporalLatentShape::new([1, 16, 3, 1, 2], [1, 1, 1]).unwrap();
+        let raw = WanLatentBuffer::fill(&host, shape, |s| {
+            for (c, run) in s.chunks_exact_mut(6).enumerate() {
+                run.fill(super::super::WAN21_LATENT_MEAN[c]);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let diffusion = raw.normalize(&host).unwrap();
+        assert_eq!(diffusion.shape(), shape);
+        assert!(diffusion.values().iter().all(|&v| v == 0.));
+        let decoded = diffusion.denormalize(&host).unwrap();
+        assert_eq!(raw.values(), decoded.values());
+        drop((raw, decoded, diffusion));
+        assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
+    }
+}

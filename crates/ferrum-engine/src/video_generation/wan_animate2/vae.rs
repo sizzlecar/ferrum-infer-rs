@@ -27,6 +27,14 @@ pub struct WanVaeConditioningLatents {
 }
 impl WanVaeConditioningLatents {
     pub fn conditioning<'a>(&'a self, media: &WanMediaPlan) -> Result<Animate2Conditioning<'a>> {
+        let motion = media.latent_layout().motion();
+        let [n, c, _, h, w] = motion.ncthw_dims();
+        ensure!(
+            self.motion_reference.shape() == motion
+                && self.driving.shape() == motion
+                && self.reference.shape().ncthw_dims() == [n, c, 1, h, w],
+            "Wan conditioning geometry differs from the media plan"
+        );
         Animate2Conditioning::new(
             media.latent_layout(),
             self.reference.values(),
