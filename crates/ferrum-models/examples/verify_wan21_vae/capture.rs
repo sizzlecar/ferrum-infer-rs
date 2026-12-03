@@ -318,13 +318,18 @@ fn run_paths(
             })?
         }
     };
+    let transfer = if report.continuation_close.is_some() {
+        "fenced_device_request_state"
+    } else {
+        "no_temporal_history"
+    };
     let mut plan = serde_json::to_value(report)?;
     if let Some(path) = media {
         if dir == WanVaeDirection::Encode {
             plan["source_media_sha256"] = json!(sha256(path)?);
         }
     }
-    plan["history_transfer"] = json!("fenced_device_request_state");
+    plan["history_transfer"] = json!(transfer);
     let mut passed = true;
     if let Some((output, whole_plan)) = whole {
         let parity = Comparison::new(&streamed, &output)?;

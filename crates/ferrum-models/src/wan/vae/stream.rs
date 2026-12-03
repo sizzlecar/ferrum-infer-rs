@@ -158,11 +158,28 @@ mod tests {
             let stream = WanVaeStream::new(dir, 177, 832, 480).unwrap();
             let first = program::build(&stream.first).unwrap();
             let tail = program::build(&stream.tail).unwrap();
+            let mut config = stream.tail;
+            config.device_history = true;
+            let resident = program::build(&config).unwrap();
+            assert_eq!(resident.cache_outputs, first.cache_outputs);
+            assert_eq!(resident.program.states().len(), first.cache_outputs.len());
             assert_eq!(first.cache_outputs, tail.cache_outputs);
             for (id, spec) in &first.cache_outputs {
                 let previous =
                     ProgramValueId::new(id.as_str().replace(".cache.out.", ".cache.in.")).unwrap();
                 assert_eq!(tail.specs.get(&previous), Some(spec));
+                let state = resident
+                    .program
+                    .states()
+                    .iter()
+                    .find(|s| s.value_id == previous)
+                    .unwrap();
+                assert_eq!(&state.tensor, spec);
+                assert_eq!(state.lifetime, StateLifetime::Request);
+                assert!(!resident
+                    .program
+                    .input_tensor_specs()
+                    .contains_key(&previous));
                 assert!(!first.specs.contains_key(&previous));
             }
             let first_chunk = stream.next_chunk().unwrap();
