@@ -406,7 +406,9 @@ impl<R: DeviceRuntime, P: Send + 'static, C: Send + 'static, S: VideoDenoisingSt
         if let Some(stage) = self.denoising.as_mut() {
             // B1 proves this is the existing domain before an optional plan is
             // attached. A different request domain still uses normal suspend.
-            if stage.compatible(vec![&mut ready[0].value.continuation]) {
+            if !stage.has_batch_size(ready.len())
+                && stage.compatible(vec![&mut ready[0].value.continuation])
+            {
                 (self.stages.extend_stage)(stage, &ready[0].value, ready.len())?;
             }
         }
