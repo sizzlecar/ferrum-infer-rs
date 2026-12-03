@@ -239,6 +239,7 @@ struct WanGeometryProfile {
     num_frames: u32,
     vae_spatial_attention: Option<ferrum_types::SpatialAttentionProfile>,
     vae_convolution_workspace_bytes: Option<u64>,
+    reuse_worker_for_vae_decode: Option<bool>,
     context_window: Option<ferrum_models::wan::animate2::sampling::WanContextWindow>,
     pose_cache: WanPoseCacheConfig,
     retain_dit_between_requests: bool,
@@ -256,6 +257,9 @@ impl WanGeometryProfile {
         options.vae_spatial_attention = self
             .vae_spatial_attention
             .unwrap_or(options.vae_spatial_attention);
+        options.reuse_worker_for_vae_decode = self
+            .reuse_worker_for_vae_decode
+            .unwrap_or(options.reuse_worker_for_vae_decode);
         options.sampling.context_window = self.context_window;
         options.pose_cache = self.pose_cache;
         options.retain_dit_between_requests = self.retain_dit_between_requests;
@@ -367,25 +371,41 @@ mod pin_tests {
     }
 
     #[test]
-    fn output_vae_worker_reuse_is_an_explicit_geometry_independent_choice() {
+    fn output_vae_worker_reuse_inherits_the_base_or_uses_the_matching_override() {
         let base = WanPipelineOptions::default();
         assert!(!base.reuse_worker_for_vae_decode);
-        let profiles: WanGeometryProfiles = serde_json::from_value(serde_json::json!([{
+        let geometry = serde_json::json!({
             "width": 128, "height": 96, "num_frames": 5,
             "pose_cache": {"store":"off"}, "retain_dit_between_requests": false
-        }]))
-        .unwrap();
-        for enabled in [false, true] {
-            let options: WanPipelineOptions = serde_json::from_value(serde_json::json!({
-                "reuse_worker_for_vae_decode": enabled
-            }))
+        });
+        for (base_enabled, override_enabled, expected) in [
+            (false, None, false),
+            (true, None, true),
+            (true, Some(false), false),
+            (false, Some(true), true),
+        ] {
+            let mut profile = geometry.clone();
+            if let Some(value) = override_enabled {
+                profile["reuse_worker_for_vae_decode"] = value.into();
+            }
+            let profiles: WanGeometryProfiles =
+                serde_json::from_value(serde_json::json!([profile])).unwrap();
+            let options: WanPipelineOptions = serde_json::from_value(
+                serde_json::json!({"reuse_worker_for_vae_decode": base_enabled}),
+            )
             .unwrap();
             profiles.validate(options).unwrap();
             assert_eq!(
                 profiles
                     .select(options, 128, 96, 5)
                     .reuse_worker_for_vae_decode,
-                enabled
+                expected
+            );
+            assert_eq!(
+                profiles
+                    .select(options, 64, 64, 5)
+                    .reuse_worker_for_vae_decode,
+                base_enabled
             );
         }
     }

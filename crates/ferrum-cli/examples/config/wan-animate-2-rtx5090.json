@@ -26,6 +26,7 @@
       "width": 1024,
       "vae_convolution_workspace_bytes": 2147483648,
       "vae_spatial_attention": "cublas_f32",
+      "reuse_worker_for_vae_decode": true,
       "height": 576,
       "num_frames": 121,
       "context_window": {
