@@ -28,6 +28,23 @@ fn open(path: &Path) -> Result<SafetensorsArchive> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(feature = "cuda")]
+    if args.first().is_some_and(|a| a == "--cache-memory") {
+        let [_, source, cudnn, mib] = args.as_slice() else {
+            anyhow::bail!("usage: --cache-memory DIT_CAPTURE CUDNN DEVICE_MIB")
+        };
+        let budget = mib
+            .to_str()
+            .context("invalid device MiB")?
+            .parse::<u64>()?
+            .checked_mul(1 << 20)
+            .context("device MiB overflow")?;
+        println!(
+            "{}",
+            full::describe_cache_plans(&open(Path::new(source))?, Path::new(cudnn), budget)?
+        );
+        return Ok(());
+    }
+    #[cfg(feature = "cuda")]
     if args.first().is_some_and(|a| a == "--cache-route") {
         let [_, model, cold, hot, cudnn, route, out, mib] = args.as_slice() else {
             anyhow::bail!("usage: verify_wan_animate2_block --cache-route MODEL COLD HOT CUDNN live|bf16|int8 OUTPUT.safetensors DEVICE_MIB");

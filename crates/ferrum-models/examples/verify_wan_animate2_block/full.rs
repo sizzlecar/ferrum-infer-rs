@@ -36,6 +36,9 @@ pub(super) use full_cache::run as run_cache;
 #[path = "cache_route.rs"]
 mod cache_route;
 pub(super) use cache_route::run as run_cache_route;
+#[path = "cache_memory.rs"]
+mod cache_memory;
+pub(super) use cache_memory::run as describe_cache_plans;
 struct Runner {
     runtime: Arc<CudaDeviceRuntime>,
     registry: OperationRuntimeRegistry<CudaDeviceRuntime>,
