@@ -171,6 +171,7 @@ impl WanCudaComposition {
         &self,
         archive: &Arc<SafetensorsArchive>,
         image: &VideoColorFrame,
+        geometry: (u32, u32),
         init: &ComponentInitializationConfig,
         lane: &mut TensorSerialActor<CudaDeviceRuntime>,
     ) -> Result<ManagedHostTensor, ConditioningFailure> {
@@ -180,8 +181,13 @@ impl WanCudaComposition {
         let source = checkpoint
             .weight_source(&self.device.host)
             .map_err(|e| prep("CLIP weights", e))?;
-        let input = ClipVisionFamily::video_frame_input(&self.device.host, image)
-            .map_err(|e| prep("CLIP input", e))?;
+        let input = ClipVisionFamily::fitted_frame_input(
+            &self.device.host,
+            image,
+            geometry.0 as usize,
+            geometry.1 as usize,
+        )
+        .map_err(|e| prep("CLIP input", e))?;
         let output = self.encoder_forward(
             compiled,
             &source,

@@ -87,11 +87,12 @@ fn condition(
     if cancelled.load(Ordering::Acquire) {
         return Ok(Outcome::Cancelled);
     }
+    let geometry = (media.output_spec().width, media.output_spec().height);
     let image = ferrum_models::video_input::VideoColorFrame::Rgba8(
         media.reference_image(host, limits).map_err(invalid)?,
     );
     let vision = cuda
-        .encode_image(&assets.vision, &image, &init, lane)
+        .encode_image(&assets.vision, &image, geometry, &init, lane)
         .map_err(fatal)?;
     drop(image);
     if cancelled.load(Ordering::Acquire) {
@@ -108,7 +109,7 @@ fn condition(
             result => result.map_err(invalid)?,
         };
     let pose_vision = cuda
-        .encode_image(&assets.vision, &driving_frame, &pose_init, lane)
+        .encode_image(&assets.vision, &driving_frame, geometry, &pose_init, lane)
         .map_err(fatal)?;
     drop(driving_frame);
     let project = WanDit::new(assets.dit.clone()).with_attention(options.attention);

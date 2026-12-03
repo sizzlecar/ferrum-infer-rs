@@ -6,6 +6,8 @@
 //! storage has its own explicit codec limit; that limit is not a measurement
 //! of total RSS or part of the managed backing-byte counter.
 
+mod area;
+pub(crate) use area::centered_area_rgb;
 mod png;
 mod resize;
 

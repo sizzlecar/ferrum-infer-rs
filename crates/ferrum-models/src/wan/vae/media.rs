@@ -3,7 +3,7 @@
 use super::{WanVaeConfig, WanVaeDirection, WanVaeFamily};
 use crate::image_input::ManagedRgba8Image;
 use crate::video_input::{ManagedGbrF32Image, VideoColorFrame};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use ferrum_runtime::{
     ElementType, HostMemoryAccount, HostMemoryClass, ManagedHostTensor, ProgramValueId,
     ResolvedTensorLayout, ResolvedTensorSpec,
@@ -95,63 +95,16 @@ fn write_rgb(
     out: &mut [u8],
     pixel: impl Fn(usize) -> [f32; 3],
 ) -> Result<()> {
-    let old = sw as f64 / sh as f64;
-    let new = width as f64 / height as f64;
-    let (left, top) = if old > new {
-        (
-            ((sw as f64 - sw as f64 * (new / old)) * 0.5).round_ties_even() as usize,
-            0,
-        )
-    } else {
-        (
-            0,
-            ((sh as f64 - sh as f64 * (old / new)) * 0.5).round_ties_even() as usize,
-        )
-    };
-    let cw = sw
-        .checked_sub(2 * left)
-        .filter(|w| *w > 0)
-        .context("empty Wan center crop width")?;
-    let ch = sh
-        .checked_sub(2 * top)
-        .filter(|h| *h > 0)
-        .context("empty Wan center crop height")?;
     let plane = width * height;
-    // PyTorch adaptive_avg_pool2d uses floor at the start and ceil at the end.
-    // Nonintegral scale factors can share edge pixels between output cells.
-    for y in 0..height {
-        let y0 = top + bin_start(y, ch, height);
-        let y1 = top + bin_end(y, ch, height);
-        for x in 0..width {
-            let x0 = left + bin_start(x, cw, width);
-            let x1 = left + bin_end(x, cw, width);
-            let mut sum = [0f32; 3];
-            for sy in y0..y1 {
-                for sx in x0..x1 {
-                    let color = pixel(sy * sw + sx);
-                    for (s, v) in sum.iter_mut().zip(color) {
-                        *s += v;
-                    }
-                }
-            }
-            let area = ((y1 - y0) * (x1 - x0)) as f32;
-            for (c, v) in sum.into_iter().enumerate() {
-                let pixel = bf16::from_f32((v / area) * 2. - 1.);
-                ensure!(pixel.is_finite(), "nonfinite source video color");
-                let offset = 2 * (c * plane + y * width + x);
-                out[offset..offset + 2].copy_from_slice(&pixel.to_le_bytes());
-            }
+    crate::image_input::centered_area_rgb(sw, sh, width, height, pixel, |index, rgb| {
+        for (c, value) in rgb.into_iter().enumerate() {
+            let pixel = bf16::from_f32(value * 2. - 1.);
+            ensure!(pixel.is_finite(), "nonfinite source video color");
+            let offset = 2 * (c * plane + index);
+            out[offset..offset + 2].copy_from_slice(&pixel.to_le_bytes());
         }
-    }
-    Ok(())
-}
-// Dimensions originate from checked image/plan storage. Widen the index
-// products because a long thin image can still fit in the host byte budget.
-fn bin_start(i: usize, src: usize, dst: usize) -> usize {
-    ((i as u128 * src as u128) / dst as u128) as usize
-}
-fn bin_end(i: usize, src: usize, dst: usize) -> usize {
-    (((i as u128 + 1) * src as u128).div_ceil(dst as u128)) as usize
+        Ok(())
+    })
 }
 
 #[cfg(test)]

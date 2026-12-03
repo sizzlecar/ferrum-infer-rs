@@ -74,18 +74,47 @@ pub fn preprocess_no_crop(
     })
 }
 
-pub(super) fn preprocess_float(
+pub(super) fn preprocess_fitted(
     host: &HostMemoryAccount,
-    image: &crate::video_input::ManagedGbrF32Image,
+    frame: &crate::video_input::VideoColorFrame,
+    width: usize,
+    height: usize,
 ) -> Result<ManagedHostBytes> {
-    anyhow::ensure!(
-        host.owns(image.bytes()),
-        "CLIP driving frame belongs to another Host account"
-    );
-    let width = image.width() as usize;
-    preprocess_rgb(host, width, image.height() as usize, |x, y| {
-        image.rgb_at(y * width + x)
-    })
+    use crate::video_input::VideoColorFrame;
+    let (sw, sh) = match frame {
+        VideoColorFrame::Rgba8(i) => {
+            i.validate_parent(host)?;
+            (i.width() as usize, i.height() as usize)
+        }
+        VideoColorFrame::GbrPlanarF32(i) => {
+            anyhow::ensure!(
+                host.owns(i.bytes()),
+                "CLIP driving frame belongs to another Host account"
+            );
+            (i.width() as usize, i.height() as usize)
+        }
+    };
+    let pixel = |p: usize| match frame {
+        VideoColorFrame::Rgba8(i) => {
+            [0, 1, 2].map(|c| f32::from(i.bytes().bytes()[4 * p + c]) / 255.0)
+        }
+        VideoColorFrame::GbrPlanarF32(i) => i.rgb_at(p),
+    };
+    if (width, height) == (sw, sh) {
+        return preprocess_rgb(host, width, height, |x, y| pixel(y * width + x));
+    }
+    let bytes = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(12))
+        .context("CLIP fitted frame extent overflow")?;
+    let mut fitted = host.allocate_zeroed(HostMemoryClass::InputPreprocess, bytes)?;
+    let rgb: &mut [[f32; 3]] = bytemuck::try_cast_slice_mut(fitted.as_mut())
+        .map_err(|_| anyhow::anyhow!("unaligned fitted CLIP input"))?;
+    crate::image_input::centered_area_rgb(sw, sh, width, height, pixel, |index, value| {
+        rgb[index] = value;
+        Ok(())
+    })?;
+    preprocess_rgb(host, width, height, |x, y| rgb[y * width + x])
 }
 
 fn preprocess_rgb(
@@ -139,6 +168,37 @@ mod tests {
     use super::*;
     use crate::image_input::tests::{host, limits, managed};
 
+    #[test]
+    fn fitted_motion_frame_crops_to_video_geometry_before_clip_resizing() {
+        let account = host(4 << 20);
+        let image = ManagedRgba8Image::from_rgba8(
+            &account,
+            managed(&account, &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]),
+            3,
+            1,
+            limits(),
+        )
+        .unwrap();
+        let green = ManagedRgba8Image::from_rgba8(
+            &account,
+            managed(&account, &[0, 255, 0, 255]),
+            1,
+            1,
+            limits(),
+        )
+        .unwrap();
+        let fitted = preprocess_fitted(
+            &account,
+            &crate::video_input::VideoColorFrame::Rgba8(image),
+            1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            fitted.bytes(),
+            preprocess_no_crop(&account, &green).unwrap().bytes()
+        );
+    }
     #[test]
     fn stretches_full_width_ignores_alpha_and_normalizes_rgb_planes() {
         let account = host(2 << 20);

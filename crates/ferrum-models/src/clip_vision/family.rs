@@ -61,17 +61,17 @@ impl ClipVisionFamily {
         Self::preprocessed_input(host, super::preprocess::preprocess_no_crop(host, image)?)
     }
 
-    pub fn video_frame_input(
+    /// Fit the character or driving frame to the requested geometry before CLIP's no-crop resize.
+    pub fn fitted_frame_input(
         host: &HostMemoryAccount,
         frame: &crate::video_input::VideoColorFrame,
+        width: usize,
+        height: usize,
     ) -> anyhow::Result<ManagedHostTensor> {
-        use crate::video_input::VideoColorFrame;
-        match frame {
-            VideoColorFrame::Rgba8(image) => Self::image_input(host, image),
-            VideoColorFrame::GbrPlanarF32(image) => {
-                Self::preprocessed_input(host, super::preprocess::preprocess_float(host, image)?)
-            }
-        }
+        Self::preprocessed_input(
+            host,
+            super::preprocess::preprocess_fitted(host, frame, width, height)?,
+        )
     }
 
     fn preprocessed_input(
