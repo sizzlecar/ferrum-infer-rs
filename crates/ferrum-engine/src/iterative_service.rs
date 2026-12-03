@@ -478,7 +478,10 @@ impl<R: ServiceRequest, O> Shared<R, O> {
         self.resources.notify();
         // Pair with the waiter's predicate check and atomic unlock/wait.
         // Atomic cancellation alone cannot prevent a lost Condvar wake.
-        let _state = self.lock();
+        let mut state = self.lock();
+        // These owners are still in the FIFO. Prepared or submitted work
+        // stays with the worker until its existing retirement boundary.
+        prune_cancelled(&mut state.queue);
         self.changed.notify_all();
     }
 }

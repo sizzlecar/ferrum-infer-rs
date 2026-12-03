@@ -42,11 +42,12 @@ async fn detached_cancellation_reclaims_a_queued_slot_without_cancelling_other_j
         matches!(service.try_submit(request(3)), Err(e) if e.kind() == ServiceErrorKind::QueueFull)
     );
     cancel.clone().cancel();
-    let replacement = service.try_submit(request(3)).unwrap();
+    assert_eq!(service.snapshot().pending_requests, 0);
     assert_eq!(
         waiter.await.unwrap().unwrap_err().kind(),
         ServiceErrorKind::Cancelled
     );
+    let replacement = service.try_submit(request(3)).unwrap();
     // Merely releasing cancellation authority does not cancel an accepted job.
     drop(replacement.cancellation_handle());
     release.send(()).unwrap();

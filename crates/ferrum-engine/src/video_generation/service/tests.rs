@@ -315,10 +315,11 @@ async fn video_queue_cancellation_refunds_original_ingress_and_output_admission(
     let cancel = queued.cancellation_handle();
     let waiter = tokio::spawn(queued.wait());
     cancel.cancel();
+    assert_eq!(service.snapshot().pending_requests, 0);
+    assert!(waiter.await.unwrap().unwrap_err().is_cancelled());
     let replacement = service
         .try_submit(request(&host, 3), output(&spool, &budget))
         .unwrap();
-    assert!(waiter.await.unwrap().unwrap_err().is_cancelled());
     release.send(()).unwrap();
     assert!(matches!(
         active.wait().await,
