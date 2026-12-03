@@ -12,6 +12,14 @@ use std::{
 };
 
 impl CudaDeviceRuntime {
+    /// Physical bytes currently registered in the runtime's single bounded
+    /// CUDA Host registry, including owners retained by unfinished commands.
+    pub fn pinned_host_registered_bytes(&self) -> Option<usize> {
+        self.pinned_weight_upload
+            .as_ref()
+            .map(|(registry, _)| registry.0.registered_bytes.load(Ordering::Acquire))
+    }
+
     /// Pin an existing managed activation for asynchronous H2D. It shares the
     /// process-configured registration ceiling with uploads. Each command must
     /// retain its original immutable owner through the checked device fence.

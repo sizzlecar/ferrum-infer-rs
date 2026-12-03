@@ -28,6 +28,24 @@ fn open(path: &Path) -> Result<SafetensorsArchive> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(feature = "cuda")]
+    if args.first().is_some_and(|a| a == "--cache-retirement") {
+        use ferrum_models::wan::animate2::pose_cache::PoseCacheDtype;
+        let [_, model, source, cudnn, mode] = args.as_slice() else {
+            anyhow::bail!("usage: --cache-retirement MODEL CAPTURE CUDNN bf16|int8")
+        };
+        let dtype = match mode.to_str() {
+            Some("bf16") => PoseCacheDtype::Bf16,
+            Some("int8") => PoseCacheDtype::Int8ConvRot,
+            _ => anyhow::bail!("unknown pose cache dtype"),
+        };
+        let cp = WanAnimate2Checkpoint::new(Arc::new(open(Path::new(model))?))?;
+        println!(
+            "{}",
+            full::verify_cache_retirement(&cp, &open(Path::new(source))?, Path::new(cudnn), dtype)?
+        );
+        return Ok(());
+    }
+    #[cfg(feature = "cuda")]
     if args.first().is_some_and(|a| a == "--cache-memory") {
         let [_, source, cudnn, mib] = args.as_slice() else {
             anyhow::bail!("usage: --cache-memory DIT_CAPTURE CUDNN DEVICE_MIB")
