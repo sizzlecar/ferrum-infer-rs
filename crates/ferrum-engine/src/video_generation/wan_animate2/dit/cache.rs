@@ -9,7 +9,7 @@ use ferrum_execution::{
         ColdPoolInitializationPolicy, CompiledTensorComponent, ComponentWeightSource,
         TensorComponentSession,
     },
-    TensorExecutionOutput, TensorRequestSession,
+    TensorExecutionOutput, TensorRequestInitialization, TensorRequestSession,
 };
 use ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime;
 use ferrum_models::wan::{
@@ -318,12 +318,56 @@ impl PoseStep<'_> {
         time: &[bf16],
         x: &mut Option<ManagedHostBytes>,
     ) -> Result<(ManagedHostBytes, ManagedHostBytes)> {
+        let outputs = self.pose_outputs(lane, grid, context, time, x, None)?;
+        Ok((output(&outputs, block::K)?, output(&outputs, block::V)?))
+    }
+    pub(super) fn pose_to(
+        &mut self,
+        lane: &mut WanDitLayer<'_>,
+        grid: WanPatchGrid,
+        context: &WanProjectedContext,
+        time: &[bf16],
+        x: &mut Option<ManagedHostBytes>,
+        destination: &mut Request,
+    ) -> Result<()> {
+        let map = |source, destination| -> Result<TensorRequestStateMapping> {
+            Ok(TensorRequestStateMapping {
+                source_output: ProgramValueId::new(source).map_err(prep)?,
+                destination_state: ProgramValueId::new(destination).map_err(prep)?,
+                selection: TensorOutputSelection::Whole,
+            })
+        };
+        let mappings = [map(block::K, block::POSE_K)?, map(block::V, block::POSE_V)?];
+        self.pose_outputs(
+            lane,
+            grid,
+            context,
+            time,
+            x,
+            Some(TensorRequestInitialization {
+                request: destination,
+                mappings: &mappings,
+            }),
+        )?;
+        tracing::debug!(target: "ferrum_engine::wan_pose_cache", layer = lane.index,
+            cache_hit = self.hit(), "pose K/V published to generation request");
+        Ok(())
+    }
+    fn pose_outputs(
+        &mut self,
+        lane: &mut WanDitLayer<'_>,
+        grid: WanPatchGrid,
+        context: &WanProjectedContext,
+        time: &[bf16],
+        x: &mut Option<ManagedHostBytes>,
+        destination: Option<TensorRequestInitialization<'_, CudaDeviceRuntime>>,
+    ) -> Result<Vec<TensorExecutionOutput>> {
         self.prefetch(lane, grid, time)?;
         let outputs = match &mut self.route {
             Route::HostHit { pending, .. } => pending
                 .take()
                 .ok_or_else(|| prep("missing CPU prefetch"))?
-                .run(lane, self.transfers)?,
+                .run(lane, self.transfers, destination)?,
             Route::GpuHit { dtype, h } => {
                 let entry = h.take(lane.index).map_err(prep)?;
                 let p =
@@ -335,9 +379,7 @@ impl PoseStep<'_> {
                     .owner
                     .lock()
                     .map_err(|_| prep("poisoned pose cache request"))?;
-                let outputs = owner
-                    .request
-                    .execute_on_actor(lane.actor, inputs)
+                let outputs = fixed_pose_outputs(&mut owner.request, lane, inputs, destination)
                     .map_err(|e| retain(e, entry.clone()))?;
                 match owner
                     .session
@@ -398,14 +440,20 @@ impl PoseStep<'_> {
                                 Err(e) => return Err(retain(e, (producer, consumer))),
                             };
                         let maps = device_pose_mappings(*dtype).map_err(prep)?;
-                        let outputs = match producer.execute_initializing_request_on_actor(
+                        let cache_ports = TensorRequestInitialization {
+                            request: &mut request,
+                            mappings: &maps,
+                        };
+                        let mut targets = vec![cache_ports];
+                        targets.extend(destination);
+                        let result = producer.execute_initializing_requests_on_actor(
                             lane.actor,
                             run,
                             id,
                             ports,
-                            &mut request,
-                            &maps,
-                        ) {
+                            &mut targets,
+                        );
+                        let outputs = match result {
                             Ok(o) => o,
                             Err(e) => return Err(retain(e, (request, consumer, producer))),
                         };
@@ -438,7 +486,7 @@ impl PoseStep<'_> {
                                 context.bytes.clone(),
                             )
                             .map_err(prep)?;
-                        let out = lane.run(p, ports, "pose.pack")?;
+                        let out = lane.run_to(p, ports, "pose.pack", destination)?;
                         fill.put_packed_outputs(lane.index, &out).map_err(prep)?;
                         out
                     }
@@ -470,14 +518,14 @@ impl PoseStep<'_> {
                                 context.bytes.clone(),
                             )
                             .map_err(prep)?;
-                        lane.run(p, ports, "pose.live")?
+                        lane.run_to(p, ports, "pose.live", destination)?
                     }
                 };
                 *x = Some(output(&outputs, block::OUTPUT)?);
                 outputs
             }
         };
-        Ok((output(&outputs, block::K)?, output(&outputs, block::V)?))
+        Ok(outputs)
     }
     pub(super) fn commit(mut self) -> Result<()> {
         let complete = match &self.route {
@@ -607,6 +655,7 @@ impl Pending {
         self,
         lane: &mut WanDitLayer<'_>,
         totals: &mut WanPoseTransferTimings,
+        destination: Option<TensorRequestInitialization<'_, CudaDeviceRuntime>>,
     ) -> Result<Vec<TensorExecutionOutput>> {
         let (mut request, timing) = match self.transfer.wait_with_timing() {
             Ok(r) => r,
@@ -622,7 +671,7 @@ impl Pending {
             consumer_wait_us=timing.consumer_wait.as_micros(),
             work_before_wait_us=timing.work_before_wait.as_micros(),
             "pose cache transfer completed");
-        let out = match request.execute_on_actor(lane.actor, self.inputs) {
+        let out = match fixed_pose_outputs(&mut request, lane, self.inputs, destination) {
             Ok(o) => o,
             Err(e) => return Err(retain(e, (request, self.session))),
         };
@@ -633,6 +682,26 @@ impl Pending {
         Ok(out)
     }
 }
+fn fixed_pose_outputs(
+    source: &mut Request,
+    lane: &mut WanDitLayer<'_>,
+    inputs: Vec<ManagedHostTensor>,
+    destination: Option<TensorRequestInitialization<'_, CudaDeviceRuntime>>,
+) -> std::result::Result<
+    Vec<TensorExecutionOutput>,
+    ferrum_execution::TensorExecutionError<CudaDeviceRuntime>,
+> {
+    match destination {
+        Some(target) => source.execute_initializing_request_on_actor(
+            lane.actor,
+            inputs,
+            target.request,
+            target.mappings,
+        ),
+        None => source.execute_on_actor(lane.actor, inputs),
+    }
+}
+
 struct GpuStorage(PoseCacheDtype);
 #[derive(Clone)]
 struct GpuEntry {

@@ -114,6 +114,16 @@ impl<'a> WanDitLayer<'a> {
         inputs: Vec<ManagedHostTensor>,
         label: &str,
     ) -> Result<Vec<TensorExecutionOutput>> {
+        self.run_to(plan, inputs, label, None)
+    }
+
+    pub(super) fn run_to(
+        &mut self,
+        plan: Arc<CachedBlock>,
+        inputs: Vec<ManagedHostTensor>,
+        label: &str,
+        destination: Option<ferrum_execution::TensorRequestInitialization<'_, CudaDeviceRuntime>>,
+    ) -> Result<Vec<TensorExecutionOutput>> {
         let run = RunId::new(format!(
             "{}.dit.layer.{}.{label}.forward",
             self.init.run_id.as_str(),
@@ -121,21 +131,32 @@ impl<'a> WanDitLayer<'a> {
         ))
         .map_err(invalid)?;
         let mut session = self.open(plan, label)?;
-        let out =
-            match session.execute_on_actor(self.actor, run, self.init.request_id.clone(), inputs) {
-                Ok(out) => out,
-                Err(e) => {
-                    return Err(ConditioningFailure::retain(
-                        "Wan DiT layer forward",
-                        format!(
-                            "{} layer {} {label}: {e:?}",
-                            self.init.run_id.as_str(),
-                            self.index
-                        ),
-                        (e, session, self.checkpoint.clone()),
-                    ))
-                }
-            };
+        let request = self.init.request_id.clone();
+        let result = match destination {
+            Some(target) => session.execute_initializing_request_on_actor(
+                self.actor,
+                run,
+                request,
+                inputs,
+                target.request,
+                target.mappings,
+            ),
+            None => session.execute_on_actor(self.actor, run, request, inputs),
+        };
+        let out = match result {
+            Ok(out) => out,
+            Err(e) => {
+                return Err(ConditioningFailure::retain(
+                    "Wan DiT layer forward",
+                    format!(
+                        "{} layer {} {label}: {e:?}",
+                        self.init.run_id.as_str(),
+                        self.index
+                    ),
+                    (e, session, self.checkpoint.clone()),
+                ))
+            }
+        };
         trace_layer_memory(&session, &self.init.run_id, self.index, label);
         close_session(session)?;
         Ok(out)
