@@ -5,8 +5,9 @@ use ferrum_execution::{
 };
 use ferrum_kernels::backend::cuda::{
     vnext_ops::{
-        cuda_tensor_runtime_config, cuda_vnext_tensor_providers_with_cudnn_selection,
-        CudaCudnnOperation, CudaTensorOperation as Op,
+        cuda_tensor_runtime_config, cuda_vnext_cutlass_spatial_bf16_provider,
+        cuda_vnext_providers_with_policies, CudaCudnnOperation, CudaTensorOperation as Op,
+        CudaTensorProviderPolicies,
     },
     vnext_runtime::{CudaCudnnConfig, CudaDeviceRuntime, CudaTensorRuntimeConfig},
 };
@@ -23,6 +24,8 @@ pub(super) struct DeviceOptions {
     pub deps: Vec<PathBuf>,
     pub bytes: u64,
     pub timing: DeviceTimingMode,
+    pub workspace_bytes: u64,
+    pub spatial_attention: ferrum_types::SpatialAttentionProfile,
 }
 pub(super) struct Composition {
     runtime: Arc<CudaDeviceRuntime>,
@@ -65,12 +68,17 @@ impl Composition {
                     .ok_or_else(|| anyhow::anyhow!("VAE command count overflow"))?,
             );
         }
+        let fused = device.spatial_attention == ferrum_types::SpatialAttentionProfile::CutlassBf16;
+        let mut runtime_config =
+            cuda_tensor_runtime_config(0, DeviceId::try_from("device.cuda.0".to_owned())?)?;
+        if fused {
+            runtime_config.capabilities.insert(CapabilityId::new(
+                SPATIAL_ATTENTION_FUSED_BF16_CAPABILITY_ID,
+            )?);
+        }
         let runtime = Arc::new(CudaDeviceRuntime::new_tensor_eager(
             CudaTensorRuntimeConfig {
-                device: cuda_tensor_runtime_config(
-                    0,
-                    DeviceId::try_from("device.cuda.0".to_owned())?,
-                )?,
+                device: runtime_config,
                 usable_memory_bytes: device.bytes,
                 bootstrap_memory_bytes: 384 << 20,
                 stream_memory_bytes: 32 << 20,
@@ -84,7 +92,7 @@ impl Composition {
             library_path: device.lib.clone(),
             dependency_libraries: device.deps.clone(),
             opaque_memory_bytes: 256 << 20,
-            workspace_limit_bytes: 256 << 20,
+            workspace_limit_bytes: device.workspace_bytes,
             opaque_memory_profile: "wan.vae.conv2d.bf16.validation".into(),
         };
         let ops = [
@@ -101,30 +109,40 @@ impl Composition {
             Op::NchwToPlaneRows,
             Op::PlaneRowsToNchw,
         ];
-        let registry = OperationRuntimeRegistry::new(
-            vec![
-                Box::new(conv2d_bf16_contract()?),
-                Box::new(channel_l2_norm_bf16_contract()?),
-                Box::new(channel_l2_norm_image_bf16_contract()?),
-                Box::new(silu_nchw_bf16_contract()?),
-                Box::new(plain_residual_add_nchw_bf16_contract()?),
-                Box::new(spatial_attention_bf16_contract()?),
-                Box::new(spatial_upsample_gather_bf16_contract()?),
-                Box::new(row_index_gather_or_zero_bf16_contract()?),
-                Box::new(batched_row_concat_bf16_contract()?),
-                Box::new(LeadingBatchBf16Kind::Merge.contract()?),
-                Box::new(LeadingBatchBf16Kind::Split.contract()?),
-                Box::new(nchw_to_plane_rows_bf16_contract()?),
-                Box::new(plane_rows_to_nchw_bf16_contract()?),
-            ],
-            cuda_vnext_tensor_providers_with_cudnn_selection(
-                &runtime,
-                &cudnn,
-                None,
-                &[CudaCudnnOperation::Conv2dBf16],
-                &ops,
-            )?,
+        let mut contracts: Vec<Box<dyn OperationContract>> = vec![
+            Box::new(conv2d_bf16_contract()?),
+            Box::new(channel_l2_norm_bf16_contract()?),
+            Box::new(channel_l2_norm_image_bf16_contract()?),
+            Box::new(silu_nchw_bf16_contract()?),
+            Box::new(plain_residual_add_nchw_bf16_contract()?),
+            Box::new(spatial_attention_bf16_contract()?),
+            Box::new(spatial_upsample_gather_bf16_contract()?),
+            Box::new(row_index_gather_or_zero_bf16_contract()?),
+            Box::new(batched_row_concat_bf16_contract()?),
+            Box::new(LeadingBatchBf16Kind::Merge.contract()?),
+            Box::new(LeadingBatchBf16Kind::Split.contract()?),
+            Box::new(nchw_to_plane_rows_bf16_contract()?),
+            Box::new(plane_rows_to_nchw_bf16_contract()?),
+        ];
+        let (mut providers, _) = cuda_vnext_providers_with_policies(
+            &runtime,
+            &cudnn,
+            None,
+            &[CudaCudnnOperation::Conv2dBf16],
+            &ops,
+            CudaTensorProviderPolicies {
+                spatial_attention: device.spatial_attention,
+                ..Default::default()
+            },
         )?;
+        if fused {
+            contracts.push(Box::new(spatial_attention_fused_bf16_contract()?));
+            providers.push(cuda_vnext_cutlass_spatial_bf16_provider(
+                &runtime,
+                32 << 20,
+            )?);
+        }
+        let registry = OperationRuntimeRegistry::new(contracts, providers)?;
         let d = runtime.descriptor();
         let mat = WeightMaterializerRegistry::identity_only()?;
         let engine = EngineProviderDescriptor::new(
@@ -140,6 +158,11 @@ impl Composition {
             d.dynamic_storage_profiles.iter().copied().collect(),
         )?;
         let plans = WanVaePlanCache::new(&runtime, &catalog, &policy);
+        let plans = if fused {
+            plans.with_fused_spatial_attention()
+        } else {
+            plans
+        };
         Ok(Self {
             plans,
             runtime,

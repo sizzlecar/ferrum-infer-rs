@@ -81,6 +81,8 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
     let lib = PathBuf::from(required()?);
     let mut deps = vec![];
     let mut device_gib = 28u64;
+    let mut workspace_mib = 256u64;
+    let mut spatial_attention = ferrum_types::SpatialAttentionProfile::default();
     let mut host_gib = None;
     let mut timing = DeviceTimingMode::Off;
     let mut direction = String::from("both");
@@ -98,6 +100,16 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
                 }
             }
             Some("--cudnn-dependency") => deps.push(PathBuf::from(value)),
+            Some("--conv-workspace-mib") => {
+                workspace_mib = value.to_str().context("workspace MiB")?.parse()?
+            }
+            Some("--spatial-attention") => {
+                spatial_attention = serde_json::from_value(serde_json::Value::String(
+                    value
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("invalid spatial attention profile"))?,
+                ))?;
+            }
             Some("--device-gib") => device_gib = value.to_str().context("device GiB")?.parse()?,
             Some("--host-gib") => {
                 host_gib = Some(value.to_str().context("Host GiB")?.parse::<usize>()?)
@@ -123,6 +135,10 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
     );
     ensure!(device_gib > 0, "device GiB must be positive");
     let device = DeviceOptions {
+        workspace_bytes: workspace_mib
+            .checked_mul(1 << 20)
+            .context("convolution workspace overflow")?,
+        spatial_attention,
         timing,
         lib,
         deps,

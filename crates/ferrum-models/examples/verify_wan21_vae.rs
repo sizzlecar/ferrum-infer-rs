@@ -19,7 +19,7 @@ mod per_frame;
 mod retirement;
 use anyhow::Result;
 
-const USAGE:&str="verify_wan21_vae WEIGHTS.safetensors CAPTURE.safetensors CUDNN_LIBRARY [--cudnn-dependency FILE] [--device-gib N] [--host-gib N] [--device-timing off|kernel] [--direction both|encode|decode] [--execution whole|stream|compare|check-retirement] [--output DIRECTORY] [--media PNG_OR_MP4]";
+const USAGE:&str="verify_wan21_vae WEIGHTS.safetensors CAPTURE.safetensors CUDNN_LIBRARY [--cudnn-dependency FILE] [--device-gib N] [--conv-workspace-mib N] [--spatial-attention online_f32|cublas_f32|cutlass_bf16] [--host-gib N] [--device-timing off|kernel] [--direction both|encode|decode] [--execution whole|stream|compare|check-retirement] [--output DIRECTORY] [--media PNG_OR_MP4]";
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
