@@ -57,9 +57,9 @@ The default geometry is 480 × 832 at 24 fps for 81 frames. Width and height mus
 | 1024 × 576 | 121 | 9 / 3 | CPU, 20 GiB | No |
 | 480 × 832 | 121 | 21 / 8 | CPU, 13 GiB | No |
 
-All three geometries produced full-length decodable H.264/AAC clips on the RTX 5090. At 480 × 832, BF16 CLI and HTTP outputs matched byte for byte for both 81 and 121 frames. Limiting each DiT weight mapping to its materialization reduced peak server RSS from 24.29 to 11.48 GiB on the same 81-frame request, within the 20 GiB target. The 1024 × 576 release CLI used 25.70 GiB against a 32 GiB target, with HTTP parity pending.
+With BF16 SDPA on the RTX 5090, CLI and HTTP produced byte-identical H.264/AAC files for each of the three geometries and for an eight-frame continuation. All frames decoded. After the stereo sample-ordering fix, every AAC packet matched an independent encoding of the same driving-audio interval, including all 17 packets in the continuation. Peak CLI RSS was 8.48 GiB for 480 × 832 × 81 frames and 25.53 GiB for 1024 × 576 × 121 frames.
 
-Comparison with the original driving soundtracks found a stereo sample-ordering error in the initial clips from all three geometries. After correction, an eight-frame continuation from driving frame 81 matched across CLI and HTTP, and all 17 AAC packets matched an independent encoding of the corresponding source samples. Full-length soundtracks for all three geometries, paired performance and repeated requests are still undergoing qualification. See the [qualification log](goal-wan-animate-2-5090.zh.md).
+Warm Sage measurements on one matched request per geometry took 134.13 seconds for the 81-frame portrait clip and 364.90 seconds for the 121-frame landscape clip. The matching ComfyUI requests took 77.95 and 190.85 seconds, respectively. Both timings include the complete download. Independent visual review, the repeated performance comparison and full stability qualification remain open. See the [qualification log](goal-wan-animate-2-5090.zh.md).
 
 To declare another geometry, add a `geometry_profiles` entry. Other geometries use `inference`. The server sizes its shared host registration budget for the largest declared CPU pose cache. Each request allocates its own cache as it runs. Attention, LCM steps and shift apply to every geometry.
 
