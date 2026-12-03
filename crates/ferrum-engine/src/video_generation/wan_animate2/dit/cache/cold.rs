@@ -105,6 +105,7 @@ impl ColdPoseChain {
         time: &[bf16],
         patch: &mut Option<ManagedHostBytes>,
         generation: Option<TensorRequestInitialization<'_, CudaDeviceRuntime>>,
+        readback: Option<TensorHostReadbackTarget<'_>>,
     ) -> Result<Vec<TensorExecutionOutput>> {
         if self.next.is_some() != (lane.index + 1 < BLOCKS) {
             return Err(prep(
@@ -148,24 +149,36 @@ impl ColdPoseChain {
             });
         }
         destinations.extend(generation);
-        let result = if let Some(producer) = &mut current.request {
-            if destinations.is_empty() {
-                producer.execute_on_actor(lane.actor, ports)
-            } else {
-                producer.execute_initializing_requests_on_actor(
-                    lane.actor,
-                    ports,
-                    &mut destinations,
-                )
-            }
-        } else {
-            current.session.execute_initializing_requests_on_actor(
+        let result = match (&mut current.request, readback) {
+            (Some(producer), Some(target)) => producer.execute_with_readback_target_on_actor(
+                lane.actor,
+                ports,
+                &mut destinations,
+                target,
+            ),
+            (None, Some(target)) => current.session.execute_with_readback_target_on_actor(
                 lane.actor,
                 current.run.clone(),
                 lane.init.request_id.clone(),
                 ports,
                 &mut destinations,
-            )
+                target,
+            ),
+            (Some(producer), None) if destinations.is_empty() => {
+                producer.execute_on_actor(lane.actor, ports)
+            }
+            (Some(producer), None) => producer.execute_initializing_requests_on_actor(
+                lane.actor,
+                ports,
+                &mut destinations,
+            ),
+            (None, None) => current.session.execute_initializing_requests_on_actor(
+                lane.actor,
+                current.run.clone(),
+                lane.init.request_id.clone(),
+                ports,
+                &mut destinations,
+            ),
         };
         let outputs = match result {
             Ok(outputs) => outputs,

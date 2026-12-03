@@ -1,6 +1,7 @@
 //! Request-owned Animate-2 pose state. Every hit reprojects the cached input
 //! with the current timestep; keys include the actual ordered window and anchor.
 use super::{close_session, output, WanDitLayer, WanProjectedContext};
+use crate::video_generation::wan_animate2::assets::WanPoseReadbackLayout;
 use crate::video_generation::{
     conditioning::ConditioningFailure, wan_animate2::cuda::WanCudaComposition,
 };
@@ -9,7 +10,8 @@ use ferrum_execution::{
         ColdPoolInitializationPolicy, CompiledTensorComponent, ComponentWeightSource,
         TensorComponentSession,
     },
-    TensorExecutionOutput, TensorRequestInitialization, TensorRequestSession,
+    TensorExecutionOutput, TensorHostReadbackMapping, TensorHostReadbackTarget,
+    TensorRequestInitialization, TensorRequestSession,
 };
 use ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime;
 use ferrum_models::wan::{
@@ -63,7 +65,11 @@ enum Storage {
         String,
         Arc<Mutex<(Failure, Vec<Retirement>, Storage)>>,
     ),
-    Host(PoseCacheDtype, PoseBranchCache<HostPoseStorage>),
+    Host(
+        PoseCacheDtype,
+        WanPoseReadbackLayout,
+        PoseBranchCache<HostPoseStorage>,
+    ),
     Gpu(PoseCacheDtype, PoseBranchCache<GpuStorage>),
 }
 impl WanDitCache {
@@ -83,20 +89,37 @@ impl WanDitCache {
         dtype: PoseCacheDtype,
         capacity_bytes: usize,
     ) -> Result<Self> {
+        Self::host_with_readback_layout(
+            cuda,
+            dtype,
+            capacity_bytes,
+            WanPoseReadbackLayout::PerLayer,
+        )
+    }
+    pub(crate) fn host_with_readback_layout(
+        cuda: &WanCudaComposition,
+        dtype: PoseCacheDtype,
+        capacity_bytes: usize,
+        layout: WanPoseReadbackLayout,
+    ) -> Result<Self> {
         let store = HostPoseStorage::new(
             cuda.device.host.clone(),
             ProgramValueId::new(block::X).map_err(prep)?,
             dtype,
         )
-        .retain_packed_readbacks()
         .with_cuda_pinning(cuda.device.runtime.clone())
         .map_err(prep)?;
+        let store = match layout {
+            WanPoseReadbackLayout::PerLayer => store.retain_packed_readbacks(),
+            WanPoseReadbackLayout::Window => store.packed_windows(),
+        };
         Ok(Self {
             pending_retirement: vec![],
             uploads: HostUploads::default(),
             transfers: WanPoseTransferTimings::default(),
             storage: Storage::Host(
                 dtype,
+                layout,
                 PoseBranchCache::new(store, BLOCKS, capacity_bytes).map_err(prep)?,
             ),
         })
@@ -116,7 +139,7 @@ impl WanDitCache {
         match &self.storage {
             Storage::Off => 0,
             Storage::Failed(bytes, ..) => *bytes,
-            Storage::Host(_, c) => c.resident_bytes(),
+            Storage::Host(.., c) => c.resident_bytes(),
             Storage::Gpu(_, c) => c.resident_bytes(),
         }
     }
@@ -148,7 +171,7 @@ impl WanDitCache {
         }
         match std::mem::replace(&mut self.storage, Storage::Off) {
             Storage::Off => {}
-            Storage::Host(_, c) => self
+            Storage::Host(.., c) => self
                 .pending_retirement
                 .push(Retirement::Host(c.into_blocks().collect())),
             Storage::Gpu(_, c) => self
@@ -163,7 +186,7 @@ impl WanDitCache {
     pub(super) fn select(&mut self, key: PoseWindowKey, windowed: bool) -> Result<PoseStep<'_>> {
         let before = self.resident_bytes();
         match &mut self.storage {
-            Storage::Host(_, c) => {
+            Storage::Host(.., c) => {
                 let blocks = c.take_evictions(&key).map_err(prep)?;
                 if !blocks.is_empty() {
                     self.pending_retirement.push(Retirement::Host(blocks));
@@ -181,12 +204,15 @@ impl WanDitCache {
         let route = match &mut self.storage {
             Storage::Failed(..) => unreachable!("failed retirement blocks selection"),
             Storage::Off => Route::Off,
-            Storage::Host(dtype, c) => match c.select(key.clone()).map_err(prep)? {
+            Storage::Host(dtype, layout, c) => match c.select(key.clone()).map_err(prep)? {
                 PoseCacheSelection::Hit(h) => Route::HostHit {
                     dtype: *dtype,
                     h,
                     pending: None,
                 },
+                PoseCacheSelection::Miss(fill) if *layout == WanPoseReadbackLayout::Window => {
+                    Route::HostWindow(fill.begin_window().map_err(prep)?)
+                }
                 PoseCacheSelection::Miss(fill) => Route::HostFill(*dtype, fill),
             },
             Storage::Gpu(dtype, c) => match c.select(key.clone()).map_err(prep)? {
@@ -198,6 +224,9 @@ impl WanDitCache {
             },
         };
         let fill_phase = match &route {
+            Route::HostWindow(_) => {
+                DevicePosePhase::populate_for_context(PoseCacheDtype::Int8ConvRot, windowed)
+            }
             Route::HostFill(dtype, _) | Route::GpuFill { dtype, .. } => {
                 DevicePosePhase::populate_for_context(*dtype, windowed)
             }
@@ -224,6 +253,7 @@ pub(super) struct PoseStep<'a> {
 enum Route<'a> {
     Off,
     HostFill(PoseCacheDtype, PoseCacheFill<'a, HostPoseStorage>),
+    HostWindow(HostPoseWindowFill<'a>),
     HostHit {
         dtype: PoseCacheDtype,
         h: PoseCacheHit<'a, HostPoseStorage>,
@@ -245,7 +275,10 @@ impl PoseStep<'_> {
         grid: WanPatchGrid,
         context: &WanProjectedContext,
     ) -> Result<()> {
-        if matches!(&self.route, Route::HostFill(PoseCacheDtype::Int8ConvRot, _)) {
+        if matches!(
+            &self.route,
+            Route::HostFill(PoseCacheDtype::Int8ConvRot, _) | Route::HostWindow(_)
+        ) {
             self.cold.prepare_next(lane, grid, context)?;
         }
         Ok(())
@@ -345,6 +378,7 @@ impl PoseStep<'_> {
         if tracing::enabled!(target: "ferrum_engine::wan_pose_cache", tracing::Level::DEBUG) {
             let (storage, dtype) = match &self.route {
                 Route::Off => ("off", None),
+                Route::HostWindow(_) => ("host", Some(&PoseCacheDtype::Int8ConvRot)),
                 Route::HostFill(dtype, _) | Route::HostHit { dtype, .. } => ("host", Some(dtype)),
                 Route::GpuFill { dtype, .. } | Route::GpuHit { dtype, .. } => {
                     ("device", Some(dtype))
@@ -371,10 +405,32 @@ impl PoseStep<'_> {
     ) -> Result<Vec<TensorExecutionOutput>> {
         self.prefetch(lane, grid, time)?;
         let outputs = match &mut self.route {
+            Route::HostWindow(fill) => {
+                let (buffer, codes, scales) = fill.layer_target(lane.index).map_err(prep)?;
+                let mapping = |source, offset| -> Result<TensorHostReadbackMapping> {
+                    Ok(TensorHostReadbackMapping {
+                        source_output: ProgramValueId::new(source).map_err(prep)?,
+                        destination_offset_bytes: u64::try_from(offset).map_err(prep)?,
+                    })
+                };
+                let mappings = [
+                    mapping(PACKED_CODES, codes.start)?,
+                    mapping(PACKED_SCALES, scales.start)?,
+                ];
+                let target = TensorHostReadbackTarget {
+                    buffer,
+                    mappings: &mappings,
+                };
+                let outputs =
+                    self.cold
+                        .execute(lane, grid, context, time, x, destination, Some(target))?;
+                fill.complete_layer(lane.index).map_err(prep)?;
+                outputs
+            }
             Route::HostFill(PoseCacheDtype::Int8ConvRot, fill) => {
-                let mut outputs = self
-                    .cold
-                    .execute(lane, grid, context, time, x, destination)?;
+                let mut outputs =
+                    self.cold
+                        .execute(lane, grid, context, time, x, destination, None)?;
                 fill.adopt_packed_outputs(lane.index, &mut outputs)
                     .map_err(prep)?;
                 outputs
@@ -528,6 +584,9 @@ impl PoseStep<'_> {
         Ok(outputs)
     }
     pub(super) fn commit(mut self) -> Result<()> {
+        if let Route::HostWindow(fill) = &mut self.route {
+            return fill.commit().map_err(prep);
+        }
         let complete = match &self.route {
             Route::GpuFill { fill, .. } => fill.is_complete(),
             Route::HostFill(_, fill) => fill.is_complete(),
@@ -552,6 +611,12 @@ impl Drop for PoseStep<'_> {
             self.abandoned.push(Retirement::Failed(e));
         }
         match std::mem::replace(&mut self.route, Route::Off) {
+            Route::HostWindow(fill) => {
+                let blocks = fill.into_uncommitted_blocks();
+                if !blocks.is_empty() {
+                    self.abandoned.push(Retirement::Host(blocks));
+                }
+            }
             Route::HostFill(_, f) => self
                 .abandoned
                 .push(Retirement::Host(f.into_uncommitted_blocks())),

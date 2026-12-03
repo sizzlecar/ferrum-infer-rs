@@ -98,6 +98,14 @@ impl WanAssets {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WanPoseReadbackLayout {
+    #[default]
+    PerLayer,
+    Window,
+}
+
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(tag = "store", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WanPoseCacheConfig {
@@ -105,6 +113,8 @@ pub enum WanPoseCacheConfig {
     Cpu {
         dtype: PoseCacheDtype,
         capacity_bytes: usize,
+        #[serde(default)]
+        readback_layout: WanPoseReadbackLayout,
     },
     Gpu {
         dtype: PoseCacheDtype,
@@ -186,6 +196,17 @@ impl WanPipelineOptions {
 
     pub fn validate(self) -> Result<()> {
         self.sampling.validate()?;
+        if let WanPoseCacheConfig::Cpu {
+            readback_layout: WanPoseReadbackLayout::Window,
+            dtype,
+            ..
+        } = self.pose_cache
+        {
+            ensure!(
+                dtype == PoseCacheDtype::Int8ConvRot,
+                "whole-window pose readback requires a CPU INT8 ConvRot cache"
+            );
+        }
         if let WanPoseCacheConfig::Cpu { capacity_bytes, .. }
         | WanPoseCacheConfig::Gpu { capacity_bytes, .. } = self.pose_cache
         {
@@ -319,6 +340,29 @@ impl WanGeometryProfiles {
 #[cfg(test)]
 mod pin_tests {
     use super::*;
+    #[test]
+    fn window_readback_requires_cpu_int8_and_is_opt_in() {
+        let config = |cache| {
+            serde_json::from_value::<WanPipelineOptions>(serde_json::json!({"pose_cache": cache}))
+        };
+        let mut cache =
+            serde_json::json!({"store":"cpu", "dtype":"int8_convrot", "capacity_bytes":4096});
+        let old = config(cache.clone()).unwrap();
+        assert!(matches!(
+            old.pose_cache,
+            WanPoseCacheConfig::Cpu {
+                readback_layout: WanPoseReadbackLayout::PerLayer,
+                ..
+            }
+        ));
+        cache["readback_layout"] = "window".into();
+        config(cache.clone()).unwrap().validate().unwrap();
+        cache["dtype"] = "bf16".into();
+        assert!(config(cache.clone()).unwrap().validate().is_err());
+        cache["store"] = "gpu".into();
+        assert!(config(cache).is_err());
+    }
+
     #[test]
     fn spatial_attention_profile_is_independent_of_dit_attention() {
         use ferrum_types::{SpatialAttentionProfile, WanAttentionProfile};
@@ -465,6 +509,7 @@ mod pin_tests {
         let cpu = WanPoseCacheConfig::Cpu {
             dtype: PoseCacheDtype::Int8ConvRot,
             capacity_bytes: n,
+            readback_layout: WanPoseReadbackLayout::PerLayer,
         };
         let derived = cpu.cuda_config(&cuda).unwrap();
         assert_eq!(derived.pinned_tensor_input_bytes.unwrap().get(), n);

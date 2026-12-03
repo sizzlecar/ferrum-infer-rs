@@ -29,7 +29,8 @@ fn make_cache(
         WanPoseCacheConfig::Cpu {
             dtype,
             capacity_bytes,
-        } => WanDitCache::host(cuda, dtype, capacity_bytes),
+            readback_layout,
+        } => WanDitCache::host_with_readback_layout(cuda, dtype, capacity_bytes, readback_layout),
         WanPoseCacheConfig::Gpu {
             dtype,
             capacity_bytes,
