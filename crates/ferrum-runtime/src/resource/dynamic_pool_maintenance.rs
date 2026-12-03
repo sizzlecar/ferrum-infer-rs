@@ -239,7 +239,7 @@ where
             maximum_active_sequences: self.pools.maximum_active_sequences(),
             device_capacity_bytes: account.device_capacity_bytes,
             effective_device_usable_ceiling_bytes,
-            process_claimed_bytes: state.claimed_bytes,
+            process_claimed_bytes: state.usage.claimed_bytes,
             budget_device_wide_usable_ceiling_bytes: self
                 .pools
                 .budget

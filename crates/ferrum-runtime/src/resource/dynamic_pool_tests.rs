@@ -6789,7 +6789,7 @@ fn maintenance_panic_cancels_pending_capacity_and_poison_closes_the_controller()
         .state
         .lock()
         .unwrap();
-    assert_eq!(account.claimed_bytes, 0);
+    assert_eq!(account.usage.claimed_bytes, 0);
     drop(account);
     assert!(harness
         .root
