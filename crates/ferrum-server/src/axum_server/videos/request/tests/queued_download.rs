@@ -117,6 +117,9 @@ async fn verify_queued_reference_failure(source_status: StatusCode, failure_stag
     let queued = lookup().await;
     assert_eq!(queued["id"], id.to_string());
     assert_eq!(queued["status"], "queued");
+    assert_eq!(queued["model"], "video");
+    assert_eq!(queued["seconds"], "1");
+    assert_eq!(queued["size"], "32x24");
     assert_eq!(jobs.available_slots(), 0);
     release.notify_one();
     let failed = tokio::time::timeout(Duration::from_secs(3), async {

@@ -644,7 +644,10 @@ async fn multipart_form_dispatches_reference_urls_to_the_same_host_backing() {
 fn sdk_image_form(url: &reqwest::Url) -> Request<axum::body::Body> {
     let mut body = Vec::new();
     for (field, value) in [
+        ("model", "video"),
         ("prompt", "lake"),
+        ("size", "32x24"),
+        ("seconds", "1"),
         ("input_reference[image_url]", url.as_str()),
         ("seed", "17"),
     ] {
