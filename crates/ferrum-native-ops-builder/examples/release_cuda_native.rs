@@ -57,6 +57,9 @@ enum Command {
         /// Require both SM120 dense SageAttention entrypoint pairs in this release.
         #[arg(long)]
         require_dense_sage: bool,
+        /// Require the optional C384 BF16 spatial attention package.
+        #[arg(long)]
+        require_spatial_bf16: bool,
         /// Compare the resolved release with a provider catalog exported from the candidate source.
         #[arg(long)]
         expected_catalog: Option<PathBuf>,
@@ -186,6 +189,7 @@ fn main() -> Result<()> {
             lock,
             architecture,
             require_dense_sage,
+            require_spatial_bf16,
             expected_catalog,
         } => {
             let set = resolve(&lock, architecture, true)?;
@@ -199,6 +203,17 @@ fn main() -> Result<()> {
                     )
                     .into());
                 }
+            }
+            if require_spatial_bf16
+                && (!matches!(architecture, Architecture::Sm120)
+                    || !set.artifacts.iter().any(|a| {
+                        a.lock.operator == ferrum_native_ops::cutlass_spatial_bf16::OPERATOR
+                    }))
+            {
+                return Err(
+                    "this profile requires the SM120 CUTLASS spatial BF16 attention artifact"
+                        .into(),
+                );
             }
             if require_dense_sage
                 && (!matches!(architecture, Architecture::Sm120)

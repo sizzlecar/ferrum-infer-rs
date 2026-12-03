@@ -221,8 +221,8 @@ pub use tensor_silu::{
     ZERO_CENTERED_RMS_NORM_PROFILE_ID as CUDA_ZERO_CENTERED_RMS_NORM_BF16_NUMERICAL_PROFILE_ID,
 };
 pub use tensor_silu::{
-    cuda_vnext_sage_dense_provider, cuda_vnext_sage_dense_shared_prefix_provider,
-    CudaSageDenseConfig,
+    cuda_vnext_cutlass_spatial_bf16_provider, cuda_vnext_sage_dense_provider,
+    cuda_vnext_sage_dense_shared_prefix_provider, CudaSageDenseConfig,
 };
 
 const TOKEN_EMBEDDING_PROVIDER_ID: &str = "provider.cuda.token_embedding.f16";

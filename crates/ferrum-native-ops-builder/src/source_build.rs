@@ -2286,6 +2286,7 @@ fn validate_common(
 ) -> Result<()> {
     symbol_slug(operator)?;
     if CudaNativeBuildUnit::from_artifact_operator(operator).is_none()
+        && operator != ferrum_native_ops::cutlass_spatial_bf16::OPERATOR
         && operator != ferrum_native_ops::sage_dense::OPERATOR
     {
         return Err(NativeOperatorBuilderError::Invalid(format!(

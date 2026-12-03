@@ -186,6 +186,11 @@ pub fn providers_with_spatial_alternatives(
         convolution_workspace_limits,
         spatial_attention,
     } = choices;
+    if spatial_attention.strict_profile().is_none() {
+        return Err(CudaDeviceRuntimeError::contract(
+            "fused spatial attention requires its independent operation and native provider",
+        ));
+    }
     let spatial_blas = spatial_attention == ferrum_types::SpatialAttentionProfile::CublasF32;
     if (spatial_blas || !alternate_spatial.is_empty())
         && !selected.contains(&CudaTensorOperation::SpatialAttention)
@@ -276,6 +281,9 @@ pub fn providers_with_spatial_alternatives(
     let spatial = alternate_spatial
         .iter()
         .map(|profile| match profile {
+            ferrum_types::SpatialAttentionProfile::CutlassBf16 => Err(CudaDeviceRuntimeError::contract(
+                "fused spatial attention requires its independent operation and native provider",
+            )),
             ferrum_types::SpatialAttentionProfile::CublasF32 => {
                 spatial_matmul::provider(runtime, &kernels)
             }

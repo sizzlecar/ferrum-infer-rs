@@ -115,6 +115,7 @@ interactive = [] # Enable interactive mode
 accelerate = ["ferrum-engine/accelerate"]  # Use Apple Accelerate BLAS (matches PyTorch precision)
 metal = ["ferrum-engine/metal", "ferrum-kernels/metal", "ferrum-quantization/metal"]  # Apple GPU
 cuda = ["ferrum-engine/cuda", "ferrum-kernels/cuda", "ferrum-quantization/cuda"]    # NVIDIA CUDA
+cuda-cutlass-spatial-bf16-attention = ["cuda","ferrum-engine/cuda-cutlass-spatial-bf16-attention"]
 cuda-sage-dense-attention = ["cuda", "ferrum-engine/cuda-sage-dense-attention"]
 cuda-fast-h3 = ["cuda", "ferrum-engine/cuda-fast-h3"]
 cuda-cutlass-fp8 = ["cuda", "ferrum-kernels/cuda-cutlass-fp8", "ferrum-models/cuda-cutlass-fp8"]

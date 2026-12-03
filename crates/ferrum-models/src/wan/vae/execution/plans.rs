@@ -19,6 +19,7 @@ pub struct WanVaePlanCache<R: DeviceRuntime> {
     catalog: CapabilityCatalog,
     policy: TensorComponentPolicy,
     entries: [Entry<R>; 6],
+    fused_spatial_attention: bool,
 }
 impl<R: DeviceRuntime> WanVaePlanCache<R> {
     pub fn new(
@@ -31,7 +32,14 @@ impl<R: DeviceRuntime> WanVaePlanCache<R> {
             catalog: catalog.clone(),
             policy: policy.clone(),
             entries: Default::default(),
+            fused_spatial_attention: false,
         }
+    }
+    /// Select the separately registered BF16 tensor-core operation for every
+    /// phase of this composition, including the first-frame plan.
+    pub fn with_fused_spatial_attention(mut self) -> Self {
+        self.fused_spatial_attention = true;
+        self
     }
     pub(super) fn get(
         &self,
@@ -44,6 +52,9 @@ impl<R: DeviceRuntime> WanVaePlanCache<R> {
                 && &self.catalog == exec.catalog,
             "VAE plan cache belongs to a different runtime, catalog, or policy"
         );
+        let mut config = *c;
+        config.fused_spatial_attention |= self.fused_spatial_attention;
+        let c = &config;
         let phase = match c.phase {
             WanVaePhase::Whole => 0,
             WanVaePhase::First => 1,
@@ -71,7 +82,7 @@ impl<R: DeviceRuntime> Prepared<R> {
     fn compile(exec: &WanVaeExecution<'_, R>, c: &WanVaeConfig) -> Result<Self> {
         let family = TypedFamilyRegistration::new(WanVaeFamily::new()?).prepare_with_profile(
             &serde_json::to_value(c)?,
-            &NumericalProfileId::new(WanVaeFamily::PROFILE_ID).map_err(anyhow::Error::msg)?,
+            &NumericalProfileId::new(c.profile_id()).map_err(anyhow::Error::msg)?,
         )?;
         let built = program::build(c)?;
         let mut history = Vec::with_capacity(built.cache_outputs.len());

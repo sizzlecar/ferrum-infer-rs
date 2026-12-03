@@ -99,10 +99,11 @@ impl WanCudaComposition {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let strict_default = vae_spatial_attention.strict_profile().unwrap_or_default();
         let spatial_profiles: Vec<_> = vae_policies
             .iter()
-            .map(|p| p.spatial_attention)
-            .filter(|&p| p != vae_spatial_attention)
+            .filter_map(|p| p.spatial_attention.strict_profile())
+            .filter(|&p| p != strict_default)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -116,12 +117,24 @@ impl WanCudaComposition {
                 CudaTensorProviderPolicies {
                     convrot: convrot.as_ref(),
                     convolution_workspace_limits: &conv_limits,
-                    spatial_attention: vae_spatial_attention,
+                    spatial_attention: strict_default,
                 },
                 &spatial_profiles,
             )?;
         providers.push(cuda_vnext_dense_f32_provider(&device.runtime)?);
         let mut contracts = operations::contracts()?;
+        if Self::needs_fused_spatial(vae_spatial_attention, vae_policies) {
+            providers.push(cuda_vnext_cutlass_spatial_bf16_provider(&device.runtime, c.native_bytes)?);
+            contracts.push(Box::new(spatial_attention_fused_bf16_contract()?));
+        }
+        let plans_for = |catalog: &CapabilityCatalog, profile| {
+            let plans = WanVaePlanCache::new(&device.runtime, catalog, &device.policy);
+            if profile == SpatialAttentionProfile::CutlassBf16 {
+                plans.with_fused_spatial_attention()
+            } else {
+                plans
+            }
+        };
         if profile == WanAttentionProfile::SageDenseV1 {
             let config = CudaSageDenseConfig {
                 opaque_memory_bytes: c.native_bytes,
@@ -158,7 +171,10 @@ impl WanCudaComposition {
                 .zip(spatial_providers.into_iter().map(Arc::from))
                 .collect();
         for &policy in vae_policies.iter().filter(|&&p| p != default_vae_policy) {
-            let contracts = operations::vae_contracts()?;
+            let mut contracts = operations::vae_contracts()?;
+            if policy.spatial_attention == SpatialAttentionProfile::CutlassBf16 {
+                contracts.push(Box::new(spatial_attention_fused_bf16_contract()?));
+            }
             let selected = providers
                 .iter()
                 .filter(|provider| {
@@ -181,7 +197,7 @@ impl WanCudaComposition {
             let catalog = device.materializers.augment_catalog(
                 registry.capability_catalog(descriptor.clone(), vec![engine.clone()])?,
             )?;
-            let plans = WanVaePlanCache::new(&device.runtime, &catalog, &device.policy);
+            let plans = plans_for(&catalog, policy.spatial_attention);
             vae_alternatives.insert(
                 policy,
                 VaeRegistry {
@@ -194,7 +210,7 @@ impl WanCudaComposition {
         let catalog = device
             .materializers
             .augment_catalog(registry.capability_catalog(descriptor.clone(), vec![engine])?)?;
-        let vae_plans = WanVaePlanCache::new(&device.runtime, &catalog, &device.policy);
+        let vae_plans = plans_for(&catalog, vae_spatial_attention);
         Ok(Self {
             vae_plans,
             vae_alternatives,
@@ -210,6 +226,10 @@ impl WanCudaComposition {
     }
 }
 impl WanCudaComposition {
+    fn needs_fused_spatial(default: SpatialAttentionProfile, policies: &[WanVaePolicy]) -> bool {
+        default == SpatialAttentionProfile::CutlassBf16
+            || policies.iter().any(|p| p.spatial_attention == SpatialAttentionProfile::CutlassBf16)
+    }
     pub fn with_attention(
         c: &VideoCudaRuntimeConfig,
         profile: WanAttentionProfile,
@@ -250,6 +270,10 @@ impl WanCudaComposition {
             opaque,
             Self::MAXIMUM_STREAMS,
             |d| {
+                if Self::needs_fused_spatial(vae_spatial_attention, vae_policies) {
+                    anyhow::ensure!(cfg!(feature = "cuda-cutlass-spatial-bf16-attention"), "cutlass_bf16 requires the cuda-cutlass-spatial-bf16-attention build and its pinned native artifact");
+                    d.capabilities.insert(CapabilityId::new(SPATIAL_ATTENTION_FUSED_BF16_CAPABILITY_ID)?);
+                }
                 if attention == WanAttentionProfile::SageDenseV1 {
                     anyhow::ensure!(cfg!(feature = "cuda-sage-dense-attention"), "sage_dense_v1 requires the cuda-sage-dense-attention build and its pinned SM120 native artifact");
                     d.capabilities

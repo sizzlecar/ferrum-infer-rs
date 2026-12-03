@@ -19,22 +19,43 @@ impl CudaDeviceRuntime {
         identity: &str,
         bytes: u64,
     ) -> Result<Arc<CudaOptionalModuleRetention>, CudaDeviceRuntimeError> {
+        self.retain_optional_attention_module(identity, bytes, false)
+    }
+    pub(crate) fn retain_spatial_fmha_module(
+        &self,
+        identity: &str,
+        bytes: u64,
+    ) -> Result<Arc<CudaOptionalModuleRetention>, CudaDeviceRuntimeError> {
+        self.retain_optional_attention_module(identity, bytes, true)
+    }
+    fn retain_optional_attention_module(
+        &self,
+        identity: &str,
+        bytes: u64,
+        spatial: bool,
+    ) -> Result<Arc<CudaOptionalModuleRetention>, CudaDeviceRuntimeError> {
         if identity.is_empty() || identity.len() > 256 || !identity.is_ascii() || bytes == 0 {
             return Err(CudaDeviceRuntimeError::contract(
-                "invalid dense Sage static module policy",
+                "invalid optional CUDA attention static module policy",
             ));
         }
         let owner = self.tensor_eager.as_ref().ok_or_else(|| {
-            CudaDeviceRuntimeError::contract("dense Sage requires a bounded tensor runtime")
+            CudaDeviceRuntimeError::contract(
+                "optional CUDA attention requires a bounded tensor runtime",
+            )
         })?;
-        let mut slot = owner
-            .sage_module
-            .lock()
-            .map_err(|_| CudaDeviceRuntimeError::contract("dense Sage module owner poisoned"))?;
+        let slot = if spatial {
+            &owner.spatial_fmha_module
+        } else {
+            &owner.sage_module
+        };
+        let mut slot = slot.lock().map_err(|_| {
+            CudaDeviceRuntimeError::contract("optional CUDA attention module owner poisoned")
+        })?;
         if let Some(installation) = slot.as_ref() {
             if installation.identity != identity || installation.capacity.bytes() != bytes {
                 return Err(CudaDeviceRuntimeError::contract(
-                    "dense Sage module policy differs from the active installation",
+                    "optional CUDA attention module policy differs from the active installation",
                 ));
             }
             return Ok(Arc::clone(installation));

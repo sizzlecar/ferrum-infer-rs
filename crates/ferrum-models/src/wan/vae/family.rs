@@ -21,6 +21,8 @@ pub struct WanVaeConfig {
     pub(super) phase: WanVaePhase,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) device_history: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) fused_spatial_attention: bool,
     height: u64,
     width: u64,
 }
@@ -29,6 +31,8 @@ pub struct WanVaeConfig {
 struct WireConfig {
     #[serde(default)]
     device_history: bool,
+    #[serde(default)]
+    fused_spatial_attention: bool,
     #[serde(default)]
     phase: WanVaePhase,
     direction: WanVaeDirection,
@@ -46,6 +50,7 @@ impl TryFrom<WireConfig> for WanVaeConfig {
             width: w.width,
             phase: w.phase,
             device_history: w.device_history,
+            fused_spatial_attention: w.fused_spatial_attention,
         };
         c.validate()?;
         Ok(c)
@@ -62,6 +67,7 @@ impl WanVaeConfig {
         let c = Self {
             phase: WanVaePhase::Whole,
             device_history: false,
+            fused_spatial_attention: false,
             direction,
             frames,
             height,
@@ -91,10 +97,18 @@ impl WanVaeConfig {
             height,
             width,
             device_history: false,
+            fused_spatial_attention: false,
             phase,
         };
         c.validate()?;
         Ok(c)
+    }
+    pub(super) fn profile_id(&self) -> &'static str {
+        if self.fused_spatial_attention {
+            "wan.vae.bf16_fused_spatial_attention.v1"
+        } else {
+            WanVaeFamily::PROFILE_ID
+        }
     }
     pub(super) fn validate(&self) -> Result<(), VNextError> {
         let valid_clock = match self.phase {
@@ -247,7 +261,7 @@ impl ModelFamilyProvider for WanVaeFamily {
             })
             .collect();
         let p = NumericalExecutionProfile {
-            id: NumericalProfileId::new(Self::PROFILE_ID).map_err(invalid)?,
+            id: NumericalProfileId::new(c.profile_id()).map_err(invalid)?,
             family_id: self.id.clone(),
             version: ContractVersion::new(1, 0),
             primary_activation: ProgramValueId::new(c.output_id())?,

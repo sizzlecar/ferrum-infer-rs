@@ -22,6 +22,7 @@ struct FrameTensor {
 struct Graph {
     phase: WanVaePhase,
     device_history: bool,
+    fused_spatial_attention: bool,
     cache_inputs: Specs,
     cache_outputs: Specs,
     nodes: Vec<ProgramNode>,
@@ -226,7 +227,11 @@ impl Graph {
         let qkv = self.conv(&format!("{n}.to_qkv"), &z, c * 3, SpatialKernel::Point)?;
         let z = self.image(
             &format!("{n}.attention"),
-            SPATIAL_ATTENTION_BF16_OPERATION_ID,
+            if self.fused_spatial_attention {
+                SPATIAL_ATTENTION_FUSED_BF16_OPERATION_ID
+            } else {
+                SPATIAL_ATTENTION_BF16_OPERATION_ID
+            },
             vec![qkv.id],
             x.dims,
             attrs([("scale", scale((1. / (c as f64).sqrt()) as f32)?)])?,
@@ -270,6 +275,7 @@ pub(super) fn build(c: &WanVaeConfig) -> Result<Built, VNextError> {
     let mut g = Graph {
         phase: c.phase,
         device_history: c.device_history,
+        fused_spatial_attention: c.fused_spatial_attention,
         ..Graph::default()
     };
     let mut x = FrameTensor {
@@ -383,6 +389,33 @@ pub(super) fn build(c: &WanVaeConfig) -> Result<Built, VNextError> {
 mod tests {
     use super::*;
     use crate::wan::vae::WanVaeDirection;
+    #[test]
+    fn fused_spatial_attention_uses_a_separate_graph_contract_and_preserves_old_config() {
+        for phase in [WanVaePhase::First, WanVaePhase::Continue] {
+            for direction in [WanVaeDirection::Encode, WanVaeDirection::Decode] {
+                let mut c = WanVaeConfig::stream_chunk(direction, phase, 576, 1024).unwrap();
+                let old_wire = serde_json::to_value(c).unwrap();
+                assert!(old_wire.get("fused_spatial_attention").is_none());
+                let old: WanVaeConfig = serde_json::from_value(old_wire).unwrap();
+                assert_eq!(c, old);
+                c.fused_spatial_attention = true;
+                assert_ne!(c.profile_id(), old.profile_id());
+                let operations = |v: &WanVaeConfig| {
+                    build(v)
+                        .unwrap()
+                        .program
+                        .blocks()
+                        .iter()
+                        .flat_map(|b| &b.nodes)
+                        .filter(|n| n.id.as_str().ends_with(".attention"))
+                        .map(|n| n.operation_id.to_string())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(operations(&old), [SPATIAL_ATTENTION_BF16_OPERATION_ID]);
+                assert_eq!(operations(&c), [SPATIAL_ATTENTION_FUSED_BF16_OPERATION_ID]);
+            }
+        }
+    }
     #[test]
     fn original_first_and_subsequent_frames_build_both_directions() {
         for (t, latent) in [(1, 1), (5, 2), (9, 3)] {

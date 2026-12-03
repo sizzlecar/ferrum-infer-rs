@@ -58,6 +58,26 @@ pub fn spatial_attention_bf16_contract() -> Result<StandardOperationContract, VN
     descriptor.validate()?;
     Ok(StandardOperationContract { descriptor })
 }
+pub const SPATIAL_ATTENTION_FUSED_BF16_OPERATION_ID: &str =
+    "operation.spatial_attention_fused.bf16";
+pub const SPATIAL_ATTENTION_FUSED_BF16_CAPABILITY_ID: &str =
+    "capability.operation.spatial_attention_fused.bf16";
+
+/// Full one-head attention with the same fused NCHW inputs and rational scale.
+/// On finite BF16 inputs the provider may convert softmax fragments to BF16
+/// for tensor-core PV, accumulate partial outputs in FP32 and round the final
+/// output to BF16. The provider declares its tile and accumulation order.
+pub fn spatial_attention_fused_bf16_contract() -> Result<StandardOperationContract, VNextError> {
+    let mut descriptor = spatial_attention_bf16_contract()?.descriptor;
+    descriptor.id = OperationId::new(SPATIAL_ATTENTION_FUSED_BF16_OPERATION_ID)?;
+    descriptor.provider = provider_requirement(
+        SPATIAL_ATTENTION_FUSED_BF16_CAPABILITY_ID,
+        ContractVersion::new(1, 0),
+    )?;
+    descriptor.validate()?;
+    Ok(StandardOperationContract { descriptor })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpatialAttentionBf16Geometry {
     shape: [u64; 4],

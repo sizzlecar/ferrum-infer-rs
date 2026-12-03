@@ -1,11 +1,23 @@
-//! Keep the existing CUDA artifact-set builder and each optional extension independently identified.
+//! Validate independently selected CUDA packages before linking the locked set.
 mod common {
     include!("build.rs");
 
     pub(super) fn run() {
-        if cfg!(feature = "cuda-sage-dense-attention") {
+        let selected = [
+            (
+                cfg!(feature = "cuda-sage-dense-attention"),
+                ferrum_native_ops::sage_dense::OPERATOR,
+                ferrum_native_ops::sage_dense::EXPORTS.as_slice(),
+            ),
+            (
+                cfg!(feature = "cuda-cutlass-spatial-bf16-attention"),
+                ferrum_native_ops::cutlass_spatial_bf16::OPERATOR,
+                ferrum_native_ops::cutlass_spatial_bf16::EXPORTS.as_slice(),
+            ),
+        ];
+        if selected.iter().any(|(enabled, _, _)| *enabled) {
             let path = optional_non_empty_env(NATIVE_OPERATOR_SET_LOCK_ENV)
-                .expect("cuda-sage-dense-attention requires a locked SM120 Sage artifact");
+                .expect("selected CUDA attention requires a native operator-set lock");
             let capability = normalize_compute_capability(
                 &env::var("CUDA_COMPUTE_CAP").unwrap_or_else(|_| detect_cuda_compute_cap()),
             );
@@ -15,24 +27,27 @@ mod common {
                 Some(&capability),
                 &target,
             )
-            .expect("resolve pinned artifact set for dense Sage attention");
-            let mut candidates = set.artifacts.iter().filter(|a| {
-                a.resolved.manifest.operator == ferrum_native_ops::sage_dense::OPERATOR
-            });
-            let candidate = candidates
-                .next()
-                .expect("Sage operator missing in locked native set");
-            let manifest = &candidate.resolved.manifest;
-            assert!(
-                candidates.next().is_none()
-                    && manifest.operator_abi_version == "1"
-                    && ferrum_native_ops::sage_dense::EXPORTS
-                        .iter()
-                        .all(|symbol| manifest.exports.iter().any(|n| n == symbol)),
-                "locked dense Sage artifact has an incompatible ABI or export set"
-            );
+            .expect("resolve pinned attention artifacts");
+            for (_, operator, exports) in selected.into_iter().filter(|entry| entry.0) {
+                let mut matches = set
+                    .artifacts
+                    .iter()
+                    .filter(|a| a.resolved.manifest.operator == operator);
+                let manifest = &matches
+                    .next()
+                    .unwrap_or_else(|| panic!("{operator} missing from native lock"))
+                    .resolved
+                    .manifest;
+                assert!(
+                    matches.next().is_none()
+                        && manifest.operator_abi_version == "1"
+                        && exports
+                            .iter()
+                            .all(|name| manifest.exports.iter().any(|s| s == name)),
+                    "locked {operator} has an incompatible ABI or export set"
+                );
+            }
         }
-        // This path also links, inventories and checks the binary of each additional locked package.
         main();
     }
 }

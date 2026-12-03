@@ -86,6 +86,7 @@ pub(super) struct TensorEagerState {
     provider_live: AtomicBool,
     native_modules: StaticNativeModuleCapacity,
     sage_module: Mutex<Option<Arc<CudaOptionalModuleRetention>>>,
+    spatial_fmha_module: Mutex<Option<Arc<CudaOptionalModuleRetention>>>,
     causal_profile: Option<CudaDenseF16CausalProfile>,
     causal_modules: Mutex<std::sync::Weak<CudaCausalProviderRetention>>,
 }
@@ -720,6 +721,7 @@ impl CudaDeviceRuntime {
             provider_live: AtomicBool::new(false),
             native_modules: StaticNativeModuleCapacity::default(),
             sage_module: Mutex::default(),
+            spatial_fmha_module: Mutex::default(),
             causal_profile: causal,
             causal_modules: Mutex::new(std::sync::Weak::new()),
         });
@@ -1023,6 +1025,7 @@ mod tests {
             provider_live: AtomicBool::new(false),
             native_modules: StaticNativeModuleCapacity::default(),
             sage_module: Mutex::default(),
+            spatial_fmha_module: Mutex::default(),
             causal_profile: None,
             causal_modules: Mutex::new(std::sync::Weak::new()),
         });
@@ -1080,6 +1083,7 @@ mod tests {
             provider_live: AtomicBool::new(false),
             native_modules: StaticNativeModuleCapacity::default(),
             sage_module: Mutex::default(),
+            spatial_fmha_module: Mutex::default(),
             causal_profile: Some(
                 CudaDenseF16CausalProfile::new(32, "test-declaration-v1").unwrap(),
             ),
