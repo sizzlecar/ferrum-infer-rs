@@ -57,6 +57,9 @@ enum Command {
         /// Require both SM120 dense SageAttention entrypoint pairs in this release.
         #[arg(long)]
         require_dense_sage: bool,
+        /// Compare the resolved release with a provider catalog exported from the candidate source.
+        #[arg(long)]
+        expected_catalog: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "sm120")]
         architecture: Architecture,
         #[arg(long)]
@@ -183,8 +186,20 @@ fn main() -> Result<()> {
             lock,
             architecture,
             require_dense_sage,
+            expected_catalog,
         } => {
             let set = resolve(&lock, architecture, true)?;
+            if let Some(path) = expected_catalog {
+                let expected: NativeOperatorProviderCatalog = read_json(&path)?;
+                let expected_digest = expected.canonical_sha256()?;
+                if set.g03_catalog_sha256 != expected_digest {
+                    return Err(format!(
+                        "locked catalog {} differs from candidate provider catalog {expected_digest}",
+                        set.g03_catalog_sha256
+                    )
+                    .into());
+                }
+            }
             if require_dense_sage
                 && (!matches!(architecture, Architecture::Sm120)
                     || !set

@@ -24,11 +24,16 @@ FERRUM_NATIVE_OPERATOR_SET_LOCK=/absolute/path/to/14-package/native-operator-set
   cargo build --locked --release -p ferrum-cli --bin ferrum --features cuda-sage-dense-attention
 ```
 
-For release packaging, emit the two Sage provider declarations from the same checkout as the executable and the native package. Supply the released BF16 catalog as the optional second input. This command writes a new catalog file. Rebuild the artifact set against its canonical hash so that every package in the set identifies the same catalog.
+For release packaging, generate the provider catalog from the checkout used for the executable and the native code. When extending a released BF16 catalog, refresh the ConvRot bindings and add both Sage operations. Each command writes a new file. Rebuild all package receipts against the resulting catalog, then verify the assembled lock with that same catalog.
 
 ```sh
+cargo run --locked -p ferrum-kernels --example cutlass_int8_fused_output_catalog_declaration -- \
+  /absolute/path/to/current-convrot-catalog.json /absolute/path/to/bf16-catalog.json
 cargo run --locked -p ferrum-kernels --example sage_dense_catalog_declaration -- \
-  /absolute/path/to/new-sage-catalog.json /absolute/path/to/bf16-catalog.json
+  /absolute/path/to/new-sage-catalog.json /absolute/path/to/current-convrot-catalog.json
+cargo run --locked -p ferrum-native-ops-builder --example release_cuda_native -- verify \
+  --require-dense-sage --lock /absolute/path/to/14-package/native-operator-set.lock.json \
+  --expected-catalog /absolute/path/to/new-sage-catalog.json
 ```
 
 Set `inference.attention` to `sage_dense_v1` for the Sage build. Self-attention and text cross-attention use Sage. Image cross-attention uses BF16 SDPA in both profiles. The default keeps each feed-forward projection in one graph node. The CUDA W8 provider reuses a workspace across at most 4096 rows per launch. Setting `inference.feed_forward_chunk_rows` also partitions the graph and can increase step memory on long clips.
