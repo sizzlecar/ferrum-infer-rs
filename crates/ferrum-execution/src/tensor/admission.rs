@@ -119,6 +119,7 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
         step: &Arc<StepResourceLease<R>>,
     ) -> Result<PreparedStepSubmissionWave<R>, TensorExecutionError<R>> {
         let work = step.shared_tensor_invocation_work_shape()?;
+        let mut previous = None;
         for pass in 0..=self.config.maximum_backing_maintenance_passes {
             // The executor always submits the complete immutable plan. Keep
             // the shared work authority and ordinary per-step admission while
@@ -130,8 +131,29 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
             )? {
                 StepSubmissionWaveAdmissionDecision::Prepared(wave) => return Ok(wave),
                 StepSubmissionWaveAdmissionDecision::BackingDeferred(deferred) => {
-                    self.check_maintenance_limit(TensorAdmissionStage::Wave, pass)?;
-                    deferred.maintain()?;
+                    if pass >= self.config.maximum_backing_maintenance_passes {
+                        if let Some(DynamicDeferredMaintenanceOutcome::WaitForRelease {
+                            pressure,
+                            maintenance_boundary,
+                            ..
+                        }) = previous
+                        {
+                            let status = self.resources.dynamic_pool_status()?;
+                            let local_free: u64 =
+                                status.pools().iter().map(|p| p.free_bytes()).sum();
+                            let reclaimable = maintenance_boundary
+                                .as_ref()
+                                .map(|b| b.reclaim_candidate_bytes());
+                            let reason=format!("physical backing still needs maintenance: {pressure:?}, process_claimed_bytes={}, plan_claimed_bytes={}, local_free_bytes={local_free}, reclaim_candidate_bytes={reclaimable:?}",status.process_claimed_bytes(),status.budget_claimed_bytes());
+                            return Err(admission(
+                                TensorAdmissionStage::Wave,
+                                TensorAdmissionFailure::MaintenanceLimit,
+                                reason,
+                            ));
+                        }
+                        self.check_maintenance_limit(TensorAdmissionStage::Wave, pass)?;
+                    }
+                    previous = Some(deferred.maintain()?);
                 }
                 StepSubmissionWaveAdmissionDecision::Deferred(reason) => {
                     return Err(admission(
