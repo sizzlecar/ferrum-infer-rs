@@ -27,7 +27,7 @@ pub(super) fn check(
     )?);
     // Three chunks keep the tail session live for the failing input callback.
     let config = WanVaeConfig::new(WanVaeDirection::Encode, 9, 32, 32)?;
-    let composition = Composition::new(&config, WanVaeDirection::Encode, device)?;
+    let composition = Composition::new(&[(config, WanVaeDirection::Encode)], device)?;
     let engine = composition.execution(&host);
     let initial = host.usage()?;
     let mut cases = vec![];

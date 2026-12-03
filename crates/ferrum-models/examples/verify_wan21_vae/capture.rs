@@ -194,7 +194,17 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
         fs::create_dir_all(d)?
     }
     let mut report = json!({"checkpoint_sha256":sha256(&weights_path)?,"capture_sha256":sha256(&capture_path)?,"rgb_shape":rgb_dims,"latent_shape":mu_dims,
-        "limits":{"encode_relative_l2":0.01,"decode_psnr_db_min":38.0,"decode_mae_max":2./255.},"device_capacity_bytes":device.bytes,"managed_host_capacity_bytes":limit,"execution":execution});
+        "limits":{"encode_relative_l2":0.01,"decode_psnr_db_min":38.0,"decode_mae_max":2./255.},"device_capacity_bytes":device.bytes,"managed_host_capacity_bytes":limit,"execution":execution,"spatial_attention":device.spatial_attention,"convolution_workspace_bytes":device.workspace_bytes});
+    let directions = [
+        (enc, WanVaeDirection::Encode),
+        (dec, WanVaeDirection::Decode),
+    ];
+    let selected = match direction.as_str() {
+        "encode" => &directions[..1],
+        "decode" => &directions[1..],
+        _ => &directions[..],
+    };
+    let composition = Composition::new(selected, &device)?;
     let mut pass = true;
     if direction != "decode" {
         let rgb = floats(&capture, "rgb_input_thwc", &[frames, h, w, 3])?;
@@ -221,7 +231,8 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
             &rgb,
             input,
             &mu,
-            &device,
+            &composition,
+            device.timing,
             media.as_deref(),
         )?;
         pass &= paths_pass;
@@ -245,7 +256,8 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
             &mu,
             input,
             &expected,
-            &device,
+            &composition,
+            device.timing,
             media.as_deref(),
         )?;
         pass &= paths_pass;
@@ -296,12 +308,12 @@ fn run_paths(
     raw: &[f32],
     input: ferrum_runtime::ManagedHostTensor,
     expected: &[f32],
-    device: &DeviceOptions,
+    composition: &Composition,
+    timing: DeviceTimingMode,
     media: Option<&Path>,
 ) -> Result<(Vec<f32>, serde_json::Value, bool)> {
-    let composition = Composition::new(config, dir, device)?;
     let engine = composition.execution(host);
-    let init = init(device.timing)?;
+    let init = init(timing)?;
     let bytes = usize::try_from(config.output_dims().iter().product::<u64>())?;
     let whole = if mode != "stream" {
         let (y, report) = engine.execute_whole(config, checked, &init, input)?;

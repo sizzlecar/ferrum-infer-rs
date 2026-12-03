@@ -37,36 +37,38 @@ pub(super) struct Composition {
 }
 impl Composition {
     pub fn new(
-        config: &WanVaeConfig,
-        dir: WanVaeDirection,
+        directions: &[(WanVaeConfig, WanVaeDirection)],
         device: &DeviceOptions,
     ) -> Result<Self> {
-        let extent = match dir {
-            WanVaeDirection::Encode => config.input_dims(),
-            WanVaeDirection::Decode => config.output_dims(),
-        };
         let mut commands = 0;
-        for c in [
-            *config,
-            WanVaeConfig::stream_chunk(dir, WanVaePhase::First, extent[2], extent[3])?,
-            WanVaeConfig::stream_chunk(dir, WanVaePhase::Continue, extent[2], extent[3])?,
-        ] {
-            let f = TypedFamilyRegistration::new(WanVaeFamily::new()?).prepare_with_profile(
-                &serde_json::to_value(c)?,
-                &NumericalProfileId::new(WanVaeFamily::PROFILE_ID).map_err(anyhow::Error::msg)?,
-            )?;
-            let count = f
-                .program()
-                .blocks()
-                .iter()
-                .map(|b| b.nodes.len())
-                .sum::<usize>();
-            commands = commands.max(
-                count
-                    .checked_mul(3)
-                    .and_then(|n| n.checked_add(32))
-                    .ok_or_else(|| anyhow::anyhow!("VAE command count overflow"))?,
-            );
+        for &(config, dir) in directions {
+            let extent = match dir {
+                WanVaeDirection::Encode => config.input_dims(),
+                WanVaeDirection::Decode => config.output_dims(),
+            };
+            for c in [
+                config,
+                WanVaeConfig::stream_chunk(dir, WanVaePhase::First, extent[2], extent[3])?,
+                WanVaeConfig::stream_chunk(dir, WanVaePhase::Continue, extent[2], extent[3])?,
+            ] {
+                let f = TypedFamilyRegistration::new(WanVaeFamily::new()?).prepare_with_profile(
+                    &serde_json::to_value(c)?,
+                    &NumericalProfileId::new(WanVaeFamily::PROFILE_ID)
+                        .map_err(anyhow::Error::msg)?,
+                )?;
+                let count = f
+                    .program()
+                    .blocks()
+                    .iter()
+                    .map(|b| b.nodes.len())
+                    .sum::<usize>();
+                commands = commands.max(
+                    count
+                        .checked_mul(3)
+                        .and_then(|n| n.checked_add(32))
+                        .ok_or_else(|| anyhow::anyhow!("VAE command count overflow"))?,
+                );
+            }
         }
         let fused = device.spatial_attention == ferrum_types::SpatialAttentionProfile::CutlassBf16;
         let mut runtime_config =
