@@ -50,6 +50,8 @@ The default geometry is 480 × 832 at 24 fps for 81 frames. Width and height mus
 | 1024 × 576 | 121 | 9 / 3 | CPU, 20 GiB | No |
 | 480 × 832 | 121 | 21 / 8 | CPU, 13 GiB | No |
 
+All three geometries produced full-length decodable H.264/AAC clips on the RTX 5090. The 81-frame BF16 CLI and HTTP outputs matched byte for byte. The first release measurements for this geometry reached 25.94 GiB of process RSS in the CLI and 24.29 GiB in the server, above the 20 GiB target. Qualification of the other two HTTP geometries, paired performance and repeated requests continues. See the [qualification log](goal-wan-animate-2-5090.zh.md).
+
 To declare another geometry, add a `geometry_profiles` entry. Other geometries use `inference`. The server sizes its shared host registration budget for the largest declared CPU pose cache. Each request allocates its own cache as it runs. Attention, LCM steps and shift apply to every geometry.
 
 Use `--motion-control` to set a separate pose prompt and its active interval, or to continue a segment. For example, `--motion-control '{"pose_prompt":"Raise both hands","pose_start_percent":0.0,"pose_end_percent":1.0,"audio_policy":"none"}'` produces a silent clip. The default audio policy, `passthrough_driving`, encodes the matching driving soundtrack as AAC when one is present. `video_frame_offset` selects a position on the driving video's frame clock. `continue_motion` takes a PNG of the previous segment's last generated frame. Supply the original character PNG as the image reference for both segments. A continuation with `num_frames=9` delivers eight new frames. For a 24 fps source, `video_frame_offset=81` uses source frame 80 for the overlap and retains frames 81 through 88 with the corresponding audio.
