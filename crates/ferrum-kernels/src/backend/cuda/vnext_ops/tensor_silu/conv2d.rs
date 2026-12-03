@@ -182,7 +182,7 @@ pub(super) fn provider_with_limit(
     owner: Arc<CudaCudnnOwner>,
     workspace_limit_bytes: u64,
 ) -> Result<Box<dyn OperationProvider<CudaDeviceRuntime>>, CudaDeviceRuntimeError> {
-    if workspace_limit_bytes >= isize::MAX as u64 {
+    if workspace_limit_bytes > isize::MAX as u64 {
         return Err(CudaDeviceRuntimeError::contract(
             "invalid BF16 convolution workspace limit",
         ));
