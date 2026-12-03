@@ -28,9 +28,9 @@ impl PoseCacheDtype {
     }
 }
 
-/// Host storage owns the block bytes and token scales in a single accounted
-/// allocation. BF16 reads share it. INT8 reads decode into an admitted BF16
-/// projection input without retaining an expanded copy in the cache.
+/// Host storage retains accounted BF16 blocks or INT8 codes with per-token scales.
+/// A BF16 read shares its backing. An INT8 read decodes into an admitted projection
+/// input. A GPU upload can borrow both encoded payloads directly.
 pub struct HostPoseStorage {
     host: HostMemoryAccount,
     projection_input: ProgramValueId,
@@ -139,8 +139,8 @@ fn encode_rows(
     Ok(())
 }
 
-/// Physical owners of one cached layer. CPU codec output is contiguous. Adopted
-/// CUDA code and scale tensors keep their distinct producer allocations.
+/// Physical owners of one cached layer. The default layout packs codes and scales
+/// together. The producer-readback layout accounts for their two distinct backings.
 #[derive(Debug)]
 pub struct HostPoseBlock {
     bytes: ManagedHostBytes,
