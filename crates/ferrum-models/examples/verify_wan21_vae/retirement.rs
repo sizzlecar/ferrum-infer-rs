@@ -29,13 +29,17 @@ pub(super) fn check(checkpoint: &WanVaeCheckpoint<'_>, device: &DeviceOptions) -
     let initial = host.usage()?;
     let mut cases = vec![];
     for input_failure in [true, false] {
-        let mut published = 0;
+        let published = std::cell::Cell::new(0u64);
         let err = engine
             .execute_stream(
                 &config,
                 checkpoint,
                 &init(device.timing)?,
                 |chunk| {
+                    ensure!(
+                        chunk.latent_index == published.get(),
+                        "VAE read the next chunk before publishing the current output"
+                    );
                     if input_failure && chunk.latent_index == 2 {
                         return Err(VideoInputInterruption::Cancelled.into());
                     }
@@ -47,7 +51,7 @@ pub(super) fn check(checkpoint: &WanVaeCheckpoint<'_>, device: &DeviceOptions) -
                     if !input_failure && chunk.latent_index == 1 {
                         return Err(VideoInputInterruption::Cancelled.into());
                     }
-                    published += 1;
+                    published.set(published.get() + 1);
                     Ok(())
                 },
             )
@@ -63,8 +67,17 @@ pub(super) fn check(checkpoint: &WanVaeCheckpoint<'_>, device: &DeviceOptions) -
             .downcast_ref::<WanVaeRunFailure>()
             .context("missing Wan VAE retirement evidence")?;
         ensure!(
-            failed.close_error.is_none() && failed.report.chunks == published,
+            failed.close_error.is_none() && failed.report.chunks == published.get(),
             "unretired callback or incorrect publication count: {err:#}"
+        );
+        ensure!(
+            failed
+                .report
+                .continuation_close
+                .as_ref()
+                .is_some_and(|receipt| receipt.disposition()
+                    == ferrum_runtime::SequenceSessionTerminalDisposition::Aborted),
+            "interrupted Wan VAE continuation did not return a proven abort"
         );
         let receipts = &failed.report.sessions;
         ensure!(

@@ -287,6 +287,15 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
         self.close_with_receipt(true)
     }
 
+    /// Retire an interrupted request as aborted even if its last submitted
+    /// frame finished successfully before the consumer cancelled publication.
+    pub fn abort_or_confirm(
+        mut self,
+    ) -> Result<SequenceSessionTerminalReceipt, TensorRequestCloseFailure<R>> {
+        self.failed = true;
+        self.close_with_receipt(true)
+    }
+
     fn close_with_receipt(
         mut self,
         allow_prior_abort: bool,

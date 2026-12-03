@@ -159,7 +159,12 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
             }
         }
         if let Some(fixed) = request.take() {
-            match fixed.close_or_confirm_abort() {
+            let retirement = if result.is_err() {
+                fixed.abort_or_confirm()
+            } else {
+                fixed.close_or_confirm_abort()
+            };
+            match retirement {
                 Ok(receipt) => report.continuation_close = Some(receipt),
                 Err(e) => errors.push(WanVaeNativeError::new(e).into()),
             }
