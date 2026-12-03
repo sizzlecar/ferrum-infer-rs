@@ -47,6 +47,8 @@ impl RequestTrace {
         Self::new(RequestCorrelation::new(None), None)
     }
     pub fn queued(&self, at: Instant) {
+        tracing::debug!(target: "ferrum_engine::iterative_service::timing",
+            job_id = %self.correlation.request_id, "request queued");
         if let Some(handle) = &self.handle {
             handle.record_at(
                 at,
