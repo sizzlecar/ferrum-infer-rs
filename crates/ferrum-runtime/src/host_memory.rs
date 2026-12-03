@@ -334,12 +334,13 @@ impl HostMemoryAccount {
         &self,
         requests: &[(HostMemoryClass, usize)],
     ) -> Result<Vec<HostMemoryReservation>, HostMemoryError> {
-        self.with_reclaim(|| self.reserve_many_once(requests))
+        self.reserve_many_with_priority(requests, reclaimable::Admission::Required)
     }
 
-    fn reserve_many_once(
+    fn reserve_many_with_priority(
         &self,
         requests: &[(HostMemoryClass, usize)],
+        priority: reclaimable::Admission,
     ) -> Result<Vec<HostMemoryReservation>, HostMemoryError> {
         if requests.is_empty() {
             return Err(HostMemoryError::InvalidReservation);
@@ -360,15 +361,14 @@ impl HostMemoryAccount {
                     .len()
                     .saturating_mul(std::mem::size_of::<HostMemoryReservation>()),
             })?;
-        let mut state = self.0.state.lock().map_err(|_| HostMemoryError::Poisoned)?;
-        if state.fail_closed {
-            return Err(HostMemoryError::Poisoned);
-        }
-        let scoped = self.scoped_demand(&state, demand)?;
-        let unreserved = demand.subtract(scoped).expect("scoped demand is a subset");
-        let next = self.check_admission(&state, unreserved)?;
-        self.consume_scope(&mut state, scoped);
-        state.committed = next;
+        self.with_admission(priority, |state| {
+            let scoped = self.scoped_demand(state, demand)?;
+            let unreserved = demand.subtract(scoped).expect("scoped demand is a subset");
+            let next = self.check_admission(state, unreserved)?;
+            self.consume_scope(state, scoped);
+            state.committed = next;
+            Ok(())
+        })?;
         // Capacity is already allocated, and these operations cannot fail.
         for &(class, bytes) in requests {
             reservations.push(HostMemoryReservation {

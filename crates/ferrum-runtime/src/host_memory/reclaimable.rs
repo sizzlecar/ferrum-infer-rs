@@ -2,6 +2,12 @@
 use super::*;
 use std::sync::Weak;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Admission {
+    Required,
+    Speculative,
+}
+
 #[derive(Debug, Default)]
 enum Status {
     #[default]
@@ -79,6 +85,14 @@ pub struct ReclaimableHostBuffer {
     slot: Arc<Slot>,
 }
 
+impl Drop for ReclaimableHostBuffer {
+    fn drop(&mut self) {
+        // Keep the weak ledger entry upgradeable until an abandoned target actually refunds.
+        // An unconfirmed release retains the ordinary native failure/closed-account behavior.
+        self.slot.withdraw();
+    }
+}
+
 impl ReclaimableHostBuffer {
     pub fn retained_bytes(&self) -> usize {
         match &*self
@@ -114,7 +128,9 @@ impl ReclaimableHostBuffer {
             .status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match std::mem::take(&mut *status) {
+        let claimed = std::mem::take(&mut *status);
+        drop(status);
+        match claimed {
             Status::Empty => Ok(None),
             Status::Ready(b) => Ok(Some(b)),
             Status::Unconfirmed(b) => Err(b),
@@ -154,7 +170,8 @@ impl HostMemoryAccount {
             });
         }
         // A speculative caller never withdraws an existing allocation or its own pending slot.
-        let mut reservation = self.reserve_many_once(&[(class, bytes)])?;
+        let mut reservation =
+            self.reserve_many_with_priority(&[(class, bytes)], Admission::Speculative)?;
         let frozen = reservation.remove(0).allocate_zeroed()?.freeze();
         initialize(&frozen)?;
         *guard = Status::Ready(frozen.try_thaw().map_err(shared_error)?);
@@ -162,36 +179,40 @@ impl HostMemoryAccount {
         Ok(ReclaimableHostBuffer { slot })
     }
 
-    pub(super) fn with_reclaim<T>(
+    pub(super) fn with_admission<T>(
         &self,
-        mut admit: impl FnMut() -> Result<T, HostMemoryError>,
+        priority: Admission,
+        mut admit: impl FnMut(&mut State) -> Result<T, HostMemoryError>,
     ) -> Result<T, HostMemoryError> {
         let mut tried = Vec::<Weak<Slot>>::new();
         loop {
-            let error = match admit() {
+            let mut state = self.0.state.lock().map_err(|_| HostMemoryError::Poisoned)?;
+            if state.fail_closed {
+                return Err(HostMemoryError::Poisoned);
+            }
+            let error = match admit(&mut state) {
                 Ok(value) => return Ok(value),
                 Err(error)
-                    if error.is_temporary_capacity()
-                        || matches!(error, HostMemoryError::ScopeCapacity { .. }) =>
+                    if priority == Admission::Required
+                        && (error.is_temporary_capacity()
+                            || matches!(error, HostMemoryError::ScopeCapacity { .. })) =>
                 {
                     error
                 }
                 Err(error) => return Err(error),
             };
-            // The failed attempt saw every speculative owner that could have caused its pressure:
-            // each owner entered this list before its charge. Include arrivals on subsequent attempts.
-            let slot = {
-                let state = self.0.state.lock().map_err(|_| HostMemoryError::Poisoned)?;
-                state
-                    .reclaimable
-                    .iter()
-                    .filter(|entry| !tried.iter().any(|other| other.ptr_eq(&entry.slot)))
-                    .filter(|entry| entry.can_refund(&state, self, &error))
-                    .find_map(|entry| entry.slot.upgrade())
-            };
+            // Take the competing owner under the same lock as the failed charge. Its initializer
+            // cannot disappear and refund the bytes between the capacity decision and this lookup.
+            let slot = state
+                .reclaimable
+                .iter()
+                .filter(|entry| !tried.iter().any(|other| other.ptr_eq(&entry.slot)))
+                .filter(|entry| entry.can_refund(&state, self, &error))
+                .find_map(|entry| entry.slot.upgrade());
             let Some(slot) = slot else {
                 return Err(error);
             };
+            drop(state);
             tried.push(Arc::downgrade(&slot));
             // A native unregister may block and refunds its charge through this very ledger.
             slot.withdraw();
@@ -291,6 +312,54 @@ mod tests {
         assert!(host.reserve(class, 32).is_err());
         assert_eq!(host.usage().unwrap().committed_bytes(), 48);
         drop(taken);
+        assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    }
+    #[test]
+    fn foreground_retries_when_in_flight_registration_refunds_after_its_capacity_check() {
+        let class = HostMemoryClass::InputPreprocess;
+        let host = HostMemoryAccount::new(
+            HostMemoryLimits::new(
+                64,
+                HostMemoryClassLimits {
+                    input_preprocess_bytes: 64,
+                    transfer_staging_bytes: 0,
+                    output_bytes: 0,
+                    weight_backing_bytes: 0,
+                },
+            )
+            .unwrap(),
+        );
+        std::thread::scope(|scope| {
+            let (charged, held) = std::sync::mpsc::channel();
+            let (release, finish) = std::sync::mpsc::channel();
+            let producer = scope.spawn(|| {
+                host.prepare_reclaimable_buffer::<HostMemoryError>(
+                    class,
+                    48,
+                    move |_| {
+                        charged.send(()).unwrap();
+                        finish.recv().unwrap();
+                        Err(HostMemoryError::InvalidReservation)
+                    },
+                    |_| HostMemoryError::InvalidReservation,
+                )
+            });
+            held.recv().unwrap();
+            let mut release = Some(release);
+            host.with_admission(Admission::Required, |state| {
+                let result = host.check_admission(state, Counters::single(class, 32));
+                if let Some(once) = release.take() {
+                    assert!(result.is_err());
+                    once.send(()).unwrap();
+                }
+                result.map(|_| ())
+            })
+            .unwrap();
+            assert!(matches!(
+                producer.join().unwrap(),
+                Err(HostMemoryError::InvalidReservation)
+            ));
+        });
         assert_eq!(host.usage().unwrap().committed_bytes(), 0);
     }
 }
