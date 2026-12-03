@@ -189,7 +189,7 @@ pub(super) fn run() -> Result<()> {
         .checked_mul(1 << 20)
         .ok_or("host limit overflow")?;
     let page = CudaDeviceRuntime::pinned_weight_upload_alignment()?;
-    let g = Geometry::new(rows.parse()?, width.parse()?, layers.parse()?, page)?;
+    let g = Geometry::new(rows.parse()?, width.parse()?, layers.parse()?)?;
     let account = HostMemoryAccount::with_allocation_alignment(
         HostMemoryLimits::new(
             limit,
@@ -334,10 +334,11 @@ pub(super) fn run() -> Result<()> {
         return Err("retirement retained backing or registered capacity".into());
     }
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    let registration_extent = registered - (page - 1) * t.registers;
     println!(
         "{}",
         json!({"mode":mode,"first_touch_mode":touch,"rows":g.rows,"width":g.width,"layers":g.layers,"logical_bytes":g.payload,
-            "diagnostic_host_layer_bytes":layer_bytes, "registration_page":page,"native_registered_span_bytes":g.slab,"host_limit_bytes":limit,"registry_peak_bytes":registered,"charged_peak_bytes":allocated,"registered_after_retire":0,
+            "diagnostic_host_layer_bytes":layer_bytes, "registration_page":page,"packed_layer_stride":g.stride,"native_registered_span_bytes":registration_extent,"host_limit_bytes":limit,"registry_peak_bytes":registered,"charged_peak_bytes":allocated,"registered_after_retire":0,
         "register_calls":t.registers,"first_touch_ms":ms(t.touch),"allocation_ms":ms(t.alloc),"register_ms":ms(t.pin),
         "cold_d2h_fenced_wall_ms":ms(t.cold),"cold_d2h_with_device_marker_event_ms":t.cold_event_ms,"cold_archive_wall_ms":ms(cold_lifecycle),
         "hot_h2d_fenced_wall_ms":ms(t.hot),"hot_h2d_event_ms":t.hot_event_ms,"retire_ms":ms(retired),"lifecycle_excluding_verification_ms":ms(before_verify+retired),
