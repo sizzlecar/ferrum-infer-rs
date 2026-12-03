@@ -57,7 +57,9 @@ pub use process_mapped_dense::{
     ProcessMappedDenseWeights,
 };
 pub use quant_linear::QuantLinear;
-pub use safetensors_archive::{SafetensorsArchive, SafetensorsReadAheadPolicy, SafetensorsTensor};
+pub use safetensors_archive::{
+    SafetensorsArchive, SafetensorsMappingPolicy, SafetensorsReadAheadPolicy, SafetensorsTensor,
+};
 pub use tensor_archive::{
     ArchiveTensor, Bf16F16ConversionPolicy, Bf16ToF16BlockCounts,
     DenseArchiveMaterializationReport, DenseArchivePhaseTiming, DenseArchiveSourceTouch,

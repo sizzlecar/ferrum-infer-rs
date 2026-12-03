@@ -10,7 +10,7 @@ use ferrum_models::{
         vae::WanVaeCheckpoint,
     },
 };
-use ferrum_quantization::SafetensorsArchive;
+use ferrum_quantization::{SafetensorsArchive, SafetensorsMappingPolicy};
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
@@ -66,24 +66,29 @@ impl WanAssets {
 
     pub fn open(paths: &WanAssetPaths) -> Result<Self> {
         paths.validate()?;
-        fn open(path: &Path) -> Result<SafetensorsArchive> {
-            SafetensorsArchive::open_single_file(
+        fn open(path: &Path, policy: SafetensorsMappingPolicy) -> Result<SafetensorsArchive> {
+            SafetensorsArchive::open_single_file_with_mapping_policy(
                 path.parent().unwrap_or_else(|| Path::new(".")),
                 path.file_name()
                     .and_then(|n| n.to_str())
                     .context("Wan archive must have a UTF-8 filename")?,
+                policy,
             )
             .with_context(|| format!("open Wan component {}", path.display()))
         }
-        let vision = Arc::new(open(&paths.clip_vision)?);
+        let vision = Arc::new(open(&paths.clip_vision, SafetensorsMappingPolicy::Shared)?);
         ClipVisionCheckpoint::new(&vision)?;
-        let vae = Arc::new(open(&paths.vae)?);
+        let vae = Arc::new(open(&paths.vae, SafetensorsMappingPolicy::Shared)?);
         WanVaeCheckpoint::new(&vae)?;
         Ok(Self {
             dit: Arc::new(WanAnimate2Checkpoint::new(Arc::new(open(
                 &paths.diffusion_model,
+                SafetensorsMappingPolicy::ScopedMaterialization,
             )?))?),
-            text: Arc::new(Umt5XxlCheckpoint::from_archive(open(&paths.text_encoder)?)?),
+            text: Arc::new(Umt5XxlCheckpoint::from_archive(open(
+                &paths.text_encoder,
+                SafetensorsMappingPolicy::Shared,
+            )?)?),
             vision,
             vae,
         })

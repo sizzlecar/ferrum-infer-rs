@@ -198,21 +198,22 @@ pub(super) fn open_layer(
                 )
             });
     }
-    let (session, weights) = compiled
-        .initialize_shared_weights_with_pool_policy(
-            device.runtime.clone(),
-            device.host.clone(),
-            ComponentWeightSource::Stored(checkpoint.weight_source()),
-            config,
-            ColdPoolInitializationPolicy::OnExecutionAdmission,
+    let canonical = checkpoint.weight_source();
+    let view = canonical.materialization_view().map_err(invalid)?;
+    let installed = compiled.initialize_shared_weights_with_pool_policy(
+        device.runtime.clone(),
+        device.host.clone(),
+        ComponentWeightSource::Stored(view.as_ref().unwrap_or(canonical)),
+        config,
+        ColdPoolInitializationPolicy::OnExecutionAdmission,
+    );
+    let (session, weights) = installed.map_err(|e| {
+        ConditioningFailure::retain(
+            "Wan DiT resident installation",
+            format!("{stage}: {e:?}"),
+            (e, plan.clone(), checkpoint.clone(), view),
         )
-        .map_err(|e| {
-            ConditioningFailure::retain(
-                "Wan DiT resident installation",
-                format!("{stage}: {e:?}"),
-                (e, plan.clone(), checkpoint.clone()),
-            )
-        })?;
+    })?;
     *slot = Some(weights);
     Ok(session)
 }
