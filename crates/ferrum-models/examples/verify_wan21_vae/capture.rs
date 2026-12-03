@@ -121,6 +121,16 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
     );
     let source = archive(&weights_path)?;
     let checked = WanVaeCheckpoint::new(&source)?;
+    if execution == "check-retirement" {
+        let report = super::retirement::check(&checked, &device)?;
+        let text = serde_json::to_string_pretty(&report)?;
+        if let Some(d) = output {
+            fs::create_dir_all(&d)?;
+            fs::write(d.join("comparison.json"), &text)?;
+        }
+        println!("{text}");
+        return Ok(());
+    }
     let capture = archive(&capture_path)?;
     let rgb_info = capture.tensor("rgb_input_thwc")?;
     let &[frames, h, w, 3] = rgb_info.shape() else {
