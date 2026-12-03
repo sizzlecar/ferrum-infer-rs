@@ -235,6 +235,9 @@ pub(crate) fn drain_finished<R: ServiceRequest, O: Send + 'static>(
 }
 
 fn cancel<R: ServiceRequest, O>(shared: &Shared<R, O>, r: Running<R, O>) {
+    tracing::debug!(target: "ferrum_engine::request_retirement",
+        job_id = %r.job.trace.correlation.request_id,
+        "cancelled running request reached its retirement boundary");
     drop(r.state);
     shared.lock().active -= 1;
     reject_job(

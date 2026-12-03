@@ -857,6 +857,9 @@ pub(crate) fn prune_cancelled<R: ServiceRequest, O>(queue: &mut VecDeque<Queued<
     while index < queue.len() {
         if queue[index].cancelled.load(Ordering::Acquire) {
             if let Some(job) = queue.remove(index) {
+                tracing::debug!(target: "ferrum_engine::request_retirement",
+                    job_id = %job.trace.correlation.request_id,
+                    "cancelled queued request retired before preparation");
                 let _ = job.response.send(Err(job.trace.error(
                     ServiceErrorKind::Cancelled,
                     "image request cancelled before execution",

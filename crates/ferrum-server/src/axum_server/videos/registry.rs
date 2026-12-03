@@ -9,6 +9,7 @@ use std::{
     collections::HashMap,
     panic::AssertUnwindSafe,
     sync::{Mutex, MutexGuard},
+    time::Instant,
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -32,7 +33,19 @@ struct State {
     tasks: Vec<JoinHandle<()>>,
     drain_error: Option<String>,
 }
+#[derive(Default)]
+struct CancellationTiming {
+    first_delete: Option<Instant>,
+    cancelled_waiter: Option<Instant>,
+}
+impl CancellationTiming {
+    fn elapsed(&self) -> Option<std::time::Duration> {
+        self.cancelled_waiter?
+            .checked_duration_since(self.first_delete?)
+    }
+}
 struct Entry {
+    timing: CancellationTiming,
     snapshot: Snapshot,
     cancel: Option<VideoCancellationHandle>,
     outcome: Option<Outcome>,
@@ -100,6 +113,7 @@ impl Registry {
                 snapshot.id,
                 Entry {
                     snapshot,
+                    timing: Default::default(),
                     cancel: None,
                     outcome: Some(outcome),
                     _slot: None,
@@ -198,6 +212,7 @@ impl Registry {
             id,
             Entry {
                 snapshot: snapshot.clone(),
+                timing: Default::default(),
                 cancel: Some(cancel),
                 outcome: None,
                 _slot: Some(slot.clone()),
@@ -207,10 +222,18 @@ impl Registry {
         state.tasks.push(tokio::spawn(async move {
             let _slot = slot;
             let result = AssertUnwindSafe(job.wait()).catch_unwind().await;
+            let waiter_terminal = Instant::now();
             let outcome = match result {
                 Ok(result) => Outcome::Finished(result),
                 Err(_payload) => Outcome::Panicked { _payload },
             };
+            if matches!(&outcome, Outcome::Finished(Err(e)) if e.is_cancelled())
+                && !outcome.requires_retention()
+            {
+                if let Some(entry) = registry.state().entries.get_mut(&id) {
+                    entry.timing.cancelled_waiter = Some(waiter_terminal);
+                }
+            }
             // Durable copying/syncing runs away from the async executor. The
             // registry mutex is released throughout the MP4 copy itself.
             let finishing = registry.clone();
@@ -371,7 +394,18 @@ impl Registry {
             return;
         }
         if remove {
-            self.remove(&mut state, id);
+            let elapsed = (entry.snapshot.status == Status::Cancelled)
+                .then(|| entry.timing.elapsed())
+                .flatten();
+            let requested = entry.timing.first_delete;
+            if self.remove(&mut state, id) {
+                if let (Some(waiter), Some(start)) = (elapsed, requested) {
+                    tracing::info!(target: "ferrum_server::video_retirement", job_id = %id,
+                        delete_to_cancelled_waiter_us = waiter.as_micros(),
+                        delete_to_record_removal_us = start.elapsed().as_micros(),
+                        "video cancellation and record removal confirmed");
+                }
+            }
         }
         self.prune(&mut state, chrono::Utc::now().timestamp());
     }
@@ -464,6 +498,10 @@ impl Registry {
         };
         entry.snapshot.delete_requested = true;
         if let Some(cancel) = &entry.cancel {
+            if entry.timing.first_delete.is_none() {
+                entry.timing.first_delete = Some(Instant::now());
+                tracing::info!(target: "ferrum_server::video_retirement", job_id = %id, "video DELETE requested cancellation");
+            }
             entry.snapshot.cancel_requested = true;
             cancel.cancel();
         }

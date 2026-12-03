@@ -34,6 +34,7 @@ fn install_pending(registry: &Registry, id: Uuid, slot: Arc<OwnedSemaphorePermit
         id,
         Entry {
             snapshot,
+            timing: Default::default(),
             cancel: None,
             outcome: None,
             _slot: Some(slot),
@@ -426,4 +427,20 @@ async fn real_mp4_completion_releases_encoder_budget_and_survives_restart() {
     assert_eq!(downloaded, expected);
     drop(reader);
     assert_eq!(registry.retained_bytes(), 0);
+}
+
+#[test]
+fn delete_after_an_already_finished_waiter_has_no_cancellation_interval() {
+    let at = Instant::now();
+    let after = at + std::time::Duration::from_millis(9);
+    let mut timing = CancellationTiming {
+        first_delete: Some(after),
+        cancelled_waiter: None,
+    };
+    assert_eq!(timing.elapsed(), None);
+    timing.cancelled_waiter = Some(at);
+    assert_eq!(timing.elapsed(), None);
+    timing.first_delete = Some(at);
+    timing.cancelled_waiter = Some(after);
+    assert_eq!(timing.elapsed(), Some(after.duration_since(at)));
 }
