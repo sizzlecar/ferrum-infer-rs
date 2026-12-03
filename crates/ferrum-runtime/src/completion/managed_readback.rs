@@ -101,13 +101,22 @@ impl<R: DeviceRuntime> CompletionReaper<R> {
                             request.participant_index(),
                             request.resource_id(),
                         )?;
-                        lane.readback_managed_buffer(
+                        let started = tracing::enabled!(target: "ferrum_runtime::managed_readback", tracing::Level::TRACE)
+                            .then(std::time::Instant::now);
+                        let result = lane.readback_managed_buffer(
                             &backing,
                             request.expected_usage(),
                             range.start,
                             request.output_layout(),
                             &mut output,
-                        )
+                        );
+                        if let Some(started) = started {
+                            tracing::trace!(target: "ferrum_runtime::managed_readback",
+                                node = %request.node_id(), resource = %request.resource_id(),
+                                host_bytes = output.len(), backend_readback_us = started.elapsed().as_micros(),
+                                succeeded = result.is_ok(), "completed synchronous managed readback");
+                        }
+                        result
                     }));
                     match result {
                         Ok(Ok(())) => outputs.push(output.freeze()),

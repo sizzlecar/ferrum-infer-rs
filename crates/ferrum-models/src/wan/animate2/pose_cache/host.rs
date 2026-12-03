@@ -229,6 +229,8 @@ impl PoseCacheFill<'_, HostPoseStorage> {
                 vec![key.rows() as u64, key.hidden() as u64],
             )?;
             let scales = read(SCALES, ElementType::F32, vec![key.rows() as u64])?;
+            let trace = tracing::enabled!(target: "ferrum_models::wan::pose_archive", tracing::Level::DEBUG);
+            let started = trace.then(std::time::Instant::now);
             let mut owned = storage
                 .host
                 .allocate_zeroed(
@@ -236,10 +238,21 @@ impl PoseCacheFill<'_, HostPoseStorage> {
                     storage.dtype.block_bytes(key)?,
                 )
                 .map_err(invalid)?;
+            let allocated = started.map(|_| std::time::Instant::now());
             let (dst_codes, dst_scales) = owned.as_mut().split_at_mut(key.elements());
             dst_codes.copy_from_slice(codes);
             dst_scales.copy_from_slice(scales);
-            storage.finish(owned.freeze())
+            let copied = started.map(|_| std::time::Instant::now());
+            let archived = storage.finish(owned.freeze())?;
+            if let (Some(started), Some(allocated), Some(copied)) = (started, allocated, copied) {
+                tracing::debug!(target: "ferrum_models::wan::pose_archive",
+                    layer = index, rows = key.rows(), bytes = archived.len(),
+                    allocate_zeroed_us = (allocated - started).as_micros(),
+                    copy_host_payload_us = (copied - allocated).as_micros(),
+                    finish_registration_us = copied.elapsed().as_micros(),
+                    "stored packed pose block");
+            }
+            Ok(archived)
         })
     }
 }

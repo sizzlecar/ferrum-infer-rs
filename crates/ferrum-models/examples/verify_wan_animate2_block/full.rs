@@ -48,6 +48,9 @@ pub(super) use cache_retirement::run as verify_cache_retirement;
 #[path = "window_fill.rs"]
 mod window_fill;
 pub(super) use window_fill::run as verify_window_fill;
+#[path = "archive_timing.rs"]
+mod archive_timing;
+pub(super) use archive_timing::run as profile_archive;
 struct Runner {
     runtime: Arc<CudaDeviceRuntime>,
     registry: OperationRuntimeRegistry<CudaDeviceRuntime>,

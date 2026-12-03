@@ -28,6 +28,33 @@ fn open(path: &Path) -> Result<SafetensorsArchive> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(feature = "cuda")]
+    if args.first().is_some_and(|a| a == "--profile-int8-archive") {
+        let [_, model, source, cudnn, repeats] = args.as_slice() else {
+            anyhow::bail!("usage: --profile-int8-archive MODEL FROZEN_POSE CUDNN REPEATS")
+        };
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("off"));
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .init();
+        let cp = WanAnimate2Checkpoint::new(Arc::new(open(Path::new(model))?))?;
+        println!(
+            "{}",
+            full::profile_archive(
+                &cp,
+                &open(Path::new(source))?,
+                Path::new(cudnn),
+                repeats
+                    .to_str()
+                    .context("invalid repetition count")?
+                    .parse()?
+            )?
+        );
+        return Ok(());
+    }
+    #[cfg(feature = "cuda")]
     if args.first().is_some_and(|a| a == "--windowed-int8-fill") {
         let [_, model, cold, hit, cudnn] = args.as_slice() else {
             anyhow::bail!("usage: --windowed-int8-fill MODEL COLD_CAPTURE HIT_CAPTURE CUDNN")
