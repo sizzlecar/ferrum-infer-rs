@@ -21,6 +21,7 @@ pub mod chat_template;
 pub mod middleware;
 pub mod model_registry;
 pub mod openai;
+pub mod storage;
 pub mod traits;
 pub mod types;
 
