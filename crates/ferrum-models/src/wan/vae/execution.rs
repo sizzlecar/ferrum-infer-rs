@@ -15,7 +15,9 @@ use ferrum_runtime::*;
 use serde::Serialize;
 use std::sync::Arc;
 
+mod recurrent;
 mod retirement;
+pub use recurrent::{WanVaeChunkTiming, WanVaeRetirementErrors};
 pub use retirement::{WanVaeNativeError, WanVaeRunFailure};
 
 #[derive(Debug, Serialize)]
@@ -31,6 +33,7 @@ pub struct WanVaeRunReport {
     pub sessions: Vec<WanVaePlanReceipt>,
     pub chunks: u64,
     pub max_retained_history_bytes: usize,
+    pub chunk_timings: Vec<WanVaeChunkTiming>,
 }
 
 /// The pipeline supplies a single already composed runtime, its registered
@@ -46,6 +49,8 @@ pub struct WanVaeExecution<'a, R: DeviceRuntime> {
 struct Session<R: DeviceRuntime> {
     session: RetainedTensorComponentSession<R, WanVaePhase>,
     maps: Vec<ManagedHostTensor>,
+    history: Vec<TensorRequestStateMapping>,
+    history_bytes: usize,
 }
 impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
     fn install(
@@ -58,13 +63,33 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
             &serde_json::to_value(c)?,
             &NumericalProfileId::new(WanVaeFamily::PROFILE_ID).map_err(anyhow::Error::msg)?,
         )?;
+        let built = super::program::build(c)?;
+        let mut history = Vec::with_capacity(built.cache_outputs.len());
+        let mut history_bytes = 0usize;
+        for (source_output, spec) in built.cache_outputs {
+            let layer = source_output
+                .as_str()
+                .strip_prefix("value.wan.vae.cache.out.")
+                .context("invalid VAE history output")?;
+            let destination_state = ProgramValueId::new(format!("value.wan.vae.cache.in.{layer}"))?;
+            history.push(TensorRequestStateMapping {
+                source_output,
+                destination_state,
+                selection: TensorOutputSelection::Whole,
+            });
+            let bytes = ResolvedTensorSpec::new(spec.dimensions, spec.element_type, spec.layout)?
+                .minimum_storage_bytes()?;
+            history_bytes = history_bytes
+                .checked_add(usize::try_from(bytes)?)
+                .context("VAE history size overflow")?;
+        }
         let compiled = CompiledTensorComponent::compile(
             family,
             self.registry,
             self.catalog,
             self.policy,
             self.materializers,
-            &c.compile_options()?,
+            &ProgramPlanCompileOptions::new(built.specs)?,
         )?;
         let source = weights.weight_source(c, self.host)?;
         let suffix = match c.phase {
@@ -83,18 +108,28 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
             static_policy: init.static_policy.clone(),
             executor: init.executor.clone(),
         };
-        let maps = c.temporal_inputs(self.host)?;
+        let maps = built
+            .maps
+            .into_values()
+            .map(|map| map.managed(self.host))
+            .collect::<Result<_, _>>()?;
         let session = compiled
-            .initialize_retained(
+            .initialize_retained_with_pool_policy(
                 self.runtime.clone(),
                 self.host.clone(),
                 ComponentWeightSource::Stored(&source),
                 init,
                 c.phase,
+                ferrum_execution::component::ColdPoolInitializationPolicy::OnExecutionAdmission,
             )
             .map_err(WanVaeNativeError::new)
             .with_context(|| format!("initializing Wan VAE {suffix}"))?;
-        Ok(Session { session, maps })
+        Ok(Session {
+            session,
+            maps,
+            history,
+            history_bytes,
+        })
     }
     /// Execute one complete, directly compared graph. The returned primary
     /// tensor owns its managed readback after the device session is closed.
@@ -126,7 +161,7 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
     }
     /// Bind one first frame then four pixel frames (or one decoder latent)
     /// per continuation. A phase shares its installed weights across all
-    /// steps. The next phase attaches only after the first session retires.
+    /// steps. Core transfers per-layer histories into one admitted continuation request.
     pub fn execute_stream(
         &self,
         full: &WanVaeConfig,
@@ -139,45 +174,7 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
             full.phase == WanVaePhase::Whole,
             "stream needs a complete video geometry"
         );
-        let [t, _, h, w] = match full.direction {
-            WanVaeDirection::Encode => full.input_dims(),
-            WanVaeDirection::Decode => full.output_dims(),
-        };
-        let mut clock = WanVaeStream::new(full.direction, t, h, w)?;
-        let mut active = None;
-        let mut report = WanVaeRunReport::default();
-        let result = (|| {
-            while let Some(chunk) = clock.next_chunk() {
-                let input = bind(chunk)?;
-                if active.is_none() {
-                    active = Some(self.install(&chunk.config, weights, init)?)
-                }
-                let out = active.as_mut().unwrap().forward(
-                    init,
-                    chunk.latent_index,
-                    input,
-                    clock.history_inputs(),
-                )?;
-                clock.advance(chunk, &out)?;
-                let primary = out
-                    .iter()
-                    .find(|o| o.value_id().as_str() == chunk.config.output_id())
-                    .context("missing Wan VAE primary readback")?;
-                consume(chunk, primary)?;
-                let retained = clock
-                    .history_inputs()
-                    .iter()
-                    .map(|v| v.bytes().len())
-                    .sum::<usize>();
-                report.max_retained_history_bytes = report.max_retained_history_bytes.max(retained);
-                report.chunks += 1;
-                if chunk.config.phase == WanVaePhase::First && clock.next_chunk().is_some() {
-                    report.sessions.push(active.take().unwrap().close()?)
-                }
-            }
-            Ok(())
-        })();
-        retirement::finish(result, report, active, Session::close).map(|(_, report)| report)
+        self.execute_recurrent(full, weights, init, &mut bind, &mut consume)
     }
     /// Write raw posterior means, in [1,16,T,H/8,W/8] order. The frame
     /// provider receives absolute pixel-frame indices within the selected

@@ -19,12 +19,16 @@ pub struct WanVaeConfig {
     pub(super) direction: WanVaeDirection,
     pub(super) frames: u64,
     pub(super) phase: WanVaePhase,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) device_history: bool,
     height: u64,
     width: u64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireConfig {
+    #[serde(default)]
+    device_history: bool,
     #[serde(default)]
     phase: WanVaePhase,
     direction: WanVaeDirection,
@@ -41,6 +45,7 @@ impl TryFrom<WireConfig> for WanVaeConfig {
             height: w.height,
             width: w.width,
             phase: w.phase,
+            device_history: w.device_history,
         };
         c.validate()?;
         Ok(c)
@@ -56,6 +61,7 @@ impl WanVaeConfig {
     ) -> Result<Self, VNextError> {
         let c = Self {
             phase: WanVaePhase::Whole,
+            device_history: false,
             direction,
             frames,
             height,
@@ -84,6 +90,7 @@ impl WanVaeConfig {
             frames,
             height,
             width,
+            device_history: false,
             phase,
         };
         c.validate()?;
@@ -95,7 +102,8 @@ impl WanVaeConfig {
             WanVaePhase::First => self.frames == 1,
             WanVaePhase::Continue => self.frames == 4,
         };
-        if !valid_clock
+        if (self.device_history && self.phase != WanVaePhase::Continue)
+            || !valid_clock
             || self.height == 0
             || self.width == 0
             || self.height % 8 != 0
@@ -248,7 +256,7 @@ impl ModelFamilyProvider for WanVaeFamily {
                 .map(|id| (id.clone(), ElementType::Bf16))
                 .collect(),
             operations,
-            states: vec![],
+            states: g.program.states().to_vec(),
             kv_storage: vec![],
         };
         let default = p.id.clone();

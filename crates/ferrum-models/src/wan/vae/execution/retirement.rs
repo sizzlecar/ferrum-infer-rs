@@ -69,6 +69,14 @@ pub(super) fn finish<S, T>(
         }
         Err(error) => Some(error),
     };
+    finish_retired(result, report, close_error)
+}
+
+pub(super) fn finish_retired<T>(
+    result: Result<T>,
+    report: WanVaeRunReport,
+    close_error: Option<anyhow::Error>,
+) -> Result<(T, WanVaeRunReport)> {
     match (result, close_error) {
         (Ok(value), None) => Ok((value, report)),
         (Ok(_), Some(error)) => Err(error.context(WanVaeRunFailure {

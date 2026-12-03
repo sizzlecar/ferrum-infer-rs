@@ -313,7 +313,7 @@ fn run_paths(
             plan["source_media_sha256"] = json!(sha256(path)?);
         }
     }
-    plan["history_transfer"] = json!("managed_host_output_to_next_core_input");
+    plan["history_transfer"] = json!("fenced_device_request_state");
     let mut passed = true;
     if let Some((output, whole_plan)) = whole {
         let parity = Comparison::new(&streamed, &output)?;

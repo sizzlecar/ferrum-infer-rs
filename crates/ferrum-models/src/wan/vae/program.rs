@@ -334,7 +334,26 @@ pub(super) fn build(c: &WanVaeConfig) -> Result<Built, VNextError> {
     for id in g.maps.keys() {
         inputs.insert(id.clone(), g.specs[id].clone());
     }
-    inputs.extend(g.cache_inputs);
+    let mut states = Vec::new();
+    for (id, tensor) in g.cache_inputs {
+        if c.device_history {
+            let layer = id
+                .as_str()
+                .strip_prefix("value.wan.vae.cache.in.")
+                .ok_or_else(|| invalid("invalid VAE history input"))?;
+            states.push(StateSpec {
+                id: StateId::new(format!("state.wan.vae.{layer}"))?,
+                value_id: id,
+                tensor,
+                lifetime: StateLifetime::Request,
+                capacity_demand: StateCapacityDemand::FixedPerScope,
+                initialization: StateInitialization::None,
+                checkpoint: StateCheckpointCapability::Unsupported,
+            });
+        } else {
+            inputs.insert(id, tensor);
+        }
+    }
     let mut output_ids = vec![x.id];
     output_ids.extend(g.cache_outputs.keys().cloned());
     let program = ModelProgram::new(
@@ -344,7 +363,7 @@ pub(super) fn build(c: &WanVaeConfig) -> Result<Built, VNextError> {
             id: "block.wan.vae".into(),
             nodes: g.nodes,
         }],
-        vec![],
+        states,
         references,
         output_ids,
     )?

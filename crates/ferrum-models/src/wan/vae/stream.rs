@@ -52,6 +52,39 @@ impl WanVaeStream {
             },
         })
     }
+    pub(super) fn continuation(&self) -> Option<WanVaeChunk> {
+        (self.total > 1).then(|| WanVaeChunk {
+            config: self.tail,
+            video_start: 1,
+            latent_index: 1,
+        })
+    }
+    /// The device transfer is fenced and validated by Core. Verify the sole
+    /// host-facing port before publishing the frame and advancing the clock.
+    pub(super) fn advance_device(
+        &mut self,
+        chunk: WanVaeChunk,
+        outputs: &[TensorExecutionOutput],
+    ) -> Result<(), VNextError> {
+        let [primary] = outputs else {
+            return Err(invalid("device VAE stream requires one Host output"));
+        };
+        if self.next_chunk() != Some(chunk)
+            || primary.value_id().as_str() != chunk.config.output_id()
+            || primary.tensor()
+                != &ResolvedTensorSpec::new(
+                    chunk.config.output_dims().to_vec(),
+                    ElementType::Bf16,
+                    ResolvedTensorLayout::Contiguous,
+                )?
+        {
+            return Err(invalid(
+                "device VAE chunk does not match its expected output",
+            ));
+        }
+        self.processed += chunk.config.frames;
+        Ok(())
+    }
     /// Clone references to the last completed chunk's immutable output
     /// storage. The upload for the upcoming forward is charged by Core.
     pub fn history_inputs(&self) -> &[ManagedHostTensor] {
