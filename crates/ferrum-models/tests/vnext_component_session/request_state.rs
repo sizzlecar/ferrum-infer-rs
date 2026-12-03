@@ -302,6 +302,38 @@ fn fixed_request_inherits_output_scope_and_can_rebind_after_scope_close() {
 }
 
 #[test]
+fn initialized_request_can_retire_before_its_first_consumer_frame() {
+    let c =
+        ReferenceVNextComposition::create_with_capacity(id("device.request.cancel-prefetch"), 4096)
+            .unwrap();
+    let host = host();
+    let mut producer = component(&c, &host, true);
+    let consumer = component(&c, &host, false);
+    let mut request = consumer
+        .begin_request(
+            id("run.prefetched"),
+            id("request.prefetched"),
+            vec![input(&host, [0.; 4])],
+        )
+        .unwrap();
+    let result = producer
+        .execute_initializing_request(
+            id("run.prefetched"),
+            id("request.prefetched"),
+            vec![input(&host, [1.; 4])],
+            &mut request,
+            &mappings(),
+        )
+        .unwrap();
+    drop(result);
+    request.close().unwrap();
+    close(producer);
+    close(consumer);
+    assert_eq!(c.runtime().snapshot().live_allocations, 0);
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
 fn request_d2d_initialization_rebinds_inputs_without_host_cache_and_retires() {
     let c =
         ReferenceVNextComposition::create_with_capacity(id("device.request.d2d"), 4096).unwrap();
