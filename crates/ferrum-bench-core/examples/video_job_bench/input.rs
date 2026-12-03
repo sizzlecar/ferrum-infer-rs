@@ -38,6 +38,17 @@ pub struct Expected {
     pub fps: f64,
 }
 
+pub(super) fn continuation(body: &Value) -> Result<Option<&str>> {
+    match body.pointer("/motion_control/continue_motion") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => Ok(Some(
+            value
+                .as_str()
+                .ok_or("continue_motion must be a PNG data URL")?,
+        )),
+    }
+}
+
 impl Expected {
     fn from_request(body: &Value) -> Result<Self> {
         // Both public request forms declare the same geometry. Validate their
@@ -73,7 +84,9 @@ impl Expected {
             frames: body
                 .get("num_frames")
                 .and_then(Value::as_u64)
-                .ok_or("request requires explicit num_frames")?,
+                .ok_or("request requires explicit num_frames")?
+                .checked_sub(u64::from(continuation(body)?.is_some()))
+                .ok_or("continuation requires a frame after the overlap")?,
             fps: body
                 .get("fps")
                 .and_then(Value::as_f64)
@@ -236,6 +249,15 @@ mod tests {
         let mut missing = body;
         missing.as_object_mut().unwrap().remove("num_frames");
         assert!(Expected::from_request(&missing).is_err());
+    }
+
+    #[test]
+    fn continuation_excludes_the_supplied_overlap_frame_from_the_delivered_media() {
+        let mut body = serde_json::json!({"size":"480x832","fps":24,"num_frames":9,
+            "motion_control":{"continue_motion":"data:image/png;base64,AA==","video_frame_offset":81}});
+        assert_eq!(Expected::from_request(&body).unwrap().frames, 8);
+        body["motion_control"]["continue_motion"] = Value::Null;
+        assert_eq!(Expected::from_request(&body).unwrap().frames, 9);
     }
 
     #[test]

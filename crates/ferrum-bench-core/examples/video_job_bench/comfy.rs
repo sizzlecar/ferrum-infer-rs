@@ -37,13 +37,12 @@ impl Workflow {
             return Err("ComfyUI output node missing from prompt".into());
         }
         let mut ports = BTreeSet::new();
-        for (port, reference) in flow.upload_ports.iter().zip(references) {
+        for port in &flow.upload_ports {
             if !ports.insert((&port.node, &port.input))
                 || !flow.prompt[&port.node]["inputs"][&port.input].is_string()
             {
                 return Err("ComfyUI media port is absent, duplicated or not a filename".into());
             }
-            media_data(reference)?;
         }
         Ok(flow)
     }
@@ -57,11 +56,10 @@ impl Workflow {
         observation: &mut Observation,
     ) -> Result<()> {
         let mut prompt = self.prompt.clone();
-        for (reference, port) in media_references(&request.body)?
-            .iter()
+        for ((mime, ext, encoded), port) in media_references(&request.body)?
+            .into_iter()
             .zip(&self.upload_ports)
         {
-            let (mime, ext, encoded) = media_data(reference)?;
             let bytes = STANDARD.decode(encoded)?;
             let name = format!("{}.{}", sha256(&bytes), ext);
             let part = Part::bytes(bytes).file_name(name).mime_str(mime)?;
@@ -169,22 +167,34 @@ impl Workflow {
     }
 }
 
-fn media_references(request: &Value) -> Result<&[Value]> {
-    match request.get("references") {
-        None => Ok(&[]),
-        Some(references) => Ok(references
+fn media_references(request: &Value) -> Result<Vec<(&str, &str, &str)>> {
+    let mut media = Vec::new();
+    if let Some(references) = request.get("references") {
+        for reference in references
             .as_array()
-            .ok_or("media references must be an array")?),
+            .ok_or("media references must be an array")?
+        {
+            media.push(media_data(
+                reference["type"].as_str(),
+                reference["data_url"].as_str(),
+            )?);
+        }
     }
+    if let Some(image) = crate::input::continuation(request)? {
+        media.push(media_data(Some("image"), Some(image))?);
+    }
+    Ok(media)
 }
 
-fn media_data(reference: &Value) -> Result<(&str, &str, &str)> {
-    let (mime, encoded) = reference["data_url"]
-        .as_str()
+fn media_data<'a>(
+    kind: Option<&str>,
+    data_url: Option<&'a str>,
+) -> Result<(&'a str, &'static str, &'a str)> {
+    let (mime, encoded) = data_url
         .and_then(|s| s.strip_prefix("data:"))
         .and_then(|s| s.split_once(";base64,"))
         .ok_or("expected base64 data URL for ComfyUI upload")?;
-    let extension = match (reference["type"].as_str(), mime) {
+    let extension = match (kind, mime) {
         (Some("image"), "image/png") => "png",
         (Some("image"), "image/jpeg") => "jpg",
         (Some("image"), "image/webp") => "webp",
