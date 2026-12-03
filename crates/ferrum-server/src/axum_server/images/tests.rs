@@ -16,6 +16,8 @@ mod admission;
 mod correlation;
 #[path = "tests/decoupled_output.rs"]
 mod decoupled_output;
+#[path = "tests/object_output.rs"]
+mod object_output;
 
 pub(super) fn config() -> ImageHttpConfig {
     ImageHttpConfig {
