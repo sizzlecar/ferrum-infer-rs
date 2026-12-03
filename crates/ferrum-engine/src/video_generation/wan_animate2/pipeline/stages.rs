@@ -65,16 +65,16 @@ fn condition(
         }
         result => result.map_err(fatal)?,
     };
+    let pose_init = ComponentInitializationConfig {
+        run_id: RunId::new(format!("{}.pose", init.run_id)).map_err(invalid)?,
+        transaction_id: TransactionId::new(format!("{}.pose", init.transaction_id))
+            .map_err(invalid)?,
+        ..init.clone()
+    };
     let pose = if let Some(prompt) = motion
         .and_then(|m| m.pose_prompt.as_deref())
         .filter(|p| *p != request.parameters.prompt)
     {
-        let pose_init = ComponentInitializationConfig {
-            run_id: RunId::new(format!("{}.pose", init.run_id)).map_err(invalid)?,
-            transaction_id: TransactionId::new(format!("{}.pose", init.transaction_id))
-                .map_err(invalid)?,
-            ..init.clone()
-        };
         match cuda.encode_text(&assets.text, prompt, &pose_init, lane, cancelled) {
             Err(e) if cancelled.load(Ordering::Acquire) && !e.has_retirement_owner() => {
                 return Ok(Outcome::Cancelled)
@@ -92,6 +92,22 @@ fn condition(
         .encode_image(&assets.vision, &image, &init, lane)
         .map_err(fatal)?;
     drop(image);
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(Outcome::Cancelled);
+    }
+    let driving_frame = match media
+        .driving()
+        .with_frames(1, host, cancelled, |frames| frames.read(0))
+    {
+        Err(e) if cancelled.load(Ordering::Acquire) && clean_cancel(&e) => {
+            return Ok(Outcome::Cancelled)
+        }
+        result => result.map_err(invalid)?,
+    };
+    let pose_vision = cuda
+        .encode_image(&assets.vision, &driving_frame, &pose_init, lane)
+        .map_err(fatal)?;
+    drop(driving_frame);
     let project = WanDit::new(assets.dit.clone());
     let context = project
         .prepare_context(
@@ -107,10 +123,10 @@ fn condition(
                 rows: *n,
                 hidden: h,
             }),
-            None,
+            Some(&pose_vision),
         )
         .map_err(fatal)?;
-    drop((text, pose, vision));
+    drop((text, pose, vision, pose_vision));
     if cancelled.load(Ordering::Acquire) {
         return Ok(Outcome::Cancelled);
     }
