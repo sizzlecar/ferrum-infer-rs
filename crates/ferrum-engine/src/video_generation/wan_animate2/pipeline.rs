@@ -139,7 +139,8 @@ pub fn open(
     codec: VideoInputCodec,
 ) -> Result<VideoPipeline, ConditioningFailure> {
     options.validate()?;
-    let cuda = Arc::new(WanCudaComposition::new(config)?);
+    let config = options.pose_cache.cuda_config(config)?;
+    let cuda = Arc::new(WanCudaComposition::new(&config)?);
     let actor = TensorSerialActor::new(cuda.device.runtime.clone())
         .map_err(|e| ConditioningFailure::retain("Wan CUDA lane", e, cuda.clone()))?;
     let host = cuda.device.host.clone();

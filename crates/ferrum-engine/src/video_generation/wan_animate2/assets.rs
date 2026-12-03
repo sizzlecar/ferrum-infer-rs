@@ -87,6 +87,27 @@ pub enum WanPoseCacheConfig {
         capacity_bytes: usize,
     },
 }
+impl WanPoseCacheConfig {
+    /// Bind the selected CPU store to the construction-time CUDA registration
+    /// budget. A stricter explicit override fails before CUDA or model work.
+    pub fn cuda_config(
+        self,
+        original: &crate::video_generation::VideoCudaRuntimeConfig,
+    ) -> Result<crate::video_generation::VideoCudaRuntimeConfig> {
+        let mut config = original.clone();
+        if let Self::Cpu { capacity_bytes, .. } = self {
+            let cache = std::num::NonZeroUsize::new(capacity_bytes)
+                .context("CPU pose cache requires a positive byte capacity")?;
+            if let Some(limit) = config.pinned_tensor_input_bytes {
+                ensure!(limit>=cache,"CPU pose cache requires {cache} registered Host bytes, configured limit is {limit}");
+            } else {
+                config.pinned_tensor_input_bytes = Some(cache);
+            }
+        }
+        config.validate()?;
+        Ok(config)
+    }
+}
 impl Default for WanPoseCacheConfig {
     fn default() -> Self {
         Self::Gpu {
@@ -123,5 +144,39 @@ impl WanPipelineOptions {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+    #[test]
+    fn cpu_cache_provisions_only_its_explicit_host_budget() {
+        let mut cuda = crate::video_generation::VideoCudaRuntimeConfig::rtx5090(
+            "/fixture/cudnn".into(),
+            vec![],
+        );
+        let n = 32 << 20;
+        let cpu = WanPoseCacheConfig::Cpu {
+            dtype: PoseCacheDtype::Int8ConvRot,
+            capacity_bytes: n,
+        };
+        let derived = cpu.cuda_config(&cuda).unwrap();
+        assert_eq!(derived.pinned_tensor_input_bytes.unwrap().get(), n);
+        assert_eq!(derived.staging_bytes, cuda.staging_bytes);
+        assert_eq!(
+            WanPoseCacheConfig::Off
+                .cuda_config(&cuda)
+                .unwrap()
+                .pinned_tensor_input_bytes,
+            None
+        );
+        cuda.pinned_tensor_input_bytes = std::num::NonZeroUsize::new(n - 1);
+        assert!(cpu.cuda_config(&cuda).is_err());
+        cuda.pinned_tensor_input_bytes = std::num::NonZeroUsize::new(n);
+        cuda.host_bytes = 2 * cuda.staging_bytes + n - 1;
+        assert!(cpu.cuda_config(&cuda).is_err());
+        cuda.host_bytes += 1;
+        assert!(cpu.cuda_config(&cuda).is_ok());
     }
 }
