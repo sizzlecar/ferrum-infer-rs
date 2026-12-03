@@ -95,8 +95,7 @@ impl VideoDenoisingStage<Device> for Stage {
         r: &mut Continuation,
         _: &mut TensorSerialActor<Device>,
     ) -> Result<(), GeneratorError> {
-        r.cache = WanDitCache::off();
-        Ok(())
+        r.cache.retire().map_err(|e| Box::new(e) as GeneratorError)
     }
     fn resident_weights(&self) -> Option<&SharedComponentWeights<Device>> {
         self.0.first_weight()
