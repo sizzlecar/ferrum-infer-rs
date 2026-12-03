@@ -22,6 +22,32 @@ pub use serial_actor::{TensorSerialActor, TensorSerialActorStreamRequirements};
 #[cfg(test)]
 mod output_slices;
 
+/// Issued on exactly one producer fence. An existing request advances its own
+/// ready state, or initializes previously unexecuted independent consumers.
+enum StatePublication<'a, R: DeviceRuntime> {
+    Initialize(
+        &'a [(
+            &'a TensorRequestStateTarget<R>,
+            &'a [TensorRequestStateMapping],
+        )],
+    ),
+    Advance(
+        &'a TensorRequestStateTarget<R>,
+        &'a [TensorRequestStateMapping],
+    ),
+}
+impl<R: DeviceRuntime> StatePublication<'_, R> {
+    fn captures(&self, output: &ProgramValueId) -> bool {
+        let mapped = |mappings: &[TensorRequestStateMapping]| {
+            mappings.iter().any(|m| &m.source_output == output)
+        };
+        match self {
+            Self::Initialize(targets) => targets.iter().any(|(_, mappings)| mapped(mappings)),
+            Self::Advance(_, mappings) => mapped(mappings),
+        }
+    }
+}
+
 /// Bounds physical-backing maintenance, not logical capacity waiting.
 #[derive(Debug, Clone, Copy)]
 pub struct TensorExecutorConfig {
@@ -356,7 +382,7 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
         request_id: RequestIdentity,
         work: ResourceWorkShape,
         request_session: Option<Arc<SequenceSession<R>>>,
-        initialize: Option<&[(&TensorRequestStateTarget<R>, &[TensorRequestStateMapping])]>,
+        publication: Option<StatePublication<'_, R>>,
         execution_lane: Option<&Arc<ExecutionLane<R>>>,
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
         // Device timing is explicit and defaults to Off. Host tracing alone
@@ -376,15 +402,13 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
             .outputs
             .iter()
             .filter(|(port, _)| {
-                !initialize.is_some_and(|destinations| {
-                    destinations.iter().any(|(_, mappings)| {
-                        mappings.iter().any(|m| &m.source_output == port.value_id())
-                    })
-                })
+                !publication
+                    .as_ref()
+                    .is_some_and(|p| p.captures(port.value_id()))
             })
             .cloned()
             .collect::<Vec<_>>();
-        if outputs.is_empty() && initialize.is_none() {
+        if outputs.is_empty() && publication.is_none() {
             return Err(
                 invalid("tensor execution requires at least one Host completion output").into(),
             );
@@ -440,22 +464,13 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
         let step_admission_us = host_wall_us(admission_started);
         let wave_started = trace_enabled.then(Instant::now);
         let mut wave = self.prepare_wave(&step)?;
-        if let Some(destinations) = initialize {
-            if persistent_request {
-                let [(target, mappings)] = destinations else {
-                    return Err(invalid("a recurrent step must advance one fixed request").into());
-                };
-                wave.advance_tensor_request_state(
-                    self.executable.execution_plan(),
-                    target,
-                    mappings,
-                )?;
-            } else {
-                wave.initialize_tensor_request_states(
-                    self.executable.execution_plan(),
-                    destinations,
-                )?;
+        match publication {
+            Some(StatePublication::Initialize(targets)) => {
+                wave.initialize_tensor_request_states(self.executable.execution_plan(), targets)?
             }
+            Some(StatePublication::Advance(target, mappings)) => wave
+                .advance_tensor_request_state(self.executable.execution_plan(), target, mappings)?,
+            None => {}
         }
         drop(step);
         let wave_prepare_us = host_wall_us(wave_started);

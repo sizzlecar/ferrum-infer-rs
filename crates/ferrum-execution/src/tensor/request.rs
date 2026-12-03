@@ -187,7 +187,14 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
             .iter()
             .map(|d| (&d.request.target, d.mappings))
             .collect::<Vec<_>>();
-        let result = self.execute_bound(run_id, request_id, work, None, Some(&targets), lane);
+        let result = self.execute_bound(
+            run_id,
+            request_id,
+            work,
+            None,
+            Some(StatePublication::Initialize(&targets)),
+            lane,
+        );
         if result.is_err() {
             for destination in destinations {
                 destination.request.failed = true;
@@ -195,6 +202,15 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
         }
         result
     }
+}
+
+enum FrameOutput<'a, R: DeviceRuntime> {
+    Host,
+    Recurrent(&'a [TensorRequestStateMapping]),
+    Successor(
+        &'a TensorRequestStateTarget<R>,
+        &'a [TensorRequestStateMapping],
+    ),
 }
 
 impl<R: DeviceRuntime> TensorRequestSession<R> {
@@ -214,7 +230,7 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
         &mut self,
         inputs: Vec<ManagedHostTensor>,
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
-        self.execute_with_lane(inputs, None, None)
+        self.execute_with_lane(inputs, None, FrameOutput::Host)
     }
 
     pub fn execute_on_actor(
@@ -222,7 +238,7 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
         actor: &mut TensorSerialActor<R>,
         inputs: Vec<ManagedHostTensor>,
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
-        actor.execute(|lane| self.execute_with_lane(inputs, Some(lane), None))
+        actor.execute(|lane| self.execute_with_lane(inputs, Some(lane), FrameOutput::Host))
     }
 
     /// Feed the complete set of recurrent outputs back into this request's
@@ -233,14 +249,41 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
         inputs: Vec<ManagedHostTensor>,
         mappings: &[TensorRequestStateMapping],
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
-        actor.execute(|lane| self.execute_with_lane(inputs, Some(lane), Some(mappings)))
+        actor.execute(|lane| {
+            self.execute_with_lane(inputs, Some(lane), FrameOutput::Recurrent(mappings))
+        })
+    }
+
+    /// Consume this request's ready state and publish its terminal tensors
+    /// directly to a different fresh fixed request under the same actor fence.
+    pub fn execute_initializing_request_on_actor(
+        &mut self,
+        actor: &mut TensorSerialActor<R>,
+        inputs: Vec<ManagedHostTensor>,
+        destination: &mut Self,
+        mappings: &[TensorRequestStateMapping],
+    ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
+        if destination.failed || destination.session.is_none() {
+            return Err(invalid("cannot initialize a failed or closed tensor request").into());
+        }
+        let result = actor.execute(|lane| {
+            self.execute_with_lane(
+                inputs,
+                Some(lane),
+                FrameOutput::Successor(&destination.target, mappings),
+            )
+        });
+        if result.is_err() {
+            destination.failed = true;
+        }
+        result
     }
 
     fn execute_with_lane(
         &mut self,
         inputs: Vec<ManagedHostTensor>,
         lane: Option<&Arc<ExecutionLane<R>>>,
-        mappings: Option<&[TensorRequestStateMapping]>,
+        output: FrameOutput<'_, R>,
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
         if self.failed {
             return Err(invalid("failed fixed request cannot execute again").into());
@@ -252,13 +295,23 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
             .as_ref()
             .ok_or_else(|| invalid("fixed request is closed"))?
             .clone();
-        let advance = mappings.map(|mappings| [(&self.target, mappings)]);
+        let targets;
+        let publication = match output {
+            FrameOutput::Host => None,
+            FrameOutput::Recurrent(mappings) => {
+                Some(StatePublication::Advance(&self.target, mappings))
+            }
+            FrameOutput::Successor(target, mappings) => {
+                targets = [(target, mappings)];
+                Some(StatePublication::Initialize(&targets))
+            }
+        };
         let result = self.executor.execute_bound(
             self.run_id.clone(),
             self.request_id.clone(),
             work,
             Some(session),
-            advance.as_ref().map(|one| one.as_slice()),
+            publication,
             lane,
         );
         if result.is_err() {

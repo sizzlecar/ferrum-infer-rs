@@ -297,6 +297,60 @@ fn recurrent_fixed_request_publishes_each_new_state_after_its_own_frame() {
     assert_eq!(c.runtime().snapshot().live_allocations, 0);
 }
 
+#[test]
+fn fixed_request_forwards_to_independent_consumer_without_host_readback() {
+    let c = ReferenceVNextComposition::create_with_capacity(id("device.successor"), 4096).unwrap();
+    let host = host();
+    let mut producer = component(&c, &host, true);
+    let first = component(&c, &host, false);
+    let second = component(&c, &host, false);
+    let mut actor = TensorSerialActor::new(c.runtime().clone()).unwrap();
+    let run: RunId = id("run.successor");
+    let id: RequestIdentity = id("request.successor");
+    let mut current = first
+        .begin_request(run.clone(), id.clone(), vec![input(&host, [0.; 4])])
+        .unwrap();
+    let mut next = second
+        .begin_request(run.clone(), id.clone(), vec![input(&host, [0.; 4])])
+        .unwrap();
+    producer
+        .execute_initializing_request_on_actor(
+            &mut actor,
+            run,
+            id,
+            vec![input(&host, [1., 2., 3., 4.])],
+            &mut current,
+            &mappings(),
+        )
+        .unwrap();
+    close(producer);
+    let before = c.runtime().snapshot().readback_bytes;
+    let map = TensorRequestStateMapping {
+        source_output: super::id(Y),
+        destination_state: super::id(CACHE),
+        selection: TensorOutputSelection::Whole,
+    };
+    assert!(current
+        .execute_initializing_request_on_actor(
+            &mut actor,
+            vec![input(&host, [2.; 4])],
+            &mut next,
+            &[map]
+        )
+        .unwrap()
+        .is_empty());
+    assert_eq!(c.runtime().snapshot().readback_bytes, before);
+    current.close().unwrap();
+    close(first);
+    let last = next
+        .execute_on_actor(&mut actor, vec![input(&host, [-1.; 4])])
+        .unwrap();
+    assert_eq!(last[0].bytes().bytes(), bytes(&[3., 5., 7., 9.]));
+    next.close().unwrap();
+    close(second);
+    assert_eq!(c.runtime().snapshot().live_allocations, 0);
+}
+
 #[path = "request_state/partition.rs"]
 mod partition;
 
