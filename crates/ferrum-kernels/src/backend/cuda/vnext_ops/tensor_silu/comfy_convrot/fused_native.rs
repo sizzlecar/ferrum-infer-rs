@@ -96,26 +96,45 @@ impl Native {
         shape: Shape,
         storage: Storage,
     ) -> Result<Arc<Prepared>, CudaDeviceRuntimeError> {
-        let request = crate::native_ops::cutlass_int8_fused_output::native_shape(
-            if storage.f32() {
-                ElementType::F32
-            } else {
-                ElementType::Bf16
-            },
-            shape.rows,
-            shape.outputs,
-            shape.inputs,
-        );
+        let shape_for_rows = |rows| {
+            crate::native_ops::cutlass_int8_fused_output::native_shape(
+                if storage.f32() {
+                    ElementType::F32
+                } else {
+                    ElementType::Bf16
+                },
+                rows,
+                shape.outputs,
+                shape.inputs,
+            )
+        };
+        let request = shape_for_rows(shape.launch_rows);
+        let tail_rows = shape.rows % shape.launch_rows;
+        let tail = (tail_rows > 0).then(|| shape_for_rows(tail_rows)).flatten();
+        if tail_rows > 0 && tail.is_some() != request.is_some() {
+            return Err(CudaDeviceRuntimeError::contract(
+                "incompatible ConvRot output tile geometries",
+            ));
+        }
         let mut info = Info::default();
-        if let Some(request) = &request {
-            prepare(request, &mut info, storage.uses_bias())?;
-            info.validate()
+        for shape in request.iter().chain(&tail) {
+            let mut tile_info = Info::default();
+            prepare(shape, &mut tile_info, storage.uses_bias())?;
+            tile_info
+                .validate()
                 .map_err(|e| CudaDeviceRuntimeError::contract(e.to_string()))?;
+            if info != Info::default() && info != tile_info {
+                return Err(CudaDeviceRuntimeError::contract(
+                    "ConvRot remainder requires a different native tile or workspace",
+                ));
+            }
+            info = tile_info;
         }
         let fingerprint = implementation_fingerprint(&[
             self.identity.as_bytes(),
             storage.profile().as_bytes(),
             &shape.rows.to_le_bytes(),
+            &shape.launch_rows.to_le_bytes(),
             &shape.inputs.to_le_bytes(),
             &shape.outputs.to_le_bytes(),
             &[u8::from(request.is_some())],
@@ -128,8 +147,9 @@ impl Native {
         Ok(Arc::new(Prepared {
             native: Arc::clone(self),
             request,
+            tail,
             uses_bias: storage.uses_bias(),
-            geometry: [shape.rows, shape.outputs, shape.inputs],
+            geometry: [shape.rows, shape.outputs, shape.inputs, shape.launch_rows],
             fingerprint,
         }))
     }
@@ -138,8 +158,9 @@ impl Native {
 pub(super) struct Prepared {
     native: Arc<Native>,
     request: Option<NativeShape>,
+    tail: Option<NativeShape>,
     uses_bias: bool,
-    geometry: [u64; 3],
+    geometry: [u64; 4],
     pub(super) fingerprint: String,
 }
 impl Prepared {
@@ -155,13 +176,14 @@ impl Prepared {
         if !Arc::ptr_eq(native, &self.native) || fingerprint != Some(self.fingerprint.as_str()) {
             return Err("ConvRot prepared native owner or fingerprint differs".into());
         }
-        if self.geometry != [shape.rows, shape.outputs, shape.inputs] {
+        if self.geometry != [shape.rows, shape.outputs, shape.inputs, shape.launch_rows] {
             return Err("ConvRot prepared native geometry differs".into());
         }
         Ok(())
     }
     pub(super) unsafe fn run(
         &self,
+        rows: u64,
         activation: u64,
         weight: u64,
         row_scale: u64,
@@ -170,9 +192,16 @@ impl Prepared {
         output: u64,
         stream: *mut std::ffi::c_void,
     ) -> Result<(), CudaDeviceRuntimeError> {
-        let request = self.request.as_ref().ok_or_else(|| {
-            CudaDeviceRuntimeError::contract("ConvRot native launch missing fused plan")
-        })?;
+        let request = self
+            .request
+            .iter()
+            .chain(&self.tail)
+            .find(|shape| u64::from(shape.rows) == rows)
+            .ok_or_else(|| {
+                CudaDeviceRuntimeError::contract(
+                    "ConvRot launch row count differs from its prepared tiles",
+                )
+            })?;
         if stream.is_null() {
             return Err(CudaDeviceRuntimeError::contract(
                 "ConvRot native launch requires an explicit stream",

@@ -8,10 +8,10 @@ use ferrum_execution::{
 };
 use ferrum_kernels::backend::cuda::{
     vnext_ops::{
-        cuda_tensor_runtime_config, cuda_vnext_sage_dense_provider,
-        cuda_vnext_sage_dense_shared_prefix_provider,
-        cuda_vnext_tensor_providers_with_cudnn_selection, CudaCudnnOperation, CudaSageDenseConfig,
-        CudaTensorOperation as Op,
+        cuda_tensor_runtime_config, cuda_tensor_runtime_config_enable_cutlass_int8_fused_output,
+        cuda_vnext_sage_dense_provider, cuda_vnext_sage_dense_shared_prefix_provider,
+        cuda_vnext_tensor_providers_with_cudnn_and_fused_convrot, CudaConvRotFusedOutputConfig,
+        CudaCudnnOperation, CudaSageDenseConfig, CudaTensorOperation as Op,
     },
     vnext_runtime::{
         CudaCudnnConfig, CudaDeviceRuntime, CudaPinnedWeightUploadConfig, CudaTensorRuntimeConfig,
@@ -74,6 +74,7 @@ impl Runner {
             budget,
             maximum_streams,
             WanAttentionProfile::Bf16Sdpa,
+            false,
         )
     }
     fn for_attention(
@@ -82,8 +83,16 @@ impl Runner {
         budget: u64,
         maximum_streams: usize,
         attention: WanAttentionProfile,
+        fused_w8: bool,
     ) -> Result<Self> {
         let mut device = cuda_tensor_runtime_config(0, DeviceId::new("device.cuda.0")?)?;
+        if fused_w8 {
+            ensure!(
+                ferrum_kernels::backend::cuda::vnext_ops::cuda_cutlass_int8_fused_output_has_bias(),
+                "cutlass_fused requires the locked ConvRot bias ABI"
+            );
+            cuda_tensor_runtime_config_enable_cutlass_int8_fused_output(&mut device)?;
+        }
         if attention == WanAttentionProfile::SageDenseV1 {
             device
                 .capabilities
@@ -118,7 +127,7 @@ impl Runner {
             opaque_memory_bytes: 256 << 20,
             workspace_limit_bytes: 512 << 20,
         };
-        let mut providers = cuda_vnext_tensor_providers_with_cudnn_selection(
+        let mut providers = cuda_vnext_tensor_providers_with_cudnn_and_fused_convrot(
             &runtime,
             &config,
             Some(sdpa),
@@ -148,6 +157,12 @@ impl Runner {
                 Op::GeluTanhF32,
                 Op::SiluF32,
             ],
+            fused_w8
+                .then(|| CudaConvRotFusedOutputConfig {
+                    opaque_memory_bytes: 64 << 20,
+                    opaque_memory_profile: "cutlass_int8_fused_output_v1".into(),
+                })
+                .as_ref(),
         )?;
         let mut contracts: Vec<Box<dyn OperationContract>> = vec![
             Box::new(affine_layer_norm_bf16_contract()?),
@@ -413,6 +428,7 @@ pub(super) struct BlockRunOptions {
     pub(super) shared_prefix: bool,
     pub(super) chunk_rows: Option<std::num::NonZeroU32>,
     pub(super) attention: WanAttentionProfile,
+    pub(super) fused_w8: bool,
 }
 pub(super) fn run(
     cp: &WanAnimate2Checkpoint,
@@ -427,6 +443,7 @@ pub(super) fn run(
         shared_prefix,
         chunk_rows,
         attention,
+        fused_w8,
     } = options;
     ensure!(
         (1..=BLOCKS).contains(&layers),
@@ -467,9 +484,10 @@ pub(super) fn run(
         28u64 << 30,
         1,
         attention,
+        fused_w8,
     )?;
     let mut weights: Vec<_> = (0..layers).map(|_| None).collect();
-    let mut report = json!({"executed_blocks":layers,"grid":gen,"from_model_inputs":from_inputs,"attention":attention,"shared_prefix":shared_prefix,"stage_comparisons":{}});
+    let mut report = json!({"executed_blocks":layers,"grid":gen,"from_model_inputs":from_inputs,"attention":attention,"cutlass_fused_w8":fused_w8,"shared_prefix":shared_prefix,"stage_comparisons":{}});
     let (mut p, mut g, ep, eg, pc, gc, head_time) = if from_inputs {
         let stems = full_inputs::project(&runner, cp, &host, a, gen, pose, lengths, &mut report)?;
         (

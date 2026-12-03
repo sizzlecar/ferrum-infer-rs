@@ -55,22 +55,38 @@ impl VideoCudaRuntime {
     }
 
     pub(crate) fn open<F: VideoCudaFamily>(c: &VideoCudaRuntimeConfig) -> Result<F> {
+        Self::open_with(
+            c,
+            F::OPAQUE_MEMORY_PROFILE,
+            F::MAXIMUM_STREAMS,
+            F::configure_device,
+            F::register_providers,
+        )
+    }
+
+    pub(crate) fn open_with<T>(
+        c: &VideoCudaRuntimeConfig,
+        opaque_memory_profile: &'static str,
+        maximum_streams: usize,
+        configure_device: impl FnOnce(&mut CudaDeviceRuntimeConfig) -> Result<()>,
+        register_providers: impl FnOnce(Self, &VideoCudaRuntimeConfig) -> Result<T>,
+    ) -> Result<T> {
         c.validate()?;
         let mut device = cuda_tensor_runtime_config(
             c.device,
             DeviceId::new(format!("device.cuda.{}", c.device))?,
         )?;
-        F::configure_device(&mut device)?;
+        configure_device(&mut device)?;
         let runtime = Arc::new(CudaDeviceRuntime::new_tensor_eager_with_options(
             CudaTensorRuntimeConfig {
                 device,
                 usable_memory_bytes: c.device_bytes,
                 bootstrap_memory_bytes: c.bootstrap_bytes,
                 stream_memory_bytes: c.stream_bytes,
-                maximum_streams: F::MAXIMUM_STREAMS,
+                maximum_streams,
                 maximum_in_flight_per_stream: 1,
                 maximum_commands_per_submission: c.maximum_commands_per_submission,
-                opaque_memory_profile: F::OPAQUE_MEMORY_PROFILE.into(),
+                opaque_memory_profile: opaque_memory_profile.into(),
             },
             CudaTensorRuntimeOptions {
                 pinned_tensor_input_bytes: c.pinned_tensor_input_bytes,
@@ -109,7 +125,7 @@ impl VideoCudaRuntime {
         )?
         .with_execution_order(c.execution_order);
         let capacity = DeviceCapacityOwner::open(runtime.descriptor(), c.device_bytes)?;
-        F::register_providers(
+        register_providers(
             Self {
                 capacity,
                 device_bytes: c.device_bytes,

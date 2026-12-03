@@ -4,7 +4,6 @@ mod assets;
 mod conditioning;
 mod conditioning_diagnostics;
 mod continuous;
-mod convrot_output;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 mod directory;
@@ -28,6 +27,7 @@ mod tests;
 mod text;
 mod trace;
 mod vision;
+pub use crate::ConvRotOutputPolicy as PH3ImageConvRotOutputPolicy;
 pub use assets::{PH3ImageAssetLimits, PH3ImageAssets, PH3ImageMetadata, PH3ImageSources};
 pub use conditioning_diagnostics::{
     PH3ImageMainTextObservation, PH3ImageMainTextObserver, PH3ImageMainTextTap,
@@ -36,7 +36,6 @@ pub use conditioning_diagnostics::{
 };
 #[cfg(test)]
 pub(in crate::image_generation) use continuous::clean_decoder_admission;
-pub use convrot_output::PH3ImageConvRotOutputPolicy;
 pub use directory::PH3ImageArchivePaths;
 pub use dit_input_diagnostics::{PH3ImageDitInputObservation, PH3ImageDitInputObserver};
 pub use edit_noise::PH3ImageEditNoisePolicy;

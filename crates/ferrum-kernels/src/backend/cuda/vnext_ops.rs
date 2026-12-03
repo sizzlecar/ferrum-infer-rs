@@ -620,6 +620,20 @@ pub fn cuda_tensor_runtime_config_enable_cutlass_fused_f32(
     Ok(())
 }
 
+/// The compiled CUTLASS unit provides the biased BF16 ABI and binds the two
+/// source-matched providers used by the Wan MLP and attention projections.
+pub fn cuda_cutlass_int8_fused_output_has_bias() -> bool {
+    cfg!(all(
+        feature = "cuda-cutlass-int8-fused-output",
+        ferrum_native_int8_output_bias
+    )) && [
+        ferrum_runtime::COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID,
+        ferrum_runtime::COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID,
+    ]
+    .into_iter()
+    .all(crate::native_ops::cutlass_int8_fused_output::compiled_binding_matches)
+}
+
 /// Enable ConvRot's separately locked fused INT8 output implementation. The
 /// operation contracts and numerical profiles remain unchanged.
 pub fn cuda_tensor_runtime_config_enable_cutlass_int8_fused_output(
@@ -941,7 +955,34 @@ pub fn cuda_vnext_tensor_providers_with_cudnn_selection<'a>(
     vendor: &[CudaCudnnOperation],
     selected: &[CudaTensorOperation],
 ) -> Result<Vec<Box<dyn OperationProvider<CudaDeviceRuntime>>>, CudaDeviceRuntimeError> {
-    tensor_silu::providers_with_cudnn_selection(runtime, config.into(), policy, vendor, selected)
+    tensor_silu::providers_with_cudnn_selection(
+        runtime,
+        config.into(),
+        policy,
+        vendor,
+        selected,
+        None,
+    )
+}
+
+/// Use the pinned CUTLASS BF16 output epilogue for the selected ConvRot projections,
+/// sharing the original tensor module and cuDNN owner with the other operators.
+pub fn cuda_vnext_tensor_providers_with_cudnn_and_fused_convrot<'a>(
+    runtime: &CudaDeviceRuntime,
+    config: impl Into<super::vnext_runtime::CudnnLibrarySelection<'a>>,
+    policy: Option<super::vnext_runtime::CudnnSdpaPlanPolicy>,
+    vendor: &[CudaCudnnOperation],
+    selected: &[CudaTensorOperation],
+    convrot: Option<&CudaConvRotFusedOutputConfig>,
+) -> Result<Vec<Box<dyn OperationProvider<CudaDeviceRuntime>>>, CudaDeviceRuntimeError> {
+    tensor_silu::providers_with_cudnn_selection(
+        runtime,
+        config.into(),
+        policy,
+        vendor,
+        selected,
+        convrot,
+    )
 }
 
 /// Opt-in segmented cuDNN SDPA alongside the selected native operations and

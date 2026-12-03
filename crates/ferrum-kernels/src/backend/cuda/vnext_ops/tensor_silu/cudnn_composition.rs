@@ -103,12 +103,21 @@ pub(crate) fn providers(
     policy: Option<CudnnSdpaPlanPolicy>,
     vendor: &[CudaCudnnOperation],
     selected: &[CudaTensorOperation],
+    convrot: Option<&CudaConvRotFusedOutputConfig>,
 ) -> Result<Vec<Box<dyn OperationProvider<CudaDeviceRuntime>>>, CudaDeviceRuntimeError> {
     validate(runtime.descriptor(), policy, vendor, selected)?;
-    let descriptors = if selected.is_empty() {
+    if let Some(config) = convrot {
+        config.validate()?;
+    }
+    let ordinary = selected
+        .iter()
+        .copied()
+        .filter(|op| convrot.is_none() || !comfy_convrot::supports_fused_operation(*op))
+        .collect::<Vec<_>>();
+    let descriptors = if ordinary.is_empty() {
         Vec::new()
     } else {
-        selection::runtime_descriptors(runtime, selected)?
+        selection::runtime_descriptors(runtime, &ordinary)?
     };
     let owner = CudaCudnnOwner::new(runtime, config)?;
     let cache = policy
@@ -116,6 +125,11 @@ pub(crate) fn providers(
         .transpose()?;
     let kernels = RetainedFunctions::load(runtime)?;
     let mut providers = selection::providers_from_descriptors(descriptors, &kernels);
+    if let Some(config) = convrot {
+        providers.extend(comfy_convrot::fused_providers(
+            runtime, &kernels, config, selected,
+        )?);
+    }
     for op in vendor {
         let cache = || {
             cache

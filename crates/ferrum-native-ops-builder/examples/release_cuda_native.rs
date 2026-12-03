@@ -382,6 +382,17 @@ fn validate_catalog_extension(
             "provider.cuda.comfy_convrot_w8a8.swiglu_f32.bf16.cutlass_int8_fused_output",
         ),
     ];
+    let gelu = (
+        "operation.comfy_convrot_w8a8.gelu_tanh.bias.bf16",
+        "provider.cuda.comfy_convrot_w8a8.gelu_tanh.bias.bf16.cutlass_int8_fused_output",
+    );
+    if combined
+        .providers
+        .iter()
+        .any(|row| row.provider_id == gelu.1)
+    {
+        additions.push(gelu);
+    }
     if matches!(architecture, Architecture::Sm120) {
         additions.extend_from_slice(fast_h3::PROVIDERS);
     }

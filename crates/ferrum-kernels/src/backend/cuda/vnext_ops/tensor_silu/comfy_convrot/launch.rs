@@ -118,6 +118,7 @@ fn enqueue_rows(
         // the enclosing command. Failure after enqueue never retries another path.
         return unsafe {
             prepared.run(
+                m,
                 quantized,
                 weight,
                 row_scales,

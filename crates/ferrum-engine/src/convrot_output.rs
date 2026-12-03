@@ -4,7 +4,7 @@ use anyhow::{ensure, Result};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PH3ImageConvRotOutputPolicy {
+pub enum ConvRotOutputPolicy {
     /// Use the locked fused implementation when available. Unsupported BF16
     /// geometries and all F32 outputs retain the separate epilogue.
     #[default]
@@ -14,7 +14,7 @@ pub enum PH3ImageConvRotOutputPolicy {
     /// each admitted provider implementation.
     CutlassFused,
 }
-impl PH3ImageConvRotOutputPolicy {
+impl ConvRotOutputPolicy {
     /// Declared static native allowance inside the existing total ceiling.
     /// This is not a measurement of module size or process peak memory.
     pub fn additional_opaque_bytes(self) -> u64 {
@@ -44,21 +44,14 @@ mod tests {
     use super::*;
     #[test]
     fn selection_requires_capability_and_preserves_explicit_baseline() {
-        assert!(!PH3ImageConvRotOutputPolicy::Auto.resolve(false).unwrap());
-        assert!(PH3ImageConvRotOutputPolicy::Auto.resolve(true).unwrap());
-        assert!(!PH3ImageConvRotOutputPolicy::Separate.resolve(true).unwrap());
-        assert!(PH3ImageConvRotOutputPolicy::CutlassFused
-            .resolve(false)
-            .is_err());
-        assert!(PH3ImageConvRotOutputPolicy::CutlassFused
-            .resolve(true)
-            .unwrap());
+        assert!(!ConvRotOutputPolicy::Auto.resolve(false).unwrap());
+        assert!(ConvRotOutputPolicy::Auto.resolve(true).unwrap());
+        assert!(!ConvRotOutputPolicy::Separate.resolve(true).unwrap());
+        assert!(ConvRotOutputPolicy::CutlassFused.resolve(false).is_err());
+        assert!(ConvRotOutputPolicy::CutlassFused.resolve(true).unwrap());
+        assert_eq!(ConvRotOutputPolicy::Separate.additional_opaque_bytes(), 0);
         assert_eq!(
-            PH3ImageConvRotOutputPolicy::Separate.additional_opaque_bytes(),
-            0
-        );
-        assert_eq!(
-            PH3ImageConvRotOutputPolicy::Auto.additional_opaque_bytes(),
+            ConvRotOutputPolicy::Auto.additional_opaque_bytes(),
             if cfg!(feature = "cuda-cutlass-int8-fused-output") {
                 64 << 20
             } else {

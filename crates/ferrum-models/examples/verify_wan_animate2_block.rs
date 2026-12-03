@@ -123,12 +123,13 @@ fn main() -> Result<()> {
             || a == "--shared-prefix-from-inputs"
     }) {
         let [_, model, capture, cudnn, layers, options @ ..] = args.as_slice() else {
-            anyhow::bail!("usage: verify_wan_animate2_block --full|--from-inputs|--resident-from-inputs|--shared-prefix-from-inputs DIT.safetensors COLD.safetensors CUDNN_LIBRARY LAYERS [--ffn-chunk-rows ROWS] [--attention bf16_sdpa|sage_dense_v1]");
+            anyhow::bail!("usage: verify_wan_animate2_block --full|--from-inputs|--resident-from-inputs|--shared-prefix-from-inputs DIT.safetensors COLD.safetensors CUDNN_LIBRARY LAYERS [--ffn-chunk-rows ROWS] [--attention bf16_sdpa|sage_dense_v1] [--convrot-output separate|cutlass_fused]");
         };
         let cp = WanAnimate2Checkpoint::new(Arc::new(open(Path::new(model))?))?;
         let layers = layers.to_str().context("invalid layer count")?.parse()?;
         let mut chunk_rows = None;
         let mut attention = None;
+        let mut fused_w8 = None;
         for option in options.chunks(2) {
             let [name, value] = option else {
                 anyhow::bail!("expected a value for the final option");
@@ -137,6 +138,13 @@ fn main() -> Result<()> {
             match name.to_str() {
                 Some("--ffn-chunk-rows") if chunk_rows.is_none() => {
                     chunk_rows = Some(value.parse()?)
+                }
+                Some("--convrot-output") if fused_w8.is_none() => {
+                    fused_w8 = Some(match value {
+                        "separate" => false,
+                        "cutlass_fused" => true,
+                        _ => anyhow::bail!("unsupported ConvRot output {value}"),
+                    });
                 }
                 Some("--attention") if attention.is_none() => {
                     attention = Some(serde_json::from_value(serde_json::Value::String(
@@ -159,6 +167,7 @@ fn main() -> Result<()> {
                     shared_prefix: args[0] == "--shared-prefix-from-inputs",
                     chunk_rows,
                     attention: attention.unwrap_or_default(),
+                    fused_w8: fused_w8.unwrap_or(false),
                 },
             )?
         );

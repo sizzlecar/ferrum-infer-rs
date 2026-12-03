@@ -40,6 +40,14 @@
       ]
     },
     {
+      "operation_id": "operation.comfy_convrot_w8a8.gelu_tanh.bias.bf16",
+      "provider_id": "provider.cuda.comfy_convrot_w8a8.gelu_tanh.bias.bf16.cutlass_int8_fused_output",
+      "entrypoints": [
+        "ferrum_int8_fused_output_prepare_bias_v1",
+        "ferrum_int8_fused_output_run_bias_v1"
+      ]
+    },
+    {
       "operation_id": "operation.comfy_convrot_w8a8.swiglu_f32.bf16",
       "provider_id": "provider.cuda.comfy_convrot_w8a8.swiglu_f32.bf16.cutlass_int8_fused_output",
       "entrypoints": [

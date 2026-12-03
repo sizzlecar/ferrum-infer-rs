@@ -9,10 +9,11 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 pub const CAPABILITY_ID: &str = "capability.cuda.convrot.cutlass_int8_fused_output";
-pub const OPERATION_IDS: [&str; 5] = [
+pub const OPERATION_IDS: [&str; 6] = [
     COMFY_CONVROT_W4A8_BF16_OPERATION_ID,
     COMFY_CONVROT_W8A8_BF16_OPERATION_ID,
     COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID,
+    COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID,
     COMFY_CONVROT_SWIGLU_F32_W4A8_BF16_OPERATION_ID,
     COMFY_CONVROT_SWIGLU_F32_W8A8_BF16_OPERATION_ID,
 ];
@@ -57,6 +58,29 @@ pub fn source_declaration_fingerprint() -> String {
     ])
 }
 
+/// Compare the implementation that this checkout will actually register with
+/// the binding embedded in its compiled native package.
+#[cfg(feature = "cuda")]
+pub(crate) fn compiled_binding_matches(operation: &str) -> bool {
+    let device =
+        DeviceId::new("device.cuda.source_declaration").expect("valid declaration device id");
+    let Ok(expected) = descriptor_for(&device, operation) else {
+        return false;
+    };
+    super::compiled_native_operator_artifacts()
+        .iter()
+        .any(|artifact| {
+            artifact.operator
+                == ferrum_native_ops::cutlass_int8_fused_output::CUTLASS_INT8_FUSED_OUTPUT_OPERATOR
+                && artifact.operation_bindings.iter().any(|binding| {
+                    binding.operation_id == operation
+                        && binding.provider_id == expected.provider_id().as_str()
+                        && binding.provider_implementation_fingerprint
+                            == expected.provider_implementation_fingerprint()
+                })
+        })
+}
+
 pub fn provider_descriptor(
     device: &DeviceDescriptor,
     operation_id: &str,
@@ -90,6 +114,12 @@ fn declaration(
             "resource-estimator.cuda.comfy_convrot_w8a8.bias.bf16.cutlass_int8_fused_output",
             4,
         )),
+        COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID => Ok((
+            comfy_convrot_gelu_tanh_w8a8_bias_bf16_contract()?,
+            "provider.cuda.comfy_convrot_w8a8.gelu_tanh.bias.bf16.cutlass_int8_fused_output",
+            "resource-estimator.cuda.comfy_convrot_w8a8.gelu_tanh.bias.bf16.cutlass_int8_fused_output",
+            4,
+        )),
         COMFY_CONVROT_SWIGLU_F32_W4A8_BF16_OPERATION_ID => Ok((
             comfy_convrot_swiglu_f32_w4a8_bf16_contract()?,
             "provider.cuda.comfy_convrot_w4a8.swiglu_f32.bf16.cutlass_int8_fused_output",
@@ -117,6 +147,9 @@ fn descriptor_for(
         COMFY_CONVROT_W4A8_BF16_OPERATION_ID => COMFY_CONVROT_W4A8_BF16_CAPABILITY_ID,
         COMFY_CONVROT_W8A8_BF16_OPERATION_ID => COMFY_CONVROT_W8A8_BF16_CAPABILITY_ID,
         COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID => COMFY_CONVROT_W8A8_BIAS_BF16_CAPABILITY_ID,
+        COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID => {
+            COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_CAPABILITY_ID
+        }
         COMFY_CONVROT_SWIGLU_F32_W4A8_BF16_OPERATION_ID => {
             COMFY_CONVROT_SWIGLU_F32_W4A8_BF16_CAPABILITY_ID
         }

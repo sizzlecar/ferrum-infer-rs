@@ -142,6 +142,7 @@ impl Default for WanPoseCacheConfig {
 pub struct WanPipelineOptions {
     pub sampling: WanSamplingConfig,
     pub attention: ferrum_types::WanAttentionProfile,
+    pub convrot_output_policy: crate::ConvRotOutputPolicy,
     pub pose_cache: WanPoseCacheConfig,
     pub retain_dit_between_requests: bool,
     /// Maximum token rows processed by each feed-forward projection tile.
@@ -152,6 +153,7 @@ impl Default for WanPipelineOptions {
         Self {
             sampling: Default::default(),
             attention: Default::default(),
+            convrot_output_policy: crate::ConvRotOutputPolicy::Separate,
             pose_cache: Default::default(),
             retain_dit_between_requests: true,
             feed_forward_chunk_rows: None,
@@ -255,6 +257,21 @@ impl WanGeometryProfiles {
 #[cfg(test)]
 mod pin_tests {
     use super::*;
+    #[test]
+    fn convrot_output_is_separate_until_selected() {
+        let old: WanPipelineOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            old.convrot_output_policy,
+            crate::ConvRotOutputPolicy::Separate
+        );
+        let fused: WanPipelineOptions =
+            serde_json::from_str(r#"{"convrot_output_policy":"cutlass_fused"}"#).unwrap();
+        assert_eq!(
+            fused.convrot_output_policy,
+            crate::ConvRotOutputPolicy::CutlassFused
+        );
+    }
+
     #[test]
     fn cpu_cache_provisions_only_its_explicit_host_budget() {
         let mut cuda = crate::video_generation::VideoCudaRuntimeConfig::rtx5090(

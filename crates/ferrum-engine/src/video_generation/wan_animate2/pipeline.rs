@@ -163,7 +163,11 @@ pub fn open_with_profiles(
     codec: VideoInputCodec,
 ) -> Result<VideoPipeline, ConditioningFailure> {
     let config = profiles.cuda_config(options, config)?;
-    let mut cuda = WanCudaComposition::with_attention(&config, options.attention)?;
+    let mut cuda = WanCudaComposition::with_policies(
+        &config,
+        options.attention,
+        options.convrot_output_policy,
+    )?;
     cuda.feed_forward_chunk_rows = options.feed_forward_chunk_rows;
     let cuda = Arc::new(cuda);
     let actor = TensorSerialActor::new(cuda.device.runtime.clone())

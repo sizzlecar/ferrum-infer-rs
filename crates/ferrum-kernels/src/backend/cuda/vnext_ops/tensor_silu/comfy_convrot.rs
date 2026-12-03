@@ -45,6 +45,14 @@ fn fused_storage(operation: CudaTensorOperation) -> Option<Storage> {
         CudaTensorOperation::ComfyConvRotW8A8 => Some(Storage::RotatedI8),
         #[cfg(ferrum_native_int8_output_bias)]
         CudaTensorOperation::ComfyConvRotW8A8Bias => Some(Storage::BiasedRotatedI8),
+        #[cfg(ferrum_native_int8_output_bias)]
+        CudaTensorOperation::ComfyConvRotGeluTanhW8A8Bias
+            if crate::native_ops::cutlass_int8_fused_output::compiled_binding_matches(
+                COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID,
+            ) =>
+        {
+            Some(Storage::GeluTanhBiasedRotatedI8)
+        }
         CudaTensorOperation::ComfyConvRotSwiGluF32W4A8 => Some(Storage::SwiGluCodebookW4),
         CudaTensorOperation::ComfyConvRotSwiGluF32W8A8 => Some(Storage::SwiGluRotatedI8),
         _ => None,
@@ -492,13 +500,8 @@ impl OperationResourceEstimator for Provider {
         {
             return Err(invalid("estimator received another operation"));
         }
-        let mut shape = geometry(
-            self.storage,
-            request.values(),
-            request.attributes(),
-            self.native.is_none(),
-        )
-        .map_err(invalid)?;
+        let mut shape =
+            geometry(self.storage, request.values(), request.attributes()).map_err(invalid)?;
         let prepared = self
             .native
             .as_ref()
@@ -579,7 +582,6 @@ impl Provider {
             self.storage,
             participant.bindings(),
             participant.attributes(),
-            self.native.is_none(),
         )?;
         let prepared = if let Some(native) = &self.native {
             let prepared = invocation
@@ -677,7 +679,6 @@ fn geometry(
     storage: Storage,
     bindings: &[ResolvedValueBinding],
     attributes: &BTreeMap<AttributeId, SemanticValue>,
-    ordinary: bool,
 ) -> Result<Shape, String> {
     if bindings.len() != storage.inputs() + 1 || attributes.len() != 2 {
         return Err(
@@ -757,11 +758,10 @@ fn geometry(
             };
             // These BF16 projections consume complete rows independently. Reuse the
             // admitted scratch on the same CUDA stream without adding graph values.
-            let launch_rows = if ordinary
-                && matches!(
-                    storage,
-                    Storage::BiasedRotatedI8 | Storage::GeluTanhBiasedRotatedI8
-                ) {
+            let launch_rows = if matches!(
+                storage,
+                Storage::BiasedRotatedI8 | Storage::GeluTanhBiasedRotatedI8
+            ) {
                 geometry.rows().min(4096)
             } else {
                 geometry.rows()
