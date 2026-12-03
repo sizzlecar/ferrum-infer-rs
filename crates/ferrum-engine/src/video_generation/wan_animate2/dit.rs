@@ -359,8 +359,7 @@ impl WanDit {
         )?;
         let bytes = output(&head, projection::HEAD_OUTPUT)?;
         io::unpack_velocity(g, io::bf16_values(&bytes).map_err(invalid)?, dst).map_err(invalid)?;
-        if let Some(pass) = selection {
-            pass.commit()?;
+        if selection.map(|pass| pass.commit()).transpose()?.is_some() {
             tracing::debug!(
                 target: "ferrum_engine::wan_pose_cache",
                 run = %init.run_id.as_str(),
