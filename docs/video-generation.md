@@ -100,8 +100,13 @@ that every combination fits the configured memory budget.
 ## HTTP jobs
 
 The `ferrum-video-jobs-v1` protocol is asynchronous. Submit JSON to
-`POST /v1/videos` with the required fields below. `data_url` contains the actual
-base64-encoded file; the server does not fetch external URLs.
+`POST /v1/videos` with the required fields below. Supply each ordered reference
+as a base64 data URL in `data_url` or an HTTP(S) address in `url`. A presigned
+S3 URL works directly. The server downloads under its configured ingress timeout
+and media byte limits, validates each redirect, and checks the resulting bytes
+using the same media pipeline as uploaded data. The default destination policy
+allows public addresses. Operators can additionally trust their configured
+object-storage endpoint and public delivery base, including a path prefix.
 
 ```json
 {

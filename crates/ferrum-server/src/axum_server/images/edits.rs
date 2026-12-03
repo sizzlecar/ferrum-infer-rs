@@ -3,6 +3,7 @@
 //! grows under Host admission and is compacted to its actual encoded length
 //! before entering the worker queue.
 
+use super::super::media_url::{self, MediaUrlPolicy};
 use super::*;
 use axum::extract::{
     multipart::{Field, MultipartRejection},
@@ -12,6 +13,7 @@ use ferrum_engine::image_generation::ImageEditRequest;
 use ferrum_models::qwen_image21::image_input::ImageInputLimits;
 use ferrum_runtime::{HostMemoryAccount, HostMemoryClass, ManagedHostBytes};
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 pub(in crate::axum_server) fn edit_body_limit(maximum_images: usize) -> usize {
     maximum_images
@@ -49,6 +51,7 @@ pub(in crate::axum_server) async fn edits_handler(
         multipart,
         images.service.host_account(),
         images.service.maximum_reference_images(),
+        &images.media_urls,
     )
     .await?;
     let image = inputs.remove(0);
@@ -88,7 +91,9 @@ async fn parse_images(
     mut multipart: Multipart,
     host: &HostMemoryAccount,
     maximum_images: usize,
+    policy: &MediaUrlPolicy,
 ) -> Result<(ImageRequest, Vec<ManagedHostBytes>), ServerError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     let mut seen = BTreeSet::new();
     let mut model = None;
     let mut prompt = None;
@@ -124,16 +129,18 @@ async fn parse_images(
                     "reference image count exceeds the loaded generator capability",
                 ));
             }
-            if field
-                .content_type()
-                .is_some_and(|mime| mime != "image/png" && mime != "application/octet-stream")
-            {
+            if field.content_type().is_some_and(|mime| {
+                mime != "image/png"
+                    && mime != "application/octet-stream"
+                    && !(field.file_name().is_none()
+                        && mime.split(';').next() == Some("text/plain"))
+            }) {
                 return Err(ServerError::unsupported_feature(
                     "image input must be a static RGB/RGBA8 PNG",
                     Some("image"),
                 ));
             }
-            images.push(read_image(&mut field, host).await?);
+            images.push(read_image(&mut field, host, policy, deadline).await?);
         } else {
             if field.file_name().is_some() {
                 return Err(invalid("text field cannot be a file"));
@@ -171,13 +178,15 @@ async fn parse(
     multipart: Multipart,
     host: &HostMemoryAccount,
 ) -> Result<(ImageRequest, ManagedHostBytes), ServerError> {
-    let (wire, mut images) = parse_images(multipart, host, 1).await?;
+    let (wire, mut images) = parse_images(multipart, host, 1, &MediaUrlPolicy::default()).await?;
     Ok((wire, images.remove(0)))
 }
 
 async fn read_image(
     field: &mut Field<'_>,
     host: &HostMemoryAccount,
+    policy: &MediaUrlPolicy,
+    deadline: tokio::time::Instant,
 ) -> Result<ManagedHostBytes, ServerError> {
     let maximum = ImageInputLimits::default().maximum_encoded_bytes();
     let mut backing: Option<ferrum_runtime::ManagedHostBuffer> = None;
@@ -211,6 +220,18 @@ async fn read_image(
     }
     let backing = backing.ok_or_else(|| invalid("image input is empty"))?;
     if !backing.as_ref()[..count].starts_with(b"\x89PNG\r\n\x1a\n") {
+        if field.file_name().is_none() && count <= media_url::MAX_URL_BYTES {
+            let text = std::str::from_utf8(&backing.as_ref()[..count])
+                .map_err(|_| invalid("expected PNG or HTTP(S) reference URL"))?;
+            let url = media_url::parse_http(text)?;
+            drop(backing);
+            let image = policy
+                .download(url, host, maximum, deadline, Duration::from_secs(15))
+                .await?;
+            if image.bytes().starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Ok(image);
+            }
+        }
         return Err(ServerError::unsupported_feature(
             "image input is not PNG",
             Some("image"),

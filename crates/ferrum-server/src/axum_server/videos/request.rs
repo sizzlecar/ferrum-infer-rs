@@ -1,7 +1,11 @@
+use super::super::media_url;
 use super::*;
 use axum::{extract::Request, http::header};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use ferrum_engine::video_generation::{VideoGenerationRequest, VideoReference, VideoReferenceKind};
+use ferrum_engine::video_generation::{
+    VideoGenerationParameters, VideoGenerationRequest, VideoMotionControl, VideoReference,
+    VideoReferenceKind,
+};
 use ferrum_models::audio_input::WaveAudioPlan;
 use ferrum_models::image_input::{ImageInputError, ManagedRgba8Image};
 use ferrum_runtime::{HostMemoryAccount, HostMemoryClass, ManagedHostBuffer, ManagedHostBytes};
@@ -44,7 +48,7 @@ struct Reference<'a> {
 struct MediaReference<'a> {
     #[serde(rename = "type")]
     kind: VideoReferenceKind,
-    #[serde(borrow)]
+    #[serde(borrow, alias = "url")]
     data_url: Cow<'a, str>,
 }
 
@@ -56,6 +60,7 @@ pub(super) async fn read(
     Ingress {
         host: videos.service.host_account().clone(),
         config: videos.config.clone(),
+        media_urls: videos.media_urls.clone(),
         model: videos.model_name.clone(),
         slot,
         closing: videos.shutdown_signal.subscribe(),
@@ -66,7 +71,9 @@ pub(super) async fn read(
 
 /// Owns admission through upload and blocking media validation. Cancelling or
 /// timing out an upload drops both its original slot and partial Host backing.
+#[derive(Clone)]
 struct Ingress {
+    media_urls: media_url::MediaUrlPolicy,
     host: HostMemoryAccount,
     config: VideoHttpConfig,
     model: Arc<str>,
@@ -78,30 +85,98 @@ impl Ingress {
         self,
         request: Request,
     ) -> Result<(VideoGenerationRequest, Arc<OwnedSemaphorePermit>), ServerError> {
-        let Self {
-            host,
-            config,
-            model,
-            slot,
-            closing,
-        } = self;
+        let deadline = tokio::time::Instant::now() + self.config.upload_timeout;
         let body = read_body(
             request,
-            &host,
-            config.maximum_body_bytes,
-            config.upload_idle_timeout,
-            config.upload_timeout,
-            closing,
+            &self.host,
+            self.config.maximum_body_bytes,
+            self.config.upload_idle_timeout,
+            self.config.upload_timeout,
+            self.closing.clone(),
         )
         .await?;
-        // Actual PNG validation is CPU work. The original ingress slot and Host
-        // backing remain in this task even if the HTTP caller disconnects.
-        tokio::task::spawn_blocking(move || {
-            let input = parse(body, &host, &config, &model)?;
-            Ok((input, slot))
-        })
-        .await
-        .map_err(internal)?
+        let validation = self.clone();
+        let input = tokio::task::spawn_blocking(move || prepare_json(body, &validation))
+            .await
+            .map_err(internal)??;
+        let mut references = self
+            .resolve_references(input.media, &input.parameters, deadline)
+            .await?;
+        let motion_control = input
+            .motion
+            .map(|m| {
+                m.try_map_anchor(|()| {
+                    references
+                        .pop()
+                        .map(|r| r.bytes().clone())
+                        .ok_or_else(|| internal("missing validated motion anchor"))
+                })
+            })
+            .transpose()?;
+        Ok((
+            VideoGenerationRequest {
+                parameters: input.parameters,
+                references,
+                motion_control,
+            },
+            self.slot,
+        ))
+    }
+
+    async fn resolve_references(
+        &self,
+        inputs: Vec<MediaInput>,
+        parameters: &VideoGenerationParameters,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<VideoReference>, ServerError> {
+        let mut remaining = self.config.maximum_body_bytes;
+        let mut references = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let (kind, bytes) = match input {
+                MediaInput::Encoded(kind, bytes) => (kind, bytes),
+                MediaInput::Url(kind, url) => {
+                    let maximum = encoded_limit(kind, &self.config).min(remaining);
+                    if maximum == 0 {
+                        return Err(invalid(
+                            "reference payloads exceed configured request limit",
+                        ));
+                    }
+                    let mut closing = self.closing.clone();
+                    if *closing.borrow() {
+                        return Err(ServerError::ServiceUnavailable(
+                            "video service is shutting down".into(),
+                        ));
+                    }
+                    let bytes = tokio::select! {
+                        biased;
+                        _=closing.changed()=>return Err(ServerError::ServiceUnavailable("video service is shutting down".into())),
+                        result=self.media_urls.download(url,&self.host,maximum,deadline,self.config.upload_idle_timeout)=>result?,
+                    };
+                    (kind, bytes)
+                }
+            };
+            if bytes.bytes().is_empty() || bytes.bytes().len() > encoded_limit(kind, &self.config) {
+                return Err(invalid("reference exceeds configured media limit"));
+            }
+            remaining = remaining
+                .checked_sub(bytes.bytes().len())
+                .ok_or_else(|| invalid("reference payloads exceed configured request limit"))?;
+            let validation = self.clone();
+            let parameters = parameters.clone();
+            let reference = tokio::task::spawn_blocking(move || {
+                validate_reference(
+                    &validation.host,
+                    &validation.config,
+                    &parameters,
+                    kind,
+                    bytes,
+                )
+            })
+            .await
+            .map_err(internal)??;
+            references.push(reference);
+        }
+        Ok(references)
     }
 }
 
@@ -197,12 +272,31 @@ async fn read_body(
         .map_err(internal)
 }
 
-fn parse(
-    body: ManagedHostBytes,
-    host: &HostMemoryAccount,
-    config: &VideoHttpConfig,
-    model: &str,
-) -> Result<VideoGenerationRequest, ServerError> {
+enum MediaInput {
+    Encoded(VideoReferenceKind, ManagedHostBytes),
+    Url(VideoReferenceKind, reqwest::Url),
+}
+impl MediaInput {
+    fn from_url(
+        kind: VideoReferenceKind,
+        value: &str,
+        ingress: &Ingress,
+    ) -> Result<Self, ServerError> {
+        if value.starts_with("data:") {
+            return decode_data_url(&ingress.host, &ingress.config, kind, value)
+                .map(|bytes| Self::Encoded(kind, bytes));
+        }
+        media_url::parse_http(value).map(|url| Self::Url(kind, url))
+    }
+}
+struct ParsedVideo {
+    parameters: VideoGenerationParameters,
+    motion: Option<VideoMotionControl<()>>,
+    media: Vec<MediaInput>,
+}
+fn prepare_json(body: ManagedHostBytes, ingress: &Ingress) -> Result<ParsedVideo, ServerError> {
+    let config = &ingress.config;
+    let model = ingress.model.as_ref();
     let wire: Wire<'_> = serde_json::from_slice(body.bytes()).map_err(invalid)?;
     if wire.model != model {
         return Err(invalid("unknown video model"));
@@ -252,69 +346,61 @@ fn parse(
         .references
         .validate_kinds(media.iter().map(|r| r.kind))
         .map_err(invalid)?;
-    let mut references = Vec::with_capacity(media.len());
-    for reference in media {
-        references.push(decode_reference(
-            host,
-            config,
-            &parameters,
-            reference.kind,
-            &reference.data_url,
-        )?);
-    }
-    let motion_control = wire
+    let mut sources = media
+        .into_iter()
+        .map(|r| MediaInput::from_url(r.kind, &r.data_url, ingress))
+        .collect::<Result<Vec<_>, _>>()?;
+    let motion = wire
         .motion_control
-        .map(|motion| {
-            motion.try_map_anchor(|url| {
-                decode_reference(
-                    host,
-                    config,
-                    &parameters,
+        .map(|m| {
+            m.try_map_anchor(|url| {
+                sources.push(MediaInput::from_url(
                     VideoReferenceKind::Image,
-                    url.0.as_ref(),
-                )
-                .map(|r| r.bytes().clone())
+                    &url.0,
+                    ingress,
+                )?);
+                Ok::<_, ServerError>(())
             })
         })
         .transpose()?;
-    Ok(VideoGenerationRequest {
-        motion_control,
+    Ok(ParsedVideo {
         parameters,
-        references,
+        motion,
+        media: sources,
     })
 }
 
-fn decode_reference(
+fn encoded_limit(kind: VideoReferenceKind, config: &VideoHttpConfig) -> usize {
+    match kind {
+        VideoReferenceKind::Audio => config.audio_limits.maximum_encoded_bytes,
+        VideoReferenceKind::Image | VideoReferenceKind::Video => {
+            config.image_limits.maximum_encoded_bytes()
+        }
+    }
+}
+fn decode_data_url(
     host: &HostMemoryAccount,
     config: &VideoHttpConfig,
-    parameters: &ferrum_engine::video_generation::VideoGenerationParameters,
     kind: VideoReferenceKind,
     data_url: &str,
-) -> Result<VideoReference, ServerError> {
-    let (encoded, byte_limit) = match kind {
-        VideoReferenceKind::Image => (
-            data_url.strip_prefix("data:image/png;base64,"),
-            config.image_limits.maximum_encoded_bytes(),
-        ),
-        VideoReferenceKind::Audio => (
-            data_url
-                .strip_prefix("data:audio/wav;base64,")
-                .or_else(|| data_url.strip_prefix("data:audio/x-wav;base64,")),
-            config.audio_limits.maximum_encoded_bytes,
-        ),
-        VideoReferenceKind::Video => (
-            [
-                "data:video/mp4;base64,",
-                "data:video/webm;base64,",
-                "data:video/quicktime;base64,",
-                "data:video/x-matroska;base64,",
-            ]
-            .into_iter()
-            .find_map(|prefix| data_url.strip_prefix(prefix)),
-            config.image_limits.maximum_encoded_bytes(),
-        ),
+) -> Result<ManagedHostBytes, ServerError> {
+    let encoded = match kind {
+        VideoReferenceKind::Image => data_url.strip_prefix("data:image/png;base64,"),
+        VideoReferenceKind::Audio => data_url
+            .strip_prefix("data:audio/wav;base64,")
+            .or_else(|| data_url.strip_prefix("data:audio/x-wav;base64,")),
+
+        VideoReferenceKind::Video => [
+            "data:video/mp4;base64,",
+            "data:video/webm;base64,",
+            "data:video/quicktime;base64,",
+            "data:video/x-matroska;base64,",
+        ]
+        .into_iter()
+        .find_map(|prefix| data_url.strip_prefix(prefix)),
     };
-    let encoded = encoded.ok_or_else(|| invalid("reference requires a matching PNG, video container or WAVE base64 data URL; remote URLs and paths are not fetched"))?;
+    let encoded = encoded.ok_or_else(|| invalid("reference requires a matching PNG, video container or WAVE base64 data URL; unexpected inline media type"))?;
+    let byte_limit = encoded_limit(kind, config);
     let maximum = base64::decoded_len_estimate(encoded.len());
     // This estimate includes at most two padding bytes. The decoded extent
     // is checked separately; even temporary backing has original Host credit.
@@ -330,7 +416,15 @@ fn decode_reference(
     if length == 0 || length > byte_limit {
         return Err(invalid("encoded reference exceeds configured limit"));
     }
-    let encoded = decoded.freeze().slice(0..length).map_err(internal)?;
+    decoded.freeze().slice(0..length).map_err(internal)
+}
+fn validate_reference(
+    host: &HostMemoryAccount,
+    config: &VideoHttpConfig,
+    parameters: &VideoGenerationParameters,
+    kind: VideoReferenceKind,
+    encoded: ManagedHostBytes,
+) -> Result<VideoReference, ServerError> {
     // No image-shaped bytes are accepted on signature alone. The managed
     // decoder checks framing/CRC/static RGB(A)8 and admitted pixel bounds.
     // Pixels are discarded here; the worker later owns its actual model

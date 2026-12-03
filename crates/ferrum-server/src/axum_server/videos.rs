@@ -3,7 +3,7 @@
 //!
 //! `POST /v1/videos` takes JSON `model`, `prompt`, `seed`, `width`, `height`,
 //! `num_frames`, integer `fps`, and ordered `references` objects with `type`
-//! (`image`/`audio`) and `data_url` (PNG/WAVE). The legacy image-only
+//! (`image`/`video`/`audio`) and a `data_url` or HTTP(S) `url`. The legacy image-only
 //! `image_reference: [{image_url: "data:image/png;base64,..."}]` remains accepted
 //! as an alternative. Unknown controls and mixed representations are rejected.
 //! GET `/v1/videos/{id}` returns the original service request ID and one of
@@ -160,6 +160,7 @@ pub enum VideoPlanError {
 #[derive(Clone)]
 pub struct VideoHttpService {
     model_name: Arc<str>,
+    media_urls: super::MediaUrlPolicy,
     service: Arc<VideoService>,
     config: VideoHttpConfig,
     output_plan: VideoOutputPlanResolver,
@@ -177,6 +178,12 @@ struct Shutdown {
     error: Option<String>,
 }
 impl VideoHttpService {
+    /// Applies the server-configured trust boundary for remote reference media.
+    pub fn with_media_url_policy(mut self, policy: super::MediaUrlPolicy) -> Self {
+        self.media_urls = policy;
+        self
+    }
+
     pub fn new(
         model_name: impl Into<String>,
         service: impl Into<Arc<VideoService>>,
@@ -194,6 +201,7 @@ impl VideoHttpService {
         let (shutdown_signal, _) = tokio::sync::watch::channel(false);
         Ok(Self {
             model_name: model_name.into(),
+            media_urls: Default::default(),
             service: service.into(),
             output_plan,
             registry,

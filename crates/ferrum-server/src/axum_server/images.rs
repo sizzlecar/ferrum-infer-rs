@@ -50,6 +50,7 @@ pub struct ImageHttpConfig {
 #[derive(Clone)]
 pub struct ImageHttpService {
     model_name: Arc<str>,
+    media_urls: super::MediaUrlPolicy,
     service: Arc<ImageService>,
     config: ImageHttpConfig,
     output: OutputBudget,
@@ -67,6 +68,12 @@ struct ImageShutdownState {
 }
 
 impl ImageHttpService {
+    /// Applies the server-configured trust boundary for remote reference media.
+    pub fn with_media_url_policy(mut self, policy: super::MediaUrlPolicy) -> Self {
+        self.media_urls = policy;
+        self
+    }
+
     pub fn new(
         model_name: impl Into<String>,
         service: impl Into<Arc<ImageService>>,
@@ -97,6 +104,7 @@ impl ImageHttpService {
         let output = OutputBudget::new(config.output.clone())?;
         Ok(Self {
             model_name: model_name.into(),
+            media_urls: Default::default(),
             service,
             config,
             output,

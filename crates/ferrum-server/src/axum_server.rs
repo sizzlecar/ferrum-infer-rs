@@ -62,10 +62,12 @@ use uuid::Uuid;
 mod chat_stream;
 mod images;
 mod listener;
+mod media_url;
 mod output;
 mod profile_delivery;
 mod responses;
 mod videos;
+pub use media_url::MediaUrlPolicy;
 
 pub use images::{ImageHttpConfig, ImageHttpService};
 pub use listener::BoundHttpListener;
