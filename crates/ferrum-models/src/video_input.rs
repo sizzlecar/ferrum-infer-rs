@@ -477,6 +477,17 @@ impl ManagedGbrF32Image {
     pub fn height(&self) -> u32 {
         self.height
     }
+    pub(crate) fn rgb_at(&self, pixel: usize) -> [f32; 3] {
+        let pixels = self.width as usize * self.height as usize;
+        [2, 0, 1].map(|plane| {
+            let start = 4 * (plane * pixels + pixel);
+            f32::from_le_bytes(
+                self.bytes.bytes()[start..start + 4]
+                    .try_into()
+                    .expect("managed GBR float plane"),
+            )
+        })
+    }
     pub fn bytes(&self) -> &ManagedHostBytes {
         &self.bytes
     }

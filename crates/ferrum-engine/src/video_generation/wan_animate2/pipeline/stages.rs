@@ -87,7 +87,9 @@ fn condition(
     if cancelled.load(Ordering::Acquire) {
         return Ok(Outcome::Cancelled);
     }
-    let image = media.reference_image(host, limits).map_err(invalid)?;
+    let image = ferrum_models::video_input::VideoColorFrame::Rgba8(
+        media.reference_image(host, limits).map_err(invalid)?,
+    );
     let vision = cuda
         .encode_image(&assets.vision, &image, &init, lane)
         .map_err(fatal)?;
@@ -95,15 +97,16 @@ fn condition(
     if cancelled.load(Ordering::Acquire) {
         return Ok(Outcome::Cancelled);
     }
-    let driving_frame = match media
-        .driving()
-        .with_frames(1, host, cancelled, |frames| frames.read(0))
-    {
-        Err(e) if cancelled.load(Ordering::Acquire) && clean_cancel(&e) => {
-            return Ok(Outcome::Cancelled)
-        }
-        result => result.map_err(invalid)?,
-    };
+    let driving_frame =
+        match media
+            .driving()
+            .with_source_color_frames(1, host, cancelled, |frames| frames.read_color(0))
+        {
+            Err(e) if cancelled.load(Ordering::Acquire) && clean_cancel(&e) => {
+                return Ok(Outcome::Cancelled)
+            }
+            result => result.map_err(invalid)?,
+        };
     let pose_vision = cuda
         .encode_image(&assets.vision, &driving_frame, &pose_init, lane)
         .map_err(fatal)?;

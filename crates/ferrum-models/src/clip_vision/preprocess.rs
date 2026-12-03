@@ -67,13 +67,35 @@ pub fn preprocess_no_crop(
 ) -> Result<ManagedHostBytes> {
     image.validate_parent(host)?;
     let (width, height) = (image.width() as usize, image.height() as usize);
-    let class = HostMemoryClass::InputPreprocess;
-    let mut output = host.allocate_zeroed(class, PLANE * 3 * 4)?;
     let source = image.bytes().bytes();
-    let rgb = |x: usize, y: usize| {
+    preprocess_rgb(host, width, height, |x, y| {
         let i = (y * width + x) * 4;
         std::array::from_fn(|c| f32::from(source[i + c]) / 255.0)
-    };
+    })
+}
+
+pub(super) fn preprocess_float(
+    host: &HostMemoryAccount,
+    image: &crate::video_input::ManagedGbrF32Image,
+) -> Result<ManagedHostBytes> {
+    anyhow::ensure!(
+        host.owns(image.bytes()),
+        "CLIP driving frame belongs to another Host account"
+    );
+    let width = image.width() as usize;
+    preprocess_rgb(host, width, image.height() as usize, |x, y| {
+        image.rgb_at(y * width + x)
+    })
+}
+
+fn preprocess_rgb(
+    host: &HostMemoryAccount,
+    width: usize,
+    height: usize,
+    rgb: impl Fn(usize, usize) -> [f32; 3],
+) -> Result<ManagedHostBytes> {
+    let class = HostMemoryClass::InputPreprocess;
+    let mut output = host.allocate_zeroed(class, PLANE * 3 * 4)?;
     let mut store = |x: usize, y: usize, values: [f32; 3]| {
         for c in 0..3 {
             let byte = (255.0 * values[c]).clamp(0.0, 255.0).round_ties_even();

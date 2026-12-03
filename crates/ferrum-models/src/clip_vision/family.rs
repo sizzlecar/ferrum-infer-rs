@@ -58,7 +58,26 @@ impl ClipVisionFamily {
         host: &HostMemoryAccount,
         image: &crate::image_input::ManagedRgba8Image,
     ) -> anyhow::Result<ManagedHostTensor> {
-        let pixels = super::preprocess::preprocess_no_crop(host, image)?;
+        Self::preprocessed_input(host, super::preprocess::preprocess_no_crop(host, image)?)
+    }
+
+    pub fn video_frame_input(
+        host: &HostMemoryAccount,
+        frame: &crate::video_input::VideoColorFrame,
+    ) -> anyhow::Result<ManagedHostTensor> {
+        use crate::video_input::VideoColorFrame;
+        match frame {
+            VideoColorFrame::Rgba8(image) => Self::image_input(host, image),
+            VideoColorFrame::GbrPlanarF32(image) => {
+                Self::preprocessed_input(host, super::preprocess::preprocess_float(host, image)?)
+            }
+        }
+    }
+
+    fn preprocessed_input(
+        host: &HostMemoryAccount,
+        pixels: ManagedHostBytes,
+    ) -> anyhow::Result<ManagedHostTensor> {
         let nchw = bytemuck::try_cast_slice(pixels.bytes())
             .map_err(|_| anyhow::anyhow!("unaligned CLIP preprocessing buffer"))?;
         Self::patch_input(host, nchw)

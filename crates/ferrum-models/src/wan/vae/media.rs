@@ -75,16 +75,7 @@ impl WanVaeConfig {
                         "driving frame belongs to another Host account"
                     );
                     let (sw, sh) = (image.width() as usize, image.height() as usize);
-                    let pixels = sw * sh;
-                    let raw = image.bytes().bytes();
-                    write_rgb(sw, sh, width, height, plane, |p| {
-                        [2, 0, 1].map(|c| {
-                            let b = 4 * (c * pixels + p);
-                            f32::from_le_bytes(
-                                raw[b..b + 4].try_into().expect("managed GBR float plane"),
-                            )
-                        })
-                    })?;
+                    write_rgb(sw, sh, width, height, plane, |p| image.rgb_at(p))?;
                 }
             }
         }

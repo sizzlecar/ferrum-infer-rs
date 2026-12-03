@@ -8,8 +8,8 @@ use ferrum_execution::{
 use ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime;
 use ferrum_models::{
     clip_vision::{ClipVisionCheckpoint, ClipVisionConfig, ClipVisionFamily},
-    image_input::ManagedRgba8Image,
     umt5_text::Umt5XxlCheckpoint,
+    video_input::VideoColorFrame,
 };
 use ferrum_quantization::SafetensorsArchive;
 use ferrum_runtime::*;
@@ -170,7 +170,7 @@ impl WanCudaComposition {
     pub fn encode_image(
         &self,
         archive: &Arc<SafetensorsArchive>,
-        image: &ManagedRgba8Image,
+        image: &VideoColorFrame,
         init: &ComponentInitializationConfig,
         lane: &mut TensorSerialActor<CudaDeviceRuntime>,
     ) -> Result<ManagedHostTensor, ConditioningFailure> {
@@ -180,7 +180,7 @@ impl WanCudaComposition {
         let source = checkpoint
             .weight_source(&self.device.host)
             .map_err(|e| prep("CLIP weights", e))?;
-        let input = ClipVisionFamily::image_input(&self.device.host, image)
+        let input = ClipVisionFamily::video_frame_input(&self.device.host, image)
             .map_err(|e| prep("CLIP input", e))?;
         let output = self.encoder_forward(
             compiled,
