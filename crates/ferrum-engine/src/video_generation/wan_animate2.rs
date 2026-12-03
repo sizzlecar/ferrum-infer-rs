@@ -1,4 +1,9 @@
 //! Animate-2 media selection and output geometry for the shared video pipeline.
+#[cfg(feature = "cuda")]
+mod conditioning;
+#[cfg(feature = "cuda")]
+pub mod cuda;
+
 use super::{
     VideoAudioPolicy, VideoGenerationRequest, VideoGeometryDefaults, VideoReference,
     VideoReferenceLimits,

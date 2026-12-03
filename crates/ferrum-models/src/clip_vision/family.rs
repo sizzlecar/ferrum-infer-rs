@@ -53,6 +53,17 @@ impl ClipVisionFamily {
     ) -> anyhow::Result<ManagedHostTensor> {
         ClipVisionPatchPrecision::default().patch_input(host, nchw)
     }
+    /// Preprocess an admitted reference image with the frozen no-crop policy.
+    pub fn image_input(
+        host: &HostMemoryAccount,
+        image: &crate::image_input::ManagedRgba8Image,
+    ) -> anyhow::Result<ManagedHostTensor> {
+        let pixels = super::preprocess::preprocess_no_crop(host, image)?;
+        let nchw = bytemuck::try_cast_slice(pixels.bytes())
+            .map_err(|_| anyhow::anyhow!("unaligned CLIP preprocessing buffer"))?;
+        Self::patch_input(host, nchw)
+    }
+
     /// Retain the Core readback as a single-image [1,257,1280] hidden state.
     pub fn batched_output(output: &TensorExecutionOutput) -> Result<ManagedHostTensor, VNextError> {
         batched_output(H14, output)
