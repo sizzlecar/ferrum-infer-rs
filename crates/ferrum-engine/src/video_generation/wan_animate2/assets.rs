@@ -145,6 +145,7 @@ impl Default for WanPoseCacheConfig {
 pub struct WanPipelineOptions {
     pub sampling: WanSamplingConfig,
     pub attention: ferrum_types::WanAttentionProfile,
+    pub vae_spatial_attention: ferrum_types::SpatialAttentionProfile,
     pub convrot_output_policy: crate::ConvRotOutputPolicy,
     pub pose_cache: WanPoseCacheConfig,
     pub retain_dit_between_requests: bool,
@@ -158,6 +159,7 @@ impl Default for WanPipelineOptions {
         Self {
             sampling: Default::default(),
             attention: Default::default(),
+            vae_spatial_attention: Default::default(),
             convrot_output_policy: crate::ConvRotOutputPolicy::Separate,
             pose_cache: Default::default(),
             retain_dit_between_requests: true,
@@ -287,6 +289,27 @@ impl WanGeometryProfiles {
 #[cfg(test)]
 mod pin_tests {
     use super::*;
+    #[test]
+    fn spatial_attention_profile_is_independent_of_dit_attention() {
+        use ferrum_types::{SpatialAttentionProfile, WanAttentionProfile};
+        let original: WanPipelineOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            original.vae_spatial_attention,
+            SpatialAttentionProfile::OnlineF32
+        );
+        let selected: WanPipelineOptions =
+            serde_json::from_str(r#"{"vae_spatial_attention":"cublas_f32"}"#).unwrap();
+        assert_eq!(
+            selected.vae_spatial_attention,
+            SpatialAttentionProfile::CublasF32
+        );
+        assert_eq!(selected.attention, WanAttentionProfile::Bf16Sdpa);
+        assert!(
+            serde_json::from_str::<WanPipelineOptions>(r#"{"vae_spatial_attention":"tf32"}"#)
+                .is_err()
+        );
+    }
+
     #[test]
     fn convrot_output_is_separate_until_selected() {
         let old: WanPipelineOptions = serde_json::from_str("{}").unwrap();

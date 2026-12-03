@@ -122,6 +122,47 @@ pub fn providers_with_conv_workspaces(
     convrot: Option<&CudaConvRotFusedOutputConfig>,
     convolution_workspace_limits: &[u64],
 ) -> Result<(CudaTensorProviders, CudaTensorProviders), CudaDeviceRuntimeError> {
+    providers_with_policies(
+        runtime,
+        config,
+        policy,
+        vendor,
+        selected,
+        CudaTensorProviderPolicies {
+            convrot,
+            convolution_workspace_limits,
+            spatial_attention: Default::default(),
+        },
+    )
+}
+
+/// Native and ordinary providers share a single admitted CUDA runtime and module.
+#[derive(Default)]
+pub struct CudaTensorProviderPolicies<'a> {
+    pub convrot: Option<&'a CudaConvRotFusedOutputConfig>,
+    pub convolution_workspace_limits: &'a [u64],
+    pub spatial_attention: ferrum_types::SpatialAttentionProfile,
+}
+
+pub fn providers_with_policies(
+    runtime: &CudaDeviceRuntime,
+    config: CudnnLibrarySelection<'_>,
+    policy: Option<CudnnSdpaPlanPolicy>,
+    vendor: &[CudaCudnnOperation],
+    selected: &[CudaTensorOperation],
+    choices: CudaTensorProviderPolicies<'_>,
+) -> Result<(CudaTensorProviders, CudaTensorProviders), CudaDeviceRuntimeError> {
+    let CudaTensorProviderPolicies {
+        convrot,
+        convolution_workspace_limits,
+        spatial_attention,
+    } = choices;
+    let spatial_blas = spatial_attention == ferrum_types::SpatialAttentionProfile::CublasF32;
+    if spatial_blas && !selected.contains(&CudaTensorOperation::SpatialAttention) {
+        return Err(CudaDeviceRuntimeError::contract(
+            "cuBLAS spatial attention requires selection of the spatial BF16 operation",
+        ));
+    }
     if !convolution_workspace_limits.is_empty() && !vendor.contains(&CudaCudnnOperation::Conv2dBf16)
     {
         return Err(CudaDeviceRuntimeError::contract(
@@ -135,6 +176,7 @@ pub fn providers_with_conv_workspaces(
     let ordinary = selected
         .iter()
         .copied()
+        .filter(|op| !spatial_blas || *op != CudaTensorOperation::SpatialAttention)
         .filter(|op| convrot.is_none() || !comfy_convrot::supports_fused_operation(*op))
         .collect::<Vec<_>>();
     let descriptors = if ordinary.is_empty() {
@@ -148,6 +190,9 @@ pub fn providers_with_conv_workspaces(
         .transpose()?;
     let kernels = RetainedFunctions::load(runtime)?;
     let mut providers = selection::providers_from_descriptors(descriptors, &kernels);
+    if spatial_blas {
+        providers.push(spatial_matmul::provider(runtime, &kernels)?);
+    }
     if let Some(config) = convrot {
         providers.extend(comfy_convrot::fused_providers(
             runtime, &kernels, config, selected,

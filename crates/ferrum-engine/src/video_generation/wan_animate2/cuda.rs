@@ -7,7 +7,7 @@ use anyhow::Result;
 use ferrum_kernels::backend::cuda::{vnext_ops::*, vnext_runtime::*};
 use ferrum_models::wan::vae::{WanVaeExecution, WanVaePlanCache};
 use ferrum_runtime::*;
-use ferrum_types::WanAttentionProfile;
+use ferrum_types::{SpatialAttentionProfile, WanAttentionProfile};
 use std::{collections::BTreeMap, sync::Arc};
 mod operations;
 
@@ -37,7 +37,14 @@ impl VideoCudaFamily for WanCudaComposition {
         Ok(())
     }
     fn register_providers(device: VideoCudaRuntime, c: &VideoCudaRuntimeConfig) -> Result<Self> {
-        Self::assemble(device, c, WanAttentionProfile::Bf16Sdpa, false, &[])
+        Self::assemble(
+            device,
+            c,
+            WanAttentionProfile::Bf16Sdpa,
+            false,
+            SpatialAttentionProfile::default(),
+            &[],
+        )
     }
 }
 
@@ -47,6 +54,7 @@ impl WanCudaComposition {
         c: &VideoCudaRuntimeConfig,
         profile: WanAttentionProfile,
         fused: bool,
+        vae_spatial_attention: SpatialAttentionProfile,
         conv_workspaces: &[u64],
     ) -> Result<Self> {
         let cudnn = CudaCudnnConfig {
@@ -76,14 +84,17 @@ impl WanCudaComposition {
             opaque_memory_bytes: crate::ConvRotOutputPolicy::CutlassFused.additional_opaque_bytes(),
             opaque_memory_profile: "cutlass_int8_fused_output_v1".into(),
         });
-        let (mut providers, conv_providers) = cuda_vnext_providers_with_conv_workspaces(
+        let (mut providers, conv_providers) = cuda_vnext_providers_with_policies(
             &device.runtime,
             library,
             sdpa,
             &vendor,
             operations::ORDINARY,
-            convrot.as_ref(),
-            conv_workspaces,
+            CudaTensorProviderPolicies {
+                convrot: convrot.as_ref(),
+                convolution_workspace_limits: conv_workspaces,
+                spatial_attention: vae_spatial_attention,
+            },
         )?;
         providers.push(cuda_vnext_dense_f32_provider(&device.runtime)?);
         let mut contracts = operations::contracts()?;
@@ -169,12 +180,19 @@ impl WanCudaComposition {
         attention: WanAttentionProfile,
         output: crate::ConvRotOutputPolicy,
     ) -> Result<Self> {
-        Self::with_geometry_workspaces(c, attention, output, &[])
+        Self::with_geometry_workspaces(
+            c,
+            attention,
+            output,
+            SpatialAttentionProfile::default(),
+            &[],
+        )
     }
     pub(super) fn with_geometry_workspaces(
         c: &VideoCudaRuntimeConfig,
         attention: WanAttentionProfile,
         output: crate::ConvRotOutputPolicy,
+        vae_spatial_attention: SpatialAttentionProfile,
         conv_workspaces: &[u64],
     ) -> Result<Self> {
         let fused = output.resolve(cuda_cutlass_int8_fused_output_has_bias())?;
@@ -204,7 +222,16 @@ impl WanCudaComposition {
                 }
                 Ok(())
             },
-            |device, c| Self::assemble(device, c, attention, fused, conv_workspaces),
+            |device, c| {
+                Self::assemble(
+                    device,
+                    c,
+                    attention,
+                    fused,
+                    vae_spatial_attention,
+                    conv_workspaces,
+                )
+            },
         )
     }
     pub fn new(c: &VideoCudaRuntimeConfig) -> Result<Self> {

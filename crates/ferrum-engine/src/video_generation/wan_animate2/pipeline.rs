@@ -171,6 +171,7 @@ pub fn open_with_profiles(
         &config,
         options.attention,
         options.convrot_output_policy,
+        options.vae_spatial_attention,
         &conv_limits,
     )?;
     cuda.feed_forward_chunk_rows = options.feed_forward_chunk_rows;
