@@ -1,5 +1,5 @@
 use super::*;
-use ferrum_runtime::ManagedHostBuffer;
+use ferrum_runtime::{HostMemoryError, ManagedHostBuffer};
 
 /// The cold writer owns the entire admitted allocation until every directed
 /// readback completes. A partially filled window is never visible as a hit.
@@ -48,9 +48,45 @@ impl PreparedHostWindow {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum WindowAllocationError {
+    #[error(transparent)]
+    Host(#[from] HostMemoryError),
+    #[cfg(feature = "cuda")]
+    #[error(transparent)]
+    Cuda(#[from] ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntimeError),
+    #[error("prepared pose window still has shared native storage: {0:?}")]
+    Shared(ManagedHostBytes),
+}
+
+/// Keeps the registration context and any still-referenced backing with the original error.
+#[derive(thiserror::Error)]
+#[error("{source}")]
+pub struct HostWindowPreparationError {
+    source: WindowAllocationError,
+    _plan: HostWindowPreparation,
+}
+
+impl std::fmt::Debug for HostWindowPreparationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+impl HostWindowPreparationError {
+    pub fn is_temporary_capacity(&self) -> bool {
+        match &self.source {
+            WindowAllocationError::Host(error) => error.is_temporary_capacity(),
+            #[cfg(feature = "cuda")]
+            WindowAllocationError::Cuda(ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntimeError::PinnedHostCapacity { requested, limit, .. }) => requested <= limit,
+            _ => false,
+        }
+    }
+}
+
 impl HostWindowPreparation {
-    pub fn prepare(self) -> Result<PreparedHostWindow, VNextError> {
-        self.prepare_with(HostPoseStorage::finish)
+    pub fn prepare(self) -> Result<PreparedHostWindow, HostWindowPreparationError> {
+        self.prepare_with(HostPoseStorage::pin_input)
     }
 
     fn prepare_with(
@@ -58,41 +94,43 @@ impl HostWindowPreparation {
         register: impl FnOnce(
             &HostPoseStorage,
             ManagedHostBytes,
-        ) -> Result<ManagedHostBytes, VNextError>,
-    ) -> Result<PreparedHostWindow, VNextError> {
-        let buffer = self
+        ) -> Result<ManagedHostBytes, WindowAllocationError>,
+    ) -> Result<PreparedHostWindow, HostWindowPreparationError> {
+        let result = self
             .storage
-            .allocate_window(self.rows, self.layers, self.length, register)?;
-        Ok(PreparedHostWindow { plan: self, buffer })
+            .allocate_empty_window(self.rows, self.layers, self.length)
+            .map_err(WindowAllocationError::from)
+            .and_then(|bytes| register(&self.storage, bytes))
+            .and_then(|bytes| bytes.try_thaw().map_err(WindowAllocationError::Shared));
+        match result {
+            Ok(buffer) => Ok(PreparedHostWindow { plan: self, buffer }),
+            Err(source) => Err(HostWindowPreparationError {
+                source,
+                _plan: self,
+            }),
+        }
     }
 }
 
 impl HostPoseStorage {
-    fn allocate_window(
+    fn allocate_empty_window(
         &self,
         rows: usize,
         layers: usize,
         length: usize,
-        register: impl FnOnce(
-            &HostPoseStorage,
-            ManagedHostBytes,
-        ) -> Result<ManagedHostBytes, VNextError>,
-    ) -> Result<ManagedHostBuffer, VNextError> {
+    ) -> Result<ManagedHostBytes, HostMemoryError> {
         let start =
             tracing::enabled!(target: "ferrum_models::wan::pose_archive", tracing::Level::DEBUG)
                 .then(std::time::Instant::now);
         let target = self
             .host
-            .allocate_zeroed(HostMemoryClass::InputPreprocess, length)
-            .map_err(invalid)?;
+            .allocate_zeroed(HostMemoryClass::InputPreprocess, length)?;
         if let Some(start) = start {
             tracing::debug!(target: "ferrum_models::wan::pose_archive",
                 rows, layers, bytes = length, allocate_zeroed_us = start.elapsed().as_micros(),
                 "allocated cold Wan pose window before registration");
         }
-        register(self, target.freeze())?
-            .try_thaw()
-            .map_err(|_| invalid("new pose window has shared ownership"))
+        Ok(target.freeze())
     }
 }
 
@@ -159,7 +197,12 @@ impl<'a> PoseCacheFill<'a, HostPoseStorage> {
                 physical_bytes = ready.physical_bytes(), "adopted prepared Wan pose window");
             prepared.take().expect("selected preparation").buffer
         } else {
-            storage.allocate_window(self.window.key.rows, layers, length, register)?
+            let bytes = storage
+                .allocate_empty_window(self.window.key.rows, layers, length)
+                .map_err(invalid)?;
+            register(storage, bytes)?
+                .try_thaw()
+                .map_err(|_| invalid("new pose window has shared ownership"))?
         };
         Ok(HostPoseWindowFill {
             fill: Some(self),

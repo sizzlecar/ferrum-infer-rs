@@ -191,7 +191,7 @@ fn upcoming_window_is_accounted_once_and_committed_under_its_actual_key() {
         let releases = releases.clone();
         std::thread::spawn(move || {
             plan.prepare_with(|_, bytes| {
-                bytes.try_register_native(1, |_, _| {
+                bytes.try_register_native(1, |_, _| -> Result<_, WindowAllocationError> {
                     registrations.fetch_add(1, Ordering::SeqCst);
                     ready.send(()).unwrap();
                     computing.recv().unwrap();
@@ -253,9 +253,14 @@ fn failed_or_unused_preparation_preserves_selection_and_refunds_native_owner() {
     let mut writer = fill.begin_window().unwrap();
     let one = host.usage().unwrap().allocated_bytes();
     let plan = writer.next_window_preparation(2..4).unwrap();
-    assert!(plan
-        .prepare_with(|_, _| Err(invalid("registration failed")))
-        .is_err());
+    let Err(error) = plan.prepare_with(|_, _| Err(HostMemoryError::Poisoned.into())) else {
+        panic!("poisoned Host account must stop registration");
+    };
+    assert!(!error.is_temporary_capacity());
+    assert!(matches!(
+        error.source,
+        WindowAllocationError::Host(HostMemoryError::Poisoned)
+    ));
     assert_eq!(host.usage().unwrap().allocated_bytes(), one);
     for owner in writer.into_uncommitted_blocks() {
         owner.try_retire_native().unwrap();
@@ -268,7 +273,9 @@ fn failed_or_unused_preparation_preserves_selection_and_refunds_native_owner() {
     let releases = Arc::new(AtomicUsize::new(0));
     let future = plan
         .prepare_with(|_, bytes| {
-            bytes.try_register_native(1, |_, _| Ok(Releases(releases.clone())))?;
+            bytes.try_register_native(1, |_, _| {
+                Ok::<_, WindowAllocationError>(Releases(releases.clone()))
+            })?;
             Ok(bytes)
         })
         .unwrap();
@@ -312,7 +319,11 @@ fn exhausted_host_budget_defers_the_next_window_without_displacing_current() {
         .reserve(HostMemoryClass::InputPreprocess, 52 << 10)
         .unwrap();
     let planned = writer.next_window_preparation(1..3).unwrap();
-    assert!(planned.prepare().is_err());
+    let Err(pressure) = planned.prepare() else {
+        panic!("speculative window exceeded the shared Host limit")
+    };
+    assert!(pressure.is_temporary_capacity());
+    drop(pressure);
     assert_eq!(host.usage().unwrap().allocated_bytes(), current);
     drop(reserved);
     for i in 0..2 {
@@ -333,5 +344,38 @@ fn exhausted_host_budget_defers_the_next_window_without_displacing_current() {
     {
         owner.try_retire_native().unwrap();
     }
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
+fn preparation_error_owns_registered_backing_until_all_other_views_retire() {
+    let host = host();
+    let mut cache = cache(&host, 2, 32 << 10);
+    let key = PoseWindowKey::new([5; 32], vec![0], 1, 256).unwrap();
+    let PoseCacheSelection::Miss(fill) = cache.select(key).unwrap() else {
+        panic!()
+    };
+    let mut writer = fill.begin_window().unwrap();
+    let plan = writer.next_window_preparation(1..3).unwrap();
+    let releases = Arc::new(AtomicUsize::new(0));
+    let mut readback_view = None;
+    let Err(failure) = plan.prepare_with(|_, bytes| {
+        bytes.try_register_native(4, |_, _| {
+            Ok::<_, WindowAllocationError>(Releases(releases.clone()))
+        })?;
+        readback_view = Some(bytes.clone());
+        Ok(bytes)
+    }) else {
+        panic!("shared registered storage was published as writable")
+    };
+    assert!(!failure.is_temporary_capacity());
+    for block in writer.into_uncommitted_blocks() {
+        block.try_retire_native().unwrap();
+    }
+    drop(readback_view);
+    assert!(host.usage().unwrap().committed_bytes() > 0);
+    assert_eq!(releases.load(Ordering::SeqCst), 0);
+    drop(failure);
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }

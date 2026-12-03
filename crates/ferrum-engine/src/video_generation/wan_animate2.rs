@@ -11,6 +11,8 @@ pub mod noise;
 #[cfg(feature = "cuda")]
 pub mod pipeline;
 pub mod vae;
+#[cfg(any(feature = "cuda", test))]
+mod window_registration;
 
 use super::{
     VideoAudioPolicy, VideoGenerationRequest, VideoGeometryDefaults, VideoMotionControl,

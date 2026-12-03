@@ -13,7 +13,7 @@ pub(crate) use device_plan::{pose_codec_node, CODES, SCALES};
 pub use device_plan::{CODES as PACKED_CODES, SCALES as PACKED_SCALES};
 pub use host::{
     EncodedHostPose, HostPoseBlock, HostPoseStorage, HostPoseWindowFill, HostWindowPreparation,
-    PoseCacheDtype, PreparedHostWindow,
+    HostWindowPreparationError, PoseCacheDtype, PreparedHostWindow,
 };
 pub use prefetch::{
     PosePrefetchTicket, PoseTransferFailure, PoseUploadLane, PoseUploadTiming, PoseWindowUploads,

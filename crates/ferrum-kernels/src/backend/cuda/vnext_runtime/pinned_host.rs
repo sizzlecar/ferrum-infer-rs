@@ -254,10 +254,10 @@ fn reserve_capacity(
             current.checked_add(bytes).filter(|next| *next <= maximum)
         })
         .map(|_| ())
-        .map_err(|current| {
-            CudaDeviceRuntimeError::contract(format!(
-                "CUDA pinned Host capacity exceeded: owner={bytes}, retained={current}, limit={maximum}"
-            ))
+        .map_err(|retained| CudaDeviceRuntimeError::PinnedHostCapacity {
+            requested: bytes,
+            retained,
+            limit: maximum,
         })
 }
 
@@ -502,7 +502,14 @@ mod tests {
     fn physical_owner_capacity_is_shared_and_rejection_does_not_consume_credit() {
         let registered = AtomicUsize::new(0);
         reserve_capacity(&registered, 8192, 4097).unwrap();
-        assert!(reserve_capacity(&registered, 8192, 4096).is_err());
+        assert!(matches!(
+            reserve_capacity(&registered, 8192, 4096),
+            Err(CudaDeviceRuntimeError::PinnedHostCapacity {
+                requested: 4096,
+                retained: 4097,
+                limit: 8192
+            })
+        ));
         assert_eq!(registered.load(Ordering::Acquire), 4097);
         reserve_capacity(&registered, 8192, 4095).unwrap();
         assert!(reserve_capacity(&registered, 8192, 1).is_err());

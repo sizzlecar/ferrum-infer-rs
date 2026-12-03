@@ -6,7 +6,9 @@ use ferrum_runtime::{
 use std::{ops::Range, sync::Arc};
 mod readbacks;
 mod window;
-pub use window::{HostPoseWindowFill, HostWindowPreparation, PreparedHostWindow};
+pub use window::{
+    HostPoseWindowFill, HostWindowPreparation, HostWindowPreparationError, PreparedHostWindow,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PackedLayout {
@@ -100,9 +102,16 @@ impl HostPoseStorage {
         Ok(self)
     }
     fn finish(&self, owned: ManagedHostBytes) -> Result<ManagedHostBytes, VNextError> {
+        self.pin_input(owned).map_err(invalid)
+    }
+
+    fn pin_input(
+        &self,
+        owned: ManagedHostBytes,
+    ) -> Result<ManagedHostBytes, window::WindowAllocationError> {
         #[cfg(feature = "cuda")]
         if let Some(runtime) = &self.pin {
-            runtime.pin_tensor_input(&owned).map_err(invalid)?;
+            runtime.pin_tensor_input(&owned)?;
         }
         Ok(owned)
     }
