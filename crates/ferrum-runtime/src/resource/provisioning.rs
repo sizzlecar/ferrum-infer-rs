@@ -275,7 +275,11 @@ impl ExecutionPlan {
             binding.device_runtime_implementation_fingerprint(),
             binding.device_capacity_bytes(),
         )?;
-        let capacity_claim = account.claim(&budget, reservations.total_size_bytes())?;
+        let capacity_claim = account.claim(
+            &budget,
+            reservations.total_size_bytes(),
+            super::capacity::DeviceClaimOrigin::Static,
+        )?;
         Ok(ProvisionedPlanResources::new(StaticProvisioning::Required(
             StaticProvisioningPermit {
                 maintenance_controller,

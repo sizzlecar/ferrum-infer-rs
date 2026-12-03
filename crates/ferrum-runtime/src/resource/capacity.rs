@@ -15,6 +15,34 @@ pub enum DeviceOpaqueMemoryKind {
     Stream,
 }
 
+/// Live claims on the process-wide device admission ledger, taken under its
+/// existing lock. CUDA allocator pages and physical board use are separate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DeviceCapacityUsage {
+    pub claimed_bytes: u64,
+    pub opaque_bootstrap_bytes: u64,
+    pub opaque_stream_bytes: u64,
+    pub plan_static_bytes: u64,
+    pub dynamic_backing_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum DeviceClaimOrigin {
+    Opaque(DeviceOpaqueMemoryKind),
+    Static,
+    Dynamic,
+}
+impl DeviceClaimOrigin {
+    fn bytes(self, usage: &mut DeviceCapacityUsage) -> &mut u64 {
+        match self {
+            Self::Opaque(DeviceOpaqueMemoryKind::Bootstrap) => &mut usage.opaque_bootstrap_bytes,
+            Self::Opaque(DeviceOpaqueMemoryKind::Stream) => &mut usage.opaque_stream_bytes,
+            Self::Static => &mut usage.plan_static_bytes,
+            Self::Dynamic => &mut usage.dynamic_backing_bytes,
+        }
+    }
+}
+
 /// A runtime-owned budget in the same process-wide account used by plan
 /// allocations. Opening it does not initialize a device or allocate memory.
 ///
@@ -69,7 +97,11 @@ impl DeviceCapacityOwner {
             self.budget.availability_snapshot()?;
             None
         } else {
-            Some(self.budget.account.claim(&self.budget, bytes)?)
+            Some(
+                self.budget
+                    .account
+                    .claim(&self.budget, bytes, DeviceClaimOrigin::Opaque(kind))?,
+            )
         };
         Ok(DeviceCapacityRetention {
             inner: Arc::new(RetainedDeviceCapacity {
@@ -95,6 +127,21 @@ impl DeviceCapacityOwner {
             .account
             .checked_claim_totals(&self.budget, &state, bytes)
             .map(|_| ())
+    }
+
+    /// Includes every registered budget on this device. Observing the ledger
+    /// never issues a claim, releases a pool or advances a capacity epoch.
+    pub fn usage(&self) -> Result<DeviceCapacityUsage, VNextError> {
+        let state = self
+            .budget
+            .account
+            .state
+            .lock()
+            .map_err(|_| invalid_resource("device capacity account is poisoned"))?;
+        self.budget
+            .account
+            .checked_claim_totals(&self.budget, &state, 0)?;
+        Ok(state.usage)
     }
 
     /// Exact budget-owner identity, not equality of numeric limits or device
@@ -226,7 +273,7 @@ pub(super) struct DeviceCapacityBudgetRecord {
 
 #[derive(Debug)]
 pub(super) struct DeviceCapacityState {
-    pub(super) claimed_bytes: u64,
+    pub(super) usage: DeviceCapacityUsage,
     pub(super) next_budget_id: u64,
     pub(super) budgets: BTreeMap<u64, DeviceCapacityBudgetRecord>,
     process_availability_epoch: u64,
@@ -325,10 +372,10 @@ impl DeviceCapacityAccount {
             .map_or(device_wide_usable_ceiling_bytes, |existing| {
                 existing.min(device_wide_usable_ceiling_bytes)
             });
-        if state.claimed_bytes > effective {
+        if state.usage.claimed_bytes > effective {
             return Err(invalid_resource(format!(
                 "device `{}` cannot register usable capacity {} below live physical claims {}",
-                self.device_id, device_wide_usable_ceiling_bytes, state.claimed_bytes
+                self.device_id, device_wide_usable_ceiling_bytes, state.usage.claimed_bytes
             )));
         }
         let budget_id = state
@@ -358,6 +405,7 @@ impl DeviceCapacityAccount {
         self: &Arc<Self>,
         budget: &Arc<DeviceCapacityBudget>,
         bytes: u64,
+        origin: DeviceClaimOrigin,
     ) -> Result<DeviceCapacityClaim, VNextError> {
         if bytes == 0 || !Arc::ptr_eq(self, &budget.account) {
             return Err(invalid_resource(
@@ -369,13 +417,15 @@ impl DeviceCapacityAccount {
             .lock()
             .map_err(|_| invalid_resource("device capacity account is poisoned"))?;
         let (next_budget_claimed, next) = self.checked_claim_totals(budget, &state, bytes)?;
-        state.claimed_bytes = next;
+        state.usage.claimed_bytes = next;
+        *origin.bytes(&mut state.usage) += bytes;
         state
             .budgets
             .get_mut(&budget.budget_id)
             .expect("validated device budget remains registered")
             .claimed_bytes = next_budget_claimed;
         Ok(DeviceCapacityClaim {
+            origin,
             budget: Some(Arc::clone(budget)),
             bytes,
         })
@@ -403,7 +453,7 @@ impl DeviceCapacityAccount {
             .get(&budget.budget_id)
             .ok_or_else(|| invalid_resource("device capacity budget is stale"))?;
         let plan_claimed_bytes = budget_record.claimed_bytes;
-        let process_claimed_bytes = state.claimed_bytes;
+        let process_claimed_bytes = state.usage.claimed_bytes;
         let next_budget_claimed = plan_claimed_bytes
             .checked_add(bytes)
             .ok_or_else(|| invalid_resource("device plan capacity claim overflows u64"))?;
@@ -554,7 +604,7 @@ pub(super) fn device_capacity_account(
                     device_runtime_implementation_fingerprint.to_owned(),
                 device_capacity_bytes,
                 state: Mutex::new(DeviceCapacityState {
-                    claimed_bytes: 0,
+                    usage: DeviceCapacityUsage::default(),
                     next_budget_id: 0,
                     budgets: BTreeMap::new(),
                     process_availability_epoch: 1,
@@ -573,6 +623,7 @@ pub(super) fn device_capacity_account(
 /// Non-cloneable ownership of bytes claimed against the process-wide device
 /// account. It follows the device resources, including quarantine ownership.
 pub(super) struct DeviceCapacityClaim {
+    origin: DeviceClaimOrigin,
     budget: Option<Arc<DeviceCapacityBudget>>,
     bytes: u64,
 }
@@ -602,10 +653,11 @@ impl DeviceCapacityClaim {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(
-                state.claimed_bytes >= bytes,
+                state.usage.claimed_bytes >= bytes,
                 "device capacity claim was returned more than once"
             );
-            state.claimed_bytes -= bytes;
+            state.usage.claimed_bytes -= bytes;
+            *self.origin.bytes(&mut state.usage) -= bytes;
             let record = state
                 .budgets
                 .get_mut(&budget.budget_id)
@@ -638,7 +690,11 @@ impl DeviceCapacityReservation {
         bytes: u64,
     ) -> Result<Self, VNextError> {
         Ok(Self {
-            claim: Some(budget.account.claim(budget, bytes)?),
+            claim: Some(
+                budget
+                    .account
+                    .claim(budget, bytes, DeviceClaimOrigin::Dynamic)?,
+            ),
         })
     }
 
@@ -674,6 +730,7 @@ impl DeviceCapacityReservation {
             .iter()
             .map(|&bytes| DeviceCapacityGrant {
                 claim: Some(DeviceCapacityClaim {
+                    origin: claim.origin,
                     budget: Some(Arc::clone(&budget)),
                     bytes,
                 }),
