@@ -29,6 +29,7 @@ mod plans;
 pub(crate) use plans::BlockPlans;
 mod projections;
 pub(super) use projections::ProjectionPlans;
+pub(super) use projections::RequestTimestepProjections;
 
 pub use cache::{WanDitCache, WanPoseTransferTimings};
 use execution::{close_session, output, WanDitLayer};
@@ -200,6 +201,32 @@ impl WanDit {
         dst: &mut [f32],
         cancelled: &AtomicBool,
     ) -> Result<WanDitStep> {
+        self.velocity_with_projections(
+            cuda,
+            init,
+            actor,
+            context,
+            window,
+            cache,
+            dst,
+            cancelled,
+            &mut RequestTimestepProjections::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn velocity_with_projections(
+        &mut self,
+        cuda: &WanCudaComposition,
+        init: &ComponentInitializationConfig,
+        actor: &mut TensorSerialActor<CudaDeviceRuntime>,
+        context: &WanDitContext,
+        window: WanDitWindow<'_>,
+        cache: &mut WanDitCache,
+        dst: &mut [f32],
+        cancelled: &AtomicBool,
+        times: &mut RequestTimestepProjections,
+    ) -> Result<WanDitStep> {
         let g = window.grid;
         let rows = g.rows()?;
         let expected = |width| {
@@ -283,7 +310,8 @@ impl WanDit {
             if !selected.hit() {
                 pose = Some(self.patch(cuda, init, actor, pose_grid, raw.ncthw, "pose.patch")?);
             }
-            pose_time = Some(self.project_time(cuda, init, actor, 1.0, "pose.time")?.1);
+            pose_time =
+                Some(times.pose(|| self.project_time(cuda, init, actor, 1.0, "pose.time"))?);
             selection = Some(selected);
         }
         pose_wall += segment.elapsed();
@@ -297,8 +325,9 @@ impl WanDit {
             window.generation,
             "gen.patch",
         )?);
-        let (head_time, gen_time) =
-            self.project_time(cuda, init, actor, window.timestep, "gen.time")?;
+        let (head_time, gen_time) = times.generation(window.timestep, || {
+            self.project_time(cuda, init, actor, window.timestep, "gen.time")
+        })?;
         let gen_time = io::bf16_values(&gen_time).map_err(invalid)?;
         gen_wall += segment.elapsed();
         let gen_window = generation::GenerationWindow {

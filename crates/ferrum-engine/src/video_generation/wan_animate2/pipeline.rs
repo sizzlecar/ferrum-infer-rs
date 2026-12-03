@@ -51,6 +51,7 @@ struct ContextData {
 }
 struct Continuation {
     id: RequestIdentity,
+    timesteps: super::dit::RequestTimestepProjections,
     sampling: WanSamplingState,
     noise: WanStepNoise,
     cache: WanDitCache,
@@ -97,6 +98,7 @@ impl VideoDenoisingStage<Device> for Stage {
         r: &mut Continuation,
         _: &mut TensorSerialActor<Device>,
     ) -> Result<(), GeneratorError> {
+        r.timesteps = Default::default();
         let bytes = r.cache.resident_bytes();
         r.cache
             .retire()

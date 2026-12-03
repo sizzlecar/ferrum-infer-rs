@@ -189,6 +189,7 @@ fn condition(
     let cache = make_cache(cuda, options.pose_cache).map_err(fatal)?;
     let continuation = Continuation {
         id: init.request_id.clone(),
+        timesteps: Default::default(),
         sampling,
         noise,
         cache,
@@ -267,7 +268,7 @@ fn advance(
                     pose_strength: cont.pose_strength,
                     reference_strength: cont.reference_strength,
                 };
-                stage.0.velocity(
+                stage.0.velocity_with_projections(
                     cuda,
                     &context.init,
                     lane,
@@ -276,6 +277,7 @@ fn advance(
                     &mut cont.cache,
                     out,
                     &context.cancelled,
+                    &mut cont.timesteps,
                 )?;
                 Ok(())
             });
@@ -303,6 +305,7 @@ fn advance(
         .map_err(invalid)?;
     let done = cont.is_complete();
     if done {
+        cont.timesteps = Default::default();
         cont.cache.retire().map_err(fatal)?;
     }
     Ok(done)

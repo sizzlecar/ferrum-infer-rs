@@ -2,6 +2,95 @@ use super::*;
 use crate::video_generation::conditioning::forward;
 use ferrum_execution::{component::CompiledTensorComponent, TensorExecutionOutput};
 
+/// A request's pose projection uses timestep 1. Generation windows at the same
+/// denoising step share both the head embedding and the block modulation.
+#[derive(Default)]
+pub(crate) struct RequestTimestepProjections {
+    pose: Option<ManagedHostBytes>,
+    generation: Option<(u32, (ManagedHostBytes, ManagedHostBytes))>,
+}
+
+impl RequestTimestepProjections {
+    pub(super) fn pose(
+        &mut self,
+        project: impl FnOnce() -> Result<(ManagedHostBytes, ManagedHostBytes)>,
+    ) -> Result<ManagedHostBytes> {
+        if let Some(value) = &self.pose {
+            return Ok(value.clone());
+        }
+        let (_, value) = project()?;
+        self.pose = Some(value.clone());
+        Ok(value)
+    }
+
+    pub(super) fn generation(
+        &mut self,
+        timestep: f32,
+        project: impl FnOnce() -> Result<(ManagedHostBytes, ManagedHostBytes)>,
+    ) -> Result<(ManagedHostBytes, ManagedHostBytes)> {
+        let key = timestep.to_bits();
+        if let Some((previous, values)) = &self.generation {
+            if key == *previous {
+                return Ok(values.clone());
+            }
+        }
+        self.generation = None;
+        let values = project()?;
+        self.generation = Some((key, values.clone()));
+        Ok(values)
+    }
+}
+
+#[cfg(test)]
+mod timestep_tests {
+    use super::*;
+
+    #[test]
+    fn windows_reuse_only_their_step_and_release_failed_replacements() {
+        let host = HostMemoryAccount::new(
+            HostMemoryLimits::new(
+                8,
+                HostMemoryClassLimits {
+                    output_bytes: 8,
+                    input_preprocess_bytes: 0,
+                    transfer_staging_bytes: 0,
+                    weight_backing_bytes: 0,
+                },
+            )
+            .unwrap(),
+        );
+        let project = || {
+            let output = || {
+                host.allocate_zeroed(HostMemoryClass::Output, 1)
+                    .unwrap()
+                    .freeze()
+            };
+            Ok((output(), output()))
+        };
+        let mut request = RequestTimestepProjections::default();
+        let pose = request.pose(project).unwrap();
+        assert!(pose.same_region(
+            &request
+                .pose(|| panic!("redundant pose projection"))
+                .unwrap()
+        ));
+        let (head, block) = request.generation(10., project).unwrap();
+        let reused = request
+            .generation(10., || panic!("redundant generation projection"))
+            .unwrap();
+        assert!(head.same_region(&reused.0) && block.same_region(&reused.1));
+        drop((head, block, reused, pose));
+        assert!(request
+            .generation(9., || Err(invalid("interrupted projection")))
+            .is_err());
+        assert_eq!(host.usage().unwrap().allocated_bytes(), 1);
+        request.generation(9., project).unwrap();
+        assert_eq!(host.usage().unwrap().allocated_bytes(), 3);
+        drop(request);
+        assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
+    }
+}
+
 /// A plan entry owns immutable metadata. Loading and retiring original model
 /// weights still goes through each call's checkpoint, host account and actor.
 #[derive(Default)]
