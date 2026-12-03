@@ -44,7 +44,9 @@ Set `inference.reuse_worker_for_vae_decode` to `true` to run the output VAE on t
 
 `inference.reuse_worker_for_vae_encode` controls the input VAE independently. Setting it to `true` runs the reference image, motion reference, and driving video encodes in sequence on the conditioning stream. Each input starts with its own temporal history. Geometry profiles can override this setting. The RTX 5090 preset enables input reuse for 1024×576, 121-frame output.
 
-For CPU INT8 ConvRot pose caching, `pose_cache.readback_layout` selects how cold windows are archived. The RTX 5090 preset uses `window` for 1024×576, 121-frame requests. It registers one buffer per window and copies each layer's codes and scales directly into it. Omitting the field selects `per_layer`, which registers each layer's outputs. Set the field on the selected geometry's CPU pose cache when a geometry profile overrides the base inference configuration. Both layouts use the configured host and pinned-memory budgets.
+For CPU INT8 ConvRot pose caching, `pose_cache.readback_layout` selects how cold windows are archived. The RTX 5090 preset uses `window` for 1024×576, 121-frame requests. It registers one buffer per window and copies each layer's codes and scales directly into it. Omitting the field selects `per_layer`, which registers each layer's outputs. Set the field on the selected geometry's CPU pose cache when a geometry profile overrides the base inference configuration.
+
+The optional `window_lookahead` layout prepares the first window's host buffer during input conditioning when the first denoising step uses pose. It can then prepare the next window's buffer while the current window runs. A foreground host allocation can reclaim a prepared buffer until its intended window claims it. All three layouts use the configured host and pinned-memory budgets. End-to-end speed qualification for `window_lookahead` is pending.
 
 ## Store generated images and videos in S3
 
