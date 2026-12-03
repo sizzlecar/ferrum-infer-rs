@@ -76,6 +76,12 @@ impl Transfer {
         };
         Ok(())
     }
+    fn read_pageable(device: u64, dst: &mut [u8]) -> Result<()> {
+        // The product's generic pageable tensor-output path is a synchronous
+        // D2H after its producer fence (cuMemcpyDtoH_v2 in the B trace).
+        unsafe { sys::cuMemcpyDtoH_v2(dst.as_mut_ptr().cast(), device, dst.len()).result()? };
+        Ok(())
+    }
     fn device_copy(&self, source: u64, destination: u64, bytes: usize) -> Result<()> {
         unsafe {
             sys::cuMemcpyDtoDAsync_v2(destination, source, bytes, self.stream.cu_stream())
@@ -270,8 +276,14 @@ pub(super) fn run() -> Result<()> {
         let elapsed = transfer.measure(|| {
             transfer.device_copy(marker + (8 * i) as u64, ptr, 4)?;
             transfer.device_copy(marker + (8 * i + 4) as u64, ptr + g.codes as u64, 4)?;
-            transfer.read(ptr, codes)?;
-            transfer.read(ptr + g.codes as u64, scales)
+            if slab {
+                transfer.read(ptr, codes)?;
+                transfer.read(ptr + g.codes as u64, scales)
+            } else {
+                stream.synchronize()?;
+                Transfer::read_pageable(ptr, codes)?;
+                Transfer::read_pageable(ptr + g.codes as u64, scales)
+            }
         })?;
         t.cold += wall.elapsed();
         t.cold_event_ms += elapsed;
