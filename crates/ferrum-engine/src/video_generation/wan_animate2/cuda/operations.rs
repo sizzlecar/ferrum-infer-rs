@@ -66,6 +66,7 @@ pub(super) fn contracts() -> Result<Vec<Box<dyn OperationContract>>, VNextError>
         Box::new(comfy_convrot_w8a8_bias_bf16_contract()?),
         Box::new(conv2d_bf16_contract()?),
         Box::new(cross_attention_fused_bf16_contract()?),
+        Box::new(shared_prefix_attention_bf16_contract()?),
         Box::new(dense_linear_f32_contract()?),
         Box::new(gelu_erf_bf16_contract()?),
         Box::new(gelu_erf_f32_contract()?),

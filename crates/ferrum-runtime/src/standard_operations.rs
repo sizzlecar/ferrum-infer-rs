@@ -166,6 +166,8 @@ mod structured_attention_bf16;
 pub use structured_attention_bf16::*;
 mod cross_attention_bf16;
 pub use cross_attention_bf16::*;
+mod shared_prefix_attention;
+pub use shared_prefix_attention::*;
 mod pointwise_bf16;
 pub use pointwise_bf16::*;
 mod transcendental_bf16;

@@ -5,7 +5,7 @@ use ferrum_execution::{component::ComponentInitializationConfig, TensorSerialAct
 use ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime;
 use ferrum_models::wan::{
     animate2::{
-        block, forward_gen,
+        block::{self, WanBlockSpec},
         pose_cache::PoseWindowKey,
         projections::{self as projection, io, WanProjection},
         ContextLengths, WanAnimate2Checkpoint, BLOCKS, WIDTH,
@@ -22,6 +22,8 @@ use std::sync::{
 
 mod cache;
 mod execution;
+mod plans;
+pub(crate) use plans::BlockPlans;
 mod projections;
 pub(super) use projections::ProjectionPlans;
 
@@ -96,17 +98,19 @@ impl WanDit {
         };
         for (index, slot) in self.weights.iter_mut().enumerate() {
             if slot.is_none() {
-                // Static installation needs a placement for every required component.
-                // The pose forward references all twelve original projections.
-                let plan = block::forward_pose(
-                    index,
-                    grid,
-                    ContextLengths {
-                        image: 257,
-                        text: 512,
-                    },
-                )
-                .map_err(invalid)?;
+                let plan = cuda.block_plans.get(
+                    cuda,
+                    WanBlockSpec::pose(
+                        index,
+                        grid,
+                        ContextLengths {
+                            image: 257,
+                            text: 512,
+                        },
+                        ferrum_models::wan::animate2::pose_cache::DevicePosePhase::Direct,
+                    )
+                    .resident(),
+                )?;
                 let session = execution::open_layer(
                     cuda,
                     &self.checkpoint,
@@ -288,14 +292,14 @@ impl WanDit {
                     io::bf16_values(time).map_err(invalid)?,
                 )?;
             }
-            let plan = forward_gen(
+            let spec = WanBlockSpec::generation(
                 index,
                 g,
                 context.generation.lengths,
                 pose_kv.is_some(),
                 window.reference_strength,
-            )
-            .map_err(invalid)?;
+            );
+            let plan = cuda.block_plans.get(cuda, spec.resident())?;
             let ports = plan.generation_inputs(
                 &self.checkpoint,
                 host,

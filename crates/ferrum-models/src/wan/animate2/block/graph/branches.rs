@@ -103,6 +103,22 @@ impl Builder {
         }
         let pk = self.input(POSE_K, &[rows - hw, WIDTH], ElementType::Bf16)?;
         let pv = self.input(POSE_V, &[rows - hw, WIDTH], ElementType::Bf16)?;
+        if self.shared_prefix_attention {
+            let scale = CanonicalRational::from_decimal_str(
+                &((1. / (HEAD_DIM as f64).sqrt()) as f32).to_string(),
+            )?;
+            return self.emit(
+                "grouped_self_attention",
+                SHARED_PREFIX_ATTENTION_BF16_OPERATION_ID,
+                vec![q, k, v, pk, pv],
+                &[rows, WIDTH],
+                vec![
+                    ("groups", uint(u64::from(grid.frames))),
+                    ("head_dim", uint(HEAD_DIM)),
+                    ("scale", SemanticValue::Rational(scale)),
+                ],
+            );
+        }
         let mut result = None;
         for j in 0..u64::from(grid.frames) {
             let prefix = format!("frame.{j}");

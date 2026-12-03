@@ -95,7 +95,10 @@ impl Runner {
             &runtime,
             &config,
             Some(sdpa),
-            &[CudaCudnnOperation::CrossAttentionBf16],
+            &[
+                CudaCudnnOperation::CrossAttentionBf16,
+                CudaCudnnOperation::SharedPrefixAttentionBf16,
+            ],
             &[
                 Op::AffineLayerNorm,
                 Op::LayerNormF32,
@@ -132,6 +135,7 @@ impl Runner {
                 Box::new(ComfyConvRotRowOperation::Unpack.contract()?),
                 Box::new(ComfyConvRotRowOperation::Pack.contract()?),
                 Box::new(cross_attention_fused_bf16_contract()?),
+                Box::new(shared_prefix_attention_bf16_contract()?),
                 Box::new(comfy_convrot_gelu_tanh_w8a8_bias_bf16_contract()?),
                 Box::new(plain_residual_add_bf16_contract()?),
                 Box::new(cast_bf16_to_f32_contract()?),
@@ -372,6 +376,7 @@ pub(super) fn run(
     layers: usize,
     from_inputs: bool,
     resident: bool,
+    shared_prefix: bool,
 ) -> Result<Value> {
     ensure!(
         (1..=BLOCKS).contains(&layers),
@@ -441,6 +446,11 @@ pub(super) fn run(
         let pv = read(&out, block::V)?;
         out.clear();
         let gp = forward_gen(i, gen, lengths, true, 1.0)?;
+        let gp = if shared_prefix {
+            gp.with_shared_prefix_attention()?
+        } else {
+            gp
+        };
         let inputs = gp.generation_inputs(cp, &host, g, &eg, gc.clone(), Some((pk, pv)), 1.0)?;
         let out = runner.execute_layer(cp, gp, &host, inputs, resident.then(|| &mut weights[i]))?;
         g = read(&out, block::OUTPUT)?;
@@ -467,6 +477,9 @@ pub(super) fn run(
         }
         eprintln!("completed Wan pose and generation block {i}");
     }
+    use sha2::Digest;
+    report["last_generation_sha256"] = format!("{:x}", sha2::Sha256::digest(g.bytes())).into();
+    report["last_pose_sha256"] = format!("{:x}", sha2::Sha256::digest(p.bytes())).into();
     if layers == BLOCKS {
         if let Some(e) = head_time {
             report["velocity"] = full_inputs::velocity(&runner, cp, &host, a, gen, g, &e)?;

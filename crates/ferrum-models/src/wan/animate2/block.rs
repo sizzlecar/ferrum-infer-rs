@@ -34,13 +34,13 @@ const MODULATION_PORTS: [(&str, &str); 2] = [
 ];
 const REF_SCALE: &str = "value.wan.block.reference_scale";
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextLengths {
     pub image: u32,
     pub text: u32,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "branch", rename_all = "snake_case", deny_unknown_fields)]
 enum Branch {
     Reproject,
@@ -59,7 +59,7 @@ fn invalid(reason: impl std::fmt::Display) -> VNextError {
         reason: format!("Wan Animate-2 block: {reason}"),
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Configuration {
     layer: usize,
@@ -69,6 +69,8 @@ struct Configuration {
     cache_phase: DevicePosePhase,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     share_layer_weights: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shared_prefix_attention: bool,
 }
 impl Configuration {
     fn build(&self) -> Result<graph::Built, VNextError> {
@@ -108,6 +110,64 @@ impl Configuration {
         Ok(g)
     }
 }
+/// Typed pre-compilation identity for the complete weight schema and execution graph.
+/// Captures no device handles, source bytes or request-local state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WanBlockSpec(Configuration);
+impl WanBlockSpec {
+    fn new(layer: usize, grid: WanPatchGrid, branch: Branch, cache_phase: DevicePosePhase) -> Self {
+        Self(Configuration {
+            layer,
+            grid,
+            branch,
+            cache_phase,
+            share_layer_weights: false,
+            shared_prefix_attention: false,
+        })
+    }
+    pub fn reproject(layer: usize, grid: WanPatchGrid, phase: DevicePosePhase) -> Self {
+        Self::new(layer, grid, Branch::Reproject, phase)
+    }
+    pub fn pose(
+        layer: usize,
+        grid: WanPatchGrid,
+        context: ContextLengths,
+        phase: DevicePosePhase,
+    ) -> Self {
+        Self::new(layer, grid, Branch::Pose { context }, phase)
+    }
+    pub fn generation(
+        layer: usize,
+        grid: WanPatchGrid,
+        context: ContextLengths,
+        pose: bool,
+        reference_strength: f32,
+    ) -> Self {
+        Self::new(
+            layer,
+            grid,
+            Branch::Generation {
+                context,
+                pose,
+                reference_strength,
+            },
+            DevicePosePhase::Direct,
+        )
+    }
+    /// Whole-layer immutable owner, grouped generation queries and the requested numerical profile.
+    pub fn resident(mut self) -> Self {
+        self.0.share_layer_weights = true;
+        self.0.shared_prefix_attention =
+            matches!(self.0.branch, Branch::Generation { pose: true, .. });
+        self
+    }
+    pub fn layer(self) -> usize {
+        self.0.layer
+    }
+    pub fn prepare(self) -> Result<WanBlockPlan, VNextError> {
+        prepare(self.0)
+    }
+}
 pub struct WanBlockPlan {
     config: Configuration,
     family: PreparedModelFamily,
@@ -117,6 +177,18 @@ impl WanBlockPlan {
     /// Prepare for an explicitly owned shared installation of this full layer.
     /// All window geometries and both branches retain the original checked
     /// component IDs; a caller still must bind the matching live weight owner.
+    pub fn with_shared_prefix_attention(self) -> Result<Self, VNextError> {
+        if !matches!(self.config.branch, Branch::Generation { pose: true, .. })
+            || self.config.shared_prefix_attention
+        {
+            return Ok(self);
+        }
+        prepare(Configuration {
+            shared_prefix_attention: true,
+            ..self.config
+        })
+    }
+
     pub fn with_shared_layer_weights(self) -> Result<Self, VNextError> {
         prepare(Configuration {
             share_layer_weights: true,
@@ -148,13 +220,7 @@ pub fn kv_with_device_cache(
     grid: WanPatchGrid,
     cache_phase: DevicePosePhase,
 ) -> Result<WanBlockPlan, VNextError> {
-    prepare(Configuration {
-        share_layer_weights: false,
-        layer,
-        grid,
-        branch: Branch::Reproject,
-        cache_phase,
-    })
+    WanBlockSpec::reproject(layer, grid, cache_phase).prepare()
 }
 /// Execute one complete pose block, returning the next residual and this block's K/V.
 pub fn forward_pose(
@@ -162,13 +228,7 @@ pub fn forward_pose(
     grid: WanPatchGrid,
     context: ContextLengths,
 ) -> Result<WanBlockPlan, VNextError> {
-    prepare(Configuration {
-        share_layer_weights: false,
-        layer,
-        grid,
-        cache_phase: DevicePosePhase::Direct,
-        branch: Branch::Pose { context },
-    })
+    WanBlockSpec::pose(layer, grid, context, DevicePosePhase::Direct).prepare()
 }
 /// Execute one complete generation block. Each non-reference frame may
 /// additionally attend its corresponding pose frame.
@@ -179,17 +239,7 @@ pub fn forward_gen(
     pose: bool,
     reference_strength: f32,
 ) -> Result<WanBlockPlan, VNextError> {
-    prepare(Configuration {
-        share_layer_weights: false,
-        layer,
-        grid,
-        cache_phase: DevicePosePhase::Direct,
-        branch: Branch::Generation {
-            context,
-            pose,
-            reference_strength,
-        },
-    })
+    WanBlockSpec::generation(layer, grid, context, pose, reference_strength).prepare()
 }
 fn prepare(config: Configuration) -> Result<WanBlockPlan, VNextError> {
     if matches!(config.branch, Branch::Generation { .. }) && !config.cache_phase.direct()
@@ -339,6 +389,49 @@ impl ModelFamilyProvider for Family {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resident_generation_uses_a_single_shared_prefix_and_preserves_two_cross_softmaxes() {
+        let grid = WanPatchGrid {
+            frames: 3,
+            height: 2,
+            width: 2,
+        };
+        let context = ContextLengths {
+            image: 257,
+            text: 512,
+        };
+        let spec = WanBlockSpec::generation(0, grid, context, true, 1.0).resident();
+        assert_ne!(
+            spec,
+            WanBlockSpec::generation(0, grid, context, true, 0.5).resident()
+        );
+        assert_ne!(
+            spec,
+            WanBlockSpec::generation(1, grid, context, true, 1.0).resident()
+        );
+        let plan = spec.prepare().unwrap();
+        let nodes = &plan.family().program().blocks()[0].nodes;
+        assert!(nodes.iter().any(|n| n.operation_id.as_str()
+            == SHARED_PREFIX_ATTENTION_BF16_OPERATION_ID
+            && n.inputs.len() == 5));
+        for id in [
+            "node.wan.block.text.attention",
+            "node.wan.block.image.attention",
+        ] {
+            assert_eq!(
+                nodes
+                    .iter()
+                    .find(|n| n.id.as_str() == id)
+                    .unwrap()
+                    .operation_id
+                    .as_str(),
+                CROSS_ATTENTION_FUSED_BF16_OPERATION_ID
+            );
+        }
+        assert!(!nodes
+            .iter()
+            .any(|n| n.id.as_str().starts_with("node.wan.block.frame.")));
+    }
     #[test]
     fn resident_layers_share_the_same_physical_inventory_across_shapes_and_branches() {
         let p = WanPatchGrid {

@@ -14,6 +14,7 @@ pub struct WanCudaComposition {
     pub registry: OperationRuntimeRegistry<CudaDeviceRuntime>,
     pub(super) encoder_plans: super::conditioning::EncoderPlans,
     pub(super) projection_plans: super::dit::ProjectionPlans,
+    pub(super) block_plans: super::dit::BlockPlans,
     pub catalog: CapabilityCatalog,
 }
 impl VideoCudaFamily for WanCudaComposition {
@@ -49,6 +50,7 @@ impl VideoCudaFamily for WanCudaComposition {
             &[
                 CudaCudnnOperation::Conv2dBf16,
                 CudaCudnnOperation::CrossAttentionBf16,
+                CudaCudnnOperation::SharedPrefixAttentionBf16,
             ],
             operations::ORDINARY,
         )?;
@@ -70,6 +72,7 @@ impl VideoCudaFamily for WanCudaComposition {
             registry,
             encoder_plans: Default::default(),
             projection_plans: Default::default(),
+            block_plans: Default::default(),
             catalog,
         })
     }

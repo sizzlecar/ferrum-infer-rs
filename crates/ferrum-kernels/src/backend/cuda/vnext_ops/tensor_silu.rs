@@ -180,6 +180,7 @@ pub use cudnn_gqa::{
 };
 mod cudnn_cross_attention;
 mod cudnn_segmented;
+mod cudnn_shared_prefix;
 mod fused_head_rms_partial_rope;
 mod row_rms_addcmul;
 pub use row_rms_addcmul::{

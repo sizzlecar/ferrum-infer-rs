@@ -15,6 +15,7 @@ pub enum CudaCudnnOperation {
     StructuredAttentionBf16,
     SegmentedAttentionBf16,
     CrossAttentionBf16,
+    SharedPrefixAttentionBf16,
     CausalGqaBf16,
 }
 impl CudaCudnnOperation {
@@ -23,6 +24,7 @@ impl CudaCudnnOperation {
             self,
             Self::StructuredAttentionBf16
                 | Self::SegmentedAttentionBf16
+                | Self::SharedPrefixAttentionBf16
                 | Self::CrossAttentionBf16
                 | Self::CausalGqaBf16
         )
@@ -36,6 +38,7 @@ impl CudaCudnnOperation {
             Self::ConvTranspose2dF32 => CONV_TRANSPOSE2D_F32_CAPABILITY_ID,
             Self::StructuredAttentionBf16 => STRUCTURED_ATTENTION_FUSED_BF16_CAPABILITY_ID,
             Self::SegmentedAttentionBf16 => SEGMENTED_ATTENTION_BF16_CAPABILITY_ID,
+            Self::SharedPrefixAttentionBf16 => SHARED_PREFIX_ATTENTION_BF16_CAPABILITY_ID,
             Self::CrossAttentionBf16 => CROSS_ATTENTION_FUSED_BF16_CAPABILITY_ID,
             Self::CausalGqaBf16 => STRUCTURED_GQA_ATTENTION_FUSED_BF16_CAPABILITY_ID,
         }
@@ -141,6 +144,9 @@ pub(crate) fn providers(
             }
             CudaCudnnOperation::SegmentedAttentionBf16 => {
                 cudnn_segmented::provider(runtime.descriptor(), &kernels, cache())?
+            }
+            CudaCudnnOperation::SharedPrefixAttentionBf16 => {
+                cudnn_shared_prefix::provider(runtime.descriptor(), &kernels, cache())?
             }
             CudaCudnnOperation::CrossAttentionBf16 => {
                 cudnn_cross_attention::provider(runtime.descriptor(), &kernels, cache())?

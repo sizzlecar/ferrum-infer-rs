@@ -34,6 +34,7 @@ fn epsilon() -> Result<(&'static str, SemanticValue), VNextError> {
 }
 struct Builder {
     layer: usize,
+    shared_prefix_attention: bool,
     inputs: Specs,
     specs: Specs,
     nodes: Vec<ProgramNode>,
@@ -292,6 +293,7 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
     let rows = c.grid.rows().map_err(invalid)?;
     let mut g = Builder {
         layer: c.layer,
+        shared_prefix_attention: c.shared_prefix_attention,
         inputs: BTreeMap::new(),
         specs: BTreeMap::new(),
         nodes: vec![],

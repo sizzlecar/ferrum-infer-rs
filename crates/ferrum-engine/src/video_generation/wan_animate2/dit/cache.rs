@@ -13,7 +13,11 @@ use ferrum_execution::{
 };
 use ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime;
 use ferrum_models::wan::{
-    animate2::{block, forward_pose, pose_cache::*, BLOCKS},
+    animate2::{
+        block::{self, WanBlockSpec},
+        pose_cache::*,
+        BLOCKS,
+    },
     rope::WanPatchGrid,
 };
 use ferrum_runtime::*;
@@ -248,8 +252,11 @@ impl PoseStep<'_> {
                 PoseWindowUploads::new(h, d.runtime.clone(), [stage()?, stage()?]).map_err(prep)?,
             );
         }
-        let p = block::kv_with_device_cache(lane.index, grid, DevicePosePhase::Reproject)
-            .map_err(prep)?;
+        let p = lane.prepare(WanBlockSpec::reproject(
+            lane.index,
+            grid,
+            DevicePosePhase::Reproject,
+        ))?;
         let inputs = p
             .resident_pose_inputs(lane.checkpoint, &lane.cuda.device.host, time)
             .map_err(prep)?;
@@ -297,8 +304,8 @@ impl PoseStep<'_> {
                 .run(lane)?,
             Route::GpuHit { dtype, h } => {
                 let entry = h.take(lane.index).map_err(prep)?;
-                let p = block::kv_with_device_cache(lane.index, grid, reproject(*dtype))
-                    .map_err(prep)?;
+                let p =
+                    lane.prepare(WanBlockSpec::reproject(lane.index, grid, reproject(*dtype)))?;
                 let inputs = p
                     .resident_pose_inputs(lane.checkpoint, &lane.cuda.device.host, time)
                     .map_err(prep)?;
@@ -315,12 +322,20 @@ impl PoseStep<'_> {
                 let src = x
                     .take()
                     .ok_or_else(|| prep("cold pose requires a live residual"))?;
-                let p = forward_pose(lane.index, grid, context.lengths).map_err(prep)?;
+
                 let outputs = match route {
                     Route::GpuFill { dtype, fill } => {
-                        let cold = p.with_device_cache(populate(*dtype)).map_err(prep)?;
-                        let warm = block::kv_with_device_cache(lane.index, grid, reproject(*dtype))
-                            .map_err(prep)?;
+                        let cold = lane.prepare(WanBlockSpec::pose(
+                            lane.index,
+                            grid,
+                            context.lengths,
+                            populate(*dtype),
+                        ))?;
+                        let warm = lane.prepare(WanBlockSpec::reproject(
+                            lane.index,
+                            grid,
+                            reproject(*dtype),
+                        ))?;
                         let ports = cold
                             .pose_forward_inputs(
                                 lane.checkpoint,
@@ -373,9 +388,12 @@ impl PoseStep<'_> {
                         outputs
                     }
                     Route::HostFill(PoseCacheDtype::Int8ConvRot, fill) => {
-                        let p = p
-                            .with_device_cache(DevicePosePhase::PopulateInt8)
-                            .map_err(prep)?;
+                        let p = lane.prepare(WanBlockSpec::pose(
+                            lane.index,
+                            grid,
+                            context.lengths,
+                            DevicePosePhase::PopulateInt8,
+                        ))?;
                         let ports = p
                             .pose_forward_inputs(
                                 lane.checkpoint,
@@ -390,6 +408,12 @@ impl PoseStep<'_> {
                         out
                     }
                     _ => {
+                        let p = lane.prepare(WanBlockSpec::pose(
+                            lane.index,
+                            grid,
+                            context.lengths,
+                            DevicePosePhase::Direct,
+                        ))?;
                         if let Route::HostFill(_, fill) = route {
                             let id = ProgramValueId::new(block::X).map_err(prep)?;
                             let spec = self.key.bf16_spec().map_err(prep)?;

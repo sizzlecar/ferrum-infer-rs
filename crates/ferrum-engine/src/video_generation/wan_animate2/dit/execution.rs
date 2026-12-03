@@ -1,12 +1,9 @@
+use super::plans::CachedBlock;
 use super::*;
 use ferrum_execution::{
-    component::{
-        ColdPoolInitializationPolicy, CompiledTensorComponent, ComponentWeightSource,
-        TensorComponentSession,
-    },
+    component::{ColdPoolInitializationPolicy, ComponentWeightSource, TensorComponentSession},
     TensorExecutionOutput,
 };
-use ferrum_models::wan::animate2::WanBlockPlan;
 
 pub(super) fn scoped_init(
     init: &ComponentInitializationConfig,
@@ -86,9 +83,13 @@ impl<'a> WanDitLayer<'a> {
         }
     }
 
+    pub(super) fn prepare(&self, spec: WanBlockSpec) -> Result<Arc<CachedBlock>> {
+        self.cuda.block_plans.get(self.cuda, spec.resident())
+    }
+
     pub(super) fn open(
         &mut self,
-        plan: WanBlockPlan,
+        plan: Arc<CachedBlock>,
         label: &str,
     ) -> Result<TensorComponentSession<CudaDeviceRuntime>> {
         let stage = format!("layer.{}.{label}", self.index);
@@ -104,7 +105,7 @@ impl<'a> WanDitLayer<'a> {
 
     pub(super) fn run(
         &mut self,
-        plan: WanBlockPlan,
+        plan: Arc<CachedBlock>,
         inputs: Vec<ManagedHostTensor>,
         label: &str,
     ) -> Result<Vec<TensorExecutionOutput>> {
@@ -138,21 +139,12 @@ pub(super) fn open_layer(
     checkpoint: &Arc<WanAnimate2Checkpoint>,
     init: &ComponentInitializationConfig,
     slot: &mut Option<SharedComponentWeights<CudaDeviceRuntime>>,
-    plan: WanBlockPlan,
+    plan: Arc<CachedBlock>,
     stage: &str,
 ) -> Result<TensorComponentSession<CudaDeviceRuntime>> {
     let config = scoped_init(init, stage)?;
-    let plan = plan.with_shared_layer_weights().map_err(invalid)?;
     let device = &cuda.device;
-    let compiled = CompiledTensorComponent::compile(
-        plan.family().clone(),
-        &cuda.registry,
-        &cuda.catalog,
-        &device.policy,
-        &device.materializers,
-        plan.compile_options(),
-    )
-    .map_err(invalid)?;
+    let compiled = &plan.compiled;
     if let Some(weights) = &*slot {
         return compiled
             .initialize_with_shared_weights(
@@ -165,7 +157,7 @@ pub(super) fn open_layer(
                 ConditioningFailure::retain(
                     "Wan DiT resident attachment",
                     format!("{stage}: {e:?}"),
-                    (e, compiled, checkpoint.clone()),
+                    (e, plan.clone(), checkpoint.clone()),
                 )
             });
     }
@@ -181,7 +173,7 @@ pub(super) fn open_layer(
             ConditioningFailure::retain(
                 "Wan DiT resident installation",
                 format!("{stage}: {e:?}"),
-                (e, compiled, checkpoint.clone()),
+                (e, plan.clone(), checkpoint.clone()),
             )
         })?;
     *slot = Some(weights);
