@@ -926,12 +926,24 @@ impl CudaDeviceRuntime {
         // Do not change the threshold: repeated native-owner replacement must
         // not accumulate historical allowances or disable future cache reuse.
         if let Some(pool) = owner.allocation_pool.as_ref() {
+            let started =
+                tracing::enabled!(target: "ferrum_kernels::cuda_allocator", tracing::Level::DEBUG)
+                    .then(std::time::Instant::now);
             self.allocation_stream.synchronize().map_err(|error| {
                 CudaDeviceRuntimeError::driver("native owner allocation synchronization", error)
             })?;
+            let synchronized = started.map(|_| std::time::Instant::now());
             pool.trim_idle().map_err(|error| {
                 CudaDeviceRuntimeError::driver("native owner allocation pool trim", error)
             })?;
+            if let (Some(started), Some(synchronized)) = (started, synchronized) {
+                tracing::debug!(target: "ferrum_kernels::cuda_allocator",
+                    runtime_instance = self.runtime_instance,
+                    allocation_stream_sync_us = (synchronized - started).as_micros(),
+                    pool_trim_us = synchronized.elapsed().as_micros(),
+                    "prepared CUDA allocation pool for a native owner"
+                );
+            }
         }
         Ok(())
     }
