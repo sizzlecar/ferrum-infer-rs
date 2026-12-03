@@ -4,7 +4,8 @@ use ferrum_runtime::{
     HostMemoryAccount, HostMemoryClass, ManagedHostBytes, ManagedHostTensor, ProgramValueId,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PoseCacheDtype {
     Bf16,
     Int8ConvRot,
@@ -31,7 +32,7 @@ impl PoseCacheDtype {
 pub struct HostPoseStorage {
     host: HostMemoryAccount,
     projection_input: ProgramValueId,
-    dtype: PoseCacheDtype,
+    pub(super) dtype: PoseCacheDtype,
     #[cfg(feature = "cuda")]
     pin: Option<std::sync::Arc<ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime>>,
 }

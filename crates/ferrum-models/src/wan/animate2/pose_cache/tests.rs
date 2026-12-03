@@ -131,3 +131,39 @@ fn int8_hit_uses_each_tokens_scale_and_inverse_rotation() {
     drop((read, encoded, x, cache));
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }
+
+#[test]
+fn upload_slots_only_transfer_the_retained_cache_dtype_and_publish_bf16() {
+    let key = PoseWindowKey::new([7; 32], vec![0, 4], 3, 256).unwrap();
+    for dtype in [PoseCacheDtype::Bf16, PoseCacheDtype::Int8ConvRot] {
+        let (family, _) = PoseUploadPlan::new(&key, dtype).unwrap().prepare().unwrap();
+        assert!(matches!(
+            family.weights(),
+            ferrum_runtime::ModelWeights::None
+        ));
+        assert_eq!(family.program().outputs().len(), 1);
+        let out = &family.program().outputs()[0];
+        assert_eq!(
+            family.numerical_profile().boundaries[out],
+            ElementType::Bf16
+        );
+        let ports = family.program().input_tensor_specs();
+        match dtype {
+            PoseCacheDtype::Bf16 => {
+                assert_eq!(ports.len(), 1);
+                assert_eq!(
+                    ports.values().next().unwrap().element_type,
+                    ElementType::Bf16
+                );
+            }
+            PoseCacheDtype::Int8ConvRot => {
+                assert_eq!(ports.len(), 2);
+                assert_eq!(
+                    ports[&ProgramValueId::new(CODES).unwrap()].dimensions,
+                    [6, 256]
+                );
+                assert_eq!(ports[&ProgramValueId::new(SCALES).unwrap()].dimensions, [6]);
+            }
+        }
+    }
+}

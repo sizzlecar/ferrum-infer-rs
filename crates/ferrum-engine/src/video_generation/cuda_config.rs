@@ -2,7 +2,10 @@
 use anyhow::{ensure, Context, Result};
 use ferrum_runtime::PlanExecutionOrder;
 use serde::{Deserialize, Serialize};
-use std::{num::NonZeroU64, path::PathBuf};
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    path::PathBuf,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +25,10 @@ pub struct VideoCudaRuntimeConfig {
     /// preserves pinning of every eligible upload; native metadata stays pinned.
     #[serde(default)]
     pub minimum_pinned_weight_upload_bytes: usize,
+    /// Physical Host bytes reserved for explicit page-registered input
+    /// tensors. Weight staging keeps its own configured ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_tensor_input_bytes: Option<NonZeroUsize>,
     /// Optional temporary private-pool allocation after cold initialization.
     /// Its startup cost is explicit; insufficient capacity skips preparation.
     /// Later tensors retain ordinary admission and may still wait for backing.
@@ -58,6 +65,7 @@ impl VideoCudaRuntimeConfig {
             execution_order: PlanExecutionOrder::Serial,
             staging_bytes: 8 << 20,
             minimum_pinned_weight_upload_bytes: 0,
+            pinned_tensor_input_bytes: None,
             initial_allocation_cache_bytes: None,
             native_bytes: 64 << 20,
             cudnn_library: Some(cudnn_library),
@@ -100,6 +108,8 @@ impl VideoCudaRuntimeConfig {
                 && self.host_bytes < isize::MAX as usize
                 && self.staging_bytes > 0
                 && self.staging_bytes <= self.host_bytes / 2
+                && self.pinned_tensor_input_bytes.map_or(0, |n| n.get())
+                    <= self.host_bytes - 2 * self.staging_bytes
                 && self.minimum_pinned_weight_upload_bytes <= self.staging_bytes
                 && self.maximum_commands_per_submission > 0
                 && self.maximum_native_plans > 0

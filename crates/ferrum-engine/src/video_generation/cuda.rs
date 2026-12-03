@@ -49,6 +49,7 @@ impl VideoCudaRuntime {
                 opaque_memory_profile: F::OPAQUE_MEMORY_PROFILE.into(),
             },
             CudaTensorRuntimeOptions {
+                pinned_tensor_input_bytes: c.pinned_tensor_input_bytes,
                 pinned_weight_upload: Some(CudaPinnedWeightUploadConfig {
                     minimum_allocation_bytes: c.minimum_pinned_weight_upload_bytes,
                     maximum_allocation_bytes: NonZeroUsize::new(c.staging_bytes)

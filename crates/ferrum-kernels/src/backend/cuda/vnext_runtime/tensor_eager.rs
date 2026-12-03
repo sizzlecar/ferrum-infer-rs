@@ -450,6 +450,11 @@ impl CudaDeviceRuntime {
     ) -> Result<Self, CudaDeviceRuntimeError> {
         options.native_lane_reuse.validate(config.maximum_streams)?;
         options.native_allocation_reuse.validate()?;
+        if options.pinned_tensor_input_bytes.is_some() && options.pinned_weight_upload.is_none() {
+            return Err(CudaDeviceRuntimeError::contract(
+                "explicit tensor pin quota requires a managed Host registry",
+            ));
+        }
         if let Some(policy) = options.pinned_weight_upload {
             policy.validate()?;
         }
@@ -490,6 +495,11 @@ impl CudaDeviceRuntime {
     ) -> Result<Self, CudaDeviceRuntimeError> {
         options.native_lane_reuse.validate(config.maximum_streams)?;
         options.native_allocation_reuse.validate()?;
+        if options.pinned_tensor_input_bytes.is_some() && options.pinned_weight_upload.is_none() {
+            return Err(CudaDeviceRuntimeError::contract(
+                "explicit tensor pin quota requires a managed Host registry",
+            ));
+        }
         if let Some(policy) = options.pinned_weight_upload {
             policy.validate()?;
         }
@@ -616,6 +626,10 @@ impl CudaDeviceRuntime {
             hash.update((policy.minimum_allocation_bytes as u64).to_le_bytes());
             hash.update((policy.maximum_allocation_bytes.get() as u64).to_le_bytes());
             hash.update((policy.maximum_registered_bytes.get() as u64).to_le_bytes());
+            if let Some(input) = options.pinned_tensor_input_bytes {
+                hash.update(b"explicit-tensor-input-quota-v1");
+                hash.update((input.get() as u64).to_le_bytes());
+            }
             hash.update(include_bytes!("pinned_host.rs"));
         }
         // Allocator ownership/recovery is part of the executable runtime
@@ -785,6 +799,7 @@ impl CudaDeviceRuntime {
                 pinned_host::CudaPinnedHostRegistry::new(
                     Arc::clone(&runtime.context),
                     policy.maximum_registered_bytes.get(),
+                    options.pinned_tensor_input_bytes,
                 )?,
                 policy,
             ));
