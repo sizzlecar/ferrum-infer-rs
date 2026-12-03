@@ -68,7 +68,7 @@ base_url = "https://media.example.com/"
 
 For private delivery, omit `server.s3.delivery` and set `presign_ttl_seconds` under `server.s3` (default 3600). Public delivery requires the base URL to serve the configured bucket. Objects are written under `<prefix>/images/<uuid>.png` and `<prefix>/videos/<uuid>.mp4`. Configure a bucket lifecycle rule for the desired object retention period.
 
-With storage configured, image generations and edits return `data[0].url` by default. An explicit `response_format="b64_json"` selects inline PNG. Completed video jobs return a top-level `url`. The standard `GET /v1/videos/{id}/content` route also serves the MP4. The JSON video endpoint accepts ordered remote references such as `{"type":"image","url":"https://media.example.com/reference.png"}` and `{"type":"video","url":"https://media.example.com/drive.mp4"}`.
+With storage configured, image generations and edits return `data[0].url` by default. An explicit `response_format="b64_json"` selects inline PNG. A published video includes a top-level `url`. The standard `GET /v1/videos/{id}/content` route serves the retained MP4. The JSON video endpoint accepts ordered remote references such as `{"type":"image","url":"https://media.example.com/reference.png"}` and `{"type":"video","url":"https://media.example.com/drive.mp4"}`.
 
 ## Generate a clip
 
@@ -180,7 +180,9 @@ with OpenAI(
 
 SDK 2.41.1 processes the named `input_reference` argument as a file upload. Putting the image URL object in `extra_body` sends the `input_reference[image_url]` multipart field. Use the served Wan model ID and one of its supported geometries. The SDK's Sora model, size and duration literals describe OpenAI's hosted service.
 
-With S3 delivery enabled, the completed job includes the extra top-level `url`. The SDK content download uses the authenticated `GET /v1/videos/{id}/content` route and also works with local artifact storage.
+Ferrum retains the encoded MP4 locally before publishing it to S3. After publication, the completed job includes the S3 download link in its top-level `url`. If object storage is temporarily unavailable, the job can still complete and the SDK can download the retained bytes using the authenticated `GET /v1/videos/{id}/content` route. The server retries publication in the background while the artifact is retained. Retrieve the same job after publication to obtain its download link.
+
+Each video PUT can make up to three attempts on a connection failure, timeout, or retryable HTTP response. Ferrum reopens the same retained file from byte zero for each attempt. Set `server.s3.request_timeout_seconds` to adjust the time available for one S3 HTTP request (default 300 seconds).
 
 ## Wan motion controls
 
