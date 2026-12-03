@@ -4,12 +4,9 @@ use half::bf16;
 use safetensors::{Dtype, SafeTensors};
 use serde_json::{json, Value};
 use std::{error::Error, sync::Arc};
-type Prepare = unsafe extern "C" fn(*const GroupRequest, *mut Info) -> i32;
-type Run =
-    unsafe extern "C" fn(*const GroupRequest, *const GroupBindings, *mut std::ffi::c_void) -> i32;
 pub(super) fn compare(
     stream: &Arc<CudaStream>,
-    lib: &libloading::Library,
+    native: &super::boundary::Boundary,
     file: &SafeTensors<'_>,
 ) -> Result<Value, Box<dyn Error>> {
     let q = file.tensor("q")?;
@@ -33,8 +30,10 @@ pub(super) fn compare(
         d.try_into()?,
         (d as f32).sqrt().recip(),
     )?;
-    let prepare = unsafe { *lib.get::<Prepare>(b"ferrum_sage_dense_group_prepare_v1\0")? };
-    let run = unsafe { *lib.get::<Run>(b"ferrum_sage_dense_group_run_v1\0")? };
+    let prepare = native
+        .group_prepare
+        .ok_or("missing grouped prepare entrypoint")?;
+    let run = native.group_run.ok_or("missing grouped run entrypoint")?;
     let mut info = Info::default();
     if unsafe { prepare(&req, &mut info) } != 0 || info.workspace_bytes != req.workspace_bytes()? {
         return Err("grouped native preparation mismatch".into());

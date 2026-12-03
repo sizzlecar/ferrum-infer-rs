@@ -1,6 +1,9 @@
 //! Verify an SM120 native qualification library against saved SageAttention
 //! 1.0.6 Q/K codes, scales and BF16 outputs. Each capture is evaluated in full.
 #[cfg(feature = "cuda")]
+#[path = "qualify_sage_dense/boundary.rs"]
+mod boundary;
+#[cfg(feature = "cuda")]
 #[path = "qualify_sage_dense/group.rs"]
 mod group;
 #[cfg(feature = "cuda")]
@@ -10,26 +13,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use half::bf16;
     use safetensors::{Dtype, SafeTensors};
     use serde_json::json;
-    type Prepare = unsafe extern "C" fn(*const Request, *mut Info) -> i32;
-    type Run = unsafe extern "C" fn(*const Request, *const Bindings, *mut std::ffi::c_void) -> i32;
     let mut args = std::env::args_os().skip(1);
     let lib = args
         .next()
-        .ok_or("usage: qualify_sage_dense LIBRARY CAPTURE...")?;
+        .ok_or("usage: qualify_sage_dense (--locked|LIBRARY) CAPTURE...")?;
     let captures: Vec<_> = args.collect();
     if captures.is_empty() {
         return Err("expected at least one capture".into());
     }
-    let lib = unsafe { libloading::Library::new(lib)? };
-    let prepare = unsafe { *lib.get::<Prepare>(b"ferrum_sage_dense_prepare_v1\0")? };
-    let run = unsafe { *lib.get::<Run>(b"ferrum_sage_dense_run_v1\0")? };
+    let native = boundary::Boundary::load(&lib)?;
     let ctx = CudaContext::new(0)?;
     let stream = ctx.new_stream()?;
     for path in captures {
         let raw = std::fs::read(&path)?;
         let file = SafeTensors::deserialize(&raw)?;
         if file.names().iter().any(|name| name.as_str() == "sk") {
-            let report = group::compare(&stream, &lib, &file)?;
+            let report = group::compare(&stream, &native, &file)?;
             println!("{}", report);
             if report["passed"] != true {
                 return Err(
@@ -62,7 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (d as f32).sqrt().recip(),
         )?;
         let mut info = Info::default();
-        if unsafe { prepare(&req, &mut info) } != 0
+        if unsafe { (native.prepare)(&req, &mut info) } != 0
             || info.workspace_bytes != req.workspace_bytes()?
         {
             return Err("native workspace preparation mismatch".into());
@@ -92,7 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     bytes: info.workspace_bytes,
                 },
             };
-            unsafe { run(&req, &bindings, stream.cu_stream().cast()) }
+            unsafe { (native.run)(&req, &bindings, stream.cu_stream().cast()) }
         };
         if let Err(e) = stream.synchronize() {
             std::mem::forget((dq, dk, dv, dy, work, stream, lib));
