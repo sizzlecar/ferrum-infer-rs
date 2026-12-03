@@ -29,8 +29,11 @@ impl BlockPlans {
         cuda: &WanCudaComposition,
         spec: WanBlockSpec,
     ) -> Result<Arc<CachedBlock>> {
-        #[cfg(feature = "cuda-layer-norm-f32-affine-bf16-io")]
-        let spec = spec.with_bf16_io_layer_norm();
+        let spec = if cuda.fuse_modulation_layer_norm {
+            spec.with_bf16_io_layer_norm()
+        } else {
+            spec
+        };
         let spec = spec.with_feed_forward_chunk_rows(cuda.feed_forward_chunk_rows);
         let mut entries = self
             .0

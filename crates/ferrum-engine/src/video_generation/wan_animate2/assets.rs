@@ -157,6 +157,8 @@ pub struct WanPipelineOptions {
     pub attention: ferrum_types::WanAttentionProfile,
     pub vae_spatial_attention: ferrum_types::SpatialAttentionProfile,
     pub convrot_output_policy: crate::ConvRotOutputPolicy,
+    /// Fuse the two activation casts with F32 affine LayerNorm in wide DiT blocks.
+    pub fuse_modulation_layer_norm: bool,
     pub pose_cache: WanPoseCacheConfig,
     pub retain_dit_between_requests: bool,
     /// Maximum token rows processed by each feed-forward projection tile.
@@ -171,6 +173,7 @@ impl Default for WanPipelineOptions {
             attention: Default::default(),
             vae_spatial_attention: Default::default(),
             convrot_output_policy: crate::ConvRotOutputPolicy::Separate,
+            fuse_modulation_layer_norm: cfg!(feature = "cuda-layer-norm-f32-affine-bf16-io"),
             pose_cache: Default::default(),
             retain_dit_between_requests: true,
             feed_forward_chunk_rows: None,
@@ -196,6 +199,11 @@ impl WanPipelineOptions {
 
     pub fn validate(self) -> Result<()> {
         self.sampling.validate()?;
+        ensure!(
+            !self.fuse_modulation_layer_norm
+                || cfg!(feature = "cuda-layer-norm-f32-affine-bf16-io"),
+            "fused Wan modulation LayerNorm requires feature cuda-layer-norm-f32-affine-bf16-io"
+        );
         if let WanPoseCacheConfig::Cpu {
             readback_layout: WanPoseReadbackLayout::Window,
             dtype,
@@ -340,6 +348,21 @@ impl WanGeometryProfiles {
 #[cfg(test)]
 mod pin_tests {
     use super::*;
+    #[test]
+    fn modulation_layer_norm_respects_build_capability_and_explicit_selection() {
+        let available = cfg!(feature = "cuda-layer-norm-f32-affine-bf16-io");
+        let default: WanPipelineOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(default.fuse_modulation_layer_norm, available);
+        for fused in [false, true] {
+            let options: WanPipelineOptions = serde_json::from_value(serde_json::json!({
+                "fuse_modulation_layer_norm": fused,
+            }))
+            .unwrap();
+            assert_eq!(options.fuse_modulation_layer_norm, fused);
+            assert_eq!(options.validate().is_ok(), !fused || available);
+        }
+    }
+
     #[test]
     fn window_readback_requires_cpu_int8_and_is_opt_in() {
         let config = |cache| {

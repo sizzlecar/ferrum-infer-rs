@@ -24,6 +24,7 @@ struct VaeRegistry {
 pub struct WanCudaComposition {
     pub device: VideoCudaRuntime,
     pub(super) feed_forward_chunk_rows: Option<std::num::NonZeroU32>,
+    pub(super) fuse_modulation_layer_norm: bool,
     pub registry: OperationRuntimeRegistry<CudaDeviceRuntime>,
     vae_plans: WanVaePlanCache<CudaDeviceRuntime>,
     vae_alternatives: BTreeMap<WanVaePolicy, VaeRegistry>,
@@ -234,6 +235,7 @@ impl WanCudaComposition {
             device,
             registry,
             feed_forward_chunk_rows: None,
+            fuse_modulation_layer_norm: cfg!(feature = "cuda-layer-norm-f32-affine-bf16-io"),
             encoder_plans: Default::default(),
             projection_plans: Default::default(),
             block_plans: Default::default(),

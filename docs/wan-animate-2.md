@@ -44,6 +44,8 @@ For CPU INT8 ConvRot pose caching, `pose_cache.readback_layout` selects how cold
 
 ## Generate a clip
 
+With the `cuda-layer-norm-f32-affine-bf16-io` feature and its SM120 package, wide DiT blocks read and write BF16 activations in one F32 affine LayerNorm kernel. Set `inference.fuse_modulation_layer_norm` to `false` to use separate casts with the same executable. Builds without this feature default to separate casts.
+
 ```sh
 ferrum run --video-config wan-animate-2-rtx5090.json \
   --reference image=character.png --reference video=driving.mp4 \
