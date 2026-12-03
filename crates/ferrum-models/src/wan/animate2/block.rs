@@ -638,8 +638,12 @@ mod tests {
                 p.inputs().contains(&ProgramValueId::new(X).unwrap()),
                 !residual
             );
-            for (state, port) in p.states().iter().zip(states) {
-                assert_eq!(state.value_id.as_str(), port);
+            for port in states {
+                let state = p
+                    .states()
+                    .iter()
+                    .find(|s| s.value_id.as_str() == port)
+                    .unwrap();
                 assert_eq!(state.tensor, original.input_tensor_specs()[&state.value_id]);
                 assert_eq!(
                     state.tensor.dimensions,

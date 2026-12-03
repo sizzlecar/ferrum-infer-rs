@@ -15,7 +15,18 @@ pub(super) struct GenerationWindow<'a> {
     pub(super) grid: WanPatchGrid,
     pub(super) time: &'a [bf16],
     pub(super) pose_strength: f32,
+    pub(super) device_pose: bool,
     pub(super) reference_strength: f32,
+}
+
+impl GenerationWindow<'_> {
+    fn run(&self, index: usize) -> Result<RunId> {
+        RunId::new(format!(
+            "{}.dit.layer.{index}.gen.forward",
+            self.init.run_id
+        ))
+        .map_err(invalid)
+    }
 }
 
 struct Layer {
@@ -44,6 +55,11 @@ impl Layer {
         } else {
             spec
         };
+        let spec = if window.device_pose {
+            spec.with_generation_pose_state()
+        } else {
+            spec
+        };
         let plan = window.cuda.block_plans.get(window.cuda, spec)?;
         let session = execution::open_layer(
             window.cuda,
@@ -53,11 +69,35 @@ impl Layer {
             Arc::clone(&plan),
             &format!("layer.{index}.gen"),
         )?;
-        Ok(Self {
+        let mut layer = Self {
             plan,
             request: None,
             session,
-        })
+        };
+        // Each physical block fixes every input extent at compilation. Pose
+        // and the preceding generation may publish different state ports.
+        if device_input || window.device_pose {
+            let run = window.run(index)?;
+            let id = window.init.request_id.clone();
+            let request = if window.device_pose {
+                layer
+                    .session
+                    .begin_partitioned_request_from_compiled_shape(run, id)
+            } else {
+                layer.session.begin_request_from_compiled_shape(run, id)
+            };
+            match request {
+                Ok(request) => layer.request = Some(request),
+                Err(e) => {
+                    return Err(ConditioningFailure::retain(
+                        "Wan generation admission",
+                        format!("layer {index}: {e:?}"),
+                        (e, layer),
+                    ))
+                }
+            }
+        }
+        Ok(layer)
     }
 
     fn close(self) -> Result<()> {
@@ -110,6 +150,29 @@ impl GenerationResidual {
         }
     }
 
+    /// Open the first target before its pose producer. Later layers already
+    /// have their residual from the preceding generation submission.
+    pub(super) fn pose_destination(
+        &mut self,
+        dit: &mut WanDit,
+        window: &GenerationWindow<'_>,
+        index: usize,
+    ) -> Result<Option<&mut Request>> {
+        if !window.device_pose {
+            return Ok(None);
+        }
+        if self.layer.is_none() {
+            self.layer = Some(Layer::open(dit, window, index, true, false)?);
+        }
+        let layer = self.layer.as_mut().expect("generation layer opened");
+        Ok(Some(
+            layer
+                .request
+                .as_mut()
+                .expect("device pose requires a fixed request"),
+        ))
+    }
+
     pub(super) fn step(
         &mut self,
         dit: &mut WanDit,
@@ -118,7 +181,7 @@ impl GenerationResidual {
         index: usize,
         kv: Option<(ManagedHostBytes, ManagedHostBytes)>,
     ) -> Result<()> {
-        let pose = kv.is_some();
+        let pose = window.device_pose || kv.is_some();
         if self.layer.is_none() {
             self.layer = Some(Layer::open(dit, window, index, pose, false)?);
         }
@@ -135,11 +198,7 @@ impl GenerationResidual {
                 window.pose_strength,
             )
             .map_err(invalid)?;
-        let run = RunId::new(format!(
-            "{}.dit.layer.{index}.gen.forward",
-            window.init.run_id
-        ))
-        .map_err(invalid)?;
+        let run = window.run(index)?;
         let request = window.init.request_id.clone();
         let mappings = [TensorRequestStateMapping {
             source_output: ProgramValueId::new(block::OUTPUT).map_err(invalid)?,
@@ -147,36 +206,7 @@ impl GenerationResidual {
             selection: TensorOutputSelection::Whole,
         }];
         let mut next = if index + 1 < BLOCKS {
-            let mut target = Layer::open(dit, window, index + 1, pose, true)?;
-            // Admission retains only the resolved shape. The next layer's
-            // modulation and pose K/V are bound afresh when it actually runs.
-            let anchor = ports
-                .iter()
-                .filter(|p| p.value_id().as_str() != block::X)
-                .cloned()
-                .collect();
-            let next_run = RunId::new(format!(
-                "{}.dit.layer.{}.gen.forward",
-                window.init.run_id,
-                index + 1
-            ))
-            .map_err(invalid)?;
-            target.request = Some(
-                match target
-                    .session
-                    .begin_request(next_run, request.clone(), anchor)
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return Err(ConditioningFailure::retain(
-                            "Wan generation successor admission",
-                            format!("layer {}: {e:?}", index + 1),
-                            (e, target),
-                        ))
-                    }
-                },
-            );
-            Some(target)
+            Some(Layer::open(dit, window, index + 1, pose, true)?)
         } else {
             None
         };

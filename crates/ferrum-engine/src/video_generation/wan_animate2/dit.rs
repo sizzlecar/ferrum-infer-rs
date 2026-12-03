@@ -308,11 +308,15 @@ impl WanDit {
             grid: g,
             time: gen_time,
             pose_strength: window.pose_strength,
+            device_pose: selection.is_some() && window.pose_strength == 1.0,
             reference_strength: window.reference_strength,
         };
         let layers = (|| -> Result<()> {
             for index in 0..BLOCKS {
                 check_cancelled()?;
+                segment = Instant::now();
+                let destination = generation.pose_destination(self, &gen_window, index)?;
+                gen_wall += segment.elapsed();
                 segment = Instant::now();
                 let mut layer = WanDitLayer::new(
                     cuda,
@@ -324,13 +328,20 @@ impl WanDit {
                     self.attention,
                 );
                 let pose_kv = if let (Some(pass), Some(time)) = (&mut selection, &pose_time) {
-                    Some(pass.pose(
-                        &mut layer,
-                        pose_grid,
-                        &context.pose,
-                        io::bf16_values(time).map_err(invalid)?,
-                        &mut pose,
-                    )?)
+                    let time = io::bf16_values(time).map_err(invalid)?;
+                    if let Some(destination) = destination {
+                        pass.pose_to(
+                            &mut layer,
+                            pose_grid,
+                            &context.pose,
+                            time,
+                            &mut pose,
+                            destination,
+                        )?;
+                        None
+                    } else {
+                        Some(pass.pose(&mut layer, pose_grid, &context.pose, time, &mut pose)?)
+                    }
                 } else {
                     None
                 };

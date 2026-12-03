@@ -136,7 +136,7 @@ fn joint_producer_and_fixed_successor_feed_one_consumer_without_host_outputs() {
         .begin_request(run.clone(), req.clone(), vec![input(&host, [0.; 4])])
         .unwrap();
     let mut target = consumer
-        .begin_partitioned_request(run.clone(), req.clone(), vec![input(&host, [0.; 4])])
+        .begin_partitioned_request_from_compiled_shape(run.clone(), req.clone())
         .unwrap();
     let map = |source, target| TensorRequestStateMapping {
         source_output: id(source),
