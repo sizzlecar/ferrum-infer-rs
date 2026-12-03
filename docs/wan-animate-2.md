@@ -107,7 +107,7 @@ Use `--motion-control` to set a separate pose prompt and its active interval, or
 ferrum serve --video-config wan-animate-2-rtx5090.json --host 127.0.0.1 --port 8092
 ```
 
-Send JSON to `POST /v1/videos`. Supply the complete base64-encoded files in the two data URLs. HTTP accepts a PNG data URL for `motion_control.continue_motion`.
+The JSON form of `POST /v1/videos` accepts ordered media references. Supply the complete base64-encoded files in `data_url`, or supply HTTP(S) addresses in `url`. The continuation image in `motion_control.continue_motion` can also be a PNG data URL or HTTP(S) URL.
 
 ```json
 {
@@ -126,3 +126,53 @@ Send JSON to `POST /v1/videos`. Supply the complete base64-encoded files in the 
 ```
 
 Poll `GET /v1/videos/{id}` until the status is `completed`, then download `GET /v1/videos/{id}/content`. Use `DELETE /v1/videos/{id}` to cancel a job. The [video service guide](video-generation.md) describes retention and server limits.
+
+## Submit HTTPS references with the OpenAI Python SDK
+
+Install `openai==2.41.1`. Set `FERRUM_BASE_URL` to the Ferrum service URL including `/v1` (for the command above, `http://127.0.0.1:8092/v1`). Load `FERRUM_API_KEY` from the service's separate bearer-key configuration, `server.api_key`. The S3 credentials in `server.s3` stay on the server.
+
+Set `REFERENCE_IMAGE_URL` to an HTTPS URL for a character PNG and `DRIVING_VIDEO_URL` to an HTTPS URL for a driving video, for example `https://media.example.com/character.png` and `https://media.example.com/driving.mp4` on your own media host. Ferrum downloads both inputs. The example uses a 10-second driving clip from the beginning and the 1024 × 576 landscape profile at 24 fps on the 5090. Wan includes both endpoints of a five-second interval, giving 121 output frames.
+
+```python
+import os
+import time
+
+from openai import OpenAI
+
+with OpenAI(
+    base_url=os.environ["FERRUM_BASE_URL"],
+    api_key=os.environ["FERRUM_API_KEY"],
+) as client:
+    job = client.videos.create(
+        model="wan-animate-2",
+        prompt="The character follows the dancer's movements.",
+        size="1024x576",
+        seconds="5",
+        extra_body={
+            "input_reference": {"image_url": os.environ["REFERENCE_IMAGE_URL"]},
+            "driving_video": os.environ["DRIVING_VIDEO_URL"],
+            "seed": 1102,
+        },
+    )
+    print("Video job", job.id)
+
+    deadline = time.monotonic() + 3600
+    while job.status in {"queued", "in_progress"}:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Job {job.id} is still {job.status}")
+        time.sleep(2)
+        job = client.videos.retrieve(job.id)
+
+    if job.status != "completed":
+        raise RuntimeError(f"Job {job.id} ended with {job.status}: {job.error}")
+
+    delivery_url = job.to_dict().get("url")
+    if delivery_url:
+        print("Video URL", delivery_url)
+    with client.videos.with_streaming_response.download_content(job.id) as content:
+        content.stream_to_file("result.mp4")
+```
+
+SDK 2.41.1 processes the named `input_reference` argument as a file upload. Putting the image URL object in `extra_body` sends its `input_reference[image_url]` multipart field. `driving_video` and `seed` are Ferrum extensions. The served model ID, landscape size and five-second duration belong to this Wan preset. The SDK also exposes separate Sora model, size and duration literals for OpenAI's hosted service.
+
+With S3 delivery enabled, the completed job includes the extra top-level `url`. The SDK content download uses the authenticated `GET /v1/videos/{id}/content` route and also works with local artifact storage.
