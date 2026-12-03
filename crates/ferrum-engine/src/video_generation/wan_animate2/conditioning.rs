@@ -24,6 +24,16 @@ fn prep(stage: &'static str, error: impl std::fmt::Display) -> ConditioningFailu
 
 type CompiledEncoder = Arc<CompiledTensorComponent<CudaDeviceRuntime>>;
 
+fn vision_materialization(
+    archive: &Arc<SafetensorsArchive>,
+) -> Result<Arc<SafetensorsArchive>, ConditioningFailure> {
+    Ok(archive
+        .materialization_view()
+        .map_err(|e| prep("CLIP weight mapping", e))?
+        .map(Arc::new)
+        .unwrap_or_else(|| Arc::clone(archive)))
+}
+
 fn encoder_initialization(
     init: &ComponentInitializationConfig,
     label: &str,
@@ -129,6 +139,9 @@ impl WanCudaComposition {
         cancelled: &AtomicBool,
     ) -> Result<(usize, ManagedHostBytes), ConditioningFailure> {
         let host = &self.device.host;
+        let checkpoint = checkpoint
+            .materialization_view()
+            .map_err(|e| prep("UMT5 weight mapping", e))?;
         let tokens = checkpoint
             .tokenizer()
             .encode_text(prompt)
@@ -138,7 +151,7 @@ impl WanCudaComposition {
                 return Err(prep("UMT5", "request cancelled"));
             }
             let source = plan
-                .weight_source(checkpoint, host)
+                .weight_source(&checkpoint, host)
                 .map_err(|e| prep("UMT5 weight source", e))?;
             let rows = input.tensor().dimensions()[0];
             let compiled = {
@@ -178,8 +191,9 @@ impl WanCudaComposition {
         init: &ComponentInitializationConfig,
         lane: &mut TensorSerialActor<CudaDeviceRuntime>,
     ) -> Result<ManagedHostTensor, ConditioningFailure> {
+        let archive = vision_materialization(archive)?;
         let checkpoint =
-            ClipVisionCheckpoint::new(archive).map_err(|e| prep("CLIP checkpoint", e))?;
+            ClipVisionCheckpoint::new(&archive).map_err(|e| prep("CLIP checkpoint", e))?;
         let compiled = self.clip_plan()?;
         let source = checkpoint
             .weight_source(&self.device.host)
@@ -232,8 +246,9 @@ impl WanCudaComposition {
                 .map_err(|e| prep("CLIP forward", e))
         };
         let runs = [run("reference")?, run("driving")?];
+        let archive = vision_materialization(archive)?;
         let checkpoint =
-            ClipVisionCheckpoint::new(archive).map_err(|e| prep("CLIP checkpoint", e))?;
+            ClipVisionCheckpoint::new(&archive).map_err(|e| prep("CLIP checkpoint", e))?;
         let compiled = self.clip_plan()?;
         let source = checkpoint
             .weight_source(&self.device.host)

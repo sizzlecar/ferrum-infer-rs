@@ -3,6 +3,7 @@
 use anyhow::{ensure, Result};
 use ferrum_quantization::SafetensorsArchive;
 use safetensors::Dtype;
+use std::sync::Arc;
 
 mod tokenizer;
 pub use tokenizer::{Umt5TextInput, Umt5Tokenizer};
@@ -33,7 +34,7 @@ struct EncoderShape {
 /// representation, including each projection's independent dequantization scale.
 pub struct Umt5XxlCheckpoint {
     archive: SafetensorsArchive,
-    tokenizer: Umt5Tokenizer,
+    tokenizer: Arc<Umt5Tokenizer>,
 }
 
 impl Umt5XxlCheckpoint {
@@ -44,8 +45,20 @@ impl Umt5XxlCheckpoint {
             model.dtype() == Dtype::U8 && matches!(model.shape(), [n] if *n > 0),
             "spiece_model must be a nonempty U8 vector"
         );
-        let tokenizer = Umt5Tokenizer::from_model(model.bytes())?;
+        let tokenizer = Arc::new(Umt5Tokenizer::from_model(model.bytes())?);
         Ok(Self { archive, tokenizer })
+    }
+
+    /// Keep the validated tokenizer and index. Scoped archives map the original
+    /// open files for the lifetime of this encoder pass and any retained DMA.
+    pub fn materialization_view(self: &Arc<Self>) -> Result<Arc<Self>> {
+        Ok(match self.archive.materialization_view()? {
+            Some(archive) => Arc::new(Self {
+                archive,
+                tokenizer: Arc::clone(&self.tokenizer),
+            }),
+            None => Arc::clone(self),
+        })
     }
 
     pub fn archive(&self) -> &SafetensorsArchive {

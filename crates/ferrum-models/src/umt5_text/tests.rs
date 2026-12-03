@@ -49,6 +49,37 @@ fn embedded_unigram_keeps_control_ids_out_of_text_and_masks_only_after_eos() {
     assert!(Umt5Tokenizer::from_model(b"broken").is_err());
 }
 
+#[test]
+fn encoder_pass_shares_its_tokenizer_and_respects_the_archive_mapping_policy() -> Result<()> {
+    use ferrum_quantization::SafetensorsMappingPolicy::{ScopedMaterialization, Shared};
+
+    let dir = tempfile::tempdir()?;
+    let name = "text.safetensors";
+    let weight = [2, 3, 5, 7];
+    let view = TensorView::new(Dtype::U8, vec![4], &weight)?;
+    serialize_to_file([("weight", view)], &None, &dir.path().join(name))?;
+    for policy in [Shared, ScopedMaterialization] {
+        let checkpoint = Arc::new(Umt5XxlCheckpoint {
+            archive: SafetensorsArchive::open_single_file_with_mapping_policy(
+                dir.path(),
+                name,
+                policy,
+            )?,
+            tokenizer: Arc::new(Umt5Tokenizer::from_model(&unigram())?),
+        });
+        let pass = checkpoint.materialization_view()?;
+        assert!(std::ptr::eq(checkpoint.tokenizer(), pass.tokenizer()));
+        let original = checkpoint.archive().tensor("weight")?;
+        let source = pass.archive().tensor("weight")?;
+        assert_eq!(source.bytes(), original.bytes());
+        assert_eq!(
+            source.bytes().as_ptr() == original.bytes().as_ptr(),
+            policy == Shared
+        );
+    }
+    Ok(())
+}
+
 type Tensors = BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>;
 
 #[test]

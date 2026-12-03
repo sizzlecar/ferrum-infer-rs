@@ -76,7 +76,10 @@ impl WanAssets {
             )
             .with_context(|| format!("open Wan component {}", path.display()))
         }
-        let vision = Arc::new(open(&paths.clip_vision, SafetensorsMappingPolicy::Shared)?);
+        let vision = Arc::new(open(
+            &paths.clip_vision,
+            SafetensorsMappingPolicy::ScopedMaterialization,
+        )?);
         ClipVisionCheckpoint::new(&vision)?;
         let vae = Arc::new(open(&paths.vae, SafetensorsMappingPolicy::Shared)?);
         WanVaeCheckpoint::new(&vae)?;
@@ -87,7 +90,7 @@ impl WanAssets {
             )?))?),
             text: Arc::new(Umt5XxlCheckpoint::from_archive(open(
                 &paths.text_encoder,
-                SafetensorsMappingPolicy::Shared,
+                SafetensorsMappingPolicy::ScopedMaterialization,
             )?)?),
             vision,
             vae,
