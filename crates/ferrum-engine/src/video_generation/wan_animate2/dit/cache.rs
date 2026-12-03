@@ -349,8 +349,22 @@ impl PoseStep<'_> {
                 mappings: &mappings,
             }),
         )?;
-        tracing::debug!(target: "ferrum_engine::wan_pose_cache", layer = lane.index,
-            cache_hit = self.hit(), "pose K/V published to generation request");
+        if tracing::enabled!(target: "ferrum_engine::wan_pose_cache", tracing::Level::DEBUG) {
+            let (storage, dtype) = match &self.route {
+                Route::Off => ("off", None),
+                Route::HostFill(dtype, _) | Route::HostHit { dtype, .. } => ("host", Some(dtype)),
+                Route::GpuFill { dtype, .. } | Route::GpuHit { dtype, .. } => {
+                    ("device", Some(dtype))
+                }
+            };
+            let published_bytes =
+                self.key.elements() as u128 * (2 * std::mem::size_of::<bf16>()) as u128;
+            tracing::debug!(target: "ferrum_engine::wan_pose_cache",
+                run = lane.init.run_id.as_str(), layer = lane.index, storage, ?dtype,
+                cache_hit = self.hit(), rows = self.key.rows(), width = self.key.hidden(),
+                published_bytes = %published_bytes,
+                "pose K/V published to generation request");
+        }
         Ok(())
     }
     fn pose_outputs(
