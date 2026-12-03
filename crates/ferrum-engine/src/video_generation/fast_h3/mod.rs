@@ -24,6 +24,7 @@ pub const REFERENCE_LIMITS: super::VideoReferenceLimits = super::VideoReferenceL
 
 /// Released Ref2VA product defaults.
 pub const GEOMETRY_DEFAULTS: super::VideoGeometryDefaults = super::VideoGeometryDefaults {
+    duration: super::VideoDurationGeometry::Frames,
     width: 832,
     height: 480,
     num_frames: 124,

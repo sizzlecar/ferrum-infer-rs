@@ -82,6 +82,8 @@ pub(super) struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
     pub seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<super::sdk::Presentation>,
     /// A request, not a claim that device work or the encoder has stopped.
     pub cancel_requested: bool,
     pub delete_requested: bool,
@@ -188,6 +190,7 @@ impl Registry {
         self: &Arc<Self>,
         slot: Arc<OwnedSemaphorePermit>,
         seed: u64,
+        presentation: super::sdk::Presentation,
         storage: Option<crate::storage::S3ObjectStore>,
         submit: impl FnOnce() -> Result<VideoJob, ServiceError>,
     ) -> Result<Snapshot, ServerError> {
@@ -202,6 +205,7 @@ impl Registry {
             created_at: chrono::Utc::now().timestamp(),
             finished_at: None,
             seed,
+            presentation: Some(presentation),
             cancel_requested: false,
             delete_requested: false,
             error: None,
@@ -520,6 +524,45 @@ impl Registry {
         let mut state = self.state();
         self.prune(&mut state, chrono::Utc::now().timestamp());
         state.entries.get(&id).map(|e| e.snapshot.clone())
+    }
+    pub fn list(
+        &self,
+        after: Option<Uuid>,
+        ascending: bool,
+        limit: usize,
+    ) -> Result<(Vec<Snapshot>, bool), ServerError> {
+        let mut state = self.state();
+        self.prune(&mut state, chrono::Utc::now().timestamp());
+        let after = after
+            .map(|id| {
+                state
+                    .entries
+                    .get(&id)
+                    .map(|entry| (entry.snapshot.created_at, id))
+                    .ok_or_else(|| invalid("unknown after cursor"))
+            })
+            .transpose()?;
+        let mut jobs: Vec<_> = state
+            .entries
+            .values()
+            .map(|e| &e.snapshot)
+            .filter(|s| {
+                after.is_none_or(|cursor| {
+                    let key = (s.created_at, s.id);
+                    if ascending {
+                        key > cursor
+                    } else {
+                        key < cursor
+                    }
+                })
+            })
+            .collect();
+        jobs.sort_unstable_by_key(|s| (s.created_at, s.id));
+        if !ascending {
+            jobs.reverse();
+        }
+        let has_more = jobs.len() > limit;
+        Ok((jobs.into_iter().take(limit).cloned().collect(), has_more))
     }
     pub fn artifact(&self, id: Uuid) -> Option<Result<Artifact, Snapshot>> {
         let mut state = self.state();

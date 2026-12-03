@@ -30,6 +30,7 @@ use ferrum_runtime::{HostMemoryAccount, ManagedHostBytes, ManagedHostTensor};
 use std::sync::atomic::AtomicBool;
 
 pub const GEOMETRY_DEFAULTS: VideoGeometryDefaults = VideoGeometryDefaults {
+    duration: super::VideoDurationGeometry::InclusiveEndpoints,
     width: 480,
     height: 832,
     num_frames: 81,

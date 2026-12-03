@@ -126,6 +126,49 @@ object-storage endpoint and public delivery base, including a path prefix.
 Use `type: "video"` with `data:video/mp4;base64,...`, or `type: "audio"`
 with `data:audio/wav;base64,...` for the other reference kinds.
 
+### OpenAI Videos SDK
+
+Point the OpenAI SDK at the server's `/v1` base URL and pass the served model ID.
+The standard multipart fields are `model`, `prompt`, `size` (`WIDTHxHEIGHT`),
+`seconds` and `input_reference`. An omitted model selects the loaded model.
+Size and duration default to its configured geometry. A positive integer
+duration uses the model's frame rate. For Wan at 24 fps, a five-second
+interval includes both endpoints and produces 121 frames. The `num_frames`
+extension selects an exact frame count instead of `seconds`.
+
+Wan requires a driving video alongside the reference image. Supply
+`driving_video` as a multipart upload or as a URL through the SDK's
+`extra_body`. URL fetch policy and media byte limits also apply to multipart
+requests. Each model's planner checks its reference and geometry constraints.
+
+```python
+from pathlib import Path
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="local")
+video = client.videos.create_and_poll(
+    model="wan-animate-2",
+    prompt="Follow the movement in the driving clip",
+    input_reference=Path("reference.png"),
+    size="1024x576",
+    seconds="5",
+    extra_body={"driving_video": "https://media.example.com/driving.mp4", "seed": 42},
+)
+if video.status == "completed":
+    client.videos.download_content(video.id).write_to_file("result.mp4")
+else:
+    raise RuntimeError(video.error)
+```
+
+Multipart submissions return a video job object. The `progress` field is 0
+while work is pending and 100 after successful completion. Poll with
+`retrieve`, enumerate jobs with `list` (`after`, `limit`, `order`), and
+reclaim an artifact with `delete`. Active deletion requests cancel the job
+at its next safe boundary. The SDK's built-in Sora size literals describe
+OpenAI's hosted models. Ferrum returns the dimensions from the loaded model.
+
+### Stored jobs
+
 Poll `GET /v1/videos/{id}` until `completed`, `failed` or `cancelled`.
 `in_progress` includes queuing, generation and encoding. Download a completed
 artifact from `GET /v1/videos/{id}/content`. `DELETE /v1/videos/{id}` requests

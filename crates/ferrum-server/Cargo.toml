@@ -46,6 +46,7 @@ reqsign-aws-v4 = "3.3.1"
 reqsign-core = "3.3.2"
 mime = "0.3"
 reqwest = { workspace = true }
+multer = "3"
 
 # Web framework for MVP server implementation
 axum = { version = "0.7", features = ["ws", "multipart"] }

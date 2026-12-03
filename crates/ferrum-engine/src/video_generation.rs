@@ -26,8 +26,8 @@ mod worker;
 pub use output::{RawVideoOutput, VideoGenerationResult, VideoOutputPlan};
 pub use reference::{VideoReference, VideoReferenceKind, VideoReferenceLimits};
 pub use request::{
-    VideoFrameRate, VideoGenerationParameters, VideoGenerationRequest, VideoGeometryDefaults,
-    VideoGeometryOverrides, VideoRequestLimits,
+    VideoDurationGeometry, VideoFrameRate, VideoGenerationParameters, VideoGenerationRequest,
+    VideoGeometryDefaults, VideoGeometryOverrides, VideoRequestLimits,
 };
 pub use service::{
     VideoCancellationHandle, VideoGeneratorOwner, VideoJob, VideoJobError, VideoService,

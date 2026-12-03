@@ -1873,6 +1873,7 @@ dependencies = [
  "mime",
  "minijinja",
  "minijinja-contrib",
+ "multer",
  "pin-project",
  "png",
  "reqsign-aws-v4",

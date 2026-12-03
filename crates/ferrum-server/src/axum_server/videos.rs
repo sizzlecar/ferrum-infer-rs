@@ -1,20 +1,6 @@
-//! Ferrum asynchronous video jobs. This is a concrete bounded job protocol,
-//! not an OpenAI video compatibility claim or another inference scheduler.
-//!
-//! `POST /v1/videos` takes JSON `model`, `prompt`, `seed`, `width`, `height`,
-//! `num_frames`, integer `fps`, and ordered `references` objects with `type`
-//! (`image`/`video`/`audio`) and a `data_url` or HTTP(S) `url`. The legacy image-only
-//! `image_reference: [{image_url: "data:image/png;base64,..."}]` remains accepted
-//! as an alternative. Unknown controls and mixed representations are rejected.
-//! GET `/v1/videos/{id}` returns the original service request ID and one of
-//! `in_progress`, `completed`, `failed`, `cancelled`. `in_progress` covers queue,
-//! model and codec work; no unsupported stage/percentage estimate is emitted.
-//! Content is available only after real completion at `/v1/videos/{id}/content`.
-//! DELETE requests cancellation and cleanup. A live record remains visible
-//! until its waiter finishes; completed deletion does not invalidate readers
-//! already holding its artifact. Completed outputs have independent durable
-//! retention; TTL and capacity reclaim old terminal jobs without holding active
-//! output sessions. Restart recovers records, not unfinished GPU computations.
+//! Bounded asynchronous video jobs. Multipart requests use the OpenAI Videos
+//! wire format. Existing JSON submissions retain their Ferrum response shape.
+//! Both paths share model admission, durable job records and MP4 downloads.
 use super::{AppState, ServerError};
 use crate::model_registry::{ServedModelKind, ServedModelRegistry};
 use axum::{
@@ -38,6 +24,7 @@ pub(super) mod content;
 mod publication;
 mod registry;
 mod request;
+mod sdk;
 #[cfg(test)]
 mod tests;
 
@@ -335,6 +322,12 @@ pub(super) async fn create(
     let reservation = tokio::task::spawn_blocking(move || jobs.reserve())
         .await
         .map_err(internal)??;
+    let sdk_request = request
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<mime::Mime>().ok())
+        .is_some_and(|v| v.type_() == mime::MULTIPART && v.subtype() == mime::FORM_DATA);
     let (input, reservation) = request::read(request, videos, reservation).await?;
     let seed = input.parameters.seed;
     let resolve = videos.output_plan.clone();
@@ -352,41 +345,104 @@ pub(super) async fn create(
     // installs its independent waiter even if its HTTP observer disconnects.
     let videos = videos.clone();
     let response = tokio::task::spawn_blocking(move || {
-        videos
-            .jobs
-            .submit(reservation, seed, videos.storage.clone(), || {
-                videos.service.try_submit(input, output)
-            })
+        let presentation = sdk::Presentation::new(
+            videos.model_name(),
+            output.spec(),
+            sdk_request,
+            videos.config.geometry_defaults.duration,
+        );
+        videos.jobs.submit(
+            reservation,
+            seed,
+            presentation,
+            videos.storage.clone(),
+            || videos.service.try_submit(input, output),
+        )
     })
     .await
     .map_err(internal)??;
-    Ok((StatusCode::ACCEPTED, Json(response)).into_response())
+    let status = if sdk_request {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((status, Json(sdk::view(response, sdk_request)?)).into_response())
 }
 pub(super) async fn get(
     State(state): State<AppState>,
-    Path(id): Path<uuid::Uuid>,
+    Path(id): Path<String>,
 ) -> Result<Response, ServerError> {
-    let jobs = available(&state)?.jobs.clone();
+    let videos = available(&state)?;
+    let Ok(id) = id.parse() else {
+        return Ok(missing());
+    };
+    let jobs = videos.jobs.clone();
     let snapshot = tokio::task::spawn_blocking(move || jobs.get(id))
         .await
         .map_err(internal)?;
     Ok(match snapshot {
-        Some(value) => Json(value).into_response(),
+        Some(value) => {
+            let sdk = value.presentation.as_ref().is_some_and(|p| p.sdk);
+            Json(sdk::view(videos.with_output_url(value).await?, sdk)?).into_response()
+        }
         None => missing(),
     })
 }
 pub(super) async fn delete(
     State(state): State<AppState>,
-    Path(id): Path<uuid::Uuid>,
+    Path(id): Path<String>,
 ) -> Result<Response, ServerError> {
-    let jobs = available(&state)?.jobs.clone();
-    let snapshot = tokio::task::spawn_blocking(move || jobs.delete(id))
-        .await
-        .map_err(internal)??;
+    let videos = available(&state)?;
+    let Ok(id) = id.parse() else {
+        return Ok(missing());
+    };
+    videos.delete_output(id).await?;
+    let jobs = videos.jobs.clone();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        let snapshot = jobs.delete(id)?;
+        Ok::<_, ServerError>(snapshot.map(|job| {
+            let deleted = jobs.get(id).is_none();
+            (job, deleted)
+        }))
+    })
+    .await
+    .map_err(internal)??;
     Ok(match snapshot {
-        Some(value) => Json(value).into_response(),
+        Some((value, deleted)) if value.presentation.as_ref().is_some_and(|p| p.sdk) => {
+            Json(serde_json::json!({"id":value.id,"object":"video.deleted","deleted":deleted}))
+                .into_response()
+        }
+        Some((value, _)) => Json(sdk::view(value, false)?).into_response(),
         None => missing(),
     })
+}
+pub(super) async fn list(
+    State(state): State<AppState>,
+    query: Result<axum::extract::Query<sdk::ListQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, ServerError> {
+    let videos = available(&state)?;
+    let axum::extract::Query(query) = query.map_err(invalid)?;
+    let limit = query.limit.unwrap_or(20);
+    if !(1..=100).contains(&limit) {
+        return Err(invalid("limit must be between 1 and 100"));
+    }
+    let jobs = videos.jobs.clone();
+    let (snapshots, more) = tokio::task::spawn_blocking(move || {
+        jobs.list(
+            query.after,
+            matches!(query.order, Some(sdk::Order::Asc)),
+            limit,
+        )
+    })
+    .await
+    .map_err(internal)??;
+    let first = snapshots.first().map(|s| s.id);
+    let last = snapshots.last().map(|s| s.id);
+    let mut data = Vec::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        data.push(sdk::view(videos.with_output_url(snapshot).await?, true)?);
+    }
+    Ok(Json(serde_json::json!({"object":"list","data":data,"first_id":first,"last_id":last,"has_more":more})).into_response())
 }
 fn available(state: &AppState) -> Result<&VideoHttpService, ServerError> {
     state

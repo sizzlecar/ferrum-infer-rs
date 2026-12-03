@@ -608,3 +608,55 @@ async fn cumulative_remote_media_bytes_share_the_ingress_request_limit() {
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
     drop(signal);
 }
+
+#[path = "multipart_tests.rs"]
+mod multipart;
+#[tokio::test]
+async fn multipart_form_dispatches_reference_urls_to_the_same_host_backing() {
+    use axum::{routing::get, Router};
+    let png = png();
+    let bytes = png.clone();
+    let endpoint = media_url::tests::serve(Router::new().route(
+        "/ref.png",
+        get(move || {
+            let bytes = bytes.clone();
+            async move { bytes }
+        }),
+    ))
+    .await;
+    let (signal, closing) = tokio::sync::watch::channel(false);
+    let host = super::super::tests::host();
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let mut ingress = admitted_upload(&host, &slots, closing, super::super::tests::config());
+    ingress.media_urls = media_url::MediaUrlPolicy::default()
+        .with_trusted_endpoint(&endpoint)
+        .unwrap();
+    let mut body = Vec::new();
+    for (field, value) in [
+        ("prompt", "lake"),
+        (
+            "input_reference[image_url]",
+            endpoint.join("ref.png").unwrap().as_str(),
+        ),
+        ("seed", "17"),
+    ] {
+        body.extend_from_slice(
+            format!(
+                "--wire-123\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(b"--wire-123--\r\n");
+    let request = Request::builder()
+        .header("content-type", "multipart/form-data; boundary=\"wire-123\"")
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let (job, slot) = ingress.read(request).await.unwrap();
+    assert_eq!(job.parameters.seed, 17);
+    assert_eq!(job.references[0].bytes().bytes(), png);
+    assert!(host.owns(job.references[0].bytes()));
+    drop((job, slot, signal));
+    assert_eq!(slots.available_permits(), 1);
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}

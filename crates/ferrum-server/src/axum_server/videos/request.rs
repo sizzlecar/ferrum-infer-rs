@@ -1,5 +1,6 @@
 use super::super::media_url;
 use super::*;
+mod multipart;
 use axum::{extract::Request, http::header};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ferrum_engine::video_generation::{
@@ -86,6 +87,24 @@ impl Ingress {
         request: Request,
     ) -> Result<(VideoGenerationRequest, Arc<OwnedSemaphorePermit>), ServerError> {
         let deadline = tokio::time::Instant::now() + self.config.upload_timeout;
+        let content_type = request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<mime::Mime>().ok())
+            .ok_or_else(|| invalid("expected a JSON or multipart video request"))?;
+        let boundary = match (content_type.type_(), content_type.subtype()) {
+            (mime::APPLICATION, mime::JSON) => None,
+            (mime::MULTIPART, mime::FORM_DATA) => {
+                let value = multer::parse_boundary(content_type.as_ref())
+                    .map_err(|_| invalid("invalid multipart boundary"))?;
+                if value.is_empty() || value.len() > 70 || !value.is_ascii() {
+                    return Err(invalid("invalid multipart boundary"));
+                }
+                Some(value)
+            }
+            _ => return Err(invalid("expected a JSON or multipart video request")),
+        };
         let body = read_body(
             request,
             &self.host,
@@ -95,6 +114,10 @@ impl Ingress {
             self.closing.clone(),
         )
         .await?;
+        if let Some(boundary) = boundary {
+            let input = multipart::parse(body, boundary, &self, deadline).await?;
+            return Ok((input, self.slot));
+        }
         let validation = self.clone();
         let input = tokio::task::spawn_blocking(move || prepare_json(body, &validation))
             .await
@@ -132,9 +155,10 @@ impl Ingress {
         let mut remaining = self.config.maximum_body_bytes;
         let mut references = Vec::with_capacity(inputs.len());
         for input in inputs {
-            let (kind, bytes) = match input {
-                MediaInput::Encoded(kind, bytes) => (kind, bytes),
-                MediaInput::Url(kind, url) => {
+            let kind = input.kind();
+            let bytes = match input {
+                MediaInput::Encoded(_, bytes) => bytes,
+                MediaInput::Url(_, url) => {
                     let maximum = encoded_limit(kind, &self.config).min(remaining);
                     if maximum == 0 {
                         return Err(invalid(
@@ -152,7 +176,7 @@ impl Ingress {
                         _=closing.changed()=>return Err(ServerError::ServiceUnavailable("video service is shutting down".into())),
                         result=self.media_urls.download(url,&self.host,maximum,deadline,self.config.upload_idle_timeout)=>result?,
                     };
-                    (kind, bytes)
+                    bytes
                 }
             };
             if bytes.bytes().is_empty() || bytes.bytes().len() > encoded_limit(kind, &self.config) {
@@ -191,16 +215,6 @@ async fn read_body(
     let started = tokio::time::Instant::now();
     let deadline = started + timeout;
     let mut idle_deadline = started + idle_timeout;
-    if request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.split(';').next())
-        .map(str::trim)
-        != Some("application/json")
-    {
-        return Err(invalid("video submission requires application/json"));
-    }
     if let Some(length) = request.headers().get(header::CONTENT_LENGTH) {
         let length = length
             .to_str()
@@ -277,6 +291,12 @@ enum MediaInput {
     Url(VideoReferenceKind, reqwest::Url),
 }
 impl MediaInput {
+    fn kind(&self) -> VideoReferenceKind {
+        match self {
+            Self::Encoded(kind, _) | Self::Url(kind, _) => *kind,
+        }
+    }
+
     fn from_url(
         kind: VideoReferenceKind,
         value: &str,

@@ -21,6 +21,7 @@ pub(super) fn pending(id: Uuid) -> Snapshot {
         created_at: chrono::Utc::now().timestamp(),
         finished_at: None,
         seed: 42,
+        presentation: None,
         cancel_requested: false,
         delete_requested: false,
         error: None,
@@ -445,4 +446,73 @@ fn delete_after_an_already_finished_waiter_has_no_cancellation_interval() {
     timing.first_delete = Some(at);
     timing.cancelled_waiter = Some(after);
     assert_eq!(timing.elapsed(), Some(after.duration_since(at)));
+}
+
+#[test]
+fn cursor_orders_jobs_with_equal_creation_times_in_both_directions() {
+    let directory = Directory::new();
+    let registry = Arc::new(directory.registry(3));
+    let ids = [Uuid::from_u128(3), Uuid::from_u128(1), Uuid::from_u128(2)];
+    for id in ids {
+        install_pending(&registry, id, registry.reserve().unwrap());
+        registry
+            .state()
+            .entries
+            .get_mut(&id)
+            .unwrap()
+            .snapshot
+            .created_at = 1234;
+    }
+    let (page, more) = registry.list(None, false, 2).unwrap();
+    assert!(more);
+    assert_eq!(
+        page.iter().map(|j| j.id).collect::<Vec<_>>(),
+        [ids[0], ids[2]]
+    );
+    let (next, more) = registry.list(Some(ids[2]), false, 2).unwrap();
+    assert!(!more);
+    assert_eq!(next[0].id, ids[1]);
+    let (next, more) = registry.list(Some(ids[2]), true, 2).unwrap();
+    assert!(!more);
+    assert_eq!(next[0].id, ids[0]);
+    assert!(registry.list(Some(Uuid::new_v4()), true, 2).is_err());
+}
+
+#[test]
+fn sdk_presentation_survives_restart_and_legacy_json_keeps_string_error() {
+    use crate::axum_server::videos::sdk::{view, Presentation};
+    use ferrum_engine::video_generation::VideoDurationGeometry;
+    use ferrum_output::mp4::VideoAudioSpec;
+    let directory = Directory::new();
+    let registry = directory.registry(1);
+    let mut job = pending(Uuid::new_v4());
+    job.status = Status::Failed;
+    job.finished_at = Some(job.created_at);
+    job.error = Some("decoder exited".into());
+    job.presentation = Some(Presentation::new(
+        "wan",
+        VideoAudioSpec {
+            width: 1024,
+            height: 576,
+            frames: 121,
+            fps_numerator: 24,
+            fps_denominator: 1,
+            audio: None,
+        },
+        true,
+        VideoDurationGeometry::InclusiveEndpoints,
+    ));
+    registry.store.write(&job).unwrap();
+    drop(registry);
+    let restored = directory.registry(1).get(job.id).unwrap();
+    let wire = view(restored.clone(), true).unwrap();
+    assert_eq!(wire["object"], "video");
+    assert_eq!(wire["status"], "failed");
+    assert_eq!(wire["error"]["message"], "decoder exited");
+    assert_eq!(wire["size"], "1024x576");
+    assert_eq!(wire["seconds"], "5");
+    assert_eq!(wire["model"], "wan");
+    let legacy = view(restored, false).unwrap();
+    assert_eq!(legacy["error"], "decoder exited");
+    assert!(legacy.get("presentation").is_none());
 }

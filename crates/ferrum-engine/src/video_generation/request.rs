@@ -11,9 +11,28 @@ pub struct VideoFrameRate {
     pub denominator: u32,
 }
 
+/// How the model maps a requested duration to discrete output samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoDurationGeometry {
+    Frames,
+    InclusiveEndpoints,
+}
+impl VideoDurationGeometry {
+    pub fn frames(self, seconds: u32, fps: u32) -> Option<u32> {
+        seconds
+            .checked_mul(fps)?
+            .checked_add(u32::from(self == Self::InclusiveEndpoints))
+    }
+    pub fn seconds(self, frames: u64, fps: VideoFrameRate) -> f64 {
+        let intervals = frames.saturating_sub(u64::from(self == Self::InclusiveEndpoints));
+        intervals as f64 * f64::from(fps.denominator) / f64::from(fps.numerator)
+    }
+}
+
 /// Geometry defaults declared by the selected video family at both entrypoints.
 #[derive(Debug, Clone, Copy)]
 pub struct VideoGeometryDefaults {
+    pub duration: VideoDurationGeometry,
     pub width: u32,
     pub height: u32,
     pub num_frames: u32,

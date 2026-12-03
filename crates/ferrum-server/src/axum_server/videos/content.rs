@@ -13,11 +13,27 @@ struct Reader {
     // In-flight blocking reads keep this permit after Body cancellation.
     _permit: OwnedSemaphorePermit,
 }
+#[derive(serde::Deserialize)]
+pub(in crate::axum_server) struct ContentQuery {
+    variant: Option<String>,
+}
+
 pub(in crate::axum_server) async fn get(
     State(state): State<AppState>,
-    Path(id): Path<uuid::Uuid>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<ContentQuery>,
 ) -> Result<Response, ServerError> {
+    if query
+        .variant
+        .as_deref()
+        .is_some_and(|variant| variant != "video")
+    {
+        return Err(invalid("this video service provides the video variant"));
+    }
     let videos = available(&state)?.clone();
+    let Ok(id) = id.parse() else {
+        return Ok(missing());
+    };
     // Lookup can reclaim expired records and sync deletion tombstones. Keep
     // disk work off the async executor, and bound artifact owners before lookup.
     tokio::task::spawn_blocking(move || {
