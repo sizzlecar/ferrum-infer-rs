@@ -109,6 +109,11 @@ pub struct StaticContextWindow<'a> {
 }
 
 impl<'a> StaticContextWindow<'a> {
+    /// Whether the scheduler actually split the full latent into windows.
+    pub fn is_windowed(&self) -> bool {
+        self.plan.frames > self.plan.length
+    }
+
     pub fn output_frames(self) -> Range<usize> {
         self.start..self.start + self.plan.length
     }

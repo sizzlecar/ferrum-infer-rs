@@ -15,13 +15,9 @@ impl PoseLayer {
         lane: &mut WanDitLayer<'_>,
         grid: WanPatchGrid,
         context: &WanProjectedContext,
+        phase: DevicePosePhase,
     ) -> Result<Self> {
-        let spec = WanBlockSpec::pose(
-            lane.index,
-            grid,
-            context.lengths,
-            DevicePosePhase::PopulateInt8,
-        );
+        let spec = WanBlockSpec::pose(lane.index, grid, context.lengths, phase);
         let plan = lane.prepare(if lane.index == 0 {
             spec
         } else {
@@ -63,11 +59,23 @@ impl PoseLayer {
 
 #[derive(Default)]
 pub(super) struct ColdPoseChain {
+    phase: DevicePosePhase,
     current: Option<PoseLayer>,
     next: Option<PoseLayer>,
 }
 
 impl ColdPoseChain {
+    pub(super) fn new(phase: DevicePosePhase) -> Self {
+        Self {
+            phase,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn phase(&self) -> DevicePosePhase {
+        self.phase
+    }
+
     pub(super) fn prepare_next(
         &mut self,
         lane: &mut WanDitLayer<'_>,
@@ -79,7 +87,7 @@ impl ColdPoseChain {
                 "previous pose successor has not received its residual",
             ));
         }
-        self.next = Some(PoseLayer::open(lane, grid, context)?);
+        self.next = Some(PoseLayer::open(lane, grid, context, self.phase)?);
         Ok(())
     }
 
@@ -98,7 +106,7 @@ impl ColdPoseChain {
             ));
         }
         if lane.index == 0 {
-            self.current = Some(PoseLayer::open(lane, grid, context)?);
+            self.current = Some(PoseLayer::open(lane, grid, context, self.phase)?);
         }
         let current = self
             .current

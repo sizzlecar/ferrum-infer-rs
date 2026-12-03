@@ -19,6 +19,8 @@ pub enum DevicePosePhase {
     Populate,
     Reproject,
     PopulateInt8,
+    /// A context-window miss publishes K/V reprojected from its packed input.
+    PopulateWindowInt8,
     ReprojectInt8,
     /// Host-stored codes and their per-token scales are ordinary bounded uploads.
     UploadedInt8,
@@ -32,8 +34,12 @@ impl DevicePosePhase {
         matches!(self, Self::Reproject | Self::ReprojectInt8)
     }
     pub fn populate_for(dtype: PoseCacheDtype) -> Self {
+        Self::populate_for_context(dtype, false)
+    }
+    pub fn populate_for_context(dtype: PoseCacheDtype, windowed: bool) -> Self {
         match dtype {
             PoseCacheDtype::Bf16 => Self::Populate,
+            PoseCacheDtype::Int8ConvRot if windowed => Self::PopulateWindowInt8,
             PoseCacheDtype::Int8ConvRot => Self::PopulateInt8,
         }
     }
@@ -48,7 +54,7 @@ impl DevicePosePhase {
         program: &mut ModelProgram,
         specs: &mut BTreeMap<ProgramValueId, ProgramTensorSpec>,
     ) -> Result<(), VNextError> {
-        if self.direct() {
+        if self.direct() || self == Self::PopulateWindowInt8 {
             return Ok(());
         }
         let x = ProgramValueId::new(block::X)?;
@@ -59,7 +65,7 @@ impl DevicePosePhase {
         let mut outputs = program.outputs().to_vec();
         let mut states = Vec::new();
         match self {
-            Self::Direct => unreachable!(),
+            Self::Direct | Self::PopulateWindowInt8 => unreachable!(),
             Self::Reproject => {
                 inputs.remove(&x);
                 states.push(StateSpec {
@@ -112,19 +118,7 @@ impl DevicePosePhase {
                     }
                     (ComfyConvRotRowOperation::Unpack, encoded, vec![x])
                 };
-                let node = ProgramNode {
-                    id: NodeId::new(if encode {
-                        "node.wan.block.pack_pose_input"
-                    } else {
-                        "node.wan.block.unpack_pose_input"
-                    })?,
-                    operation_id: OperationId::new(op.id())?,
-                    required_version: ContractVersion::new(1, 0),
-                    work: ProgramNodeWorkSpec::Fixed,
-                    inputs: src,
-                    outputs: dst,
-                    attributes: BTreeMap::new(),
-                };
+                let node = pose_codec_node(op, src, dst)?;
                 if encode {
                     blocks
                         .last_mut()
@@ -179,6 +173,24 @@ impl DevicePosePhase {
         .with_input_tensor_specs(inputs)?;
         Ok(())
     }
+}
+pub(crate) fn pose_codec_node(
+    op: ComfyConvRotRowOperation,
+    inputs: Vec<ProgramValueId>,
+    outputs: Vec<ProgramValueId>,
+) -> Result<ProgramNode, VNextError> {
+    Ok(ProgramNode {
+        id: NodeId::new(match op {
+            ComfyConvRotRowOperation::Pack => "node.wan.block.pack_pose_input",
+            ComfyConvRotRowOperation::Unpack => "node.wan.block.unpack_pose_input",
+        })?,
+        operation_id: OperationId::new(op.id())?,
+        required_version: ContractVersion::new(1, 0),
+        work: ProgramNodeWorkSpec::Fixed,
+        inputs,
+        outputs,
+        attributes: BTreeMap::new(),
+    })
 }
 pub fn device_pose_input_mapping() -> Result<TensorRequestStateMapping, VNextError> {
     Ok(TensorRequestStateMapping {

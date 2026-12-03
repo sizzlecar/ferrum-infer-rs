@@ -193,6 +193,71 @@ impl Builder {
             vec![epsilon()?],
         )
     }
+    fn project_kv(
+        &mut self,
+        prefix: &str,
+        z: &Id,
+        freqs: &Id,
+        rows: u64,
+    ) -> Result<(Id, Id), VNextError> {
+        let raw = self.w8(
+            &format!("{prefix}raw_k"),
+            "self_attn.k",
+            z,
+            rows,
+            WIDTH,
+            WIDTH,
+        )?;
+        let normalized = self.norm_rms(
+            &format!("{prefix}normalized_k"),
+            "self_attn.norm_k",
+            raw,
+            rows,
+        )?;
+        let k = self.emit(
+            &format!("{prefix}k"),
+            ADJACENT_ROPE_BF16_OPERATION_ID,
+            vec![normalized, freqs.clone()],
+            &[rows, WIDTH],
+            vec![("head_dim", uint(HEAD_DIM))],
+        )?;
+        let v = self.w8(&format!("{prefix}v"), "self_attn.v", z, rows, WIDTH, WIDTH)?;
+        Ok((k, v))
+    }
+
+    fn publish_window_pose(
+        &mut self,
+        x: Id,
+        p: &Id,
+        freqs: &Id,
+        out: Id,
+        rows: u64,
+    ) -> Result<Vec<Id>, VNextError> {
+        use crate::wan::animate2::pose_cache::{pose_codec_node, CODES, SCALES};
+        let codes = Id::new(CODES)?;
+        let scales = Id::new(SCALES)?;
+        let restored = Id::new("value.wan.block.window_pose_input")?;
+        self.specs
+            .insert(codes.clone(), spec(&[rows, WIDTH], ElementType::I8));
+        self.specs
+            .insert(scales.clone(), spec(&[rows], ElementType::F32));
+        self.specs
+            .insert(restored.clone(), spec(&[rows, WIDTH], ElementType::Bf16));
+        let packed = vec![codes.clone(), scales.clone()];
+        self.nodes.push(pose_codec_node(
+            ComfyConvRotRowOperation::Pack,
+            vec![x],
+            packed.clone(),
+        )?);
+        self.nodes.push(pose_codec_node(
+            ComfyConvRotRowOperation::Unpack,
+            packed,
+            vec![restored.clone()],
+        )?);
+        let z = self.modulate("window_self_input", &restored, p, 0, rows)?;
+        let (k, v) = self.project_kv("", &z, freqs, rows)?;
+        Ok(vec![out, k, v, codes, scales])
+    }
     fn modulate(
         &mut self,
         label: &str,
@@ -312,16 +377,10 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
     };
     let f = g.input(ROPE, &[rows, HEAD_DIM / 2, 2], ElementType::F32)?;
     let z = g.modulate("self_input", &x, &p, 0, rows)?;
-    let raw = g.w8("raw_k", "self_attn.k", &z, rows, WIDTH, WIDTH)?;
-    let nk = g.norm_rms("normalized_k", "self_attn.norm_k", raw, rows)?;
-    let k = g.emit(
-        "k",
-        ADJACENT_ROPE_BF16_OPERATION_ID,
-        vec![nk, f.clone()],
-        &[rows, WIDTH],
-        vec![("head_dim", uint(HEAD_DIM))],
-    )?;
-    let v = g.w8("v", "self_attn.v", &z, rows, WIDTH, WIDTH)?;
+    let window_fill = c.cache_phase == DevicePosePhase::PopulateWindowInt8;
+    // Pose self-attention keeps its uncompressed Q/K/V. In the windowed INT8
+    // prepass only the pose residual is forwarded; generation reads the cache.
+    let (k, v) = g.project_kv(if window_fill { "live." } else { "" }, &z, &f, rows)?;
     match c.branch {
         Branch::Reproject => g.finish(vec![k, v]),
         branch => {
@@ -330,7 +389,7 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
             let q = g.emit(
                 "q",
                 ADJACENT_ROPE_BF16_OPERATION_ID,
-                vec![q, f],
+                vec![q, f.clone()],
                 &[rows, WIDTH],
                 vec![("head_dim", uint(HEAD_DIM))],
             )?;
@@ -355,12 +414,14 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
                 ElementType::Bf16,
             )?;
             let a = g.w8("self_out", "self_attn.o", &self_attn, rows, WIDTH, WIDTH)?;
-            let a = g.residual("self_residual", x, p.clone(), a, 2, rows)?;
+            let a = g.residual("self_residual", x.clone(), p.clone(), a, 2, rows)?;
             let cross = g.cross(a, ctx, context, rows)?;
             let ff = g.modulate("ffn_input", &cross, &p, 3, rows)?;
             let down = g.feed_forward(&ff, rows, c.feed_forward_chunk_rows)?;
-            let out = g.residual("output", cross, p, down, 5, rows)?;
-            let outputs = if matches!(branch, Branch::Pose { .. }) {
+            let out = g.residual("output", cross, p.clone(), down, 5, rows)?;
+            let outputs = if window_fill {
+                g.publish_window_pose(x, &p, &f, out, rows)?
+            } else if matches!(branch, Branch::Pose { .. }) {
                 vec![out, k, v]
             } else {
                 vec![out]

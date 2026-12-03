@@ -149,7 +149,7 @@ impl WanDitCache {
         }
         self.drain_retirements(bytes)
     }
-    pub(super) fn select(&mut self, key: PoseWindowKey) -> Result<PoseStep<'_>> {
+    pub(super) fn select(&mut self, key: PoseWindowKey, windowed: bool) -> Result<PoseStep<'_>> {
         let before = self.resident_bytes();
         match &mut self.storage {
             Storage::Host(_, c) => {
@@ -187,10 +187,16 @@ impl WanDitCache {
                 },
             },
         };
+        let fill_phase = match &route {
+            Route::HostFill(dtype, _) | Route::GpuFill { dtype, .. } => {
+                DevicePosePhase::populate_for_context(*dtype, windowed)
+            }
+            _ => DevicePosePhase::Direct,
+        };
         Ok(PoseStep {
             key,
             route,
-            cold: cold::ColdPoseChain::default(),
+            cold: cold::ColdPoseChain::new(fill_phase),
             abandoned: &mut self.pending_retirement,
             transfers: &mut self.transfers,
         })
@@ -442,7 +448,7 @@ impl PoseStep<'_> {
                             lane.index,
                             grid,
                             context.lengths,
-                            populate(*dtype),
+                            self.cold.phase(),
                         ))?;
                         let warm = lane.prepare(WanBlockSpec::reproject(
                             lane.index,
@@ -648,12 +654,6 @@ impl Retirement {
                 Ok(())
             }
         }
-    }
-}
-fn populate(d: PoseCacheDtype) -> DevicePosePhase {
-    match d {
-        PoseCacheDtype::Bf16 => DevicePosePhase::Populate,
-        PoseCacheDtype::Int8ConvRot => DevicePosePhase::PopulateInt8,
     }
 }
 fn reproject(d: PoseCacheDtype) -> DevicePosePhase {

@@ -260,6 +260,7 @@ fn advance(
                     .offset_conditioning_indices(NonZeroUsize::MIN)
                     .collect();
                 let pose = patches.pose().map(|ncthw| WanDitPoseWindow {
+                    windowed: window.is_windowed(),
                     frame_indices: &frames,
                     ncthw,
                 });

@@ -9,6 +9,9 @@ fn shape(time: usize) -> SpatiotemporalLatentShape {
 fn static_windows_separate_anchor_conditioning_and_pose() {
     // ComfyUI bdc63e72, 121 rendered frames plus the reference latent slot.
     let plan = StaticContextPlan::new(32, 9, 3, true, &[0], &[]).unwrap();
+    assert!(plan.windows().all(|w| w.is_windowed()));
+    let equal = StaticContextPlan::new(9, 9, 3, true, &[0], &[]).unwrap();
+    assert!(!equal.window(0).unwrap().is_windowed());
     let starts: Vec<_> = plan.windows().map(|w| w.output_frames().start).collect();
     assert_eq!(starts, [0, 6, 12, 18, 23]);
     assert_eq!(plan.maximum_forward_frames(), 10);
@@ -44,6 +47,7 @@ fn static_windows_separate_anchor_conditioning_and_pose() {
         [10, 1, 12]
     );
     let short = StaticContextPlan::new(4, 21, 8, true, &[], &[]).unwrap();
+    assert!(!short.window(0).unwrap().is_windowed());
     assert_eq!(short.window_count(), 1);
     assert_eq!(short.maximum_forward_frames(), 4);
     assert_eq!(

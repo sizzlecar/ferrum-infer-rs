@@ -57,6 +57,7 @@ pub struct WanDitContext {
     pose_identity: [u8; 32],
 }
 pub struct WanDitPoseWindow<'a> {
+    pub windowed: bool,
     /// Actual pose indices after static-window and causal-anchor selection.
     pub frame_indices: &'a [usize],
     pub ncthw: &'a [bf16],
@@ -307,7 +308,7 @@ impl WanDit {
                 WIDTH as usize,
             )
             .map_err(invalid)?;
-            let selected = cache.select(key)?;
+            let selected = cache.select(key, raw.windowed)?;
             if !selected.hit() {
                 pose = Some(self.patch(cuda, init, actor, pose_grid, raw.ncthw, "pose.patch")?);
             }

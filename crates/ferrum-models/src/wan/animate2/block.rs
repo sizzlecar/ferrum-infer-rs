@@ -360,6 +360,8 @@ pub fn forward_gen(
 }
 fn prepare(config: Configuration) -> Result<WanBlockPlan, VNextError> {
     if matches!(config.branch, Branch::Generation { .. }) && !config.cache_phase.direct()
+        || config.cache_phase == DevicePosePhase::PopulateWindowInt8
+            && !matches!(config.branch, Branch::Pose { .. })
         || matches!(config.branch, Branch::Pose { .. })
             && (config.cache_phase.reprojects()
                 || config.cache_phase == DevicePosePhase::UploadedInt8)
@@ -621,6 +623,73 @@ mod tests {
         assert_eq!(a.blocks(), b.blocks());
         assert_eq!(a.weights(), b.weights());
         assert_eq!(a.outputs(), b.outputs());
+    }
+    #[test]
+    fn windowed_int8_pose_uses_one_packed_input_for_generation_and_cache() {
+        use crate::wan::animate2::pose_cache::{PoseCacheDtype, CODES, SCALES};
+        let dtype = PoseCacheDtype::Int8ConvRot;
+        assert_eq!(
+            DevicePosePhase::populate_for_context(dtype, false),
+            DevicePosePhase::PopulateInt8
+        );
+        assert_eq!(
+            DevicePosePhase::populate_for_context(PoseCacheDtype::Bf16, true),
+            DevicePosePhase::Populate
+        );
+        for (height, width) in [(2, 3), (36, 64)] {
+            let grid = WanPatchGrid {
+                frames: 8,
+                height,
+                width,
+            };
+            let context = ContextLengths {
+                image: 257,
+                text: 512,
+            };
+            let plan = WanBlockSpec::pose(
+                1,
+                grid,
+                context,
+                DevicePosePhase::populate_for_context(dtype, true),
+            )
+            .with_pose_residual_state()
+            .prepare()
+            .unwrap();
+            let program = plan.family().program();
+            let nodes = &program.blocks()[0].nodes;
+            let node = |label: &str| {
+                nodes
+                    .iter()
+                    .find(|n| n.id.as_str() == format!("node.wan.block.{label}"))
+                    .unwrap()
+            };
+            let ids =
+                |v: &[ProgramValueId]| v.iter().map(|v| v.as_str().to_owned()).collect::<Vec<_>>();
+            let pack = node("pack_pose_input");
+            let unpack = node("unpack_pose_input");
+            assert_eq!(ids(&pack.inputs), [X]);
+            assert_eq!(ids(&pack.outputs), [CODES, SCALES]);
+            assert_eq!(unpack.inputs, pack.outputs);
+            assert_eq!(ids(program.outputs()), [OUTPUT, K, V, CODES, SCALES]);
+            assert_eq!(
+                ids(&node("self_attention").inputs)[1..],
+                ["value.wan.block.live.k", "value.wan.block.live.v"]
+            );
+            let modulation = if use_fp32_modulation(grid.rows().unwrap()) {
+                "window_self_input.float"
+            } else {
+                "window_self_input.norm"
+            };
+            assert_eq!(node(modulation).inputs[0], unpack.outputs[0]);
+            assert_eq!(
+                node("raw_k").inputs[0],
+                node("window_self_input").outputs[0]
+            );
+            assert_eq!(node("v").inputs[0], node("window_self_input").outputs[0]);
+            assert_eq!(node("live.raw_k").inputs[1..], node("raw_k").inputs[1..]);
+            assert_eq!(node("live.v").inputs[1..], node("v").inputs[1..]);
+            assert_eq!(program.states()[0].value_id.as_str(), X);
+        }
     }
     #[test]
     fn packed_pose_residual_matches_the_previous_block_output() {
