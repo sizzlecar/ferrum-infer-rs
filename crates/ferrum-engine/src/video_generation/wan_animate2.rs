@@ -4,6 +4,8 @@ mod conditioning;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 #[cfg(feature = "cuda")]
+pub mod dit;
+#[cfg(feature = "cuda")]
 pub mod noise;
 pub mod vae;
 

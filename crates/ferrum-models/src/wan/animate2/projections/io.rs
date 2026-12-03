@@ -1,4 +1,22 @@
 use super::*;
+use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
+
+/// Borrow the admitted little-endian BF16 backing without an untracked activation copy.
+pub fn bf16_values(bytes: &ManagedHostBytes) -> Result<&[bf16], VNextError> {
+    if cfg!(target_endian = "big") {
+        return Err(invalid(
+            "Wan CUDA BF16 storage requires a little-endian host",
+        ));
+    }
+    let bits: &[u16] = bytemuck::try_cast_slice(bytes.bytes())
+        .map_err(|e| invalid(format!("invalid BF16 backing: {e:?}")))?;
+    Ok(bits.reinterpret_cast())
+}
+
+/// Borrow encoded model values for a window's content identity on the host.
+pub fn bf16_bytes(values: &[bf16]) -> &[u8] {
+    bytemuck::cast_slice(values.reinterpret_cast())
+}
 fn port(
     id: &str,
     dims: Vec<u64>,

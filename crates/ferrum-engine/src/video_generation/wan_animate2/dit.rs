@@ -1,0 +1,295 @@
+//! Request windows through the original Animate-2 projections and resident dual transformer.
+use super::cuda::WanCudaComposition;
+use crate::video_generation::conditioning::ConditioningFailure;
+use ferrum_execution::{component::ComponentInitializationConfig, TensorSerialActor};
+use ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime;
+use ferrum_models::wan::{
+    animate2::{
+        block, forward_gen,
+        pose_cache::PoseWindowKey,
+        projections::{self as projection, io, WanProjection},
+        ContextLengths, WanAnimate2Checkpoint, BLOCKS, WIDTH,
+    },
+    rope::WanPatchGrid,
+};
+use ferrum_runtime::*;
+use half::bf16;
+use sha2::{Digest, Sha256};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+mod cache;
+mod execution;
+mod projections;
+
+pub use cache::WanDitCache;
+use execution::{close_session, output, WanDitLayer};
+
+type Result<T, E = ConditioningFailure> = std::result::Result<T, E>;
+fn invalid(error: impl std::fmt::Display) -> ConditioningFailure {
+    ConditioningFailure::preparation("Wan DiT", error)
+}
+
+#[derive(Clone, Copy)]
+pub struct WanTextInput<'a> {
+    pub rows: usize,
+    /// Contiguous F32 hidden state, including the UMT5 masked padding.
+    pub hidden: &'a ManagedHostBytes,
+}
+#[derive(Clone)]
+struct WanProjectedContext {
+    bytes: ManagedHostBytes,
+    lengths: ContextLengths,
+}
+pub struct WanDitContext {
+    generation: WanProjectedContext,
+    pose: WanProjectedContext,
+    pose_identity: [u8; 32],
+}
+pub struct WanDitPoseWindow<'a> {
+    /// Actual pose indices after static-window and causal-anchor selection.
+    pub frame_indices: &'a [usize],
+    pub ncthw: &'a [bf16],
+}
+pub struct WanDitWindow<'a> {
+    /// Generation patch rows include the reference slot.
+    pub grid: WanPatchGrid,
+    /// Contiguous source-format [1,36,T,2*grid.height,2*grid.width].
+    pub generation: &'a [bf16],
+    pub pose: Option<WanDitPoseWindow<'a>>,
+    pub timestep: f32,
+    pub pose_strength: f32,
+    pub reference_strength: f32,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct WanDitStep {
+    pub cache_hit: bool,
+}
+
+pub struct WanDit {
+    checkpoint: Arc<WanAnimate2Checkpoint>,
+    weights: [Option<SharedComponentWeights<CudaDeviceRuntime>>; BLOCKS],
+    window_sequence: u64,
+}
+impl WanDit {
+    pub fn new(checkpoint: Arc<WanAnimate2Checkpoint>) -> Self {
+        Self {
+            checkpoint,
+            weights: std::array::from_fn(|_| None),
+            window_sequence: 0,
+        }
+    }
+
+    /// Retire request caches before suspending the pipeline weight owners.
+    /// Referenced weights remain accessible here for a later shutdown retry.
+    pub fn suspend(&mut self) -> Result<()> {
+        let mut referenced = 0;
+        for slot in &mut self.weights {
+            if let Some(weights) = slot.take() {
+                match weights.close() {
+                    Ok(SharedComponentWeightsCloseOutcome::Closed(_)) => {}
+                    Ok(SharedComponentWeightsCloseOutcome::Referenced { weights }) => {
+                        *slot = Some(weights);
+                        referenced += 1;
+                    }
+                    Err(e) => {
+                        let reason = format!("{:?}", e.failure());
+                        return Err(ConditioningFailure::retain(
+                            "Wan DiT weight retirement",
+                            reason,
+                            e,
+                        ));
+                    }
+                }
+            }
+        }
+        if referenced != 0 {
+            return Err(invalid(format!(
+                "{referenced} Wan layer installations still have active references"
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn velocity(
+        &mut self,
+        cuda: &WanCudaComposition,
+        init: &ComponentInitializationConfig,
+        actor: &mut TensorSerialActor<CudaDeviceRuntime>,
+        context: &WanDitContext,
+        window: WanDitWindow<'_>,
+        cache: &mut WanDitCache,
+        dst: &mut [f32],
+        cancelled: &AtomicBool,
+    ) -> Result<WanDitStep> {
+        let g = window.grid;
+        let rows = g.rows()?;
+        let expected = |width| {
+            usize::try_from(
+                rows.checked_mul(width)
+                    .ok_or_else(|| invalid("window extent overflow"))?,
+            )
+            .map_err(invalid)
+        };
+        if window.generation.len() != expected(144)?
+            || dst.len() != expected(64)?
+            || !window.timestep.is_finite()
+            || ![window.pose_strength, window.reference_strength]
+                .into_iter()
+                .all(|s| (0.0..=10.0).contains(&s))
+        {
+            return Err(invalid(
+                "invalid raw generation extent, timestep or conditioning strength",
+            ));
+        }
+        let host = &cuda.device.host;
+        if !host.owns(&context.pose.bytes) || !host.owns(&context.generation.bytes) {
+            return Err(invalid(
+                "encoder context belongs to a different host account",
+            ));
+        }
+        let check_cancelled = || {
+            if cancelled.load(Ordering::Acquire) {
+                Err(invalid("request cancelled"))
+            } else {
+                Ok(())
+            }
+        };
+        check_cancelled()?;
+        let scoped = execution::scoped_init(init, &format!("window.{}", self.window_sequence))?;
+        self.window_sequence = self
+            .window_sequence
+            .checked_add(1)
+            .ok_or_else(|| invalid("window execution count overflow"))?;
+        let init = &scoped;
+        let mut pose = None;
+        let mut pose_grid = g;
+        let mut selection = None;
+        let mut pose_time = None;
+        if let Some(raw) = window.pose {
+            pose_grid.frames = g
+                .frames
+                .checked_sub(1)
+                .ok_or_else(|| invalid("missing generation reference"))?;
+            let pr = pose_grid.rows()?;
+            if raw.ncthw.len() as u64
+                != pr
+                    .checked_mul(144)
+                    .ok_or_else(|| invalid("pose window overflow"))?
+                || raw.frame_indices.len() != pose_grid.frames as usize
+            {
+                return Err(invalid(
+                    "raw pose tokens or frame indices do not match this window",
+                ));
+            }
+            let mut identity = Sha256::new();
+            identity.update(context.pose_identity);
+            identity.update(pose_grid.height.to_le_bytes());
+            identity.update(pose_grid.width.to_le_bytes());
+            identity.update(io::bf16_bytes(raw.ncthw));
+            let key = PoseWindowKey::new(
+                identity.finalize().into(),
+                raw.frame_indices.to_vec(),
+                usize::try_from(pr / u64::from(pose_grid.frames)).map_err(invalid)?,
+                WIDTH as usize,
+            )
+            .map_err(invalid)?;
+            let selected = cache.select(key)?;
+            if !selected.hit() {
+                pose = Some(self.patch(cuda, init, actor, pose_grid, raw.ncthw, "pose.patch")?);
+            }
+            pose_time = Some(self.project_time(cuda, init, actor, 1.0, "pose.time")?.1);
+            selection = Some(selected);
+        }
+        let cache_hit = selection.as_ref().is_some_and(|c| c.hit());
+        let mut generation = self.patch(cuda, init, actor, g, window.generation, "gen.patch")?;
+        let (head_time, gen_time) =
+            self.project_time(cuda, init, actor, window.timestep, "gen.time")?;
+        let gen_time = io::bf16_values(&gen_time).map_err(invalid)?;
+        for index in 0..BLOCKS {
+            check_cancelled()?;
+            let mut layer = WanDitLayer::new(
+                cuda,
+                &self.checkpoint,
+                init,
+                actor,
+                index,
+                &mut self.weights[index],
+            );
+            let pose_kv = if let (Some(pass), Some(time)) = (&mut selection, &pose_time) {
+                Some(pass.pose(
+                    &mut layer,
+                    pose_grid,
+                    &context.pose,
+                    io::bf16_values(time).map_err(invalid)?,
+                    &mut pose,
+                )?)
+            } else {
+                None
+            };
+            if let (Some(pass), Some(time), Some(owner)) =
+                (&mut selection, &pose_time, self.weights.get_mut(index + 1))
+            {
+                let mut next =
+                    WanDitLayer::new(cuda, &self.checkpoint, init, actor, index + 1, owner);
+                pass.prefetch(
+                    &mut next,
+                    pose_grid,
+                    io::bf16_values(time).map_err(invalid)?,
+                )?;
+            }
+            let plan = forward_gen(
+                index,
+                g,
+                context.generation.lengths,
+                pose_kv.is_some(),
+                window.reference_strength,
+            )
+            .map_err(invalid)?;
+            let ports = plan.generation_inputs(
+                &self.checkpoint,
+                host,
+                generation,
+                gen_time,
+                context.generation.bytes.clone(),
+                pose_kv,
+                window.pose_strength,
+            )?;
+            let mut layer = WanDitLayer::new(
+                cuda,
+                &self.checkpoint,
+                init,
+                actor,
+                index,
+                &mut self.weights[index],
+            );
+            generation = output(&layer.run(plan, ports, "gen")?, block::OUTPUT)?;
+        }
+        check_cancelled()?;
+        let head_inputs = io::head_inputs(
+            g,
+            &self.checkpoint,
+            host,
+            generation,
+            io::bf16_values(&head_time).map_err(invalid)?,
+        )
+        .map_err(invalid)?;
+        let head = self.project(
+            cuda,
+            init,
+            actor,
+            WanProjection::Head { grid: g },
+            head_inputs,
+            "head",
+        )?;
+        let bytes = output(&head, projection::HEAD_OUTPUT)?;
+        io::unpack_velocity(g, io::bf16_values(&bytes).map_err(invalid)?, dst).map_err(invalid)?;
+        if let Some(pass) = selection {
+            pass.commit()?;
+        }
+        Ok(WanDitStep { cache_hit })
+    }
+}
