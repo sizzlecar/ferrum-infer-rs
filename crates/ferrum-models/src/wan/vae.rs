@@ -37,3 +37,8 @@ fn invalid(reason: impl std::fmt::Display) -> ferrum_runtime::VNextError {
 
 mod stream;
 pub use stream::{WanVaeChunk, WanVaeStream};
+
+mod execution;
+mod frames;
+pub use execution::{WanVaeExecution, WanVaePlanReceipt, WanVaeRunReport};
+pub use frames::WanDecodedFrame;

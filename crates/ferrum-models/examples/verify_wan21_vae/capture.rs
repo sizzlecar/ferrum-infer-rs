@@ -1,5 +1,5 @@
 use super::{
-    cuda::{execute, DeviceOptions},
+    cuda::{init, Composition, DeviceOptions},
     metrics::Comparison,
     USAGE,
 };
@@ -232,17 +232,54 @@ fn run_paths(
     expected: &[f32],
     device: &DeviceOptions,
 ) -> Result<(Vec<f32>, serde_json::Value, bool)> {
-    if mode == "whole" {
-        let (actual, plan) = execute(config, dir, checked, host, input, device)?;
-        return Ok((actual, plan, true));
-    }
-    let whole = if mode == "compare" {
-        Some(execute(config, dir, checked, host, input, device)?)
+    let composition = Composition::new(config, dir, device)?;
+    let engine = composition.execution(host);
+    let init = init()?;
+    let bytes = usize::try_from(config.output_dims().iter().product::<u64>())?;
+    let whole = if mode != "stream" {
+        let (y, report) = engine.execute_whole(config, checked, &init, input)?;
+        let mut actual = vec![0.; bytes];
+        match dir {
+            WanVaeDirection::Encode => config.output_ncthw(&y, &mut actual)?,
+            WanVaeDirection::Decode => config.decoder_rgb_output(&y, &mut actual)?,
+        }
+        let plan = serde_json::to_value(report)?;
+        if mode == "whole" {
+            return Ok((actual, plan, true));
+        }
+        Some((actual, plan))
     } else {
         drop(input);
         None
     };
-    let (streamed, mut plan) = super::stream::execute(config, dir, checked, host, raw, device)?;
+    let mut streamed = vec![0.; bytes];
+    let report = match dir {
+        WanVaeDirection::Encode => {
+            let [_, _, h, w] = config.input_dims();
+            let pixels = usize::try_from(3 * h * w)?;
+            engine.encode_chunks(
+                config,
+                checked,
+                &init,
+                |chunk| {
+                    let first = usize::try_from(chunk.video_start)? * pixels;
+                    let count = usize::try_from(chunk.config.input_dims()[0])? * pixels;
+                    chunk
+                        .config
+                        .encoder_rgb_input(host, &raw[first..first + count])
+                },
+                &mut streamed,
+            )?
+        }
+        WanVaeDirection::Decode => {
+            engine.decode_latents(config, checked, &init, raw, |t, frame| {
+                let pixels = 3 * frame.width() * frame.height();
+                frame.write_rgb_f32(&mut streamed[t * pixels..(t + 1) * pixels])
+            })?
+        }
+    };
+    let mut plan = serde_json::to_value(report)?;
+    plan["history_transfer"] = json!("managed_host_output_to_next_core_input");
     let mut passed = true;
     if let Some((output, whole_plan)) = whole {
         let parity = Comparison::new(&streamed, &output)?;
