@@ -5,11 +5,15 @@ use ferrum_runtime::{ElementType, ResolvedTensorLayout, ResolvedTensorSpec, VNex
 use std::collections::VecDeque;
 mod device_plan;
 mod host;
+mod prefetch;
 mod resident;
+mod upload_plan;
 pub use device_plan::{device_pose_input_mapping, device_pose_mappings, DevicePosePhase};
 pub(crate) use device_plan::{CODES, SCALES};
 pub use host::{EncodedHostPose, HostPoseStorage, PoseCacheDtype};
+pub use prefetch::{PosePrefetchTicket, PoseWindowUploads};
 pub use resident::{DevicePoseStorage, ResidentPoseBlock, ResidentPoseHandoff};
+pub use upload_plan::PoseUploadPlan;
 
 fn invalid(reason: impl std::fmt::Display) -> VNextError {
     VNextError::InvalidExecutionPlan {
