@@ -355,30 +355,14 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
             let ff = g.modulate("ffn_input", &cross, &p, 3, rows)?;
             let fc = g.w8("ffn_up", "ffn.0", &ff, rows, WIDTH, super::super::INNER)?;
             let width = super::super::INNER;
-            let expanded = g.emit_type(
-                "ffn_float",
-                CAST_BF16_TO_F32_OPERATION_ID,
-                vec![fc],
-                &[rows, width],
-                vec![],
-                ElementType::F32,
-            )?;
-            let ge = g.emit_type(
-                "ffn_gelu",
-                GELU_TANH_F32_OPERATION_ID,
-                vec![expanded],
-                &[rows, width],
-                vec![],
-                ElementType::F32,
-            )?;
             let down = g.w8_with_input(
                 "ffn_down",
                 "ffn.2",
-                &ge,
+                &fc,
                 rows,
                 width,
                 WIDTH,
-                COMFY_CONVROT_W8A8_F32_INPUT_BIAS_BF16_OPERATION_ID,
+                COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID,
             )?;
             let out = g.residual("output", cross, p, down, 5, rows)?;
             let outputs = if matches!(branch, Branch::Pose { .. }) {

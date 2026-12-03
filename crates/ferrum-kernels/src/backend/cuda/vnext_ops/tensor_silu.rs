@@ -456,7 +456,10 @@ pub(super) fn numerical_fingerprint() -> String {
         )),
         include_bytes!("tensor_silu/head_axis_pack.rs"),
         include_bytes!("tensor_silu/comfy_convrot_rows.rs"),
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"),"/kernels/vnext_comfy_convrot_rows.cuh")),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/kernels/vnext_comfy_convrot_rows.cuh"
+        )),
         include_bytes!("tensor_silu/head_fp8_roundtrip_bf16.rs"),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

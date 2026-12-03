@@ -51,6 +51,24 @@ pub fn comfy_convrot_w8a8_f32_input_bias_bf16_contract(
     descriptor.validate()?;
     Ok(StandardOperationContract { descriptor })
 }
+pub const COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID: &str =
+    "operation.comfy_convrot_w8a8.gelu_tanh.bias.bf16";
+pub const COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_CAPABILITY_ID: &str =
+    "capability.operation.comfy_convrot_w8a8.gelu_tanh.bias.bf16";
+
+/// Apply the source's FP32 tanh-GELU to each BF16 input inside H256, then
+/// use the BF16 quantizer, exact INT32 dot and the original biased epilogue.
+pub fn comfy_convrot_gelu_tanh_w8a8_bias_bf16_contract(
+) -> Result<StandardOperationContract, VNextError> {
+    let mut descriptor = comfy_convrot_w8a8_bias_bf16_contract()?.descriptor;
+    descriptor.id = OperationId::new(COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID)?;
+    descriptor.provider = provider_requirement(
+        COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_CAPABILITY_ID,
+        ContractVersion::new(1, 0),
+    )?;
+    descriptor.validate()?;
+    Ok(StandardOperationContract { descriptor })
+}
 fn w8_contract(bias: bool) -> Result<StandardOperationContract, VNextError> {
     let (id, capability) = if bias {
         (

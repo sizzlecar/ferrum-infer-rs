@@ -71,6 +71,7 @@ pub(crate) fn validate(capabilities: &BTreeSet<CapabilityId>) -> Result<(), Stri
                 | ferrum_runtime::COMFY_CONVROT_W8A8_BF16_CAPABILITY_ID
                 | ferrum_runtime::COMFY_CONVROT_W8A8_BIAS_BF16_CAPABILITY_ID
                 | ferrum_runtime::COMFY_CONVROT_W8A8_F32_INPUT_BIAS_BF16_CAPABILITY_ID
+                | ferrum_runtime::COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_CAPABILITY_ID
                 | ferrum_runtime::COMFY_CONVROT_W4A8_F32_CAPABILITY_ID
                 | ferrum_runtime::COMFY_CONVROT_W8A8_F32_CAPABILITY_ID
                 | crate::native_ops::cutlass_int8_fused_output::CAPABILITY_ID

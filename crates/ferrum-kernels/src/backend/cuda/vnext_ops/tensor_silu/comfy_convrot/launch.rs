@@ -47,6 +47,8 @@ pub(super) fn enqueue(
     let mut rotate = stream.launch_builder(kernels.comfy_convrot_function(
         if storage.f32() || matches!(storage, Storage::F32InputBiasedRotatedI8) {
             5
+        } else if matches!(storage, Storage::GeluTanhBiasedRotatedI8) {
+            12
         } else if storage.swiglu() {
             4
         } else {

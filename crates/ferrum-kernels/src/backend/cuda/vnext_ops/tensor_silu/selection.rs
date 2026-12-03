@@ -65,6 +65,7 @@ pub enum CudaTensorOperation {
     ComfyConvRotW8A8,
     ComfyConvRotW8A8Bias,
     ComfyConvRotW8A8F32InputBias,
+    ComfyConvRotGeluTanhW8A8Bias,
     FusedHeadRmsPartialRope,
     HeadRmsPartialRopeSingleRound,
     RowRmsNormSingleRound,
@@ -159,7 +160,7 @@ impl CudaTensorOperation {
 
     // Legacy factories select the original leading operation subsets.
     // Append new capabilities so those callers never acquire a new dependency.
-    pub const ALL: [Self; 112] = [
+    pub const ALL: [Self; 113] = [
         Self::Silu,
         Self::SiluMul,
         Self::Tanh,
@@ -272,6 +273,7 @@ impl CudaTensorOperation {
         Self::PlaneRowsToNchw,
         Self::ComfyPackRows,
         Self::ComfyUnpackRows,
+        Self::ComfyConvRotGeluTanhW8A8Bias,
     ];
 
     fn primitive(self) -> Option<TensorPrimitiveBf16> {
@@ -353,6 +355,9 @@ impl CudaTensorOperation {
             Self::ComfyConvRotW8A8Bias => comfy_convrot::int8_descriptor(device, true),
             Self::ComfyConvRotW8A8F32InputBias => {
                 comfy_convrot::f32_input_biased_w8_descriptor(device)
+            }
+            Self::ComfyConvRotGeluTanhW8A8Bias => {
+                comfy_convrot::gelu_tanh_biased_w8_descriptor(device)
             }
             Self::ComfyConvRotSwiGluF32W4A8 => comfy_convrot::swiglu_w4_descriptor(device),
             Self::ComfyConvRotSwiGluF32W8A8 => comfy_convrot::swiglu_w8_descriptor(device),
@@ -611,6 +616,9 @@ impl CudaTensorOperation {
             Self::ComfyConvRotW8A8Bias => comfy_convrot::int8_provider(descriptor, kernels, true),
             Self::ComfyConvRotW8A8F32InputBias => {
                 comfy_convrot::f32_input_biased_w8_provider(descriptor, kernels)
+            }
+            Self::ComfyConvRotGeluTanhW8A8Bias => {
+                comfy_convrot::gelu_tanh_biased_w8_provider(descriptor, kernels)
             }
             Self::ComfyConvRotSwiGluF32W4A8 => {
                 comfy_convrot::swiglu_w4_provider(descriptor, kernels)

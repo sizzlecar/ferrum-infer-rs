@@ -15,13 +15,23 @@ __device__ __forceinline__ float ferrum_comfy_h4(
 
 // Each block rotates a complete 256-element group, with a 1/2 multiplication
 // after every H4 stage. This is the regular Kronecker H4, not Sylvester H256.
-extern "C" __global__ void ferrum_comfy_convrot_bf16_f32(
+template<bool Gelu>
+__device__ __forceinline__ void ferrum_comfy_rotate_bf16(
     const uint16_t* input, float* rotated, uint64_t groups) {
     __shared__ float left[256];
     __shared__ float right[256];
     const unsigned i = threadIdx.x;
     for (uint64_t group = blockIdx.x; group < groups; group += gridDim.x) {
-        left[i] = ferrum_bf16_decode(input[group * 256 + i]);
+        float value = ferrum_bf16_decode(input[group * 256 + i]);
+        if constexpr (Gelu) {
+            // Frozen comfy-kitchen SM120 fast-math GELU: ((kappa*x)*x)*x+x
+            // with final FMA contraction and the hardware approximate tanh.
+            const float kxx = __fmul_rn(__fmul_rn(__uint_as_float(0x3d372713u), value), value);
+            const float inner = __fmul_rn(__uint_as_float(0x3f4c422au), __fmaf_rn(kxx, value, value));
+            const float t = __tanhf(inner);
+            value = __fmul_rn(__fmul_rn(0.5f, value), __fadd_rn(1.0f, t));
+        }
+        left[i] = value;
         __syncthreads();
         float* source = left;
         float* destination = right;
@@ -38,6 +48,15 @@ extern "C" __global__ void ferrum_comfy_convrot_bf16_f32(
         __syncthreads();
     }
 }
+extern "C" __global__ void ferrum_comfy_convrot_bf16_f32(
+    const uint16_t* input, float* rotated, uint64_t groups) {
+    ferrum_comfy_rotate_bf16<false>(input, rotated, groups);
+}
+extern "C" __global__ void ferrum_comfy_gelu_tanh_convrot_bf16_f32(
+    const uint16_t* input, float* rotated, uint64_t groups) {
+    ferrum_comfy_rotate_bf16<true>(input, rotated, groups);
+}
+
 
 // A separately declared activation profile: libdevice expf with precise RN32
 // add/divide/multiply, no FMA/FTZ. Gate|up are BF16 but SiLU and the product

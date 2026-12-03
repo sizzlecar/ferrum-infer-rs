@@ -282,8 +282,8 @@ impl ModelFamilyProvider for Family {
                 COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID => {
                     Some(StagedNumericalArithmetic::comfy_convrot_w8a8_bias_bf16())
                 }
-                COMFY_CONVROT_W8A8_F32_INPUT_BIAS_BF16_OPERATION_ID => {
-                    Some(StagedNumericalArithmetic::comfy_convrot_w8a8_f32_input_bias_bf16())
+                COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID => {
+                    Some(StagedNumericalArithmetic::comfy_convrot_gelu_tanh_w8a8_bias_bf16())
                 }
                 _ => None,
             };
@@ -494,6 +494,13 @@ mod dual_branch_tests {
                 .count(),
             5
         );
+        let down = nodes
+            .iter()
+            .find(|n| {
+                n.operation_id.as_str() == COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID
+            })
+            .unwrap();
+        assert_eq!(down.inputs[0].as_str(), "value.wan.block.ffn_up");
         let frames: Vec<_> = nodes
             .iter()
             .filter(|n| n.operation_id.as_str() == CROSS_ATTENTION_FUSED_BF16_OPERATION_ID)
