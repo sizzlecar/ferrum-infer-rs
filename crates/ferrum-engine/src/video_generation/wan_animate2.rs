@@ -76,7 +76,7 @@ impl WanMediaPlan {
             _ => anyhow::bail!("Animate-2 requires one reference image and one driving video"),
         };
         let motion = request.motion_control.as_ref();
-        let continuation = motion.and_then(|m| m.continue_motion.clone());
+        let continuation = request.continuation_frame().cloned();
         let overlap = u32::from(continuation.is_some());
         let segment = VideoSegmentRequest {
             source_frame_offset: motion.map_or(0, |m| m.video_frame_offset),

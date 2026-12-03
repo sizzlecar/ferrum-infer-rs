@@ -95,6 +95,48 @@ fn config() -> VideoServiceConfig {
     )
     .unwrap()
 }
+#[test]
+fn continuation_admission_checks_the_frames_delivered_after_the_overlap() {
+    use crate::video_generation::VideoMotionControl;
+    let host = host();
+    let mut input = request(&host, 3);
+    let mut limits = config().ingress();
+    limits.supports_motion_control = true;
+    input.parameters.num_frames = 9;
+    let eight = VideoAudioSpec {
+        frames: 8,
+        ..spec()
+    };
+    let nine = VideoAudioSpec {
+        frames: 9,
+        ..spec()
+    };
+    input.validate(limits, &host, nine).unwrap();
+    assert!(input.validate(limits, &host, eight).is_err());
+    let control: VideoMotionControl<String> =
+        serde_json::from_str(r#"{"continue_motion":"previous.png","video_frame_offset":81}"#)
+            .unwrap();
+    input.motion_control = Some(
+        control
+            .try_map_anchor(|_| Ok::<_, ()>(input.references[0].bytes().clone()))
+            .unwrap(),
+    );
+    input.validate(limits, &host, eight).unwrap();
+    assert!(input.validate(limits, &host, nine).is_err());
+    assert!(input.validate(config().ingress(), &host, eight).is_err());
+    input.parameters.num_frames = 1;
+    assert!(input
+        .validate(
+            limits,
+            &host,
+            VideoAudioSpec {
+                frames: 0,
+                ..spec()
+            }
+        )
+        .is_err());
+}
+
 fn output_fixture() -> (tempfile::TempDir, Mp4Spool, OutputBudget) {
     let directory = tempfile::tempdir().unwrap();
     let spool = Mp4Spool::create(

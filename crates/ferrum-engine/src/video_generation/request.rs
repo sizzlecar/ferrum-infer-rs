@@ -92,6 +92,10 @@ pub(super) fn invalid(message: impl Into<String>) -> ServiceError {
     service_error(ServiceErrorKind::InvalidRequest, message)
 }
 impl VideoGenerationRequest {
+    pub(super) fn continuation_frame(&self) -> Option<&ManagedHostBytes> {
+        self.motion_control.as_ref()?.continue_motion.as_ref()
+    }
+
     pub(super) fn validate(
         &self,
         limits: VideoRequestLimits,
@@ -117,10 +121,7 @@ impl VideoGenerationRequest {
         if let Some(motion) = &self.motion_control {
             motion.validate(limits.supports_motion_control, limits.maximum_prompt_bytes)?;
         }
-        let anchor = self
-            .motion_control
-            .as_ref()
-            .and_then(|m| m.continue_motion.as_ref());
+        let anchor = self.continuation_frame();
         let mut encoded = 0usize;
         for image in self
             .references
@@ -143,9 +144,11 @@ impl VideoGenerationRequest {
         if encoded > limits.maximum_encoded_reference_bytes {
             return Err(invalid("video references exceed the encoded-byte limit"));
         }
-        if p.width != output.width
+        let new_frames = p.num_frames - u32::from(anchor.is_some());
+        if new_frames == 0
+            || p.width != output.width
             || p.height != output.height
-            || u64::from(p.num_frames) != output.frames
+            || u64::from(new_frames) != output.frames
             || u64::from(p.frame_rate.numerator) * u64::from(output.fps_denominator)
                 != u64::from(output.fps_numerator) * u64::from(p.frame_rate.denominator)
         {
@@ -158,10 +161,7 @@ impl VideoGenerationRequest {
 }
 impl ServiceRequest for VideoGenerationRequest {
     fn pending_bytes(&self) -> usize {
-        let anchor = self
-            .motion_control
-            .as_ref()
-            .and_then(|m| m.continue_motion.as_ref());
+        let anchor = self.continuation_frame();
         self.references
             .iter()
             .map(VideoReference::bytes)
