@@ -10,6 +10,22 @@ fn record_stage(request: &RequestIdentity, stage: &'static str, start: &mut Inst
     *start = end;
 }
 
+fn trace_device_memory(cuda: &WanCudaComposition, request: &RequestIdentity, stage: &'static str) {
+    if !tracing::enabled!(target: "ferrum_engine::wan_device_memory", tracing::Level::DEBUG) {
+        return;
+    }
+    use ferrum_runtime::DeviceRuntime;
+    match cuda.device.runtime.memory_availability() {
+        Ok(Some(memory)) => tracing::debug!(target: "ferrum_engine::wan_device_memory",
+            request = %request.as_str(), stage, total_bytes = memory.total_bytes,
+            free_bytes = memory.free_bytes, reusable_pool_bytes = memory.reusable_pool_bytes,
+            "observed Wan CUDA memory"),
+        Ok(None) => {}
+        Err(error) => tracing::debug!(target: "ferrum_engine::wan_device_memory",
+            request = %request.as_str(), stage, %error, "Wan CUDA memory observation failed"),
+    }
+}
+
 fn scope_error(host: &HostMemoryAccount, e: HostMemoryError) -> BatchError {
     if e.is_temporary_capacity() {
         BatchError::AwaitHostCapacity {
@@ -59,6 +75,7 @@ fn condition(
     if cancelled.load(Ordering::Acquire) {
         return Ok(Outcome::Cancelled);
     }
+    trace_device_memory(cuda, &prepared.init.request_id, "before_conditioning");
     let motion = request.motion_control.as_ref();
     let first = prepared
         .options
@@ -307,6 +324,13 @@ fn advance(
         .step()
         .ok_or_else(|| invalid("Wan request already completed"))?;
     let context = &ready.context;
+    if step.index() == 1 {
+        trace_device_memory(
+            cuda,
+            &context.init.request_id,
+            "before_second_denoising_step",
+        );
+    }
     let cond = context
         .latents
         .conditioning(&context.media)
@@ -463,6 +487,11 @@ fn decode(
         &ready.context.init.request_id,
         "driving_audio",
         &mut stage_start,
+    );
+    trace_device_memory(
+        cuda,
+        &ready.context.init.request_id,
+        "before_output_encoding",
     );
     RawVideoOutput::new(spec, rgb.freeze(), audio, &ready.host)
         .map(Some)
