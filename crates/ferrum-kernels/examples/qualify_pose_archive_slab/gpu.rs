@@ -230,10 +230,7 @@ pub(super) fn run() -> Result<()> {
     };
     let runtime = CudaDeviceRuntime::new_tensor_eager_with_options(
         CudaTensorRuntimeConfig {
-            device: cuda_tensor_runtime_config(
-                0,
-                DeviceId::new("device.cuda.pose_archive.fixture")?,
-            )?,
+            device: cuda_tensor_runtime_config(0, DeviceId::new("device.cuda.0")?)?,
             usable_memory_bytes: 1 << 30,
             bootstrap_memory_bytes: 256 << 20,
             stream_memory_bytes: 16 << 20,
