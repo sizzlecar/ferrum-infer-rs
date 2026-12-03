@@ -165,6 +165,12 @@ pub struct PoseCacheHit<'a, S: PoseBlockStorage> {
     storage: &'a S,
     window: &'a Window<S::Block>,
 }
+impl<S: PoseBlockStorage> Copy for PoseCacheHit<'_, S> {}
+impl<S: PoseBlockStorage> Clone for PoseCacheHit<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
 impl<S: PoseBlockStorage> PoseCacheHit<'_, S> {
     pub fn take(&self, index: usize) -> Result<S::Read, VNextError> {
         let block = self

@@ -90,13 +90,12 @@ pub(crate) fn run(
         )
     };
     let mut uploads = PoseWindowUploads::new(&hit, runner.runtime.clone(), [stage()?, stage()?])?;
-    let enqueue =
-        |layer, uploads: &mut PoseWindowUploads<'_, '_, CudaDeviceRuntime>| -> Result<_> {
-            let run = RunId::new("run.wan.pose.cancel")?;
-            let id = RequestIdentity::new(format!("request.wan.pose.cancel.{layer}"))?;
-            let target = kv.begin_request(run.clone(), id.clone(), inputs.clone())?;
-            Ok(uploads.submit(layer, run, id, target)?)
-        };
+    let enqueue = |layer, uploads: &mut PoseWindowUploads<'_, CudaDeviceRuntime>| -> Result<_> {
+        let run = RunId::new("run.wan.pose.cancel")?;
+        let id = RequestIdentity::new(format!("request.wan.pose.cancel.{layer}"))?;
+        let target = kv.begin_request(run.clone(), id.clone(), inputs.clone())?;
+        Ok(uploads.submit(layer, run, id, target)?)
+    };
     let first = enqueue(0, &mut uploads)?;
     let second = enqueue(1, &mut uploads)?;
     first.cancel()?;

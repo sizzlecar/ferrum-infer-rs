@@ -65,8 +65,8 @@ impl<R: DeviceRuntime> Drop for PosePrefetchTicket<R> {
 /// Borrows a selected cache window for the lifetime of the transfer worker.
 /// Closing the queue before joining drains submitted work before eviction can
 /// release a retained cache payload or its page registration.
-pub struct PoseWindowUploads<'hit, 'cache, R: DeviceRuntime> {
-    hit: &'hit PoseCacheHit<'cache, HostPoseStorage>,
+pub struct PoseWindowUploads<'cache, R: DeviceRuntime> {
+    hit: PoseCacheHit<'cache, HostPoseStorage>,
     plan: PoseUploadPlan,
     queue: Option<SyncSender<Upload<R>>>,
     worker: Option<JoinHandle<Result<(), VNextError>>>,
@@ -74,9 +74,9 @@ pub struct PoseWindowUploads<'hit, 'cache, R: DeviceRuntime> {
     next: usize,
 }
 
-impl<'hit, 'cache, R: DeviceRuntime> PoseWindowUploads<'hit, 'cache, R> {
+impl<'cache, R: DeviceRuntime> PoseWindowUploads<'cache, R> {
     pub fn new(
-        hit: &'hit PoseCacheHit<'cache, HostPoseStorage>,
+        hit: &PoseCacheHit<'cache, HostPoseStorage>,
         runtime: Arc<R>,
         mut staging: [TensorComponentSession<R>; 2],
     ) -> Result<Self, VNextError> {
@@ -138,7 +138,7 @@ impl<'hit, 'cache, R: DeviceRuntime> PoseWindowUploads<'hit, 'cache, R> {
             })
             .map_err(invalid)?;
         Ok(Self {
-            hit,
+            hit: *hit,
             plan,
             queue: Some(queue),
             worker: Some(worker),
@@ -194,7 +194,7 @@ impl<'hit, 'cache, R: DeviceRuntime> PoseWindowUploads<'hit, 'cache, R> {
         self.drain()
     }
 }
-impl<R: DeviceRuntime> Drop for PoseWindowUploads<'_, '_, R> {
+impl<R: DeviceRuntime> Drop for PoseWindowUploads<'_, R> {
     fn drop(&mut self) {
         let _ = self.drain();
     }

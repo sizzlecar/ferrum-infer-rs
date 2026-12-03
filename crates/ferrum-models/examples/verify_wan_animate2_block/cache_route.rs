@@ -146,28 +146,27 @@ pub(crate) fn run(
         }
         _ => None,
     };
-    let submit = |i: usize,
-                  u: &mut PoseWindowUploads<'_, '_, CudaDeviceRuntime>|
-     -> Result<PrefetchedLayer> {
-        let plan = block::kv_with_device_cache(i, pose, DevicePosePhase::Reproject)?;
-        let ports = plan.resident_pose_inputs(cp, &host, &next.pose_time)?;
-        let component = runner.open(
-            plan.family().clone(),
-            plan.compile_options(),
-            ComponentWeightSource::Stored(cp.weight_source()),
-            &host,
-            ColdPoolInitializationPolicy::OnExecutionAdmission,
-        )?;
-        let run = RunId::new("run.wan.pose.upload")?;
-        let id = RequestIdentity::new(format!("request.wan.pose.upload.{i}"))?;
-        let receiver = component.begin_request(run.clone(), id.clone(), ports.clone())?;
-        let transfer = u.submit(i, run, id, receiver)?;
-        Ok(PrefetchedLayer {
-            component,
-            ports,
-            transfer,
-        })
-    };
+    let submit =
+        |i: usize, u: &mut PoseWindowUploads<'_, CudaDeviceRuntime>| -> Result<PrefetchedLayer> {
+            let plan = block::kv_with_device_cache(i, pose, DevicePosePhase::Reproject)?;
+            let ports = plan.resident_pose_inputs(cp, &host, &next.pose_time)?;
+            let component = runner.open(
+                plan.family().clone(),
+                plan.compile_options(),
+                ComponentWeightSource::Stored(cp.weight_source()),
+                &host,
+                ColdPoolInitializationPolicy::OnExecutionAdmission,
+            )?;
+            let run = RunId::new("run.wan.pose.upload")?;
+            let id = RequestIdentity::new(format!("request.wan.pose.upload.{i}"))?;
+            let receiver = component.begin_request(run.clone(), id.clone(), ports.clone())?;
+            let transfer = u.submit(i, run, id, receiver)?;
+            Ok(PrefetchedLayer {
+                component,
+                ports,
+                transfer,
+            })
+        };
     let mut pending = uploads.as_mut().map(|u| submit(0, u)).transpose()?;
     for i in 0..BLOCKS {
         let outputs = if let Some(u) = uploads.as_mut() {
