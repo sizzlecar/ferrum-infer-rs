@@ -7,6 +7,9 @@ mod boundary;
 #[path = "qualify_sage_dense/group.rs"]
 mod group;
 #[cfg(feature = "cuda")]
+#[path = "qualify_sage_dense/timing.rs"]
+mod timing;
+#[cfg(feature = "cuda")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
     use ferrum_native_ops::sage_dense::{Bindings, Info, Request, Span};
@@ -18,6 +21,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .next()
         .ok_or("usage: qualify_sage_dense (--locked|LIBRARY) CAPTURE...")?;
     let captures: Vec<_> = args.collect();
+    if lib == "--time-group" {
+        return timing::run(&captures);
+    }
     if captures.is_empty() {
         return Err("expected at least one capture".into());
     }
