@@ -126,12 +126,15 @@ impl Composition {
         ];
         let (mut providers, _) = cuda_vnext_providers_with_policies(
             &runtime,
-            &cudnn,
+            (&cudnn).into(),
             None,
             &[CudaCudnnOperation::Conv2dBf16],
             &ops,
             CudaTensorProviderPolicies {
-                spatial_attention: device.spatial_attention,
+                spatial_attention: device
+                    .spatial_attention
+                    .strict_profile()
+                    .unwrap_or_default(),
                 ..Default::default()
             },
         )?;

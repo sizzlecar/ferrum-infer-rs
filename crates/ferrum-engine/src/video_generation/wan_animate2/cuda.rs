@@ -124,7 +124,10 @@ impl WanCudaComposition {
         providers.push(cuda_vnext_dense_f32_provider(&device.runtime)?);
         let mut contracts = operations::contracts()?;
         if Self::needs_fused_spatial(vae_spatial_attention, vae_policies) {
-            providers.push(cuda_vnext_cutlass_spatial_bf16_provider(&device.runtime, c.native_bytes)?);
+            providers.push(cuda_vnext_cutlass_spatial_bf16_provider(
+                &device.runtime,
+                c.native_bytes,
+            )?);
             contracts.push(Box::new(spatial_attention_fused_bf16_contract()?));
         }
         let plans_for = |catalog: &CapabilityCatalog, profile| {
@@ -228,7 +231,9 @@ impl WanCudaComposition {
 impl WanCudaComposition {
     fn needs_fused_spatial(default: SpatialAttentionProfile, policies: &[WanVaePolicy]) -> bool {
         default == SpatialAttentionProfile::CutlassBf16
-            || policies.iter().any(|p| p.spatial_attention == SpatialAttentionProfile::CutlassBf16)
+            || policies
+                .iter()
+                .any(|p| p.spatial_attention == SpatialAttentionProfile::CutlassBf16)
     }
     pub fn with_attention(
         c: &VideoCudaRuntimeConfig,
@@ -272,7 +277,9 @@ impl WanCudaComposition {
             |d| {
                 if Self::needs_fused_spatial(vae_spatial_attention, vae_policies) {
                     anyhow::ensure!(cfg!(feature = "cuda-cutlass-spatial-bf16-attention"), "cutlass_bf16 requires the cuda-cutlass-spatial-bf16-attention build and its pinned native artifact");
-                    d.capabilities.insert(CapabilityId::new(SPATIAL_ATTENTION_FUSED_BF16_CAPABILITY_ID)?);
+                    d.capabilities.insert(CapabilityId::new(
+                        SPATIAL_ATTENTION_FUSED_BF16_CAPABILITY_ID,
+                    )?);
                 }
                 if attention == WanAttentionProfile::SageDenseV1 {
                     anyhow::ensure!(cfg!(feature = "cuda-sage-dense-attention"), "sage_dense_v1 requires the cuda-sage-dense-attention build and its pinned SM120 native artifact");

@@ -434,6 +434,28 @@ mod pin_tests {
     }
 
     #[test]
+    fn fused_spatial_can_be_global_or_selected_for_one_geometry() {
+        use ferrum_types::SpatialAttentionProfile::{CutlassBf16, OnlineF32};
+        let local: WanGeometryProfiles = serde_json::from_value(serde_json::json!([{
+            "width": 1024, "height": 576, "num_frames": 121,
+            "pose_cache": {"store": "off"}, "retain_dit_between_requests": false,
+            "vae_spatial_attention": "cutlass_bf16"
+        }]))
+        .unwrap();
+        let strict: WanPipelineOptions = serde_json::from_str("{}").unwrap();
+        let global: WanPipelineOptions =
+            serde_json::from_str(r#"{"vae_spatial_attention":"cutlass_bf16"}"#).unwrap();
+        for (base, other) in [(strict, OnlineF32), (global, CutlassBf16)] {
+            let matching = local.select(base, 1024, 576, 121).vae_policy(512);
+            let unmatched = local.select(base, 832, 480, 81).vae_policy(512);
+            assert_eq!(matching.spatial_attention, CutlassBf16);
+            assert_eq!(unmatched.spatial_attention, other);
+            let policies = local.vae_policies(base, 512);
+            assert!(policies.contains(&matching) && policies.contains(&unmatched));
+        }
+    }
+
+    #[test]
     fn cpu_cache_provisions_only_its_explicit_host_budget() {
         let mut cuda = crate::video_generation::VideoCudaRuntimeConfig::rtx5090(
             "/fixture/cudnn".into(),
