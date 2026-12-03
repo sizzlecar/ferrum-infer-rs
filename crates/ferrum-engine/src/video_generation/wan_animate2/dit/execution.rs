@@ -136,27 +136,36 @@ impl<'a> WanDitLayer<'a> {
                     ))
                 }
             };
-        if tracing::enabled!(target: "ferrum_engine::wan_dit_memory", tracing::Level::DEBUG) {
-            match session.dynamic_pool_status() {
-                Ok(status) => {
-                    for pool in status.pools() {
-                        let contract = pool.contract();
-                        tracing::debug!(target: "ferrum_engine::wan_dit_memory",
-                            run = %self.init.run_id.as_str(), layer = self.index, stage = label,
+        trace_layer_memory(&session, &self.init.run_id, self.index, label);
+        close_session(session)?;
+        Ok(out)
+    }
+}
+
+pub(super) fn trace_layer_memory(
+    session: &TensorComponentSession<CudaDeviceRuntime>,
+    run: &RunId,
+    index: usize,
+    label: &str,
+) {
+    if tracing::enabled!(target: "ferrum_engine::wan_dit_memory", tracing::Level::DEBUG) {
+        match session.dynamic_pool_status() {
+            Ok(status) => {
+                for pool in status.pools() {
+                    let contract = pool.contract();
+                    tracing::debug!(target: "ferrum_engine::wan_dit_memory",
+                            run = %run.as_str(), layer = index, stage = label,
                             usage = ?contract.compatibility().usage(), element = ?contract.compatibility().element_type(),
                             resident_bytes = pool.resident_bytes(), free_bytes = pool.free_bytes(),
                             chunks = pool.resident_chunks(), step_min = contract.minimum_step_bytes(),
                             invocation_peak = contract.minimum_invocation_peak_bytes(),
                             process_claimed = status.process_claimed_bytes(),
                             "completed layer physical pool");
-                    }
                 }
-                Err(error) => tracing::debug!(target: "ferrum_engine::wan_dit_memory",
-                    layer=self.index, stage=label, %error, "layer residency observation failed"),
             }
+            Err(error) => tracing::debug!(target: "ferrum_engine::wan_dit_memory",
+                    layer=index, stage=label, %error, "layer residency observation failed"),
         }
-        close_session(session)?;
-        Ok(out)
     }
 }
 

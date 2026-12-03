@@ -80,6 +80,8 @@ struct Configuration {
     feed_forward_chunk_rows: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "exact_attention")]
     attention: WanAttentionProfile,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    generation_state: bool,
 }
 impl Configuration {
     fn profile_id(&self) -> &'static str {
@@ -122,6 +124,35 @@ impl Configuration {
             g.schema = inventory.schema;
         }
         self.cache_phase.configure(&mut g.program, &mut g.specs)?;
+        if self.generation_state {
+            if !matches!(self.branch, Branch::Generation { .. }) {
+                return Err(invalid("state input requires a generation block"));
+            }
+            let x = ProgramValueId::new(X)?;
+            let mut inputs = g.program.input_tensor_specs().clone();
+            let tensor = inputs
+                .remove(&x)
+                .ok_or_else(|| invalid("missing generation residual input"))?;
+            let mut states = g.program.states().to_vec();
+            states.push(StateSpec {
+                id: StateId::new("state.wan.generation_residual")?,
+                value_id: x,
+                tensor,
+                lifetime: StateLifetime::Request,
+                capacity_demand: StateCapacityDemand::FixedPerScope,
+                initialization: StateInitialization::None,
+                checkpoint: StateCheckpointCapability::Unsupported,
+            });
+            g.program = ModelProgram::new(
+                g.program.family_id().clone(),
+                inputs.keys().cloned().collect(),
+                g.program.blocks().to_vec(),
+                states,
+                g.program.weights().to_vec(),
+                g.program.outputs().to_vec(),
+            )?
+            .with_input_tensor_specs(inputs)?;
+        }
         Ok(g)
     }
 }
@@ -140,6 +171,7 @@ impl WanBlockSpec {
             shared_prefix_attention: false,
             feed_forward_chunk_rows: None,
             attention: WanAttentionProfile::Bf16Sdpa,
+            generation_state: false,
         })
     }
     pub fn reproject(layer: usize, grid: WanPatchGrid, phase: DevicePosePhase) -> Self {
@@ -186,6 +218,12 @@ impl WanBlockSpec {
         self
     }
 
+    /// Read the original BF16 residual from the preceding component's fenced
+    /// device publication. All other generation ports keep their source ABI.
+    pub fn with_generation_state(mut self) -> Self {
+        self.0.generation_state = true;
+        self
+    }
     pub fn layer(self) -> usize {
         self.0.layer
     }
@@ -506,6 +544,37 @@ mod tests {
         assert!(!nodes
             .iter()
             .any(|n| n.id.as_str().starts_with("node.wan.block.frame.")));
+    }
+    #[test]
+    fn fixed_generation_consumes_exact_residual_shape_with_identical_block_math() {
+        let spec = WanBlockSpec::generation(
+            1,
+            WanPatchGrid {
+                frames: 4,
+                height: 2,
+                width: 3,
+            },
+            ContextLengths {
+                image: 257,
+                text: 512,
+            },
+            true,
+            0.75,
+        )
+        .resident(WanAttentionProfile::Bf16Sdpa);
+        let host = spec.prepare().unwrap();
+        let device = spec.with_generation_state().prepare().unwrap();
+        let a = host.family().program();
+        let b = device.family().program();
+        let x = ProgramValueId::new(X).unwrap();
+        assert!(!b.inputs().contains(&x));
+        assert_eq!(b.states().len(), 1);
+        assert_eq!(b.states()[0].value_id, x);
+        assert_eq!(b.states()[0].tensor, a.input_tensor_specs()[&x]);
+        assert_eq!(b.states()[0].tensor.dimensions, [24, WIDTH]);
+        assert_eq!(a.blocks(), b.blocks());
+        assert_eq!(a.weights(), b.weights());
+        assert_eq!(a.outputs(), b.outputs());
     }
     #[test]
     fn sage_uses_its_own_profile_and_keeps_image_attention_in_bf16() {

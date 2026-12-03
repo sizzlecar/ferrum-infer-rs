@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 mod cache;
 mod execution;
+mod generation;
 mod plans;
 pub(crate) use plans::BlockPlans;
 mod projections;
@@ -274,83 +275,80 @@ impl WanDit {
         pose_wall += segment.elapsed();
         segment = Instant::now();
         let cache_hit = selection.as_ref().is_some_and(|c| c.hit());
-        let mut generation = self.patch(cuda, init, actor, g, window.generation, "gen.patch")?;
+        let mut generation = generation::GenerationResidual::new(self.patch(
+            cuda,
+            init,
+            actor,
+            g,
+            window.generation,
+            "gen.patch",
+        )?);
         let (head_time, gen_time) =
             self.project_time(cuda, init, actor, window.timestep, "gen.time")?;
         let gen_time = io::bf16_values(&gen_time).map_err(invalid)?;
         gen_wall += segment.elapsed();
-        for index in 0..BLOCKS {
-            check_cancelled()?;
-            segment = Instant::now();
-            let mut layer = WanDitLayer::new(
-                cuda,
-                &self.checkpoint,
-                init,
-                actor,
-                index,
-                &mut self.weights[index],
-                self.attention,
-            );
-            let pose_kv = if let (Some(pass), Some(time)) = (&mut selection, &pose_time) {
-                Some(pass.pose(
-                    &mut layer,
-                    pose_grid,
-                    &context.pose,
-                    io::bf16_values(time).map_err(invalid)?,
-                    &mut pose,
-                )?)
-            } else {
-                None
-            };
-            if let (Some(pass), Some(time), Some(owner)) =
-                (&mut selection, &pose_time, self.weights.get_mut(index + 1))
-            {
-                let mut next = WanDitLayer::new(
+        let gen_window = generation::GenerationWindow {
+            cuda,
+            init,
+            context: &context.generation,
+            grid: g,
+            time: gen_time,
+            pose_strength: window.pose_strength,
+            reference_strength: window.reference_strength,
+        };
+        let layers = (|| -> Result<()> {
+            for index in 0..BLOCKS {
+                check_cancelled()?;
+                segment = Instant::now();
+                let mut layer = WanDitLayer::new(
                     cuda,
                     &self.checkpoint,
                     init,
                     actor,
-                    index + 1,
-                    owner,
+                    index,
+                    &mut self.weights[index],
                     self.attention,
                 );
-                pass.prefetch(
-                    &mut next,
-                    pose_grid,
-                    io::bf16_values(time).map_err(invalid)?,
-                )?;
+                let pose_kv = if let (Some(pass), Some(time)) = (&mut selection, &pose_time) {
+                    Some(pass.pose(
+                        &mut layer,
+                        pose_grid,
+                        &context.pose,
+                        io::bf16_values(time).map_err(invalid)?,
+                        &mut pose,
+                    )?)
+                } else {
+                    None
+                };
+                if let (Some(pass), Some(time), Some(owner)) =
+                    (&mut selection, &pose_time, self.weights.get_mut(index + 1))
+                {
+                    let mut next = WanDitLayer::new(
+                        cuda,
+                        &self.checkpoint,
+                        init,
+                        actor,
+                        index + 1,
+                        owner,
+                        self.attention,
+                    );
+                    pass.prefetch(
+                        &mut next,
+                        pose_grid,
+                        io::bf16_values(time).map_err(invalid)?,
+                    )?;
+                }
+                pose_wall += segment.elapsed();
+                segment = Instant::now();
+                generation.step(self, &gen_window, actor, index, pose_kv)?;
+                gen_wall += segment.elapsed();
             }
-            pose_wall += segment.elapsed();
-            segment = Instant::now();
-            let spec = WanBlockSpec::generation(
-                index,
-                g,
-                context.generation.lengths,
-                pose_kv.is_some(),
-                window.reference_strength,
-            );
-            let plan = cuda.block_plans.get(cuda, spec.resident(self.attention))?;
-            let ports = plan.generation_inputs(
-                &self.checkpoint,
-                host,
-                generation,
-                gen_time,
-                context.generation.bytes.clone(),
-                pose_kv,
-                window.pose_strength,
-            )?;
-            let mut layer = WanDitLayer::new(
-                cuda,
-                &self.checkpoint,
-                init,
-                actor,
-                index,
-                &mut self.weights[index],
-                self.attention,
-            );
-            generation = output(&layer.run(plan, ports, "gen")?, block::OUTPUT)?;
-            gen_wall += segment.elapsed();
+            Ok(())
+        })();
+        if let Err(failure) = layers {
+            return Err(generation.retire_after_failure(failure));
         }
+        let generation = generation.finish()?;
         segment = Instant::now();
         check_cancelled()?;
         let head_inputs = io::head_inputs(

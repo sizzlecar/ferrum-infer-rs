@@ -50,7 +50,7 @@ impl WanBlockPlan {
         &self,
         checkpoint: &WanAnimate2Checkpoint,
         host: &HostMemoryAccount,
-        x: ManagedHostBytes,
+        x: impl Into<Option<ManagedHostBytes>>,
         time_projection: &[bf16],
         context: ManagedHostBytes,
         pose_kv: Option<(ManagedHostBytes, ManagedHostBytes)>,
@@ -70,9 +70,14 @@ impl WanBlockPlan {
                 && (0.0..=10.0).contains(&pose_strength),
             "unexpected generation pose inputs or strength"
         );
+        let x = x.into();
+        ensure!(
+            x.is_none() == self.config.generation_state,
+            "generation residual binding differs from the selected plan"
+        );
         let grid = self.config.grid;
         let hw = u64::from(grid.height) * u64::from(grid.width);
-        let mut inputs = self.common_inputs(checkpoint, host, Some(x), time_projection)?;
+        let mut inputs = self.common_inputs(checkpoint, host, x, time_projection)?;
         inputs.push(port(
             host,
             CONTEXT,
