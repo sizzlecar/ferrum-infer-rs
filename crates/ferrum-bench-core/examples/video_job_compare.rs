@@ -28,12 +28,31 @@ struct Pair {
     repetition: usize,
     candidate: PathBuf,
     baseline: PathBuf,
+    /// Ordered timed request identities from the preregistered input manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_sha256: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
 struct InputReport {
+    #[serde(default)]
+    input: ReportInputs,
     execution_state: String,
     cells: Vec<Cell>,
+}
+#[derive(Default, Deserialize)]
+struct ReportInputs {
+    requests: Vec<RequestIdentity>,
+}
+#[derive(Deserialize)]
+struct RequestIdentity {
+    sha256: String,
+}
+#[derive(Deserialize)]
+struct Observation {
+    index: usize,
+    request_index: usize,
+    artifact_received_seconds: Option<f64>,
 }
 #[derive(Deserialize, Serialize)]
 struct Cell {
@@ -42,6 +61,8 @@ struct Cell {
     summary: Summary,
     resources: Option<serde_json::Value>,
     client_errors: Vec<String>,
+    #[serde(default, skip_serializing)]
+    requests: Vec<Observation>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 struct Summary {
@@ -96,6 +117,57 @@ struct Outcome {
     report_sha256: Option<String>,
     cell: Option<Cell>,
     problem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    measured_requests: Option<Vec<MeasuredRequest>>,
+}
+
+#[derive(Serialize)]
+struct MeasuredRequest {
+    sha256: String,
+    artifact_received_seconds: f64,
+}
+
+fn measured_requests(cell: &Cell, inputs: &ReportInputs) -> Result<Option<Vec<MeasuredRequest>>> {
+    if cell.requests.is_empty() || inputs.requests.is_empty() {
+        return Ok(None);
+    }
+    if cell.summary.planned != cell.requests.len() {
+        return Err("measurement observations do not cover the planned requests".into());
+    }
+    let measured = cell
+        .requests
+        .iter()
+        .enumerate()
+        .map(|(index, observation)| -> Result<MeasuredRequest> {
+            if index != observation.index {
+                return Err("measurement observations are missing or out of order".into());
+            }
+            let input = inputs
+                .requests
+                .get(observation.request_index)
+                .ok_or("missing timed request identity")?;
+            let seconds = observation
+                .artifact_received_seconds
+                .filter(|&s| positive(s))
+                .ok_or("missing positive download latency")?;
+            Ok(MeasuredRequest {
+                sha256: input.sha256.clone(),
+                artifact_received_seconds: seconds,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(measured))
+}
+
+fn require_declared_requests(
+    actual: Option<&[MeasuredRequest]>,
+    declared: &[String],
+) -> Result<()> {
+    let actual = actual.ok_or("missing observations for declared request identities")?;
+    if declared.is_empty() || !actual.iter().map(|r| &r.sha256).eq(declared.iter()) {
+        return Err("timed request sequence differs from the preregistered manifest".into());
+    }
+    Ok(())
 }
 impl Outcome {
     fn valid(&self) -> Option<&Summary> {
@@ -118,12 +190,18 @@ fn read(path: &std::path::Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn load(path: &std::path::Path, concurrency: usize, limit: usize) -> Outcome {
+fn load(
+    path: &std::path::Path,
+    concurrency: usize,
+    limit: usize,
+    declared: Option<&[String]>,
+) -> Outcome {
     let mut outcome = Outcome {
         report: path.to_owned(),
         report_sha256: None,
         cell: None,
         problem: None,
+        measured_requests: None,
     };
     let result = (|| -> Result<()> {
         let bytes = read(path, limit)?;
@@ -143,6 +221,10 @@ fn load(path: &std::path::Path, concurrency: usize, limit: usize) -> Outcome {
         }
         if !cell.summary.complete() || !cell.client_errors.is_empty() {
             return Err("requests incomplete or invalid; no complete-case subset analysis".into());
+        }
+        outcome.measured_requests = measured_requests(cell, &report.input)?;
+        if let Some(expected) = declared {
+            require_declared_requests(outcome.measured_requests.as_deref(), expected)?;
         }
         Ok(())
     })();
@@ -186,6 +268,8 @@ struct Comparison {
     concurrency: usize,
     pairs: Vec<PairReport>,
     all_pairs_complete: bool,
+    pooled_candidate_p99_seconds: Option<f64>,
+    pooled_baseline_p99_seconds: Option<f64>,
     all_candidate_slos_met: bool,
     all_baseline_slos_met: bool,
     every_candidate_median_lower: bool,
@@ -228,8 +312,21 @@ fn compare(concurrency: usize, pairs: Vec<PairReport>) -> Comparison {
     let median = medians.and_then(|s| ratio(&s));
     let latency = samples(|s| s.p99_seconds.unwrap()).and_then(|s| ratio(&s));
     let throughput = samples(|s| s.successful_videos_per_minute).and_then(|s| ratio(&s));
+    let pooled = |side: fn(&PairReport) -> &Outcome| -> Option<f64> {
+        if !complete {
+            return None;
+        }
+        let mut samples = Vec::new();
+        for pair in &pairs {
+            let observations = side(pair).measured_requests.as_ref()?;
+            samples.extend(observations.iter().map(|r| r.artifact_received_seconds));
+        }
+        Some(ferrum_bench_core::percentile(&samples, 0.99))
+    };
     Comparison {
         concurrency,
+        pooled_candidate_p99_seconds: pooled(|p| &p.candidate),
+        pooled_baseline_p99_seconds: pooled(|p| &p.baseline),
         pairs,
         all_pairs_complete: complete,
         all_candidate_slos_met: candidate_slo,
@@ -252,8 +349,18 @@ fn main() -> Result<()> {
         if !identities.insert((pair.concurrency, pair.repetition)) {
             return Err("duplicate pair identity".into());
         }
-        let mut candidate = load(&pair.candidate, pair.concurrency, args.maximum_input_bytes);
-        let mut baseline = load(&pair.baseline, pair.concurrency, args.maximum_input_bytes);
+        let mut candidate = load(
+            &pair.candidate,
+            pair.concurrency,
+            args.maximum_input_bytes,
+            pair.request_sha256.as_deref(),
+        );
+        let mut baseline = load(
+            &pair.baseline,
+            pair.concurrency,
+            args.maximum_input_bytes,
+            pair.request_sha256.as_deref(),
+        );
         for outcome in [&mut candidate, &mut baseline] {
             if let Some(hash) = &outcome.report_sha256 {
                 if !reports.insert(hash.clone()) {
@@ -298,6 +405,21 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn paired_workloads_require_the_declared_timed_inputs_in_order() {
+        let declared = vec!["first".to_owned(), "second".to_owned()];
+        let mut measured: Vec<_> = declared
+            .iter()
+            .map(|hash| MeasuredRequest {
+                sha256: hash.clone(),
+                artifact_received_seconds: 1.,
+            })
+            .collect();
+        assert!(require_declared_requests(Some(&measured), &declared).is_ok());
+        measured.reverse();
+        assert!(require_declared_requests(Some(&measured), &declared).is_err());
+        assert!(require_declared_requests(None, &declared).is_err());
+    }
+    #[test]
     fn ratios_use_paired_runs_and_reject_missing_or_nonpositive_data() {
         assert!(ratio(&[(1.0, 2.0)]).is_none());
         assert!(ratio(&[(1.0, 2.0), (1.0, 2.0), (0.0, 2.0)]).is_none());
@@ -313,6 +435,7 @@ mod tests {
             report_sha256: None,
             cell: None,
             problem: Some("missing".into()),
+            measured_requests: None,
         };
         let result = compare(
             4,
