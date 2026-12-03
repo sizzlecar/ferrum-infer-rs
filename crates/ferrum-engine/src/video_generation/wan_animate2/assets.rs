@@ -52,11 +52,11 @@ impl WanAssets {
         &self.dit
     }
 
-    pub fn text_encoder(&self) -> &Umt5XxlCheckpoint {
+    pub fn text_encoder(&self) -> &Arc<Umt5XxlCheckpoint> {
         &self.text
     }
 
-    pub fn clip_vision(&self) -> &SafetensorsArchive {
+    pub fn clip_vision(&self) -> &Arc<SafetensorsArchive> {
         &self.vision
     }
 
