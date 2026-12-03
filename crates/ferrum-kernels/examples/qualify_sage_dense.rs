@@ -1,6 +1,9 @@
 //! Verify an SM120 native qualification library against saved SageAttention
 //! 1.0.6 Q/K codes, scales and BF16 outputs. Each capture is evaluated in full.
 #[cfg(feature = "cuda")]
+#[path = "qualify_sage_dense/group.rs"]
+mod group;
+#[cfg(feature = "cuda")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
     use ferrum_native_ops::sage_dense::{Bindings, Info, Request, Span};
@@ -25,6 +28,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for path in captures {
         let raw = std::fs::read(&path)?;
         let file = SafeTensors::deserialize(&raw)?;
+        if file.names().iter().any(|name| name.as_str() == "sk") {
+            let report = group::compare(&stream, &lib, &file)?;
+            println!("{}", report);
+            if report["passed"] != true {
+                return Err(
+                    "grouped outputs differ from the frozen per-group SageAttention calls".into(),
+                );
+            }
+            continue;
+        }
         let q = file.tensor("q")?;
         let [b, nq, h, d] = *q.shape() else {
             return Err("expected Q in B,N,H,D".into());
@@ -148,8 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     scale_relative.max(f64::from((a - e).abs() / e.abs().max(f32::MIN_POSITIVE)));
             }
         }
-        // One F32 rounding at the Q scale multiplier can move exact ties.
-        // Report every differing INT8 sample separately from the BF16 output.
+        // Compare every code and scale independently of the final BF16 result.
         let rel = (diff / norm.max(f64::MIN_POSITIVE)).sqrt();
         println!(
             "{}",
