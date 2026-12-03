@@ -35,6 +35,7 @@
       "pose_cache": {
         "store": "cpu",
         "dtype": "int8_convrot",
+        "readback_layout": "window",
         "capacity_bytes": 21474836480
       },
       "retain_dit_between_requests": false

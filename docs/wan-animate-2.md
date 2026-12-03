@@ -42,7 +42,7 @@ For fused INT8 projection output, build with `cuda-cutlass-int8-fused-output` an
 
 Set `inference.reuse_worker_for_vae_decode` to `true` to run the output VAE on the CUDA execution stream that completed denoising. The default `false` gives the decoder its own stream. Both modes use the configured device budget and the same temporal history, weights, and completion fences.
 
-For CPU INT8 ConvRot pose caching, `pose_cache.readback_layout` selects how cold windows are archived. The default `per_layer` registers each layer's outputs. The opt-in `window` layout registers one buffer for the window and copies each layer's codes and scales directly into it. Set the field on the selected geometry's CPU pose cache when a geometry profile overrides the base inference configuration. Both layouts use the configured host and pinned-memory budgets.
+For CPU INT8 ConvRot pose caching, `pose_cache.readback_layout` selects how cold windows are archived. The RTX 5090 preset uses `window` for 1024×576, 121-frame requests. It registers one buffer per window and copies each layer's codes and scales directly into it. Omitting the field selects `per_layer`, which registers each layer's outputs. Set the field on the selected geometry's CPU pose cache when a geometry profile overrides the base inference configuration. Both layouts use the configured host and pinned-memory budgets.
 
 ## Generate a clip
 
