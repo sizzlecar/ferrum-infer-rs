@@ -180,6 +180,20 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
             1 => errors.pop(),
             _ => Some(anyhow::Error::new(WanVaeRetirementErrors(errors))),
         };
+        for phase in &report.sessions {
+            tracing::debug!(
+                target: "ferrum_models::wan::vae",
+                request = %init.request_id,
+                direction = ?full.direction,
+                phase = ?phase.phase,
+                plan_cache_hit = phase.plan_cache_hit,
+                plan_lookup_or_compile_us = phase.plan_lookup_or_compile_us,
+                static_initialization_us = phase.static_initialization_us,
+                close_us = phase.close_us,
+                released_static_resources = phase.released_static_resources,
+                "retired Wan VAE phase"
+            );
+        }
         retirement::finish_retired(result, report, close_error).map(|(_, report)| report)
     }
 }
