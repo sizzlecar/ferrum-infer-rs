@@ -6,7 +6,7 @@ impl Graph {
         let rows = self.planes(&format!("{name}.rows"), x)?;
         self.emit(
             &format!("{name}.matrix"),
-            MERGE_LEADING_BATCH_BF16_OPERATION_ID,
+            MERGE_LEADING_BATCH_BF16_VIEW_OPERATION_ID,
             vec![rows],
             [t * c, h * w],
             attrs([])?,
@@ -73,7 +73,7 @@ impl Graph {
         )?;
         let rows = self.emit(
             &format!("{name}.rows"),
-            SPLIT_LEADING_BATCH_BF16_OPERATION_ID,
+            SPLIT_LEADING_BATCH_BF16_VIEW_OPERATION_ID,
             vec![matrix],
             [1, all, h * w],
             attrs([])?,

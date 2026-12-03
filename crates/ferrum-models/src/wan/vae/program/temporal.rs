@@ -193,7 +193,7 @@ impl Graph {
         let (rows, _) = self.gather_planes(&format!("{n}.first"), bypass, Window::First)?;
         let first = self.emit(
             &format!("{n}.first.matrix"),
-            MERGE_LEADING_BATCH_BF16_OPERATION_ID,
+            MERGE_LEADING_BATCH_BF16_VIEW_OPERATION_ID,
             vec![rows],
             [c, h * w],
             attrs([])?,
@@ -201,7 +201,7 @@ impl Graph {
         let rows = self.planes(&format!("{n}.tail.planes"), tail)?;
         let tail = self.emit(
             &format!("{n}.tail.matrix"),
-            MERGE_LEADING_BATCH_BF16_OPERATION_ID,
+            MERGE_LEADING_BATCH_BF16_VIEW_OPERATION_ID,
             vec![rows],
             [t * out, h * w],
             attrs([])?,
@@ -216,7 +216,7 @@ impl Graph {
         )?;
         let rows = self.emit(
             &format!("{n}.concat.planes"),
-            SPLIT_LEADING_BATCH_BF16_OPERATION_ID,
+            SPLIT_LEADING_BATCH_BF16_VIEW_OPERATION_ID,
             vec![joined],
             [1, all, h * w],
             attrs([])?,

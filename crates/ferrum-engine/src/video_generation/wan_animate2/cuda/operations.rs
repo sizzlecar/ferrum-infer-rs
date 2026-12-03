@@ -25,6 +25,7 @@ pub(super) const ORDINARY: &[Op] = &[
     Op::HeadRmsNormF32,
     Op::LayerNormF32,
     Op::MergeLeadingBatch,
+    Op::MergeLeadingBatchView,
     Op::MultiplyF32,
     Op::NchwToPlaneRows,
     Op::PlainResidualAdd,
@@ -41,6 +42,7 @@ pub(super) const ORDINARY: &[Op] = &[
     Op::SpatialAttention,
     Op::SpatialUpsampleGather,
     Op::SplitLeadingBatch,
+    Op::SplitLeadingBatchView,
     Op::StructuredGqaAttentionF32,
 ];
 
@@ -85,7 +87,9 @@ pub(super) fn contracts() -> Result<Vec<Box<dyn OperationContract>>, VNextError>
 pub(super) fn vae_contracts() -> Result<Vec<Box<dyn OperationContract>>, VNextError> {
     Ok(vec![
         Box::new(LeadingBatchBf16Kind::Merge.contract()?),
+        Box::new(LeadingBatchBf16Kind::Merge.view_contract()?),
         Box::new(LeadingBatchBf16Kind::Split.contract()?),
+        Box::new(LeadingBatchBf16Kind::Split.view_contract()?),
         Box::new(batched_row_concat_bf16_contract()?),
         Box::new(channel_l2_norm_bf16_contract()?),
         Box::new(channel_l2_norm_image_bf16_contract()?),

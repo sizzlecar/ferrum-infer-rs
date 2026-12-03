@@ -246,7 +246,8 @@ impl ModelFamilyProvider for WanVaeFamily {
                         | PLANE_ROWS_TO_NCHW_BF16_OPERATION_ID
                         | ROW_INDEX_GATHER_OR_ZERO_BF16_OPERATION_ID
                         | MERGE_LEADING_BATCH_BF16_OPERATION_ID
-                        | SPLIT_LEADING_BATCH_BF16_OPERATION_ID
+                        | MERGE_LEADING_BATCH_BF16_VIEW_OPERATION_ID
+                        | SPLIT_LEADING_BATCH_BF16_VIEW_OPERATION_ID
                         | BATCHED_ROW_CONCAT_BF16_OPERATION_ID
                 );
                 let add = id.as_str() == PLAIN_RESIDUAL_ADD_NCHW_BF16_OPERATION_ID;

@@ -417,6 +417,45 @@ mod tests {
         }
     }
     #[test]
+    fn internal_rank_views_preserve_distinct_recurrent_state_boundaries() {
+        for direction in [WanVaeDirection::Encode, WanVaeDirection::Decode] {
+            let mut config =
+                WanVaeConfig::stream_chunk(direction, WanVaePhase::Continue, 32, 32).unwrap();
+            config.device_history = true;
+            let graph = build(&config).unwrap();
+            let nodes = graph.program.blocks().iter().flat_map(|b| &b.nodes);
+            let mut has_internal_view = false;
+            for node in nodes {
+                let op = node.operation_id.as_str();
+                if op == MERGE_LEADING_BATCH_BF16_VIEW_OPERATION_ID
+                    || op == SPLIT_LEADING_BATCH_BF16_VIEW_OPERATION_ID
+                {
+                    has_internal_view = true;
+                    assert!(node
+                        .outputs
+                        .iter()
+                        .all(|id| !graph.cache_outputs.contains_key(id)));
+                }
+                if node
+                    .outputs
+                    .iter()
+                    .any(|id| graph.cache_outputs.contains_key(id))
+                {
+                    assert_eq!(op, MERGE_LEADING_BATCH_BF16_OPERATION_ID);
+                }
+                if node
+                    .inputs
+                    .iter()
+                    .any(|id| id.as_str().starts_with("value.wan.vae.cache.in."))
+                {
+                    assert_eq!(op, BATCHED_ROW_CONCAT_BF16_OPERATION_ID);
+                }
+            }
+            assert!(has_internal_view);
+        }
+    }
+
+    #[test]
     fn original_first_and_subsequent_frames_build_both_directions() {
         for (t, latent) in [(1, 1), (5, 2), (9, 3)] {
             let enc = WanVaeConfig::new(WanVaeDirection::Encode, t, 832, 480).unwrap();

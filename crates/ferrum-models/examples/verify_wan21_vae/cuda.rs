@@ -107,7 +107,9 @@ impl Composition {
             Op::RowIndexGather,
             Op::BatchedRowConcat,
             Op::MergeLeadingBatch,
+            Op::MergeLeadingBatchView,
             Op::SplitLeadingBatch,
+            Op::SplitLeadingBatchView,
             Op::NchwToPlaneRows,
             Op::PlaneRowsToNchw,
         ];
@@ -122,7 +124,9 @@ impl Composition {
             Box::new(row_index_gather_or_zero_bf16_contract()?),
             Box::new(batched_row_concat_bf16_contract()?),
             Box::new(LeadingBatchBf16Kind::Merge.contract()?),
+            Box::new(LeadingBatchBf16Kind::Merge.view_contract()?),
             Box::new(LeadingBatchBf16Kind::Split.contract()?),
+            Box::new(LeadingBatchBf16Kind::Split.view_contract()?),
             Box::new(nchw_to_plane_rows_bf16_contract()?),
             Box::new(plane_rows_to_nchw_bf16_contract()?),
         ];
