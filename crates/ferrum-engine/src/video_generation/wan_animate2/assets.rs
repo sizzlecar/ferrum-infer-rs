@@ -42,12 +42,28 @@ impl WanAssetPaths {
     }
 }
 pub struct WanAssets {
-    pub(super) dit: Arc<WanAnimate2Checkpoint>,
-    pub(super) text: Arc<Umt5XxlCheckpoint>,
-    pub(super) vision: Arc<SafetensorsArchive>,
-    pub(super) vae: Arc<SafetensorsArchive>,
+    dit: Arc<WanAnimate2Checkpoint>,
+    text: Arc<Umt5XxlCheckpoint>,
+    vision: Arc<SafetensorsArchive>,
+    vae: Arc<SafetensorsArchive>,
 }
 impl WanAssets {
+    pub fn diffusion_model(&self) -> &Arc<WanAnimate2Checkpoint> {
+        &self.dit
+    }
+
+    pub fn text_encoder(&self) -> &Umt5XxlCheckpoint {
+        &self.text
+    }
+
+    pub fn clip_vision(&self) -> &SafetensorsArchive {
+        &self.vision
+    }
+
+    pub fn vae(&self) -> &SafetensorsArchive {
+        &self.vae
+    }
+
     pub fn open(paths: &WanAssetPaths) -> Result<Self> {
         paths.validate()?;
         fn open(path: &Path) -> Result<SafetensorsArchive> {

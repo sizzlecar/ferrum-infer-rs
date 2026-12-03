@@ -41,6 +41,13 @@ pub(super) struct WanAnimate2Configuration {
     inference: ferrum_engine::video_generation::wan_animate2::assets::WanPipelineOptions,
     #[serde(default)]
     geometry_profiles: ferrum_engine::video_generation::wan_animate2::assets::WanGeometryProfiles,
+    #[cfg_attr(
+        not(feature = "cuda"),
+        allow(
+            dead_code,
+            reason = "the CUDA settings remain part of the typed document on every build"
+        )
+    )]
     cuda: ferrum_engine::video_generation::VideoCudaRuntimeConfig,
     #[serde(default)]
     serving: Serving,

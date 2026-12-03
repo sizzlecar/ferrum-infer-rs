@@ -27,6 +27,13 @@ use std::{
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(
+    not(feature = "cuda-fast-h3"),
+    allow(
+        dead_code,
+        reason = "the FastH3 document is deserialized and validated on builds without its execution backend"
+    )
+)]
 pub(super) struct FastH3Configuration {
     #[serde(default, rename = "architecture")]
     _architecture: super::document::FastH3Architecture,
@@ -152,10 +159,18 @@ impl FastH3Configuration {
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg_attr(
+    not(feature = "cuda-fast-h3"),
+    allow(
+        dead_code,
+        reason = "the FastH3 document is deserialized and validated on builds without its execution backend"
+    )
+)]
 pub(super) enum Source {
     ModelDirectory { path: PathBuf },
     Files { assets: FastH3AssetPaths },
 }
+#[cfg(feature = "cuda-fast-h3")]
 impl Source {
     pub fn paths(&self) -> FastH3AssetPaths {
         match self {

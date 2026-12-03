@@ -67,7 +67,7 @@ fn condition(
     }
     let mut stage_start = Instant::now();
     let text = match cuda.encode_text(
-        &assets.text,
+        assets.text_encoder(),
         &request.parameters.prompt,
         &init,
         lane,
@@ -88,7 +88,7 @@ fn condition(
         .and_then(|m| m.pose_prompt.as_deref())
         .filter(|p| *p != request.parameters.prompt)
     {
-        match cuda.encode_text(&assets.text, prompt, &pose_init, lane, cancelled) {
+        match cuda.encode_text(assets.text_encoder(), prompt, &pose_init, lane, cancelled) {
             Err(e) if cancelled.load(Ordering::Acquire) && !e.has_retirement_owner() => {
                 return Ok(Outcome::Cancelled)
             }
@@ -106,7 +106,7 @@ fn condition(
         media.reference_image(host, limits).map_err(invalid)?,
     );
     let vision = cuda
-        .encode_image(&assets.vision, &image, geometry, &init, lane)
+        .encode_image(assets.clip_vision(), &image, geometry, &init, lane)
         .map_err(fatal)?;
     drop(image);
     if cancelled.load(Ordering::Acquire) {
@@ -123,11 +123,17 @@ fn condition(
             result => result.map_err(invalid)?,
         };
     let pose_vision = cuda
-        .encode_image(&assets.vision, &driving_frame, geometry, &pose_init, lane)
+        .encode_image(
+            assets.clip_vision(),
+            &driving_frame,
+            geometry,
+            &pose_init,
+            lane,
+        )
         .map_err(fatal)?;
     drop(driving_frame);
     record_stage(&init.request_id, "clip_with_input_decode", &mut stage_start);
-    let project = WanDit::new(assets.dit.clone()).with_attention(options.attention);
+    let project = WanDit::new(assets.diffusion_model().clone()).with_attention(options.attention);
     let context = project
         .prepare_context(
             cuda,
@@ -150,7 +156,7 @@ fn condition(
     if cancelled.load(Ordering::Acquire) {
         return Ok(Outcome::Cancelled);
     }
-    let vae = WanVaeCheckpoint::new(&assets.vae).map_err(invalid)?;
+    let vae = WanVaeCheckpoint::new(assets.vae()).map_err(invalid)?;
     let latents = match encode_conditioning(&media, &cuda.vae(), &vae, &init, limits, cancelled) {
         Ok(v) => v,
         Err(e) if cancelled.load(Ordering::Acquire) && clean_cancel(&e) => {
@@ -188,7 +194,6 @@ fn condition(
     };
     Ok(Outcome::Ready(ReadyVideoRequest {
         continuation,
-        parameters: request.parameters.clone(),
         host: host.clone(),
         context: ContextData {
             options,
@@ -312,7 +317,7 @@ fn decode(
         .allocate_zeroed(HostMemoryClass::Output, spec.rgb_bytes().map_err(invalid)?)
         .map_err(|e| scope_error(&ready.host, e))?;
     let frame_bytes = spec.width as usize * spec.height as usize * 3;
-    let vae = WanVaeCheckpoint::new(&assets.vae).map_err(invalid)?;
+    let vae = WanVaeCheckpoint::new(assets.vae()).map_err(invalid)?;
     let decoded = decode_output(
         media,
         &cuda.vae(),
@@ -376,7 +381,7 @@ pub(super) fn build(
     let image_limits = codec.config().image;
     let cond_cuda = cuda.clone();
     let cond_assets = assets.clone();
-    let dit = assets.dit.clone();
+    let dit = assets.diffusion_model().clone();
     let restore_cuda = cuda.clone();
     let step_cuda = cuda.clone();
     let batch_host = cuda.device.host.clone();

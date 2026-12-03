@@ -657,7 +657,6 @@ fn stages(
                 "FastH3 retired conditioning input credit at the completed phase");
             Ok(ConditioningOutcome::Ready(ReadyVideoRequest {
                 continuation,
-                parameters: request.parameters.clone(),
                 host,
                 context: RequestContext {
                     domain,

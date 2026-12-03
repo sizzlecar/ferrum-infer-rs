@@ -17,6 +17,7 @@ pub use pipeline::{VideoOutputSpecResolver, VideoPipeline};
 mod reference;
 mod request;
 mod service;
+#[cfg(feature = "cuda")]
 mod worker;
 pub use output::{RawVideoOutput, VideoGenerationResult, VideoOutputPlan};
 pub use reference::{VideoReference, VideoReferenceKind, VideoReferenceLimits};

@@ -5,7 +5,7 @@ use crate::{
         DenoisingRequest, GeneratorError, InitializationOutcome, InitializationProgress,
         PreparationResources, RequestInitialization,
     },
-    video_generation::{RawVideoOutput, VideoGenerationParameters, VideoGenerationRequest},
+    video_generation::{RawVideoOutput, VideoGenerationRequest},
 };
 use ferrum_execution::TensorSerialActor;
 use ferrum_runtime::{
@@ -45,7 +45,6 @@ pub(super) trait VideoDenoisingStage<R: DeviceRuntime>: Send + 'static {
 /// views and scope). Independent continuations never acquire permanent slots.
 pub(super) struct ReadyVideoRequest<C, T> {
     pub continuation: T,
-    pub parameters: VideoGenerationParameters,
     pub host: HostMemoryAccount,
     pub context: C,
 }
