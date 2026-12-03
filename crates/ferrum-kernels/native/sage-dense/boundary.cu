@@ -135,6 +135,21 @@ __global__ void quantize(const __nv_bfloat16 *input, const __nv_bfloat16 *value,
   }
 }
 
+// Each warp subsequently reads the same K/V block for a different query
+// tile. Cooperatively load one packed copy per CTA before the MMA phase.
+template <typename T, unsigned STRIDE>
+__device__ __forceinline__ void stage_kv(const T *source, T (&tile)[KB][STRIDE]) {
+  constexpr unsigned elements = sizeof(uint4) / sizeof(T);
+  constexpr unsigned chunks = D / elements;
+  static_assert(D % elements == 0 && STRIDE % elements == 0);
+#pragma unroll
+  for (unsigned i = threadIdx.x; i < KB * chunks; i += THREADS) {
+    const unsigned row = i / chunks, column = (i % chunks) * elements;
+    *reinterpret_cast<uint4 *>(&tile[row][column]) =
+        *reinterpret_cast<const uint4 *>(source + row * D + column);
+  }
+}
+
 // Sage 1.0.6 noncausal attention: INT8 MMA to INT32, block-scaled FP32
 // exp2 softmax, FP16 P/V MMA result per 64 keys, FP32 across key blocks.
 // Query quantization granularity (128) is independent of this CTA tile (64).
@@ -162,6 +177,19 @@ attention(const signed char *q, const signed char *k, const __half *v,
     maxima[threadIdx.x] = -CUDART_INF_F;
     denominator[threadIdx.x] = 1.f;
   }
+  // Every adjacent pair of warps owns 16 query rows. Their two disjoint
+  // key-column tiles share the same query fragments for every key block.
+  constexpr unsigned K_STRIDE = D + 32, V_STRIDE = D + 16;
+  __shared__ __align__(32) union {
+    signed char key[KB][K_STRIDE];
+    __half value[KB][V_STRIDE];
+  } staged;
+  const unsigned query_row = (warp / 2) * 16;
+  wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::row_major>
+      query[D / 16];
+#pragma unroll
+  for (unsigned d = 0; d < D; d += 16)
+    wmma::load_matrix_sync(query[d / 16], q + query_row * D + d, D);
   float carry[M * D / THREADS] = {};
   __syncthreads();
   for (unsigned block = 0; block < visible_blocks; block++) {
@@ -176,26 +204,25 @@ attention(const signed char *q, const signed char *k, const __half *v,
       }
     }
 
-    for (unsigned task = warp; task < (M / 16) * (KB / 16);
-         task += THREADS / 32) {
-      const unsigned row = (task / (KB / 16)) * 16,
-                     col = (task % (KB / 16)) * 16;
+    stage_kv(k + tile_index * KB * D, staged.key);
+    __syncthreads();
+#pragma unroll
+    for (unsigned part = 0; part < KB / 32; ++part) {
+      const unsigned col = (warp % 2 + 2 * part) * 16;
       wmma::fragment<wmma::accumulator, 16, 16, 16, int> acc;
       wmma::fill_fragment(acc, 0);
 #pragma unroll
       for (unsigned d = 0; d < D; d += 16) {
-        wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::row_major>
-            a;
         wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::col_major>
-            b;
-        wmma::load_matrix_sync(a, q + row * D + d, D);
-        wmma::load_matrix_sync(b, k + (tile_index * KB + col) * D + d, D);
-        wmma::mma_sync(acc, a, b, acc);
+            keys;
+        wmma::load_matrix_sync(keys, &staged.key[col][d], K_STRIDE);
+        wmma::mma_sync(acc, query[d / 16], keys, acc);
       }
-      wmma::store_matrix_sync(&tile.logits[row][col], acc, KB,
+      wmma::store_matrix_sync(&tile.logits[query_row][col], acc, KB,
                               wmma::mem_row_major);
     }
     __syncthreads();
+    stage_kv(v + tile_index * KB * D, staged.value);
     for (unsigned row = warp; row < M; row += THREADS / 32) {
       float a =
           __int2float_rn(tile.logits[row][lane]) * qscale * ks[tile_index];
@@ -225,7 +252,7 @@ attention(const signed char *q, const signed char *k, const __half *v,
         wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
         wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b;
         wmma::load_matrix_sync(a, &probability[row][i], KB);
-        wmma::load_matrix_sync(b, v + (tile_index * KB + i) * D + col, D);
+        wmma::load_matrix_sync(b, &staged.value[i][col], V_STRIDE);
         wmma::mma_sync(acc, a, b, acc);
       }
       wmma::store_matrix_sync(&tile.product[row][col], acc, D,
