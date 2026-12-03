@@ -15,6 +15,7 @@ pub mod cutlass_int8_fused_output;
 pub mod cutlass_nvfp4;
 pub mod cutlass_spatial_bf16;
 pub mod flashinfer_xqa;
+pub mod layer_norm_f32_affine_bf16_io;
 pub mod manifest;
 pub mod registry;
 pub mod resolver;
