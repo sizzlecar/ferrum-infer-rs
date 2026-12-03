@@ -167,6 +167,28 @@ fn config(endpoint: String) -> S3StorageConfig {
     }
 }
 
+#[test]
+fn a_retained_publication_tracks_the_put_destination_across_signing_and_delivery_changes() {
+    let mut cfg = config("https://s3.example.test".to_owned());
+    let original = S3ObjectStore::new(&cfg)
+        .unwrap()
+        .object_identity("videos/clip.mp4")
+        .unwrap();
+    cfg.secret_access_key = uuid::Uuid::new_v4().to_string();
+    cfg.delivery = S3Delivery::Public {
+        base_url: "https://cdn.example.test".to_owned(),
+    };
+    let same = S3ObjectStore::new(&cfg).unwrap();
+    assert_eq!(same.object_identity("videos/clip.mp4").unwrap(), original);
+    assert_ne!(same.object_identity("videos/other.mp4").unwrap(), original);
+    cfg.prefix = "new-prefix".to_owned();
+    let different = S3ObjectStore::new(&cfg).unwrap();
+    assert_ne!(
+        different.object_identity("videos/clip.mp4").unwrap(),
+        original
+    );
+}
+
 #[tokio::test]
 async fn uploads_and_deletes_with_signed_requests_and_scoped_download_links() {
     let state = TestBucket::default();

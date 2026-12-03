@@ -320,6 +320,13 @@ impl S3ObjectStore {
         self.key_url(&self.endpoint, Some(&self.bucket), key)
     }
 
+    /// Identifies the PUT destination across restarts and signing-key rotation.
+    pub(crate) fn object_identity(&self, key: &str) -> Result<String, S3StorageError> {
+        use sha2::{Digest, Sha256};
+        let url = self.object_url(key)?;
+        Ok(format!("{:x}", Sha256::digest(url.as_str().as_bytes())))
+    }
+
     pub async fn download_url(&self, key: &str) -> Result<String, S3StorageError> {
         match &self.public_base {
             Some(base) => Ok(self.key_url(base, None, key)?.into()),
