@@ -3,7 +3,17 @@ use ferrum_quantization::comfy_convrot::ComfyConvRotRowCodec;
 use ferrum_runtime::{
     HostMemoryAccount, HostMemoryClass, ManagedHostBytes, ManagedHostTensor, ProgramValueId,
 };
+use std::{ops::Range, sync::Arc};
 mod readbacks;
+mod window;
+pub use window::HostPoseWindowFill;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackedLayout {
+    Block,
+    Readbacks,
+    Window,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,7 +45,7 @@ pub struct HostPoseStorage {
     host: HostMemoryAccount,
     projection_input: ProgramValueId,
     pub(super) dtype: PoseCacheDtype,
-    retain_readbacks: bool,
+    layout: PackedLayout,
     #[cfg(feature = "cuda")]
     pin: Option<std::sync::Arc<ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime>>,
 }
@@ -49,7 +59,7 @@ impl HostPoseStorage {
             host,
             projection_input,
             dtype,
-            retain_readbacks: false,
+            layout: PackedLayout::Block,
             #[cfg(feature = "cuda")]
             pin: None,
         }
@@ -57,7 +67,16 @@ impl HostPoseStorage {
     /// For an INT8 CUDA fill, retain each producer output's existing allocation.
     /// Cache admission covers the aligned physical extents of both owners.
     pub fn retain_packed_readbacks(mut self) -> Self {
-        self.retain_readbacks = self.dtype == PoseCacheDtype::Int8ConvRot;
+        if self.dtype == PoseCacheDtype::Int8ConvRot {
+            self.layout = PackedLayout::Readbacks;
+        }
+        self
+    }
+    /// Direct cold INT8 outputs into one accounted owner for the whole window.
+    pub fn packed_windows(mut self) -> Self {
+        if self.dtype == PoseCacheDtype::Int8ConvRot {
+            self.layout = PackedLayout::Window;
+        }
         self
     }
     #[cfg(feature = "cuda")]
@@ -110,10 +129,10 @@ impl HostPoseStorage {
             .allocate_zeroed()
             .map_err(invalid)?;
         write(codes.as_mut(), scales.as_mut())?;
-        Ok(HostPoseBlock {
-            bytes: self.finish(codes.freeze())?,
-            scales: Some(self.finish(scales.freeze())?),
-        })
+        Ok(HostPoseBlock::separate(
+            self.finish(codes.freeze())?,
+            self.finish(scales.freeze())?,
+        ))
     }
 }
 
@@ -139,23 +158,43 @@ fn encode_rows(
     Ok(())
 }
 
-/// Physical owners of one cached layer. The default layout packs codes and scales
-/// together. The producer-readback layout accounts for their two distinct backings.
+/// Physical storage of one cached layer. Window ranges share an original
+/// full-allocation owner; only issued transfer views borrow the inner bytes.
 #[derive(Debug)]
-pub struct HostPoseBlock {
-    bytes: ManagedHostBytes,
-    scales: Option<ManagedHostBytes>,
+pub struct HostPoseBlock(HostPoseAllocation);
+#[derive(Debug)]
+enum HostPoseAllocation {
+    Block(ManagedHostBytes),
+    Readbacks {
+        codes: ManagedHostBytes,
+        scales: ManagedHostBytes,
+    },
+    Window {
+        owner: Arc<ManagedHostBytes>,
+        layer: Range<usize>,
+    },
 }
 impl HostPoseBlock {
+    fn separate(codes: ManagedHostBytes, scales: ManagedHostBytes) -> Self {
+        Self(HostPoseAllocation::Readbacks { codes, scales })
+    }
+
     fn encoded(&self, key: &PoseWindowKey) -> Result<EncodedHostPose, VNextError> {
-        let (codes, scales) = match &self.scales {
-            Some(scales) => (self.bytes.clone(), scales.clone()),
-            None => (
-                self.bytes.slice(0..key.elements).map_err(invalid)?,
-                self.bytes
-                    .slice(key.elements..self.bytes.len())
-                    .map_err(invalid)?,
-            ),
+        let split = |bytes: &ManagedHostBytes, layer: Range<usize>| -> Result<_, VNextError> {
+            let mid = layer
+                .start
+                .checked_add(key.elements)
+                .filter(|&v| v <= layer.end)
+                .ok_or_else(|| invalid("invalid packed pose extent"))?;
+            Ok((
+                bytes.slice(layer.start..mid).map_err(invalid)?,
+                bytes.slice(mid..layer.end).map_err(invalid)?,
+            ))
+        };
+        let (codes, scales) = match &self.0 {
+            HostPoseAllocation::Readbacks { codes, scales } => (codes.clone(), scales.clone()),
+            HostPoseAllocation::Block(bytes) => split(bytes, 0..bytes.len())?,
+            HostPoseAllocation::Window { owner, layer } => split(owner, layer.clone())?,
         };
         Ok(EncodedHostPose {
             codes,
@@ -164,13 +203,18 @@ impl HostPoseBlock {
             width: key.hidden as u64,
         })
     }
+
     pub fn try_retire_native(self) -> Result<(), Vec<ManagedHostBytes>> {
-        let mut failed = Vec::new();
-        for owner in std::iter::once(self.bytes).chain(self.scales) {
-            if let Err(owner) = owner.try_retire_native() {
-                failed.push(owner);
-            }
-        }
+        let (first, second) = match self.0 {
+            HostPoseAllocation::Block(owner) => (Some(owner), None),
+            HostPoseAllocation::Readbacks { codes, scales } => (Some(codes), Some(scales)),
+            HostPoseAllocation::Window { owner, .. } => (Arc::into_inner(owner), None),
+        };
+        let failed: Vec<_> = first
+            .into_iter()
+            .chain(second)
+            .filter_map(|owner| owner.try_retire_native().err())
+            .collect();
         if failed.is_empty() {
             Ok(())
         } else {
@@ -183,7 +227,7 @@ impl PoseBlockStorage for HostPoseStorage {
     type Block = HostPoseBlock;
     type Read = ManagedHostTensor;
     fn block_bytes(&self, window: &PoseWindowKey) -> Result<usize, VNextError> {
-        if self.retain_readbacks {
+        if self.layout == PackedLayout::Readbacks {
             let logical_bytes = self.dtype.block_bytes(window)?;
             let codes = self.host.backing_bytes(window.elements).map_err(invalid)?;
             let scales = self
@@ -198,18 +242,34 @@ impl PoseBlockStorage for HostPoseStorage {
             .backing_bytes(self.dtype.block_bytes(window)?)
             .map_err(invalid)
     }
+    fn window_bytes(&self, key: &PoseWindowKey, blocks: usize) -> Result<usize, VNextError> {
+        if self.layout == PackedLayout::Window {
+            let logical = self
+                .dtype
+                .block_bytes(key)?
+                .checked_mul(blocks)
+                .ok_or_else(|| invalid("window size overflow"))?;
+            return self.host.backing_bytes(logical).map_err(invalid);
+        }
+        self.block_bytes(key)?
+            .checked_mul(blocks)
+            .ok_or_else(|| invalid("window size overflow"))
+    }
     fn put(
         &self,
         window: &PoseWindowKey,
         _layer: usize,
         input: &ManagedHostTensor,
     ) -> Result<Self::Block, VNextError> {
+        if self.layout == PackedLayout::Window {
+            return Err(invalid("packed window requires directed layer targets"));
+        }
         if input.tensor() != &window.bf16_spec()? {
             return Err(invalid(
                 "pose block input must be contiguous BF16 [tokens,hidden]",
             ));
         }
-        if self.retain_readbacks {
+        if self.layout == PackedLayout::Readbacks {
             return self.write_separate_payloads(window, |codes, scales| {
                 encode_rows(window.hidden, input.bytes().bytes(), codes, scales)
             });
@@ -229,14 +289,16 @@ impl PoseBlockStorage for HostPoseStorage {
                 encode_rows(window.hidden, source, codes, scales)?;
             }
         }
-        Ok(HostPoseBlock {
-            bytes: self.finish(owned.freeze())?,
-            scales: None,
-        })
+        Ok(HostPoseBlock(HostPoseAllocation::Block(
+            self.finish(owned.freeze())?,
+        )))
     }
     fn take(&self, window: &PoseWindowKey, block: &Self::Block) -> Result<Self::Read, VNextError> {
         let bytes = match self.dtype {
-            PoseCacheDtype::Bf16 => block.bytes.clone(),
+            PoseCacheDtype::Bf16 => match &block.0 {
+                HostPoseAllocation::Block(bytes) => bytes.clone(),
+                _ => return Err(invalid("invalid BF16 pose backing")),
+            },
             PoseCacheDtype::Int8ConvRot => {
                 let width = window.hidden;
                 let codec = ComfyConvRotRowCodec::new(width).map_err(invalid)?;
@@ -309,6 +371,9 @@ impl PoseCacheFill<'_, HostPoseStorage> {
         outputs: &[ferrum_execution::TensorExecutionOutput],
     ) -> Result<(), VNextError> {
         self.insert_with(index, |storage, key| {
+            if storage.layout == PackedLayout::Window {
+                return Err(invalid("packed window requires directed layer targets"));
+            }
             if storage.dtype != PoseCacheDtype::Int8ConvRot {
                 return Err(invalid("packed inputs require an INT8 pose cache"));
             }
@@ -332,7 +397,7 @@ impl PoseCacheFill<'_, HostPoseStorage> {
                 vec![key.rows() as u64, key.hidden() as u64],
             )?;
             let scales = read(SCALES, ElementType::F32, vec![key.rows() as u64])?;
-            if storage.retain_readbacks {
+            if storage.layout == PackedLayout::Readbacks {
                 return storage.write_separate_payloads(key, |dst_codes, dst_scales| {
                     dst_codes.copy_from_slice(codes);
                     dst_scales.copy_from_slice(scales);
@@ -362,7 +427,7 @@ impl PoseCacheFill<'_, HostPoseStorage> {
                     finish_registration_us = copied.elapsed().as_micros(),
                     "stored packed pose block");
             }
-            Ok(HostPoseBlock { bytes: archived, scales: None })
+            Ok(HostPoseBlock(HostPoseAllocation::Block(archived)))
         })
     }
 }

@@ -11,7 +11,7 @@ impl PoseCacheFill<'_, HostPoseStorage> {
         outputs: &mut Vec<TensorExecutionOutput>,
     ) -> Result<(), VNextError> {
         self.insert_with(layer, |storage, key| {
-            if !storage.retain_readbacks {
+            if storage.layout != PackedLayout::Readbacks {
                 return Err(invalid("adopting packed outputs requires retained INT8 readback storage"));
             }
             let rows = key.rows() as u64;
@@ -32,7 +32,7 @@ impl PoseCacheFill<'_, HostPoseStorage> {
             let codes = adopt(codes, reservations.next().expect("one code reservation"))?;
             let scales = adopt(scales, reservations.next().expect("one scale reservation"))?;
             let adopted = started.map(|_| std::time::Instant::now());
-            let block = HostPoseBlock { bytes: storage.finish(codes)?, scales: Some(storage.finish(scales)?) };
+            let block = HostPoseBlock::separate(storage.finish(codes)?, storage.finish(scales)?);
             if let (Some(started), Some(adopted)) = (started, adopted) {
                 tracing::debug!(target: "ferrum_models::wan::pose_archive",
                     layer, rows, bytes = codes_len + scales_len,

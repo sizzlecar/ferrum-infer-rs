@@ -4,8 +4,8 @@ use ferrum_runtime::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub(crate) const CODES: &str = "value.wan.block.cache_codes";
-pub(crate) const SCALES: &str = "value.wan.block.cache_scales";
+pub const CODES: &str = "value.wan.block.cache_codes";
+pub const SCALES: &str = "value.wan.block.cache_scales";
 const SAVED_INPUT: &str = "value.wan.block.cache_input";
 
 /// The ordinary path keeps its original input/output ABI. Populate emits the

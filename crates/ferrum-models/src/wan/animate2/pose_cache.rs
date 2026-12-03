@@ -10,7 +10,10 @@ mod resident;
 mod upload_plan;
 pub use device_plan::{device_pose_input_mapping, device_pose_mappings, DevicePosePhase};
 pub(crate) use device_plan::{pose_codec_node, CODES, SCALES};
-pub use host::{EncodedHostPose, HostPoseBlock, HostPoseStorage, PoseCacheDtype};
+pub use device_plan::{CODES as PACKED_CODES, SCALES as PACKED_SCALES};
+pub use host::{
+    EncodedHostPose, HostPoseBlock, HostPoseStorage, HostPoseWindowFill, PoseCacheDtype,
+};
 pub use prefetch::{
     PosePrefetchTicket, PoseTransferFailure, PoseUploadLane, PoseUploadTiming, PoseWindowUploads,
 };
@@ -85,6 +88,11 @@ pub trait PoseBlockStorage {
     type Block;
     type Read;
     fn block_bytes(&self, window: &PoseWindowKey) -> Result<usize, VNextError>;
+    fn window_bytes(&self, key: &PoseWindowKey, blocks: usize) -> Result<usize, VNextError> {
+        self.block_bytes(key)?
+            .checked_mul(blocks)
+            .ok_or_else(|| invalid("window size overflow"))
+    }
     fn put(
         &self,
         window: &PoseWindowKey,
@@ -131,11 +139,7 @@ impl<S: PoseBlockStorage> PoseBranchCache<S> {
         self.windows.into_iter().flat_map(|window| window.blocks)
     }
     fn window_bytes(&self, key: &PoseWindowKey) -> Result<usize, VNextError> {
-        let bytes = self
-            .storage
-            .block_bytes(key)?
-            .checked_mul(self.blocks)
-            .ok_or_else(|| invalid("window size overflow"))?;
+        let bytes = self.storage.window_bytes(key, self.blocks)?;
         if bytes == 0 || bytes > self.capacity {
             return Err(invalid("window exceeds cache budget"));
         }
