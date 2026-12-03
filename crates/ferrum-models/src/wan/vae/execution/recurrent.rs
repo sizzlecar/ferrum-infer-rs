@@ -173,8 +173,9 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
             }
         }
         if let Some(fixed) = request.take() {
-            if let Err(e) = fixed.close() {
-                errors.push(WanVaeNativeError::new(e).into());
+            match fixed.close_or_confirm_abort() {
+                Ok(receipt) => report.continuation_close = Some(receipt),
+                Err(e) => errors.push(WanVaeNativeError::new(e).into()),
             }
         }
         if let Some(session) = tail.take() {

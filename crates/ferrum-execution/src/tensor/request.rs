@@ -254,30 +254,51 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
         self.executor.completion_reaper()
     }
 
-    pub fn close(mut self) -> Result<(), TensorRequestCloseFailure<R>> {
+    /// Require this call to perform the terminal transition.
+    pub fn close(self) -> Result<(), TensorRequestCloseFailure<R>> {
+        self.close_with_receipt(false).map(|_| ())
+    }
+
+    /// Return Core's exact terminal receipt, including an abort already made
+    /// by this request's failing execution scope. Foreign or stale terminal
+    /// evidence cannot retire the owner.
+    pub fn close_or_confirm_abort(
+        self,
+    ) -> Result<SequenceSessionTerminalReceipt, TensorRequestCloseFailure<R>> {
+        self.close_with_receipt(true)
+    }
+
+    fn close_with_receipt(
+        mut self,
+        allow_prior_abort: bool,
+    ) -> Result<SequenceSessionTerminalReceipt, TensorRequestCloseFailure<R>> {
         let result = if self.target.initialization_in_flight() {
             Err(invalid(
                 "fixed request initialization still owns a producer fence",
             ))
         } else if let Some(session) = &self.session {
-            // Producer publication can initialize the state before the
-            // consumer ever executes a frame. An unused request closes by
-            // quiescent abort; only a completed frame can be terminalized.
             if self.failed || !self.executed || self.target.ensure_ready().is_err() {
-                session
-                    .try_abort_if_quiescent()
-                    .or_else(|e| confirmed_abort(session, e))
-                    .map(|_| ())
+                session.try_abort_if_quiescent().or_else(|error| {
+                    if !allow_prior_abort {
+                        return Err(error);
+                    }
+                    session
+                        .confirmed_terminal_receipt()?
+                        .filter(|receipt| {
+                            receipt.disposition() == SequenceSessionTerminalDisposition::Aborted
+                        })
+                        .ok_or(error)
+                })
             } else {
-                session.try_complete().map(|_| ())
+                session.try_complete()
             }
         } else {
-            Ok(())
+            Err(invalid("fixed request has no live session to retire"))
         };
         match result {
-            Ok(()) => {
+            Ok(receipt) => {
                 self.session.take();
-                Ok(())
+                Ok(receipt)
             }
             Err(error) => Err(TensorRequestCloseFailure {
                 error,

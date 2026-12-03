@@ -37,6 +37,7 @@ pub struct WanVaeRunReport {
     pub chunks: u64,
     pub max_retained_history_bytes: usize,
     pub chunk_timings: Vec<WanVaeChunkTiming>,
+    pub continuation_close: Option<SequenceSessionTerminalReceipt>,
 }
 
 /// The pipeline supplies a single already composed runtime, its registered

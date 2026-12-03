@@ -289,7 +289,10 @@ fn recurrent_fixed_request_publishes_each_new_state_after_its_own_frame() {
         .is_err());
     assert!(request.execute(vec![input(&host, [9.; 4])]).is_err());
     assert_eq!(c.runtime().snapshot().readback_bytes, before_refusal);
-    request.close().unwrap();
+    assert_eq!(
+        request.close_or_confirm_abort().unwrap().disposition(),
+        SequenceSessionTerminalDisposition::Aborted
+    );
     close(consumer);
     assert_eq!(c.runtime().snapshot().live_allocations, 0);
 }
