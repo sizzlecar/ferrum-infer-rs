@@ -23,10 +23,10 @@ impl Boundary {
         let library = unsafe { libloading::Library::new(path)? };
         Ok(unsafe {
             Self {
-                prepare: *library.get(b"ferrum_sage_dense_prepare_v1\\0")?,
-                run: *library.get(b"ferrum_sage_dense_run_v1\\0")?,
-                group_prepare: *library.get(b"ferrum_sage_dense_group_prepare_v1\\0")?,
-                group_run: *library.get(b"ferrum_sage_dense_group_run_v1\\0")?,
+                prepare: *library.get(b"ferrum_sage_dense_prepare_v1\0")?,
+                run: *library.get(b"ferrum_sage_dense_run_v1\0")?,
+                group_prepare: *library.get(b"ferrum_sage_dense_group_prepare_v1\0")?,
+                group_run: *library.get(b"ferrum_sage_dense_group_run_v1\0")?,
                 _library: Some(library),
             }
         })
