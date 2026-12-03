@@ -47,8 +47,13 @@ fn main() -> Result<()> {
     }
     #[cfg(feature = "cuda")]
     if args.first().is_some_and(|a| a == "--cache-memory") {
-        let [_, source, cudnn, mib] = args.as_slice() else {
-            anyhow::bail!("usage: --cache-memory DIT_CAPTURE CUDNN DEVICE_MIB")
+        let [_, source, cudnn, mib, tail @ ..] = args.as_slice() else {
+            anyhow::bail!("usage: --cache-memory DIT_CAPTURE CUDNN DEVICE_MIB [FFN_CHUNK_ROWS]")
+        };
+        let chunk_rows = match tail {
+            [] => None,
+            [rows] => Some(rows.to_str().context("invalid FFN chunk rows")?.parse()?),
+            _ => anyhow::bail!("expected one optional FFN chunk row limit"),
         };
         let budget = mib
             .to_str()
@@ -58,7 +63,12 @@ fn main() -> Result<()> {
             .context("device MiB overflow")?;
         println!(
             "{}",
-            full::describe_cache_plans(&open(Path::new(source))?, Path::new(cudnn), budget)?
+            full::describe_cache_plans(
+                &open(Path::new(source))?,
+                Path::new(cudnn),
+                budget,
+                chunk_rows
+            )?
         );
         return Ok(());
     }
