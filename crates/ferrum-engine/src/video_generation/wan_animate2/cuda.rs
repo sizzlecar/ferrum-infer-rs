@@ -1,5 +1,8 @@
 //! Shared device, component catalog and admission policy for Animate-2 inference.
-use crate::video_generation::{cuda::VideoCudaRuntime, VideoCudaRuntimeConfig};
+use crate::video_generation::{
+    cuda::{VideoCudaFamily, VideoCudaRuntime},
+    VideoCudaRuntimeConfig,
+};
 use anyhow::Result;
 use ferrum_kernels::backend::cuda::{vnext_ops::*, vnext_runtime::*};
 use ferrum_models::wan::vae::{WanVaeExecution, WanVaePlanCache};
@@ -17,6 +20,18 @@ pub struct WanCudaComposition {
     pub(super) block_plans: super::dit::BlockPlans,
     pub catalog: CapabilityCatalog,
 }
+impl VideoCudaFamily for WanCudaComposition {
+    const OPAQUE_MEMORY_PROFILE: &'static str = "wan.animate2.product.cuda.v1";
+    // Generation, cache transfer and weight initialization can overlap.
+    const MAXIMUM_STREAMS: usize = 3;
+    fn configure_device(_: &mut CudaDeviceRuntimeConfig) -> Result<()> {
+        Ok(())
+    }
+    fn register_providers(device: VideoCudaRuntime, c: &VideoCudaRuntimeConfig) -> Result<Self> {
+        Self::assemble(device, c, WanAttentionProfile::Bf16Sdpa, false)
+    }
+}
+
 impl WanCudaComposition {
     fn assemble(
         device: VideoCudaRuntime,
@@ -113,18 +128,17 @@ impl WanCudaComposition {
     ) -> Result<Self> {
         let fused = output.resolve(cuda_cutlass_int8_fused_output_has_bias())?;
         let opaque = match (attention, fused) {
-            (WanAttentionProfile::Bf16Sdpa, false) => "wan.animate2.product.cuda.v1",
+            (WanAttentionProfile::Bf16Sdpa, false) => return Self::new(c),
             (WanAttentionProfile::Bf16Sdpa, true) => "wan.animate2.product.cuda.cutlass_w8",
             (WanAttentionProfile::SageDenseV1, false) => "wan.animate2.product.cuda.sage_dense_v1",
             (WanAttentionProfile::SageDenseV1, true) => {
                 "wan.animate2.product.cuda.sage_dense_v1.cutlass_w8"
             }
         };
-        // The generation and cache transfer actors can overlap static weight initialization.
         VideoCudaRuntime::open_with(
             c,
             opaque,
-            3,
+            Self::MAXIMUM_STREAMS,
             |d| {
                 if attention == WanAttentionProfile::SageDenseV1 {
                     anyhow::ensure!(cfg!(feature = "cuda-sage-dense-attention"), "sage_dense_v1 requires the cuda-sage-dense-attention build and its pinned SM120 native artifact");
@@ -143,7 +157,7 @@ impl WanCudaComposition {
         )
     }
     pub fn new(c: &VideoCudaRuntimeConfig) -> Result<Self> {
-        Self::with_attention(c, WanAttentionProfile::Bf16Sdpa)
+        VideoCudaRuntime::open(c)
     }
     pub fn vae(&self) -> WanVaeExecution<'_, CudaDeviceRuntime> {
         let device = &self.device;
