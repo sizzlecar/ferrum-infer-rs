@@ -5,7 +5,7 @@ use reqsign_aws_v4::{Credential, RequestSigner, StaticCredentialProvider};
 use reqsign_core::{Context, Signer};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
-use std::{fmt, io::Read, sync::Arc, time::Duration};
+use std::{error::Error as _, fmt, io, io::Read, sync::Arc, time::Duration};
 use thiserror::Error;
 
 mod reader;
@@ -30,6 +30,8 @@ pub struct S3StorageConfig {
     #[serde(skip_serializing)]
     pub session_token: Option<String>,
     pub presign_ttl_seconds: u64,
+    /// Maximum time for a single HTTP request, including an upload of its body.
+    pub request_timeout_seconds: u64,
     pub delivery: S3Delivery,
 }
 /// Public base URLs address a bucket's root, including any reverse-proxy prefix.
@@ -54,6 +56,7 @@ impl Default for S3StorageConfig {
             secret_access_key: String::new(),
             session_token: None,
             presign_ttl_seconds: 3600,
+            request_timeout_seconds: 300,
             delivery: S3Delivery::default(),
         }
     }
@@ -79,10 +82,55 @@ pub enum S3StorageError {
     TooLarge,
     #[error("could not sign the S3 request")]
     Signing,
-    #[error("S3 transport or source read failed")]
+    #[error("S3 request timed out")]
+    Timeout,
+    #[error("S3 connection could not be established")]
+    Connect,
+    #[error("S3 HTTP transport failed")]
     Transport,
+    #[error("could not open the local object for upload")]
+    SourceOpen,
+    #[error("local upload source read failed ({0:?})")]
+    SourceRead(io::ErrorKind),
+    #[error("local upload reader worker stopped")]
+    SourceWorker,
     #[error("S3 rejected the request (HTTP {0})")]
     Response(u16),
+}
+
+impl S3StorageError {
+    fn from_request(error: reqwest::Error) -> Self {
+        // Request errors and their sources may contain signed URLs. Retain only the
+        // failure category and our own local I/O kind in logs and API responses.
+        let mut source = error.source();
+        while let Some(cause) = source {
+            if let Some(local) = cause.downcast_ref::<Self>() {
+                match local {
+                    Self::SourceRead(kind) => return Self::SourceRead(*kind),
+                    Self::SourceWorker => return Self::SourceWorker,
+                    _ => {}
+                }
+            }
+            source = cause.source();
+        }
+        if error.is_timeout() {
+            Self::Timeout
+        } else if error.is_connect() {
+            Self::Connect
+        } else {
+            Self::Transport
+        }
+    }
+
+    fn retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout
+                | Self::Connect
+                | Self::Transport
+                | Self::Response(408 | 429 | 500 | 502 | 503 | 504)
+        )
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -210,7 +258,11 @@ impl S3ObjectStore {
             provider,
             RequestSigner::new("s3", region).with_standard_session_token(),
         );
+        if config.request_timeout_seconds == 0 {
+            return Err(Configuration("S3 request timeout must be positive"));
+        }
         let client = Client::builder()
+            .timeout(Duration::from_secs(config.request_timeout_seconds))
             .redirect(reqwest::redirect::Policy::none())
             .referer(false)
             .build()
@@ -330,10 +382,7 @@ impl S3ObjectStore {
         if let Some(body) = body {
             request = request.body(body);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|_| S3StorageError::Transport)?;
+        let response = request.send().await.map_err(S3StorageError::from_request)?;
         if !response.status().is_success() {
             return Err(S3StorageError::Response(response.status().as_u16()));
         }
@@ -371,6 +420,43 @@ impl S3ObjectStore {
         }
         let body = reader::body(source, length).await?;
         self.put(key, content_type, length, body).await
+    }
+    /// Replay a retained artifact from byte zero on transient failures. Each
+    /// attempt signs a fresh PUT to the same key, including ambiguous timeouts.
+    pub(crate) async fn put_reopenable<R, F, E>(
+        &self,
+        key: &str,
+        content_type: &str,
+        length: u64,
+        open: F,
+    ) -> Result<(), S3StorageError>
+    where
+        R: Read + Send + 'static,
+        F: Fn() -> Result<R, E> + Send + Sync + 'static,
+        E: Send + 'static,
+    {
+        if length > MAX_PUT_BYTES {
+            return Err(S3StorageError::TooLarge);
+        }
+        let open = Arc::new(open);
+        let mut delays = [Duration::from_millis(250), Duration::from_secs(1)].into_iter();
+        loop {
+            let open = Arc::clone(&open);
+            let reader = tokio::task::spawn_blocking(move || open())
+                .await
+                .map_err(|_| S3StorageError::SourceWorker)?
+                .map_err(|_| S3StorageError::SourceOpen)?;
+            match self.put_reader(key, content_type, length, reader).await {
+                Err(error) if error.retryable() => {
+                    let Some(delay) = delays.next() else {
+                        return Err(error);
+                    };
+                    tracing::warn!(%error, ?delay, "retrying video object upload");
+                    tokio::time::sleep(delay).await;
+                }
+                result => return result,
+            }
+        }
     }
     async fn stored_object(&self, key: &str) -> Result<StoredObject, S3StorageError> {
         Ok(StoredObject {

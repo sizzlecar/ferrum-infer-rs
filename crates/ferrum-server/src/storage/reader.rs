@@ -29,13 +29,13 @@ pub(super) async fn body<R: Read + Send + 'static>(
     if length == 0 {
         tokio::task::spawn_blocking(move || require_eof(&mut reader))
             .await
-            .map_err(|_| S3StorageError::Transport)?
-            .map_err(|_| S3StorageError::Transport)?;
+            .map_err(|_| S3StorageError::SourceWorker)?
+            .map_err(|error| S3StorageError::SourceRead(error.kind()))?;
         return Ok(Vec::new().into());
     }
     let chunks = stream::try_unfold((reader, length), |(mut reader, left)| async move {
         if left == 0 {
-            return Ok::<_, io::Error>(None);
+            return Ok::<_, S3StorageError>(None);
         }
         let count = left.min(64 * 1024) as usize;
         tokio::task::spawn_blocking(move || {
@@ -45,10 +45,11 @@ pub(super) async fn body<R: Read + Send + 'static>(
             if next == 0 {
                 require_eof(&mut reader)?;
             }
-            Ok(Some((Bytes::from(data), (reader, next))))
+            Ok::<_, io::Error>(Some((Bytes::from(data), (reader, next))))
         })
         .await
-        .map_err(io::Error::other)?
+        .map_err(|_| S3StorageError::SourceWorker)?
+        .map_err(|error| S3StorageError::SourceRead(error.kind()))
     });
     Ok(reqwest::Body::wrap_stream(chunks))
 }

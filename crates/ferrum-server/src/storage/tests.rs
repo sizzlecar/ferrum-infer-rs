@@ -8,6 +8,109 @@ struct TestBucket {
     headers: Arc<Mutex<Vec<(Method, http::HeaderMap)>>>,
 }
 
+#[tokio::test]
+async fn retained_video_retries_when_the_peer_drops_the_connection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let store = S3ObjectStore::new(&config(format!(
+        "http://{}",
+        listener.local_addr().unwrap()
+    )))
+    .unwrap();
+    let bucket_state = TestBucket::default();
+    let app = Router::new()
+        .fallback(any(bucket))
+        .with_state(bucket_state.clone());
+    let server = tokio::spawn(async move {
+        let (mut connection, _) = listener.accept().await.unwrap();
+        let mut prefix = [0; 3];
+        connection.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(&prefix, b"PUT");
+        drop(connection);
+        axum::serve(listener, app).await.unwrap();
+    });
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let opens = attempts.clone();
+    store
+        .put_reopenable("frame", "video/mp4", 3, move || {
+            opens.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, io::Error>(Cursor::new(b"mp4"))
+        })
+        .await
+        .unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(bucket_state
+        .objects
+        .lock()
+        .unwrap()
+        .values()
+        .any(|body| body.as_ref() == b"mp4"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn retained_video_reopens_after_transient_put_but_not_permission_or_read_errors() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let requests = received.clone();
+    let app = Router::new().fallback(any(move |uri: http::Uri, body: Bytes| {
+        let requests = requests.clone();
+        async move {
+            let mut requests = requests.lock().unwrap();
+            requests.push((uri.path().to_owned(), body));
+            if uri.path().ends_with("/forbidden") {
+                StatusCode::FORBIDDEN
+            } else if requests.len() == 1 {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            }
+        }
+    }));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let store =
+        S3ObjectStore::new(&config(format!("http://{}", socket.local_addr().unwrap()))).unwrap();
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let body = Bytes::from(vec![0x7b; 70_023]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reopen = {
+        let body = body.clone();
+        let calls = calls.clone();
+        move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, io::Error>(Cursor::new(body.clone()))
+        }
+    };
+    store
+        .put_reopenable("movie", "video/mp4", body.len() as u64, reopen.clone())
+        .await
+        .unwrap();
+    {
+        let observed = received.lock().unwrap();
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0], observed[1]);
+        assert_eq!(observed[1].1, body);
+    }
+    let denied = store
+        .put_reopenable("forbidden", "video/mp4", body.len() as u64, reopen.clone())
+        .await;
+    assert!(matches!(denied, Err(S3StorageError::Response(403))));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let short = store
+        .put_reopenable("short", "video/mp4", body.len() as u64 + 1, reopen)
+        .await;
+    assert!(
+        matches!(
+            short,
+            Err(S3StorageError::SourceRead(io::ErrorKind::UnexpectedEof))
+        ),
+        "{short:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    server.abort();
+}
+
 async fn bucket(
     State(bucket): State<TestBucket>,
     method: Method,
@@ -59,6 +162,7 @@ fn config(endpoint: String) -> S3StorageConfig {
         secret_access_key: fresh(),
         session_token: Some(fresh()),
         presign_ttl_seconds: 72,
+        request_timeout_seconds: 30,
         ..Default::default()
     }
 }
@@ -224,7 +328,7 @@ async fn limits_paths_and_reader_lengths_without_exposing_secrets() {
     for (declared, actual) in [(0, 1), (3, 2), (2, 3)] {
         let body = reader::body(Cursor::new(vec![0_u8; actual]), declared).await;
         match body {
-            Err(S3StorageError::Transport) if declared == 0 => {}
+            Err(S3StorageError::SourceRead(io::ErrorKind::InvalidData)) if declared == 0 => {}
             Ok(mut body) if declared > 0 => {
                 assert!(poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
                     .await
