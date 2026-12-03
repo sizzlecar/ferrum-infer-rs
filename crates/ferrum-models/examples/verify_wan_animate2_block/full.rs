@@ -8,8 +8,10 @@ use ferrum_execution::{
 };
 use ferrum_kernels::backend::cuda::{
     vnext_ops::{
-        cuda_tensor_runtime_config, cuda_vnext_tensor_providers_with_cudnn_selection,
-        CudaCudnnOperation, CudaTensorOperation as Op,
+        cuda_tensor_runtime_config, cuda_vnext_sage_dense_provider,
+        cuda_vnext_sage_dense_shared_prefix_provider,
+        cuda_vnext_tensor_providers_with_cudnn_selection, CudaCudnnOperation, CudaSageDenseConfig,
+        CudaTensorOperation as Op,
     },
     vnext_runtime::{
         CudaCudnnConfig, CudaDeviceRuntime, CudaPinnedWeightUploadConfig, CudaTensorRuntimeConfig,
@@ -25,6 +27,7 @@ use ferrum_models::wan::{
 };
 use ferrum_quantization::SafetensorsArchive;
 use ferrum_runtime::*;
+use ferrum_types::WanAttentionProfile;
 use half::bf16;
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
@@ -65,9 +68,33 @@ impl Runner {
         budget: u64,
         maximum_streams: usize,
     ) -> Result<Self> {
+        Self::for_attention(
+            cudnn,
+            options,
+            budget,
+            maximum_streams,
+            WanAttentionProfile::Bf16Sdpa,
+        )
+    }
+    fn for_attention(
+        cudnn: &Path,
+        options: CudaTensorRuntimeOptions,
+        budget: u64,
+        maximum_streams: usize,
+        attention: WanAttentionProfile,
+    ) -> Result<Self> {
+        let mut device = cuda_tensor_runtime_config(0, DeviceId::new("device.cuda.0")?)?;
+        if attention == WanAttentionProfile::SageDenseV1 {
+            device
+                .capabilities
+                .insert(CapabilityId::new(SAGE_DENSE_ATTENTION_BF16_CAPABILITY_ID)?);
+            device.capabilities.insert(CapabilityId::new(
+                SAGE_DENSE_SHARED_PREFIX_ATTENTION_BF16_CAPABILITY_ID,
+            )?);
+        }
         let runtime = Arc::new(CudaDeviceRuntime::new_tensor_eager_with_options(
             CudaTensorRuntimeConfig {
-                device: cuda_tensor_runtime_config(0, DeviceId::new("device.cuda.0")?)?,
+                device,
                 usable_memory_bytes: budget,
                 bootstrap_memory_bytes: 384 << 20,
                 stream_memory_bytes: 64 << 20,
@@ -91,7 +118,7 @@ impl Runner {
             opaque_memory_bytes: 256 << 20,
             workspace_limit_bytes: 512 << 20,
         };
-        let providers = cuda_vnext_tensor_providers_with_cudnn_selection(
+        let mut providers = cuda_vnext_tensor_providers_with_cudnn_selection(
             &runtime,
             &config,
             Some(sdpa),
@@ -122,33 +149,43 @@ impl Runner {
                 Op::SiluF32,
             ],
         )?;
-        let registry = OperationRuntimeRegistry::new(
-            vec![
-                Box::new(affine_layer_norm_bf16_contract()?),
-                Box::new(layer_norm_f32_contract()?),
-                Box::new(row_gather_bf16_contract()?),
-                Box::new(batched_row_concat_bf16_contract()?),
-                Box::new(addcmul_fma_bf16_contract()?),
-                Box::new(row_rms_norm_single_round_bf16_contract()?),
-                Box::new(adjacent_rope_bf16_contract()?),
-                Box::new(comfy_convrot_w8a8_bias_bf16_contract()?),
-                Box::new(ComfyConvRotRowOperation::Unpack.contract()?),
-                Box::new(ComfyConvRotRowOperation::Pack.contract()?),
-                Box::new(cross_attention_fused_bf16_contract()?),
-                Box::new(shared_prefix_attention_bf16_contract()?),
-                Box::new(comfy_convrot_gelu_tanh_w8a8_bias_bf16_contract()?),
-                Box::new(plain_residual_add_bf16_contract()?),
-                Box::new(cast_bf16_to_f32_contract()?),
-                Box::new(cast_f32_to_bf16_contract()?),
-                Box::new(multiply_f32_contract()?),
-                Box::new(affine_linear_bf16_contract()?),
-                Box::new(affine_linear_f32_to_bf16_contract()?),
-                Box::new(gelu_erf_bf16_contract()?),
-                Box::new(gelu_tanh_f32_contract()?),
-                Box::new(silu_f32_contract()?),
-            ],
-            providers,
-        )?;
+        let mut contracts: Vec<Box<dyn OperationContract>> = vec![
+            Box::new(affine_layer_norm_bf16_contract()?),
+            Box::new(layer_norm_f32_contract()?),
+            Box::new(row_gather_bf16_contract()?),
+            Box::new(batched_row_concat_bf16_contract()?),
+            Box::new(addcmul_fma_bf16_contract()?),
+            Box::new(row_rms_norm_single_round_bf16_contract()?),
+            Box::new(adjacent_rope_bf16_contract()?),
+            Box::new(comfy_convrot_w8a8_bias_bf16_contract()?),
+            Box::new(ComfyConvRotRowOperation::Unpack.contract()?),
+            Box::new(ComfyConvRotRowOperation::Pack.contract()?),
+            Box::new(cross_attention_fused_bf16_contract()?),
+            Box::new(shared_prefix_attention_bf16_contract()?),
+            Box::new(comfy_convrot_gelu_tanh_w8a8_bias_bf16_contract()?),
+            Box::new(plain_residual_add_bf16_contract()?),
+            Box::new(cast_bf16_to_f32_contract()?),
+            Box::new(cast_f32_to_bf16_contract()?),
+            Box::new(multiply_f32_contract()?),
+            Box::new(affine_linear_bf16_contract()?),
+            Box::new(affine_linear_f32_to_bf16_contract()?),
+            Box::new(gelu_erf_bf16_contract()?),
+            Box::new(gelu_tanh_f32_contract()?),
+            Box::new(silu_f32_contract()?),
+        ];
+        if attention == WanAttentionProfile::SageDenseV1 {
+            let config = CudaSageDenseConfig {
+                opaque_memory_bytes: 64 << 20,
+                opaque_memory_profile: "wan.animate2.sage_dense_v1".into(),
+            };
+            providers.push(cuda_vnext_sage_dense_provider(&runtime, &config)?);
+            providers.push(cuda_vnext_sage_dense_shared_prefix_provider(
+                &runtime, &config,
+            )?);
+            contracts.push(Box::new(sage_dense_attention_bf16_contract()?));
+            contracts.push(Box::new(sage_dense_shared_prefix_attention_bf16_contract()?));
+        }
+        let registry = OperationRuntimeRegistry::new(contracts, providers)?;
         let desc = runtime.descriptor();
         let engine = EngineProviderDescriptor::new(
             ProviderId::new("provider.engine.wan.full")?,
@@ -369,16 +406,28 @@ fn measure(a: &ManagedHostBytes, b: &[u8]) -> Result<Value> {
         json!({"elements":a.len()/2,"cosine":xy/(xx*yy).sqrt(),"relative_l2":(error/yy).sqrt(),"max_abs":max}),
     )
 }
+pub(super) struct BlockRunOptions {
+    pub(super) layers: usize,
+    pub(super) from_inputs: bool,
+    pub(super) resident: bool,
+    pub(super) shared_prefix: bool,
+    pub(super) chunk_rows: Option<std::num::NonZeroU32>,
+    pub(super) attention: WanAttentionProfile,
+}
 pub(super) fn run(
     cp: &WanAnimate2Checkpoint,
     a: &SafetensorsArchive,
     cudnn: &Path,
-    layers: usize,
-    from_inputs: bool,
-    resident: bool,
-    shared_prefix: bool,
-    chunk_rows: Option<std::num::NonZeroU32>,
+    options: BlockRunOptions,
 ) -> Result<Value> {
+    let BlockRunOptions {
+        layers,
+        from_inputs,
+        resident,
+        shared_prefix,
+        chunk_rows,
+        attention,
+    } = options;
     ensure!(
         (1..=BLOCKS).contains(&layers),
         "expected 1..40 original blocks"
@@ -412,9 +461,15 @@ pub(super) fn run(
         text: a.tensor("dit.context")?.shape()[1].try_into()?,
     };
     let context_rows = u64::from(lengths.image) + u64::from(lengths.text);
-    let runner = Runner::with_budget(cudnn, CudaTensorRuntimeOptions::default(), 28u64 << 30)?;
+    let runner = Runner::for_attention(
+        cudnn,
+        CudaTensorRuntimeOptions::default(),
+        28u64 << 30,
+        1,
+        attention,
+    )?;
     let mut weights: Vec<_> = (0..layers).map(|_| None).collect();
-    let mut report = json!({"executed_blocks":layers,"grid":gen,"from_model_inputs":from_inputs,"stage_comparisons":{}});
+    let mut report = json!({"executed_blocks":layers,"grid":gen,"from_model_inputs":from_inputs,"attention":attention,"shared_prefix":shared_prefix,"stage_comparisons":{}});
     let (mut p, mut g, ep, eg, pc, gc, head_time) = if from_inputs {
         let stems = full_inputs::project(&runner, cp, &host, a, gen, pose, lengths, &mut report)?;
         (
@@ -445,7 +500,8 @@ pub(super) fn run(
             ferrum_models::wan::animate2::pose_cache::DevicePosePhase::Direct,
         )
         .with_feed_forward_chunk_rows(chunk_rows)
-        .prepare()?;
+        .prepare()?
+        .with_attention(attention)?;
         let inputs = pp.pose_forward_inputs(cp, &host, p, &ep, pc.clone())?;
         let mut out =
             runner.execute_layer(cp, pp, &host, inputs, resident.then(|| &mut weights[i]))?;
@@ -455,7 +511,8 @@ pub(super) fn run(
         out.clear();
         let gp = block::WanBlockSpec::generation(i, gen, lengths, true, 1.0)
             .with_feed_forward_chunk_rows(chunk_rows)
-            .prepare()?;
+            .prepare()?
+            .with_attention(attention)?;
         let gp = if shared_prefix {
             gp.with_shared_prefix_attention()?
         } else {

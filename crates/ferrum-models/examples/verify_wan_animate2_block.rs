@@ -112,29 +112,44 @@ fn main() -> Result<()> {
             || a == "--resident-from-inputs"
             || a == "--shared-prefix-from-inputs"
     }) {
-        let [_, model, capture, cudnn, layers, tile @ ..] = args.as_slice() else {
-            anyhow::bail!("usage: verify_wan_animate2_block --full|--from-inputs|--resident-from-inputs|--shared-prefix-from-inputs DIT.safetensors COLD.safetensors CUDNN_LIBRARY LAYERS");
+        let [_, model, capture, cudnn, layers, options @ ..] = args.as_slice() else {
+            anyhow::bail!("usage: verify_wan_animate2_block --full|--from-inputs|--resident-from-inputs|--shared-prefix-from-inputs DIT.safetensors COLD.safetensors CUDNN_LIBRARY LAYERS [--ffn-chunk-rows ROWS] [--attention bf16_sdpa|sage_dense_v1]");
         };
         let cp = WanAnimate2Checkpoint::new(Arc::new(open(Path::new(model))?))?;
         let layers = layers.to_str().context("invalid layer count")?.parse()?;
-        let chunk_rows = match tile {
-            [] => None,
-            [flag, rows] if flag == "--ffn-chunk-rows" => {
-                Some(rows.to_str().context("invalid tile length")?.parse()?)
+        let mut chunk_rows = None;
+        let mut attention = None;
+        for option in options.chunks(2) {
+            let [name, value] = option else {
+                anyhow::bail!("expected a value for the final option");
+            };
+            let value = value.to_str().context("invalid option value")?;
+            match name.to_str() {
+                Some("--ffn-chunk-rows") if chunk_rows.is_none() => {
+                    chunk_rows = Some(value.parse()?)
+                }
+                Some("--attention") if attention.is_none() => {
+                    attention = Some(serde_json::from_value(serde_json::Value::String(
+                        value.to_owned(),
+                    ))?);
+                }
+                _ => anyhow::bail!("unsupported or duplicate verification option {name:?}"),
             }
-            _ => anyhow::bail!("expected --ffn-chunk-rows ROWS"),
-        };
+        }
         println!(
             "{}",
             full::run(
                 &cp,
                 &open(Path::new(capture))?,
                 Path::new(cudnn),
-                layers,
-                args[0] != "--full",
-                args[0] == "--resident-from-inputs",
-                args[0] == "--shared-prefix-from-inputs",
-                chunk_rows,
+                full::BlockRunOptions {
+                    layers,
+                    from_inputs: args[0] != "--full",
+                    resident: args[0] == "--resident-from-inputs",
+                    shared_prefix: args[0] == "--shared-prefix-from-inputs",
+                    chunk_rows,
+                    attention: attention.unwrap_or_default(),
+                },
             )?
         );
         return Ok(());
