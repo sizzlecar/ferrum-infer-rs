@@ -28,7 +28,12 @@ __device__ __forceinline__ void ferrum_comfy_rotate_bf16(
             // with final FMA contraction and the hardware approximate tanh.
             const float kxx = __fmul_rn(__fmul_rn(__uint_as_float(0x3d372713u), value), value);
             const float inner = __fmul_rn(__uint_as_float(0x3f4c422au), __fmaf_rn(kxx, value, value));
-            const float t = __tanhf(inner);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+            float t;
+            asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(inner));
+#else
+            const float t = tanhf(inner);
+#endif
             value = __fmul_rn(__fmul_rn(0.5f, value), __fadd_rn(1.0f, t));
         }
         left[i] = value;
