@@ -34,6 +34,12 @@ struct Arguments {
     /// prompt, upload_ports (node/input per media reference) and output_node (SaveVideo).
     #[arg(long, conflicts_with_all = ["lifecycle_plan", "cancel_on_timeout"])]
     comfy_workflow: Vec<PathBuf>,
+    /// Dedicated input for the unmeasured warmup before each cell.
+    #[arg(long, conflicts_with = "lifecycle_plan")]
+    warmup_request_json: Option<PathBuf>,
+    /// Native ComfyUI workflow bound to the dedicated warmup input.
+    #[arg(long, requires_all = ["warmup_request_json", "comfy_workflow"])]
+    warmup_comfy_workflow: Option<PathBuf>,
     /// Human-supplied hardware, model/precision/revision, server version and workload provenance.
     #[arg(long)]
     provenance: PathBuf,
@@ -177,7 +183,7 @@ async fn main() -> Result<()> {
                 let outcome = client::run_cell(
                     client.clone(),
                     &report.arguments,
-                    &report.input.requests,
+                    report.input.for_phase(phase),
                     phase,
                     concurrency,
                     width,

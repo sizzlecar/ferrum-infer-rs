@@ -127,6 +127,8 @@ pub struct Inputs {
     pub provenance_sha256: String,
     pub configurations: Vec<ConfigIdentity>,
     pub requests: Vec<Request>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warmup_request: Option<Request>,
 }
 
 pub(super) fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -142,44 +144,63 @@ pub(super) fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 impl Inputs {
+    pub fn for_phase(&self, phase: &str) -> &[Request] {
+        if phase == "warmup" {
+            if let Some(request) = &self.warmup_request {
+                return std::slice::from_ref(request);
+            }
+        }
+        &self.requests
+    }
+
     pub fn load(arguments: &Arguments) -> Result<Self> {
         let provenance = read_bounded(&arguments.provenance, arguments.maximum_json_bytes)?;
+        let load_request = |path: &PathBuf, workflow: Option<&PathBuf>| -> Result<Request> {
+            let bytes = read_bounded(path, arguments.maximum_json_bytes)?;
+            let body: Value = serde_json::from_slice(&bytes)?;
+            if !body.is_object() {
+                return Err("request JSON must be an object".into());
+            }
+            let identity = sha256(&bytes);
+            let comfy = workflow
+                .map(|path| {
+                    super::client::comfy::Workflow::load(
+                        path,
+                        &identity,
+                        &body,
+                        arguments.maximum_json_bytes,
+                    )
+                })
+                .transpose()?;
+            Ok(Request {
+                comfy,
+                path: path.clone(),
+                sha256: identity,
+                expected: Expected::from_request(&body)?,
+                body,
+            })
+        };
         let requests = arguments
             .request_json
             .iter()
             .enumerate()
-            .map(|(index, path)| {
-                let bytes = read_bounded(path, arguments.maximum_json_bytes)?;
-                let body: Value = serde_json::from_slice(&bytes)?;
-                if !body.is_object() {
-                    return Err("request JSON must be an object".into());
-                }
-                let identity = sha256(&bytes);
-                let comfy = arguments
-                    .comfy_workflow
-                    .get(index)
-                    .map(|path| {
-                        super::client::comfy::Workflow::load(
-                            path,
-                            &identity,
-                            &body,
-                            arguments.maximum_json_bytes,
-                        )
-                    })
-                    .transpose()?;
-                Ok(Request {
-                    comfy,
-                    path: path.clone(),
-                    sha256: identity,
-                    expected: Expected::from_request(&body)?,
-                    body,
-                })
-            })
+            .map(|(index, path)| load_request(path, arguments.comfy_workflow.get(index)))
             .collect::<Result<Vec<_>>>()?;
+        let warmup_request = arguments
+            .warmup_request_json
+            .as_ref()
+            .map(|path| load_request(path, arguments.warmup_comfy_workflow.as_ref()))
+            .transpose()?;
+        if let Some(warmup) = &warmup_request {
+            if requests.iter().any(|r| r.body == warmup.body) {
+                return Err("dedicated warmup request matches a timed request".into());
+            }
+        }
         let configurations = arguments
             .server_config
             .iter()
             .chain(&arguments.comfy_workflow)
+            .chain(&arguments.warmup_comfy_workflow)
             .map(|path| {
                 let bytes = read_bounded(path, arguments.maximum_json_bytes)?;
                 Ok(ConfigIdentity {
@@ -194,6 +215,7 @@ impl Inputs {
             provenance_sha256: sha256(&provenance),
             configurations,
             requests,
+            warmup_request,
         })
     }
 }
@@ -219,6 +241,12 @@ impl Arguments {
                 "pass one ComfyUI workflow for each request-json, in the same order".into(),
             );
         }
+        if self.warmup_request_json.is_some()
+            && (self.warmup_requests == 0
+                || (!self.comfy_workflow.is_empty() && self.warmup_comfy_workflow.is_none()))
+        {
+            return Err("dedicated warmup requires positive warmup-requests and a matching workflow for a ComfyUI cell".into());
+        }
         if self.output.exists() {
             return Err(
                 "output directory already exists; choose a fresh artifact directory".into(),
@@ -242,6 +270,53 @@ impl Arguments {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dedicated_warmup_uses_a_separate_payload_and_cannot_repeat_a_timed_request() {
+        use clap::Parser;
+        let directory = tempfile::tempdir().unwrap();
+        let timed = directory.path().join("timed.json");
+        let warm = directory.path().join("warm.json");
+        let config = directory.path().join("config.json");
+        std::fs::write(&config, "{}").unwrap();
+        let mut body =
+            serde_json::json!({"width":32,"height":16,"num_frames":5,"fps":24,"seed":31});
+        std::fs::write(&timed, serde_json::to_vec(&body).unwrap()).unwrap();
+        body["seed"] = 19.into();
+        std::fs::write(&warm, serde_json::to_vec(&body).unwrap()).unwrap();
+        let mut args = Arguments::try_parse_from([
+            "bench",
+            "--request-json",
+            timed.to_str().unwrap(),
+            "--warmup-request-json",
+            warm.to_str().unwrap(),
+            "--server-config",
+            config.to_str().unwrap(),
+            "--provenance",
+            config.to_str().unwrap(),
+            "--base-url",
+            "http://127.0.0.1:1",
+            "--output",
+            directory.path().join("output").to_str().unwrap(),
+        ])
+        .unwrap();
+        args.validate().unwrap();
+        let input = Inputs::load(&args).unwrap();
+        assert_eq!(input.for_phase("warmup")[0].body["seed"], 19);
+        assert_eq!(input.for_phase("measurement")[0].body["seed"], 31);
+        std::fs::write(
+            &warm,
+            serde_json::to_string_pretty(&input.requests[0].body).unwrap(),
+        )
+        .unwrap();
+        assert!(Inputs::load(&args).is_err());
+        args.warmup_request_json = None;
+        let legacy = Inputs::load(&args).unwrap();
+        assert_eq!(
+            legacy.for_phase("warmup")[0].sha256,
+            legacy.requests[0].sha256
+        );
+    }
+
     #[test]
     fn expected_requires_real_frame_count_not_rounded_seconds() {
         let body = serde_json::json!({"size":"832x480", "seconds":"5", "num_frames":124, "fps":24});
