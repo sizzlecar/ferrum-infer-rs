@@ -111,7 +111,7 @@ fn condition(
         .encode_image(&assets.vision, &driving_frame, &pose_init, lane)
         .map_err(fatal)?;
     drop(driving_frame);
-    let project = WanDit::new(assets.dit.clone());
+    let project = WanDit::new(assets.dit.clone()).with_attention(options.attention);
     let context = project
         .prepare_context(
             cuda,
@@ -383,7 +383,11 @@ pub(super) fn build(
         condition: Box::new(move |p, r, c, l| {
             condition(&cond_cuda, &cond_assets, options, image_limits, p, r, c, l)
         }),
-        create_stage: Box::new(move |_| Ok(Stage(WanDit::new(dit.clone())))),
+        create_stage: Box::new(move |_| {
+            Ok(Stage(
+                WanDit::new(dit.clone()).with_attention(options.attention),
+            ))
+        }),
         batch_capacity: Box::new(|_, n, _| Ok(n == 1)),
         extend_stage: Box::new(|_, _, _| Err(invalid("Wan supports one active denoising request"))),
         restore: Box::new(move |s, r| s.0.install(&restore_cuda, &r.context.init).map_err(fatal)),

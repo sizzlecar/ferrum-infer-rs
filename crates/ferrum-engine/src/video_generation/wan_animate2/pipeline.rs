@@ -139,7 +139,7 @@ pub fn open(
 ) -> Result<VideoPipeline, ConditioningFailure> {
     options.validate()?;
     let config = options.pose_cache.cuda_config(config)?;
-    let mut cuda = WanCudaComposition::new(&config)?;
+    let mut cuda = WanCudaComposition::with_attention(&config, options.attention)?;
     cuda.feed_forward_chunk_rows = options.feed_forward_chunk_rows;
     let cuda = Arc::new(cuda);
     let actor = TensorSerialActor::new(cuda.device.runtime.clone())

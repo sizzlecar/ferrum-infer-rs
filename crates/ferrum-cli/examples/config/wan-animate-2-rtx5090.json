@@ -8,6 +8,7 @@
     "vae": "/opt/ferrum/models/vae/Wan2_1_VAE_bf16.safetensors"
   },
   "inference": {
+    "attention": "bf16_sdpa",
     "sampling": {
       "steps": 10,
       "shift": 5.0

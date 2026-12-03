@@ -8,6 +8,8 @@ Build the CLI with `--features cuda` and the pinned native operator set for SM12
 
 The example selects 10 LCM steps, shift 5, BF16 attention and a 7 GiB GPU cache of INT8 pose inputs. It admits one active denoising request. The example sets a 29 GiB managed device budget. Whole-device VRAM and process RSS require separate measurements. The [qualification log](goal-wan-animate-2-5090.zh.md) records the measured component accuracy and the status of end-to-end qualification.
 
+For dense Sage attention, build the CLI with the `cuda-sage-dense-attention` feature and a native operator lock that includes the matching SM120 dense Sage package. Set `inference.attention` to `sage_dense_v1` for that binary. Self-attention and text cross-attention use Sage. Image cross-attention uses BF16 SDPA in both profiles. `inference.feed_forward_chunk_rows` controls the row count of each DiT feed-forward tile.
+
 ## Generate a clip
 
 ```sh

@@ -120,6 +120,7 @@ impl Default for WanPoseCacheConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct WanPipelineOptions {
     pub sampling: WanSamplingConfig,
+    pub attention: ferrum_types::WanAttentionProfile,
     pub pose_cache: WanPoseCacheConfig,
     pub retain_dit_between_requests: bool,
     /// Maximum token rows processed by each feed-forward projection tile.
@@ -129,6 +130,7 @@ impl Default for WanPipelineOptions {
     fn default() -> Self {
         Self {
             sampling: Default::default(),
+            attention: Default::default(),
             pose_cache: Default::default(),
             retain_dit_between_requests: true,
             feed_forward_chunk_rows: std::num::NonZeroU32::new(4096),
