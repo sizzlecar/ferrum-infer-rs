@@ -1,5 +1,11 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+enum StereoLayout {
+    Planar,
+    Interleaved,
+}
+
 impl VideoContainerPlan {
     /// libavcodec float PCM, source mono duplication, and explicit libswresample
     /// rate conversion. Same-rate PCM is unchanged. Rate conversion is a codec
@@ -15,6 +21,51 @@ impl VideoContainerPlan {
         host: &HostMemoryAccount,
         cancelled: &AtomicBool,
     ) -> Result<ManagedHostTensor> {
+        let pcm = self.decode_stereo(
+            sample_rate,
+            maximum_samples,
+            host,
+            cancelled,
+            StereoLayout::Planar,
+        )?;
+        let spec = ResolvedTensorSpec::new(
+            vec![2, 1, (pcm.len() / 8) as u64],
+            ElementType::F32,
+            ResolvedTensorLayout::Contiguous,
+        )?;
+        Ok(ManagedHostTensor::new(
+            ProgramValueId::new("value.audio.reference.waveform")?,
+            spec,
+            pcm,
+        )?)
+    }
+
+    /// Produce the stereo F32LE frames consumed by the MP4 encoder, directly
+    /// in its Output-class allocation. Mono sources repeat on both channels.
+    pub fn prepare_interleaved_audio(
+        &self,
+        sample_rate: u32,
+        maximum_samples: usize,
+        host: &HostMemoryAccount,
+        cancelled: &AtomicBool,
+    ) -> Result<ManagedHostBytes> {
+        self.decode_stereo(
+            sample_rate,
+            maximum_samples,
+            host,
+            cancelled,
+            StereoLayout::Interleaved,
+        )
+    }
+
+    fn decode_stereo(
+        &self,
+        sample_rate: u32,
+        maximum_samples: usize,
+        host: &HostMemoryAccount,
+        cancelled: &AtomicBool,
+        layout: StereoLayout,
+    ) -> Result<ManagedHostBytes> {
         let source = self.audio.context("reference video has no soundtrack")?;
         ensure!(
             host.owns(&self.encoded)
@@ -44,7 +95,11 @@ impl VideoContainerPlan {
         let bytes = maximum_samples
             .checked_mul(8)
             .context("soundtrack backing overflow")?;
-        let mut output = host.allocate_zeroed(HostMemoryClass::InputPreprocess, bytes)?;
+        let (class, channel_stride, frame_stride) = match layout {
+            StereoLayout::Planar => (HostMemoryClass::InputPreprocess, maximum_samples, 1),
+            StereoLayout::Interleaved => (HostMemoryClass::Output, 1, 2),
+        };
+        let mut output = host.allocate_zeroed(class, bytes)?;
         let resample = format!("aresample={sample_rate}:resampler=swr:filter_size=32:phase_shift=10:linear_interp=1:cutoff=0.97");
         let mut args: Vec<OsString> = Vec::new();
         let filter = if let Some(span) = self.span {
@@ -123,7 +178,7 @@ impl VideoContainerPlan {
                         let at = (channel % channels) * 4;
                         let value = f32::from_le_bytes(sample[at..at + 4].try_into()?);
                         ensure!(value.is_finite(), "soundtrack contains a nonfinite sample");
-                        let destination = (channel * maximum_samples + count) * 4;
+                        let destination = (channel * channel_stride + count * frame_stride) * 4;
                         output.as_mut()[destination..destination + 4]
                             .copy_from_slice(&value.to_le_bytes());
                     }
@@ -137,19 +192,12 @@ impl VideoContainerPlan {
                 Ok(count)
             },
         )?;
-        output.as_mut().copy_within(
-            maximum_samples * 4..(maximum_samples + samples) * 4,
-            samples * 4,
-        );
-        let spec = ResolvedTensorSpec::new(
-            vec![2, 1, samples as u64],
-            ElementType::F32,
-            ResolvedTensorLayout::Contiguous,
-        )?;
-        Ok(ManagedHostTensor::new(
-            ProgramValueId::new("value.audio.reference.waveform")?,
-            spec,
-            output.freeze().slice(0..samples * 8)?,
-        )?)
+        if matches!(layout, StereoLayout::Planar) && samples != maximum_samples {
+            output.as_mut().copy_within(
+                maximum_samples * 4..(maximum_samples + samples) * 4,
+                samples * 4,
+            );
+        }
+        Ok(output.freeze().slice(0..samples * 8)?)
     }
 }

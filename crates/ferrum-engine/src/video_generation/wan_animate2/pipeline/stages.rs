@@ -344,23 +344,27 @@ fn decode(
         "vae_decode_to_rgb",
         &mut stage_start,
     );
-    let audio = match media.driving_audio(&ready.host, cancelled) {
-        Err(_) if cancelled.load(Ordering::Acquire) => return Ok(None),
-        result => result.map_err(invalid)?,
-    };
-    let audio = audio
-        .map(|a| -> Result<ManagedHostBytes, BatchError> {
-            if a.bytes().class() == HostMemoryClass::Output {
-                return Ok(a.bytes().clone());
-            }
-            let mut out = ready
-                .host
-                .allocate_zeroed(HostMemoryClass::Output, a.bytes().len())
-                .map_err(|e| scope_error(&ready.host, e))?;
-            out.as_mut().copy_from_slice(a.bytes().bytes());
-            Ok(out.freeze())
+    let audio = spec
+        .audio
+        .map(|track| {
+            media.driving().prepare_interleaved_audio(
+                track.sample_rate,
+                usize::try_from(track.sample_frames)?,
+                &ready.host,
+                cancelled,
+            )
         })
-        .transpose()?;
+        .transpose();
+    let audio = match audio {
+        Ok(audio) => audio,
+        Err(_) if cancelled.load(Ordering::Acquire) => return Ok(None),
+        Err(error) => {
+            return Err(match error.downcast::<HostMemoryError>() {
+                Ok(capacity) => scope_error(&ready.host, capacity),
+                Err(error) => invalid(error),
+            })
+        }
+    };
     record_stage(
         &ready.context.init.request_id,
         "driving_audio",

@@ -355,7 +355,16 @@ fn real_soundtrack_preserves_pcm_channels_resamples_mono_and_retains_full_backin
                 assert_eq!(values[i], values[3200 + i]);
             }
         }
-        drop(audio);
+        let packed = plan
+            .prepare_interleaved_audio(32000, 6400, &host, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(packed.class(), HostMemoryClass::Output);
+        assert_eq!(packed.len(), 3200 * 8);
+        for (i, frame) in packed.bytes().chunks_exact(8).enumerate() {
+            assert_eq!(frame[..4], values[i].to_le_bytes());
+            assert_eq!(frame[4..], values[3200 + i].to_le_bytes());
+        }
+        drop((audio, packed));
         assert_eq!(host.usage().unwrap().committed_bytes(), baseline);
         let trimmed = plan
             .prepare_audio(32000, 1600, &host, &AtomicBool::new(false))
