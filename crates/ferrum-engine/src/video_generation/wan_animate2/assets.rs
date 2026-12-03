@@ -148,7 +148,7 @@ pub struct WanPipelineOptions {
     /// Maximum token rows processed by each feed-forward projection tile.
     pub feed_forward_chunk_rows: Option<std::num::NonZeroU32>,
     /// cuDNN BF16 VAE convolution search limit. Omission inherits CUDA workspace_bytes.
-    pub vae_convolution_workspace_bytes: Option<std::num::NonZeroU64>,
+    pub vae_convolution_workspace_bytes: Option<u64>,
 }
 impl Default for WanPipelineOptions {
     fn default() -> Self {
@@ -185,7 +185,7 @@ struct WanGeometryProfile {
     width: u32,
     height: u32,
     num_frames: u32,
-    vae_convolution_workspace_bytes: Option<std::num::NonZeroU64>,
+    vae_convolution_workspace_bytes: Option<u64>,
     context_window: Option<ferrum_models::wan::animate2::sampling::WanContextWindow>,
     pose_cache: WanPoseCacheConfig,
     retain_dit_between_requests: bool,
@@ -250,7 +250,6 @@ impl WanGeometryProfiles {
                         .map(|profile| profile.vae_convolution_workspace_bytes),
                 )
                 .flatten()
-                .map(std::num::NonZeroU64::get)
                 .collect();
         limits.into_iter().collect()
     }
@@ -323,8 +322,7 @@ mod pin_tests {
             selected
                 .select(base, 1024, 576, 121)
                 .vae_convolution_workspace_bytes
-                .unwrap()
-                .get(),
+                .unwrap(),
             2 << 30
         );
         assert!(selected
@@ -342,7 +340,12 @@ mod pin_tests {
             .unwrap()
             .cuda_config(base, &cuda)
             .is_err());
-        assert!(profiles(0).is_err());
+        let zero = profiles(0).unwrap();
+        assert_eq!(zero.convolution_workspace_limits(base), vec![0]);
+        assert_eq!(
+            zero.cuda_config(base, &cuda).unwrap().workspace_bytes,
+            cuda.workspace_bytes
+        );
     }
 
     #[test]

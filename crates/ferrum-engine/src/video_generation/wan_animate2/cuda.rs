@@ -8,7 +8,7 @@ use ferrum_kernels::backend::cuda::{vnext_ops::*, vnext_runtime::*};
 use ferrum_models::wan::vae::{WanVaeExecution, WanVaePlanCache};
 use ferrum_runtime::*;
 use ferrum_types::WanAttentionProfile;
-use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 mod operations;
 
 struct VaeRegistry {
@@ -215,9 +215,9 @@ impl WanCudaComposition {
     }
     pub(super) fn vae_with_workspace(
         &self,
-        limit: Option<NonZeroU64>,
+        limit: Option<u64>,
     ) -> Result<WanVaeExecution<'_, CudaDeviceRuntime>> {
-        let selected = match limit.map(NonZeroU64::get) {
+        let selected = match limit {
             Some(n) if n != self.default_vae_workspace => {
                 Some(self.vae_alternatives.get(&n).ok_or_else(|| {
                     anyhow::anyhow!("unregistered Wan VAE convolution workspace {n}")
