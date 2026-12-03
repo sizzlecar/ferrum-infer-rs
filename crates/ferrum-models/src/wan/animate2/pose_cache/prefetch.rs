@@ -126,11 +126,10 @@ impl<R: DeviceRuntime> Drop for PosePrefetchTicket<R> {
         }
     }
 }
-/// Borrows a selected cache window for the lifetime of the transfer worker.
-/// Closing the queue before joining drains submitted work before eviction can
-/// release a retained cache payload or its page registration.
-pub struct PoseWindowUploads<'cache, R: DeviceRuntime> {
-    hit: PoseCacheHit<'cache, HostPoseStorage>,
+/// An upload lane owns the admitted staging sessions for one physical shape.
+/// Each job owns its inputs through the transfer fence, independently of
+/// which cache window supplied them.
+pub struct PoseUploadLane<R: DeviceRuntime> {
     plan: PoseUploadPlan,
     queue: Option<SyncSender<Upload<R>>>,
     worker: Option<JoinHandle<Result<(), PoseTransferFailure>>>,
@@ -138,15 +137,12 @@ pub struct PoseWindowUploads<'cache, R: DeviceRuntime> {
     next: usize,
 }
 
-impl<'cache, R: DeviceRuntime> PoseWindowUploads<'cache, R> {
+impl<R: DeviceRuntime> PoseUploadLane<R> {
     pub fn new(
-        hit: &PoseCacheHit<'cache, HostPoseStorage>,
-        runtime: Arc<R>,
+        plan: PoseUploadPlan,
+        actor: Arc<Mutex<TensorSerialActor<R>>>,
         mut staging: [TensorComponentSession<R>; 2],
     ) -> Result<Self, VNextError> {
-        let plan = PoseUploadPlan::new(&hit.window.key, hit.storage.dtype)?;
-        let mut actor = TensorSerialActor::new(runtime)
-            .map_err(|e| invalid(format!("pose upload lane: {e:?}")))?;
         let mapping = [TensorRequestStateMapping {
             source_output: ProgramValueId::new(STAGED)?,
             destination_state: ProgramValueId::new(block::X)?,
@@ -167,14 +163,19 @@ impl<'cache, R: DeviceRuntime> PoseWindowUploads<'cache, R> {
                         credit,
                     } = job;
                     let started = Instant::now();
-                    let result = staging[slot].execute_initializing_request_on_actor(
-                        &mut actor,
-                        run,
-                        id,
-                        inputs,
-                        &mut request,
-                        &mapping,
-                    );
+                    let result = {
+                        let mut stream = actor
+                            .lock()
+                            .map_err(|_| invalid("pose upload stream poisoned"))?;
+                        staging[slot].execute_initializing_request_on_actor(
+                            &mut stream,
+                            run,
+                            id,
+                            inputs,
+                            &mut request,
+                            &mapping,
+                        )
+                    };
                     match result {
                         Ok(outputs) if outputs.is_empty() => {
                             let completed = Instant::now();
@@ -219,7 +220,6 @@ impl<'cache, R: DeviceRuntime> PoseWindowUploads<'cache, R> {
             })
             .map_err(invalid)?;
         Ok(Self {
-            hit: *hit,
             plan,
             queue: Some(queue),
             worker: Some(worker),
@@ -231,19 +231,23 @@ impl<'cache, R: DeviceRuntime> PoseWindowUploads<'cache, R> {
     /// ports. Success publishes directly into its private BF16 pose state.
     pub fn submit(
         &mut self,
+        hit: &PoseCacheHit<'_, HostPoseStorage>,
         layer: usize,
         run: RunId,
         id: RequestIdentity,
         request: TensorRequestSession<R>,
     ) -> Result<PosePrefetchTicket<R>, VNextError> {
+        if self.plan != PoseUploadPlan::new(&hit.window.key, hit.storage.dtype)? {
+            return Err(invalid("pose upload lane geometry or dtype mismatch"));
+        }
         let slot = self.next;
         self.slots[slot]
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| invalid("two pose upload slots already in use"))?;
         let credit = Credit(self.slots[slot].clone());
-        let inputs = match self.hit.storage.dtype {
-            PoseCacheDtype::Bf16 => vec![self.hit.take(layer)?],
-            PoseCacheDtype::Int8ConvRot => self.plan.encoded_inputs(self.hit.encoded(layer)?)?,
+        let inputs = match hit.storage.dtype {
+            PoseCacheDtype::Bf16 => vec![hit.take(layer)?],
+            PoseCacheDtype::Int8ConvRot => self.plan.encoded_inputs(hit.encoded(layer)?)?,
         };
         let payload_bytes = inputs.iter().map(|tensor| tensor.bytes().len()).sum();
         let (reply, ready) = channel();
@@ -279,8 +283,43 @@ impl<'cache, R: DeviceRuntime> PoseWindowUploads<'cache, R> {
         self.drain()
     }
 }
-impl<R: DeviceRuntime> Drop for PoseWindowUploads<'_, R> {
+impl<R: DeviceRuntime> Drop for PoseUploadLane<R> {
     fn drop(&mut self) {
         let _ = self.drain();
+    }
+}
+
+/// Window-bound API for standalone callers. The request-owned engine can
+/// reuse its underlying lane across windows with the same upload geometry.
+pub struct PoseWindowUploads<'cache, R: DeviceRuntime> {
+    hit: PoseCacheHit<'cache, HostPoseStorage>,
+    lane: PoseUploadLane<R>,
+}
+
+impl<'cache, R: DeviceRuntime> PoseWindowUploads<'cache, R> {
+    pub fn new(
+        hit: &PoseCacheHit<'cache, HostPoseStorage>,
+        runtime: Arc<R>,
+        staging: [TensorComponentSession<R>; 2],
+    ) -> Result<Self, VNextError> {
+        let plan = PoseUploadPlan::new(&hit.window.key, hit.storage.dtype)?;
+        let actor = TensorSerialActor::new(runtime)
+            .map_err(|e| invalid(format!("pose upload lane: {e:?}")))?;
+        Ok(Self {
+            hit: *hit,
+            lane: PoseUploadLane::new(plan, Arc::new(Mutex::new(actor)), staging)?,
+        })
+    }
+    pub fn submit(
+        &mut self,
+        layer: usize,
+        run: RunId,
+        id: RequestIdentity,
+        request: TensorRequestSession<R>,
+    ) -> Result<PosePrefetchTicket<R>, VNextError> {
+        self.lane.submit(&self.hit, layer, run, id, request)
+    }
+    pub fn finish(self) -> Result<(), PoseTransferFailure> {
+        self.lane.finish()
     }
 }

@@ -3,8 +3,8 @@
 use super::*;
 use ferrum_execution::component::ColdPoolInitializationPolicy;
 use ferrum_models::wan::animate2::pose_cache::{
-    DevicePosePhase, HostPoseStorage, PoseBranchCache, PoseCacheDtype, PoseCacheSelection,
-    PoseUploadPlan, PoseWindowKey, PoseWindowUploads,
+    DevicePosePhase, HostPoseStorage, PoseBranchCache, PoseCacheDtype, PoseCacheHit,
+    PoseCacheSelection, PoseUploadLane, PoseUploadPlan, PoseWindowKey,
 };
 pub(crate) fn run(
     cp: &WanAnimate2Checkpoint,
@@ -79,7 +79,8 @@ pub(crate) fn run(
     let PoseCacheSelection::Hit(hit) = cache.select(key.clone())? else {
         anyhow::bail!("cache miss")
     };
-    let (f, o) = PoseUploadPlan::new(&key, dtype)?.prepare()?;
+    let upload_plan = PoseUploadPlan::new(&key, dtype)?;
+    let (f, o) = upload_plan.prepare()?;
     let stage = || {
         runner.open(
             f.clone(),
@@ -89,19 +90,42 @@ pub(crate) fn run(
             ColdPoolInitializationPolicy::OnExecutionAdmission,
         )
     };
-    let mut uploads = PoseWindowUploads::new(&hit, runner.runtime.clone(), [stage()?, stage()?])?;
-    let enqueue = |layer, uploads: &mut PoseWindowUploads<'_, CudaDeviceRuntime>| -> Result<_> {
+    let stream = ferrum_execution::TensorSerialActor::new(runner.runtime.clone())
+        .map_err(|e| anyhow::anyhow!("cache upload stream: {e:?}"))?;
+    let mut uploads = PoseUploadLane::new(
+        upload_plan,
+        std::sync::Arc::new(std::sync::Mutex::new(stream)),
+        [stage()?, stage()?],
+    )?;
+    let enqueue = |layer,
+                   window: &PoseCacheHit<'_, HostPoseStorage>,
+                   uploads: &mut PoseUploadLane<CudaDeviceRuntime>|
+     -> Result<_> {
         let run = RunId::new("run.wan.pose.cancel")?;
         let id = RequestIdentity::new(format!("request.wan.pose.cancel.{layer}"))?;
         let target = kv.begin_request(run.clone(), id.clone(), inputs.clone())?;
-        Ok(uploads.submit(layer, run, id, target)?)
+        Ok(uploads.submit(window, layer, run, id, target)?)
     };
-    let first = enqueue(0, &mut uploads)?;
-    let second = enqueue(1, &mut uploads)?;
+    let project = |layer,
+                   window: &PoseCacheHit<'_, HostPoseStorage>,
+                   uploads: &mut PoseUploadLane<CudaDeviceRuntime>|
+     -> Result<_> {
+        use sha2::{Digest, Sha256};
+        let mut request = enqueue(layer, window, uploads)?.wait()?;
+        let outputs = request.execute(inputs.clone())?;
+        let hashes: Vec<_> = outputs
+            .iter()
+            .map(|v| Sha256::digest(v.bytes().bytes()))
+            .collect();
+        ensure!(hashes.len() == 2, "pose reprojection must expose K and V");
+        request.close()?;
+        Ok(hashes)
+    };
+    let first = enqueue(0, &hit, &mut uploads)?;
+    let second = enqueue(1, &hit, &mut uploads)?;
     first.cancel()?;
-    // Exercise the unwind/drop path independently of explicit cancellation.
     drop(second);
-    uploads.finish()?;
+    let original = project(0, &hit, &mut uploads)?;
     ensure!(
         runner.runtime.pinned_host_registered_bytes() == Some(two),
         "cancelling a read changed live cache storage"
@@ -112,7 +136,7 @@ pub(crate) fn run(
         key.rows() / pose.frames as usize,
         key.hidden(),
     )?;
-    let PoseCacheSelection::Miss(mut replacement) = cache.select(next)? else {
+    let PoseCacheSelection::Miss(mut replacement) = cache.select(next.clone())? else {
         anyhow::bail!("replacement window unexpectedly hit")
     };
     let after_evict = runner.runtime.pinned_host_registered_bytes();
@@ -121,12 +145,30 @@ pub(crate) fn run(
         "evicted owners remain charged"
     );
     replacement.put(0, &sample)?;
-    replacement.put(1, &sample)?;
+    let zeros = host
+        .allocate_zeroed(HostMemoryClass::InputPreprocess, sample.bytes().len())?
+        .freeze();
+    let zero_input =
+        ManagedHostTensor::new(ProgramValueId::new(block::X)?, key.bf16_spec()?, zeros)?;
+    replacement.put(1, &zero_input)?;
+    drop(zero_input);
     replacement.commit()?;
     ensure!(
         runner.runtime.pinned_host_registered_bytes() == Some(two),
         "replacement did not reclaim both registrations"
     );
+    let PoseCacheSelection::Hit(replaced) = cache.select(next)? else {
+        anyhow::bail!("replacement was not committed")
+    };
+    ensure!(
+        original == project(0, &replaced, &mut uploads)?,
+        "same cache bytes produced different K/V after eviction"
+    );
+    ensure!(
+        original != project(1, &replaced, &mut uploads)?,
+        "upload lane reused evicted cache bytes"
+    );
+    uploads.finish()?;
     drop(cache);
     ensure!(
         runner.runtime.pinned_host_registered_bytes() == Some(0)

@@ -10,7 +10,7 @@ const PROFILE: &str = "wan.pose_upload.h256.v1";
 const META: &str = "metadata.wan.pose_upload";
 pub(super) const STAGED: &str = "value.wan.pose_upload.staged";
 const VERSION: ContractVersion = ContractVersion::new(1, 0);
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PoseUploadPlan {
     rows: u64,

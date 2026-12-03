@@ -25,6 +25,8 @@ use half::bf16;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 mod cold;
+mod uploads;
+use uploads::HostUploads;
 type Failure = ConditioningFailure;
 type Result<T> = std::result::Result<T, Failure>;
 type Session = TensorComponentSession<CudaDeviceRuntime>;
@@ -52,6 +54,7 @@ pub struct WanDitCache {
     transfers: WanPoseTransferTimings,
     storage: Storage,
     pending_retirement: Vec<Retirement>,
+    uploads: HostUploads,
 }
 enum Storage {
     Off,
@@ -71,6 +74,7 @@ impl WanDitCache {
         Self {
             storage: Storage::Off,
             pending_retirement: vec![],
+            uploads: HostUploads::default(),
             transfers: WanPoseTransferTimings::default(),
         }
     }
@@ -88,6 +92,7 @@ impl WanDitCache {
         .map_err(prep)?;
         Ok(Self {
             pending_retirement: vec![],
+            uploads: HostUploads::default(),
             transfers: WanPoseTransferTimings::default(),
             storage: Storage::Host(
                 dtype,
@@ -98,6 +103,7 @@ impl WanDitCache {
     pub fn device(dtype: PoseCacheDtype, capacity_bytes: usize) -> Result<Self> {
         Ok(Self {
             pending_retirement: vec![],
+            uploads: HostUploads::default(),
             transfers: WanPoseTransferTimings::default(),
             storage: Storage::Gpu(
                 dtype,
@@ -120,6 +126,8 @@ impl WanDitCache {
         while let Some(group) = self.pending_retirement.pop() {
             if let Err(e) = group.close() {
                 let msg = e.to_string();
+                self.pending_retirement
+                    .push(Retirement::Uploads(std::mem::take(&mut self.uploads)));
                 let rest = std::mem::take(&mut self.pending_retirement);
                 let active = std::mem::replace(&mut self.storage, Storage::Off);
                 let owner = Arc::new(Mutex::new((e, rest, active)));
@@ -147,6 +155,8 @@ impl WanDitCache {
                 .push(Retirement::Gpu(c.into_blocks().collect())),
             Storage::Failed(..) => unreachable!(),
         }
+        self.pending_retirement
+            .push(Retirement::Uploads(std::mem::take(&mut self.uploads)));
         self.drain_retirements(bytes)
     }
     pub(super) fn select(&mut self, key: PoseWindowKey, windowed: bool) -> Result<PoseStep<'_>> {
@@ -174,7 +184,6 @@ impl WanDitCache {
                 PoseCacheSelection::Hit(h) => Route::HostHit {
                     dtype: *dtype,
                     h,
-                    uploads: None,
                     pending: None,
                 },
                 PoseCacheSelection::Miss(fill) => Route::HostFill(*dtype, fill),
@@ -199,6 +208,7 @@ impl WanDitCache {
             cold: cold::ColdPoseChain::new(fill_phase),
             abandoned: &mut self.pending_retirement,
             transfers: &mut self.transfers,
+            uploads: &mut self.uploads,
         })
     }
 }
@@ -208,6 +218,7 @@ pub(super) struct PoseStep<'a> {
     cold: cold::ColdPoseChain,
     abandoned: &'a mut Vec<Retirement>,
     transfers: &'a mut WanPoseTransferTimings,
+    uploads: &'a mut HostUploads,
 }
 enum Route<'a> {
     Off,
@@ -216,7 +227,6 @@ enum Route<'a> {
         dtype: PoseCacheDtype,
         h: PoseCacheHit<'a, HostPoseStorage>,
         pending: Option<Pending>,
-        uploads: Option<PoseWindowUploads<'a, CudaDeviceRuntime>>,
     },
     GpuFill {
         dtype: PoseCacheDtype,
@@ -248,13 +258,7 @@ impl PoseStep<'_> {
         grid: WanPatchGrid,
         time: &[bf16],
     ) -> Result<()> {
-        let Route::HostHit {
-            dtype,
-            h,
-            pending,
-            uploads,
-        } = &mut self.route
-        else {
+        let Route::HostHit { dtype, h, pending } = &mut self.route else {
             return Ok(());
         };
         if let Some(p) = pending {
@@ -264,36 +268,8 @@ impl PoseStep<'_> {
                 Err(prep("previous layer transfer has not been consumed"))
             };
         }
-        if uploads.is_none() {
-            let (family, options) = PoseUploadPlan::new(&self.key, *dtype)
-                .and_then(PoseUploadPlan::prepare)
-                .map_err(prep)?;
-            let cuda = lane.cuda;
-            let d = &cuda.device;
-            let compiled = CompiledTensorComponent::compile(
-                family,
-                &cuda.registry,
-                &cuda.catalog,
-                &d.policy,
-                &d.materializers,
-                &options,
-            )
-            .map_err(prep)?;
-            let stage = || {
-                compiled
-                    .initialize_with_pool_policy(
-                        d.runtime.clone(),
-                        d.host.clone(),
-                        ComponentWeightSource::None,
-                        lane.init.clone(),
-                        ColdPoolInitializationPolicy::OnExecutionAdmission,
-                    )
-                    .map_err(|e| retain(e, ()))
-            };
-            *uploads = Some(
-                PoseWindowUploads::new(h, d.runtime.clone(), [stage()?, stage()?]).map_err(prep)?,
-            );
-        }
+        let upload_plan = PoseUploadPlan::new(&self.key, *dtype).map_err(prep)?;
+        let uploads = self.uploads.lane(upload_plan, lane)?;
         let p = lane.prepare(WanBlockSpec::reproject(
             lane.index,
             grid,
@@ -314,11 +290,7 @@ impl PoseStep<'_> {
             Ok(r) => r,
             Err(e) => return Err(retain(e, session)),
         };
-        let transfer = match uploads
-            .as_mut()
-            .expect("opened transfer worker")
-            .submit(lane.index, run, id, request)
-        {
+        let transfer = match uploads.submit(h, lane.index, run, id, request) {
             Ok(t) => t,
             Err(e) => return Err(retain(e, session)),
         };
@@ -567,15 +539,8 @@ impl PoseStep<'_> {
             Route::HostFill(_, fill) => fill.commit().map_err(prep),
             Route::GpuFill { fill, .. } => fill.commit().map_err(prep),
             Route::HostHit {
-                uploads: Some(u),
-                pending,
-                ..
-            } => {
-                if let Some(p) = pending {
-                    p.cancel()?;
-                }
-                u.finish().map_err(|e| retain(e, ()))
-            }
+                pending: Some(p), ..
+            } => p.cancel(),
             _ => Ok(()),
         }
     }
@@ -593,17 +558,10 @@ impl Drop for PoseStep<'_> {
                 .abandoned
                 .push(Retirement::Gpu(fill.into_uncommitted_blocks())),
             Route::HostHit {
-                pending, uploads, ..
+                pending: Some(p), ..
             } => {
-                if let Some(p) = pending {
-                    if let Err(e) = p.cancel() {
-                        self.abandoned.push(Retirement::Failed(e));
-                    }
-                }
-                if let Some(u) = uploads {
-                    if let Err(e) = u.finish() {
-                        self.abandoned.push(Retirement::Failed(retain(e, ())));
-                    }
+                if let Err(e) = p.cancel() {
+                    self.abandoned.push(Retirement::Failed(e));
                 }
             }
             _ => {}
@@ -611,6 +569,7 @@ impl Drop for PoseStep<'_> {
     }
 }
 enum Retirement {
+    Uploads(HostUploads),
     Host(Vec<ManagedHostBytes>),
     Gpu(Vec<GpuEntry>),
     Failed(Failure),
@@ -619,6 +578,7 @@ impl Retirement {
     fn close(self) -> Result<()> {
         match self {
             Self::Failed(e) => Err(e),
+            Self::Uploads(uploads) => uploads.close(),
             Self::Host(mut blocks) => {
                 while let Some(b) = blocks.pop() {
                     if let Err(owner) = b.try_retire_native() {
