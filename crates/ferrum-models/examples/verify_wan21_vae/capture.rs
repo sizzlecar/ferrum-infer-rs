@@ -81,6 +81,7 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
     let lib = PathBuf::from(required()?);
     let mut deps = vec![];
     let mut device_gib = 28u64;
+    let mut host_gib = None;
     let mut timing = DeviceTimingMode::Off;
     let mut direction = String::from("both");
     let mut execution = String::from("whole");
@@ -98,6 +99,9 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
             }
             Some("--cudnn-dependency") => deps.push(PathBuf::from(value)),
             Some("--device-gib") => device_gib = value.to_str().context("device GiB")?.parse()?,
+            Some("--host-gib") => {
+                host_gib = Some(value.to_str().context("Host GiB")?.parse::<usize>()?)
+            }
             Some("--media") => media = Some(PathBuf::from(value)),
             Some("--execution") => {
                 execution = value
@@ -133,7 +137,8 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
     let source = archive(&weights_path)?;
     let checked = WanVaeCheckpoint::new(&source)?;
     if execution == "check-retirement" {
-        let report = super::retirement::check(&checked, &device)?;
+        let limit = host_capacity(host_gib.unwrap_or(1))?;
+        let report = super::retirement::check(&checked, &device, limit)?;
         let text = serde_json::to_string_pretty(&report)?;
         if let Some(d) = output {
             fs::create_dir_all(&d)?;
@@ -157,13 +162,9 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
         matches!(execution.as_str(), "whole" | "stream" | "compare"),
         "execution must be whole, stream or compare"
     );
-    // The previous and next histories coexist until all output ports are
-    // validated; a decoder keeps approximately 1.8 GiB in each generation.
-    let limit = if execution == "whole" {
-        2usize << 30
-    } else {
-        8usize << 30
-    };
+    // Keep the historical defaults for comparisons across revisions. A lower
+    // explicit limit exercises the same production Host account during D2D streaming.
+    let limit = host_capacity(host_gib.unwrap_or(if execution == "whole" { 2 } else { 8 }))?;
     let host = HostMemoryAccount::new(HostMemoryLimits::new(
         limit,
         HostMemoryClassLimits {
@@ -177,7 +178,7 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
         fs::create_dir_all(d)?
     }
     let mut report = json!({"checkpoint_sha256":sha256(&weights_path)?,"capture_sha256":sha256(&capture_path)?,"rgb_shape":rgb_dims,"latent_shape":mu_dims,
-        "limits":{"encode_relative_l2":0.01,"decode_psnr_db_min":38.0,"decode_mae_max":2./255.},"device_capacity_bytes":device.bytes,"execution":execution});
+        "limits":{"encode_relative_l2":0.01,"decode_psnr_db_min":38.0,"decode_mae_max":2./255.},"device_capacity_bytes":device.bytes,"managed_host_capacity_bytes":limit,"execution":execution});
     let mut pass = true;
     if direction != "decode" {
         let rgb = floats(&capture, "rgb_input_thwc", &[frames, h, w, 3])?;
@@ -246,6 +247,14 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
             save(d, "actual_decode_rgb_nthwc", &rgb_dims, &actual)?
         }
     }
+    let retired = host.usage()?;
+    report["managed_host_bytes_after"] = json!({
+        "committed": retired.committed_bytes(), "allocated": retired.allocated_bytes()
+    });
+    ensure!(
+        retired.committed_bytes() == 0 && retired.allocated_bytes() == 0,
+        "Wan VAE retained Host allocations after numerical comparison"
+    );
     report["passed"] = json!(pass);
     let text = serde_json::to_string_pretty(&report)?;
     if let Some(d) = output {
@@ -254,6 +263,11 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
     println!("{text}");
     ensure!(pass, "Wan VAE numerical comparison exceeded its threshold");
     Ok(())
+}
+
+fn host_capacity(gib: usize) -> Result<usize> {
+    ensure!(gib > 0, "Host GiB must be positive");
+    gib.checked_mul(1 << 30).context("Host byte count overflow")
 }
 
 #[allow(clippy::too_many_arguments)]

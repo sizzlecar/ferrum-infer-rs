@@ -11,8 +11,11 @@ use ferrum_models::{
 use ferrum_runtime::{HostMemoryAccount, HostMemoryClassLimits, HostMemoryLimits};
 use serde_json::{json, Value};
 
-pub(super) fn check(checkpoint: &WanVaeCheckpoint<'_>, device: &DeviceOptions) -> Result<Value> {
-    let bound = 1usize << 30;
+pub(super) fn check(
+    checkpoint: &WanVaeCheckpoint<'_>,
+    device: &DeviceOptions,
+    bound: usize,
+) -> Result<Value> {
     let host = HostMemoryAccount::new(HostMemoryLimits::new(
         bound,
         HostMemoryClassLimits {
@@ -107,5 +110,7 @@ pub(super) fn check(checkpoint: &WanVaeCheckpoint<'_>, device: &DeviceOptions) -
         );
         cases.push(json!({"callback":if input_failure {"input"} else {"output"}, "report":failed.report, "committed_host_bytes_after":after.committed_bytes()}));
     }
-    Ok(json!({"passed":true,"frames":9,"width":32,"height":32,"cases":cases}))
+    Ok(
+        json!({"passed":true,"managed_host_capacity_bytes":bound,"frames":9,"width":32,"height":32,"cases":cases}),
+    )
 }
