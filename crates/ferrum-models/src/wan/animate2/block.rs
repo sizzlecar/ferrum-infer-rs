@@ -1,7 +1,7 @@
 //! Prepared, independently executable Wan transformer block components.
 use super::super::rope::WanPatchGrid;
 use super::pose_cache::DevicePosePhase;
-use super::{BLOCKS, HEAD_DIM, WIDTH};
+use super::{BLOCKS, CONDITIONING_STRENGTH_RANGE, HEAD_DIM, WIDTH};
 use ferrum_runtime::*;
 use ferrum_types::WanAttentionProfile;
 use serde::{Deserialize, Serialize};
@@ -393,8 +393,7 @@ fn prepare(config: Configuration) -> Result<WanBlockPlan, VNextError> {
             reference_strength,
             pose,
             ..
-        } if !reference_strength.is_finite()
-            || !(0.0..=10.0).contains(&reference_strength)
+        } if !CONDITIONING_STRENGTH_RANGE.contains(&reference_strength)
             || (pose && config.grid.frames < 2) =>
         {
             return Err(invalid(

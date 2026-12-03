@@ -13,3 +13,5 @@ pub const WIDTH: u64 = 5120;
 pub const INNER: u64 = 13824;
 pub const HEADS: u64 = 40;
 pub const HEAD_DIM: u64 = WIDTH / HEADS;
+/// Inclusive range for Wan pose and reference-image conditioning strengths.
+pub const CONDITIONING_STRENGTH_RANGE: std::ops::RangeInclusive<f32> = 0.0..=10.0;

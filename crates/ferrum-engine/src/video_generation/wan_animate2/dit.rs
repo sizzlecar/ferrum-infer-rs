@@ -8,7 +8,7 @@ use ferrum_models::wan::{
         block::{self, WanBlockSpec, WanWindowRotary},
         pose_cache::PoseWindowKey,
         projections::{self as projection, io, WanProjection},
-        ContextLengths, WanAnimate2Checkpoint, BLOCKS, WIDTH,
+        ContextLengths, WanAnimate2Checkpoint, BLOCKS, CONDITIONING_STRENGTH_RANGE, WIDTH,
     },
     rope::WanPatchGrid,
 };
@@ -243,7 +243,7 @@ impl WanDit {
             || !window.timestep.is_finite()
             || ![window.pose_strength, window.reference_strength]
                 .into_iter()
-                .all(|s| (0.0..=10.0).contains(&s))
+                .all(|s| CONDITIONING_STRENGTH_RANGE.contains(&s))
         {
             return Err(invalid(
                 "invalid raw generation extent, timestep or conditioning strength",

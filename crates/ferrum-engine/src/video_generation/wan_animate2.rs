@@ -13,15 +13,15 @@ pub mod pipeline;
 pub mod vae;
 
 use super::{
-    VideoAudioPolicy, VideoGenerationRequest, VideoGeometryDefaults, VideoReference,
-    VideoReferenceLimits,
+    VideoAudioPolicy, VideoGenerationRequest, VideoGeometryDefaults, VideoMotionControl,
+    VideoReference, VideoReferenceLimits,
 };
 use anyhow::{ensure, Context, Result};
 use ferrum_models::{
     image_input::{ImageInputLimits, ManagedRgba8Image},
     video_input::{VideoContainerPlan, VideoInputCodec, VideoSegmentRequest, VideoSegmentTail},
     wan::{
-        animate2::conditioning::Animate2LatentLayout,
+        animate2::{conditioning::Animate2LatentLayout, CONDITIONING_STRENGTH_RANGE},
         vae::{WanVaeConfig, WanVaeFrame},
     },
 };
@@ -45,6 +45,19 @@ pub const REFERENCE_LIMITS: VideoReferenceLimits = VideoReferenceLimits {
 };
 const AUDIO_RATE: u32 = 48_000;
 
+fn validate_strengths<T>(motion: &VideoMotionControl<T>) -> Result<()> {
+    for (field, value) in [
+        ("pose_strength", motion.pose_strength),
+        ("reference_image_strength", motion.reference_image_strength),
+    ] {
+        ensure!(
+            value.is_none_or(|v| CONDITIONING_STRENGTH_RANGE.contains(&v)),
+            "motion_control.{field} must be in {CONDITIONING_STRENGTH_RANGE:?}"
+        );
+    }
+    Ok(())
+}
+
 pub struct WanMediaPlan {
     reference: ManagedHostBytes,
     continuation: Option<ManagedHostBytes>,
@@ -60,6 +73,10 @@ impl WanMediaPlan {
         codec: &VideoInputCodec,
         cancelled: &AtomicBool,
     ) -> Result<Self> {
+        let motion = request.motion_control.as_ref();
+        if let Some(motion) = motion {
+            validate_strengths(motion)?;
+        }
         let p = &request.parameters;
         ensure!(
             p.frame_rate.denominator > 0
@@ -76,7 +93,6 @@ impl WanMediaPlan {
             | [VideoReference::Video(v), VideoReference::Image(i)] => (i, v),
             _ => anyhow::bail!("Animate-2 requires one reference image and one driving video"),
         };
-        let motion = request.motion_control.as_ref();
         let continuation = request.continuation_frame().cloned();
         let overlap = u32::from(continuation.is_some());
         let segment = VideoSegmentRequest {
@@ -196,5 +212,44 @@ impl WanMediaPlan {
                 )
             })
             .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_strengths_accept_defaults_and_inclusive_bounds() {
+        for (pose_strength, reference_image_strength) in [
+            (None, None),
+            (Some(0.0), Some(10.0)),
+            (Some(10.0), Some(0.0)),
+        ] {
+            validate_strengths(&VideoMotionControl::<()> {
+                pose_strength,
+                reference_image_strength,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn motion_strengths_reject_invalid_values_by_field() {
+        for value in [-0.1, 11.0, f32::NAN, f32::INFINITY] {
+            for (pose_strength, reference_image_strength, field) in [
+                (Some(value), None, "pose_strength"),
+                (None, Some(value), "reference_image_strength"),
+            ] {
+                let error = validate_strengths(&VideoMotionControl::<()> {
+                    pose_strength,
+                    reference_image_strength,
+                    ..Default::default()
+                })
+                .unwrap_err();
+                assert!(error.to_string().contains(field));
+            }
+        }
     }
 }
