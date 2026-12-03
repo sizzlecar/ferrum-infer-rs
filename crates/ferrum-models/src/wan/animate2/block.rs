@@ -544,10 +544,6 @@ mod tests {
         };
         let spec = WanBlockSpec::generation(0, grid, context, true, 1.0)
             .resident(WanAttentionProfile::Bf16Sdpa);
-        use crate::wan::animate2::projections::{WanProjection, PATCH_OUTPUT};
-        let (patch, patch_options) = (WanProjection::Patch { grid }).prepare().unwrap();
-        let patch_output = ProgramValueId::new(PATCH_OUTPUT).unwrap();
-        assert!(patch.program().outputs().contains(&patch_output));
         assert_ne!(
             spec,
             WanBlockSpec::generation(0, grid, context, true, 0.5)
@@ -614,11 +610,15 @@ mod tests {
     }
     #[test]
     fn fixed_pose_inputs_preserve_first_and_subsequent_generation_blocks() {
+        use crate::wan::animate2::projections::{WanProjection, PATCH_OUTPUT};
         let grid = WanPatchGrid {
             frames: 4,
             height: 2,
             width: 3,
         };
+        let (patch, patch_options) = (WanProjection::Patch { grid }).prepare().unwrap();
+        let patch_output = ProgramValueId::new(PATCH_OUTPUT).unwrap();
+        assert!(patch.program().outputs().contains(&patch_output));
         let context = ContextLengths {
             image: 257,
             text: 512,
