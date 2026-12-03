@@ -35,10 +35,19 @@ impl<'a> PoseCacheFill<'a, HostPoseStorage> {
             .checked_mul(layers)
             .ok_or_else(|| invalid("window size overflow"))?;
         let codes = self.window.key.elements();
+        let start =
+            tracing::enabled!(target: "ferrum_models::wan::pose_archive", tracing::Level::DEBUG)
+                .then(std::time::Instant::now);
         let target = storage
             .host
             .allocate_zeroed(HostMemoryClass::InputPreprocess, length)
             .map_err(invalid)?;
+        if let Some(start) = start {
+            tracing::debug!(target: "ferrum_models::wan::pose_archive",
+                rows = self.window.key.rows(), layers, bytes = length,
+                allocate_zeroed_us = start.elapsed().as_micros(),
+                "allocated cold Wan pose window before registration");
+        }
         // Registration attaches to this allocation but does not hold a byte view.
         // No layer target or external view has been published yet.
         let target = register(storage, target.freeze())?

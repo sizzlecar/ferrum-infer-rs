@@ -276,6 +276,7 @@ impl WanDit {
         let mut pose_grid = g;
         let mut selection = None;
         let mut pose_time = None;
+        let mut trace_cold_setup = false;
         if let Some(raw) = &window.pose {
             pose_grid.frames = g
                 .frames
@@ -308,12 +309,32 @@ impl WanDit {
                 WIDTH as usize,
             )
             .map_err(invalid)?;
+            let select_start =
+                tracing::enabled!(target: "ferrum_engine::wan_stages", tracing::Level::DEBUG)
+                    .then(Instant::now);
             let selected = cache.select(key, raw.windowed)?;
+            trace_cold_setup = select_start.is_some() && !selected.hit();
+            let selected_at = trace_cold_setup.then(Instant::now);
             if !selected.hit() {
                 pose = Some(self.patch(cuda, init, actor, pose_grid, raw.ncthw, "pose.patch")?);
             }
-            pose_time =
-                Some(times.pose(|| self.project_time(cuda, init, actor, 1.0, "pose.time"))?);
+            let patched_at = trace_cold_setup.then(Instant::now);
+            let mut projected_time = false;
+            pose_time = Some(times.pose(|| {
+                projected_time = true;
+                self.project_time(cuda, init, actor, 1.0, "pose.time")
+            })?);
+            if let (Some(start), Some(selected), Some(patched)) =
+                (select_start, selected_at, patched_at)
+            {
+                tracing::debug!(target: "ferrum_engine::wan_stages",
+                    request = %init.request_id.as_str(), run = %init.run_id.as_str(), rows = pr,
+                    pose_key_us = (start - segment).as_micros(),
+                    cache_select_us = (selected - start).as_micros(),
+                    pose_patch_us = (patched - selected).as_micros(),
+                    pose_time_us = patched.elapsed().as_micros(), projected_time,
+                    "prepared cold Wan pose inputs");
+            }
             selection = Some(selected);
         }
         pose_wall += segment.elapsed();
@@ -345,7 +366,8 @@ impl WanDit {
             window.generation,
             selection.is_some(),
         )?;
-        gen_wall += segment.elapsed();
+        let generation_setup = segment.elapsed();
+        gen_wall += generation_setup;
         let layers = (|| -> Result<()> {
             for index in 0..BLOCKS {
                 check_cancelled()?;
@@ -381,6 +403,13 @@ impl WanDit {
                     &mut self.weights[index],
                     self.attention,
                 );
+                if index == 0 && trace_cold_setup {
+                    tracing::debug!(target: "ferrum_engine::wan_stages",
+                        request = %init.request_id.as_str(), run = %init.run_id.as_str(), layer = index,
+                        generation_setup_us = generation_setup.as_micros(),
+                        prepare_pose_successor_us = segment.elapsed().as_micros(),
+                        "starting first cold Wan pose layer");
+                }
                 let pose_kv = if let (Some(pass), Some(time)) = (&mut selection, &pose_time) {
                     let time = io::bf16_values(time).map_err(invalid)?;
                     if let Some(destination) = destination {
