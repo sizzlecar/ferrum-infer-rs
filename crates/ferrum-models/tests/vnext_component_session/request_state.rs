@@ -382,6 +382,14 @@ fn request_d2d_initialization_rebinds_inputs_without_host_cache_and_retires() {
         .execute(vec![input(&host, [10., 20., 30., 40.])])
         .unwrap();
     assert_eq!(one[0].bytes().bytes(), bytes(&[12., 16., 36., 48.]));
+    let before_trim = c.runtime().snapshot();
+    let IdleDynamicReleaseOutcome::Released(receipt) =
+        consumer.try_release_idle_frame_workspace().unwrap()
+    else {
+        panic!("completed frame retained activation authority");
+    };
+    assert!(receipt.reclaimed_bytes() > 0);
+    assert!(c.runtime().snapshot().live_allocations < before_trim.live_allocations);
     drop(initial);
     let two = request
         .execute(vec![input(&host, [-2., 4., -6., -8.])])

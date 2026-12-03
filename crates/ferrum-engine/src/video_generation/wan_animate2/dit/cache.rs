@@ -313,10 +313,23 @@ impl PoseStep<'_> {
                     .owner
                     .lock()
                     .map_err(|_| prep("poisoned pose cache request"))?;
-                owner
+                let outputs = owner
                     .request
                     .execute_on_actor(lane.actor, inputs)
+                    .map_err(|e| retain(e, entry.clone()))?;
+                match owner
+                    .session
+                    .try_release_idle_frame_workspace()
                     .map_err(|e| retain(e, entry.clone()))?
+                {
+                    IdleDynamicReleaseOutcome::Released(_) => outputs,
+                    IdleDynamicReleaseOutcome::Busy(reason) => {
+                        return Err(retain(
+                            format!("completed GPU pose frame still owns workspace: {reason:?}"),
+                            entry.clone(),
+                        ))
+                    }
+                }
             }
             route => {
                 let src = x
@@ -381,7 +394,7 @@ impl PoseStep<'_> {
                             key: self.key.clone(),
                             owner: Arc::new(Mutex::new(GpuOwner {
                                 request,
-                                _session: consumer,
+                                session: consumer,
                             })),
                         };
                         fill.put(lane.index, &entry).map_err(prep)?;
@@ -528,10 +541,7 @@ impl Retirement {
                     if owner.get_mut().is_err() {
                         return Err(retain("GPU pose state lock poisoned", (owner, blocks)));
                     }
-                    let GpuOwner {
-                        request,
-                        _session: session,
-                    } = owner
+                    let GpuOwner { request, session } = owner
                         .into_inner()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Err(e) = request.close() {
@@ -597,7 +607,7 @@ struct GpuEntry {
 }
 struct GpuOwner {
     request: Request,
-    _session: Session,
+    session: Session,
 }
 impl PoseBlockStorage for GpuStorage {
     type Input = GpuEntry;

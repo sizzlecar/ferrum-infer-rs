@@ -69,6 +69,12 @@ pub enum IdleDynamicBackingOutcome {
     Busy(IdleDynamicReleaseBusy),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdlePoolScope {
+    EntirePlan,
+    FrameWorkspace,
+}
+
 impl<R: DeviceRuntime> PlanRuntimeResources<R> {
     /// Release all dynamic backing only when this entire plan is idle.
     ///
@@ -85,7 +91,24 @@ impl<R: DeviceRuntime> PlanRuntimeResources<R> {
     pub fn try_release_idle_dynamic_backing(
         &self,
     ) -> Result<IdleDynamicReleaseOutcome, VNextError> {
-        match self.try_manage_idle_dynamic_backing(0, false)? {
+        self.release_idle_pools(IdlePoolScope::EntirePlan)
+    }
+
+    /// Release whole idle activation and scratch chunks between executions of
+    /// a fixed request. Request state and its capacity grants stay resident.
+    /// A live frame, a pending cleanup, or a pool with outstanding use makes
+    /// the operation busy before it can change any pool.
+    pub fn try_release_idle_frame_workspace(
+        &self,
+    ) -> Result<IdleDynamicReleaseOutcome, VNextError> {
+        self.release_idle_pools(IdlePoolScope::FrameWorkspace)
+    }
+
+    fn release_idle_pools(
+        &self,
+        scope: IdlePoolScope,
+    ) -> Result<IdleDynamicReleaseOutcome, VNextError> {
+        match self.try_manage_idle_dynamic_backing(0, false, scope)? {
             IdleDynamicBackingOutcome::Released(receipt) => {
                 Ok(IdleDynamicReleaseOutcome::Released(receipt))
             }
@@ -106,7 +129,7 @@ impl<R: DeviceRuntime> PlanRuntimeResources<R> {
         &self,
         maximum_bytes: u64,
     ) -> Result<IdleDynamicBackingOutcome, VNextError> {
-        self.try_manage_idle_dynamic_backing(maximum_bytes, false)
+        self.try_manage_idle_dynamic_backing(maximum_bytes, false, IdlePoolScope::EntirePlan)
     }
 
     /// Retain whole idle chunks within a byte cap, largest first. Equal sizes
@@ -118,13 +141,14 @@ impl<R: DeviceRuntime> PlanRuntimeResources<R> {
         &self,
         maximum_bytes: u64,
     ) -> Result<IdleDynamicBackingOutcome, VNextError> {
-        self.try_manage_idle_dynamic_backing(maximum_bytes, true)
+        self.try_manage_idle_dynamic_backing(maximum_bytes, true, IdlePoolScope::EntirePlan)
     }
 
     fn try_manage_idle_dynamic_backing(
         &self,
         maximum_retained_bytes: u64,
         retain_partial: bool,
+        scope: IdlePoolScope,
     ) -> Result<IdleDynamicBackingOutcome, VNextError> {
         let lifecycle = match self.lifecycle.try_write() {
             Ok(gate) => gate,
@@ -151,7 +175,18 @@ impl<R: DeviceRuntime> PlanRuntimeResources<R> {
             ));
         }
 
-        let pools = self.dynamic_pools.pools.values().collect::<Vec<_>>();
+        let pools = self
+            .dynamic_pools
+            .pools
+            .values()
+            .filter(|pool| {
+                scope == IdlePoolScope::EntirePlan
+                    || matches!(
+                        pool.domain.pool.compatibility().usage(),
+                        BufferUsage::Activations | BufferUsage::Scratch
+                    )
+            })
+            .collect::<Vec<_>>();
         let mut maintenance = Vec::with_capacity(pools.len());
         for pool in &pools {
             match pool.maintenance.try_lock() {
@@ -182,16 +217,18 @@ impl<R: DeviceRuntime> PlanRuntimeResources<R> {
         if logical.poisoned() || states.iter().any(|state| state.poisoned) {
             return Err(invalid_resource("idle backing release is fail-closed"));
         }
-        if logical.active_requests() != 0
-            || logical.active_sequences() != 0
+        let plan_in_use = scope == IdlePoolScope::EntirePlan
+            && (logical.active_requests() != 0
+                || logical.active_sequences() != 0
+                || logical.live_request_records() != 0
+                || logical.live_sequence_records() != 0
+                || logical
+                    .domains()
+                    .iter()
+                    .any(|domain| domain.used().get() != 0));
+        if plan_in_use
             || logical.active_child_claims() != 0
             || logical.active_checkpoint_claims() != 0
-            || logical.live_request_records() != 0
-            || logical.live_sequence_records() != 0
-            || logical
-                .domains()
-                .iter()
-                .any(|domain| domain.used().get() != 0)
         {
             return Ok(IdleDynamicBackingOutcome::Busy(
                 IdleDynamicReleaseBusy::LogicalAuthorities { snapshot: logical },
@@ -230,6 +267,11 @@ impl<R: DeviceRuntime> PlanRuntimeResources<R> {
                 .iter()
                 .find(|domain| domain.domain() == pool.domain.domain_id)
                 .ok_or_else(|| invalid_resource("idle pool has no logical domain"))?;
+            if domain.used().get() != 0 {
+                return Ok(IdleDynamicBackingOutcome::Busy(
+                    IdleDynamicReleaseBusy::LogicalAuthorities { snapshot: logical },
+                ));
+            }
             if domain.total().get() != state.resident_bytes
                 || state.allocator.free_bytes != state.resident_bytes
                 || state.live_occupancy.total().physical_bytes() != 0

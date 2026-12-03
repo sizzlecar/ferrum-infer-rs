@@ -707,6 +707,17 @@ impl<R: DeviceRuntime> TensorComponentSession<R> {
             .try_release_idle_dynamic_backing()
     }
 
+    /// Release idle activation and scratch backing after a fixed request's
+    /// frame completes, retaining the native request state for later frames.
+    pub fn try_release_idle_frame_workspace(
+        &mut self,
+    ) -> Result<IdleDynamicReleaseOutcome, VNextError> {
+        self.resources
+            .as_ref()
+            .expect("live session owns resource root")
+            .try_release_idle_frame_workspace()
+    }
+
     /// Perform original request/step/wave admission without submitting any
     /// command. Capacity refusal retires logical authority and releases all
     /// candidate dynamic backing. Success retains the same physical pools;
