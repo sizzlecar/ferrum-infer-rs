@@ -11,6 +11,7 @@ pub struct TensorRequestSession<R: DeviceRuntime> {
     run_id: RunId,
     request_id: RequestIdentity,
     failed: bool,
+    executed: bool,
 }
 
 /// One independently admitted consumer of a producer's completed output.
@@ -64,6 +65,7 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
             run_id,
             request_id,
             failed: false,
+            executed: false,
         })
     }
 
@@ -229,6 +231,8 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
         );
         if result.is_err() {
             self.failed = true;
+        } else {
+            self.executed = true;
         }
         result
     }
@@ -243,7 +247,10 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
                 "fixed request initialization still owns a producer fence",
             ))
         } else if let Some(session) = &self.session {
-            if self.failed || self.target.ensure_ready().is_err() {
+            // Producer publication can initialize the state before the
+            // consumer ever executes a frame. An unused request closes by
+            // quiescent abort; only a completed frame can be terminalized.
+            if self.failed || !self.executed || self.target.ensure_ready().is_err() {
                 session.try_abort_if_quiescent().map(|_| ())
             } else {
                 session.try_complete().map(|_| ())
