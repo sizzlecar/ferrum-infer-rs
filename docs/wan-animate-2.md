@@ -42,7 +42,7 @@ For fused INT8 projection output, build with `cuda-cutlass-int8-fused-output` an
 
 Set `inference.reuse_worker_for_vae_decode` to `true` to run the output VAE on the CUDA stream that completed denoising and reuse its initialized cuBLAS handle. Each geometry profile can override this setting. The RTX 5090 preset enables reuse for 1024×576, 121-frame output. The default `false` gives the decoder its own stream. Both modes use the configured device budget and the same temporal history, weights, and completion fences.
 
-`inference.reuse_worker_for_vae_encode` controls the input VAE independently. Setting it to `true` runs the reference image, motion reference, and driving video encodes in sequence on the conditioning stream. Each input starts with its own temporal history. Geometry profiles can override this setting.
+`inference.reuse_worker_for_vae_encode` controls the input VAE independently. Setting it to `true` runs the reference image, motion reference, and driving video encodes in sequence on the conditioning stream. Each input starts with its own temporal history. Geometry profiles can override this setting. The RTX 5090 preset enables input reuse for 1024×576, 121-frame output.
 
 For CPU INT8 ConvRot pose caching, `pose_cache.readback_layout` selects how cold windows are archived. The RTX 5090 preset uses `window` for 1024×576, 121-frame requests. It registers one buffer per window and copies each layer's codes and scales directly into it. Omitting the field selects `per_layer`, which registers each layer's outputs. Set the field on the selected geometry's CPU pose cache when a geometry profile overrides the base inference configuration. Both layouts use the configured host and pinned-memory budgets.
 
