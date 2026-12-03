@@ -253,8 +253,8 @@ fn advance(
         .options
         .sampling
         .pose_active(step, cont.pose_start, cont.pose_end);
-    let mut following_windows = cont.sampling.plan().windows().skip(1);
-    let denoised =
+    let denoised = {
+        let mut following_windows = cont.sampling.plan().windows().skip(1);
         cont.sampling
             .predict_denoised::<ConditioningFailure>(scope, |window, latent, out| {
                 if context.cancelled.load(Ordering::Acquire) {
@@ -295,7 +295,8 @@ fn advance(
                         .map(|w| w.offset_conditioning_indices(NonZeroUsize::MIN)),
                 )?;
                 Ok(())
-            });
+            })
+    };
     let denoised = match denoised {
         Err(e) if context.cancelled.load(Ordering::Acquire) && !e.has_retirement_owner() => {
             return Ok(false)
