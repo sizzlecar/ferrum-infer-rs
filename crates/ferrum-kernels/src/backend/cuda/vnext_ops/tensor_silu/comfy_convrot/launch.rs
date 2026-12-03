@@ -28,7 +28,34 @@ pub(super) fn enqueue(
     storage: Storage,
     prepared: Option<&fused_native::Prepared>,
 ) -> Result<(), CudaDeviceRuntimeError> {
-    let m = shape.rows;
+    let input_stride = regions[0].length_bytes() / shape.rows;
+    let output_stride = regions[storage.inputs()].length_bytes() / shape.rows;
+    let mut first_row = 0;
+    while first_row < shape.rows {
+        let rows = shape.launch_rows.min(shape.rows - first_row);
+        let x = regions[0].device_ptr() + first_row * input_stride;
+        let y = regions[storage.inputs()].device_ptr() + first_row * output_stride;
+        enqueue_rows(
+            stream, blas, kernels, regions, shape, storage, prepared, rows, x, y,
+        )?;
+        first_row += rows;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_rows(
+    stream: &CudaStream,
+    blas: &CudaBlas,
+    kernels: &RetainedFunctions,
+    regions: &[CudaBufferRegion],
+    shape: Shape,
+    storage: Storage,
+    prepared: Option<&fused_native::Prepared>,
+    m: u64,
+    x: u64,
+    y: u64,
+) -> Result<(), CudaDeviceRuntimeError> {
     let k = shape.inputs;
     let n = shape.outputs;
     let scratch = regions[storage.inputs() + 1].device_ptr();
@@ -38,9 +65,7 @@ pub(super) fn enqueue(
     let weight = shape
         .decoded_weight
         .map_or(regions[1].device_ptr(), |offset| scratch + offset);
-    let x = regions[0].device_ptr();
     let channel = regions[if storage.codebook() { 3 } else { 2 }].device_ptr();
-    let y = regions[storage.inputs()].device_ptr();
     let bias = storage.uses_bias().then(|| regions[3].device_ptr());
     let group_count = m * k / 256;
     let output_count = m * n;

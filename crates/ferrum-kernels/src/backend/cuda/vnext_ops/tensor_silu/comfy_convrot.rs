@@ -244,6 +244,7 @@ impl Storage {
 #[derive(Clone, Copy)]
 struct Shape {
     rows: u64,
+    launch_rows: u64,
     inputs: u64,
     outputs: u64,
     rotated_activation: u64,
@@ -491,8 +492,13 @@ impl OperationResourceEstimator for Provider {
         {
             return Err(invalid("estimator received another operation"));
         }
-        let mut shape =
-            geometry(self.storage, request.values(), request.attributes()).map_err(invalid)?;
+        let mut shape = geometry(
+            self.storage,
+            request.values(),
+            request.attributes(),
+            self.native.is_none(),
+        )
+        .map_err(invalid)?;
         let prepared = self
             .native
             .as_ref()
@@ -573,6 +579,7 @@ impl Provider {
             self.storage,
             participant.bindings(),
             participant.attributes(),
+            self.native.is_none(),
         )?;
         let prepared = if let Some(native) = &self.native {
             let prepared = invocation
@@ -658,7 +665,8 @@ impl Provider {
             command.with_tensor_work(
                 shape.output_elements(),
                 shape.arithmetic(),
-                (if storage.codebook() { 5 } else { 4 }) - u64::from(fused),
+                ((if storage.codebook() { 5 } else { 4 }) - u64::from(fused))
+                    * shape.rows.div_ceil(shape.launch_rows),
                 0,
             )
         })
@@ -669,6 +677,7 @@ fn geometry(
     storage: Storage,
     bindings: &[ResolvedValueBinding],
     attributes: &BTreeMap<AttributeId, SemanticValue>,
+    ordinary: bool,
 ) -> Result<Shape, String> {
     if bindings.len() != storage.inputs() + 1 || attributes.len() != 2 {
         return Err(
@@ -706,6 +715,7 @@ fn geometry(
             let scratch = geometry.scratch();
             Ok(Shape {
                 rows: geometry.rows(),
+                launch_rows: geometry.rows(),
                 inputs: k,
                 outputs: n,
                 rotated_activation: scratch.rotated_activation,
@@ -745,9 +755,24 @@ fn geometry(
             } else {
                 arithmetic
             };
-            let scratch = geometry.scratch();
+            // These BF16 projections consume complete rows independently. Reuse the
+            // admitted scratch on the same CUDA stream without adding graph values.
+            let launch_rows = if ordinary
+                && matches!(
+                    storage,
+                    Storage::BiasedRotatedI8 | Storage::GeluTanhBiasedRotatedI8
+                ) {
+                geometry.rows().min(4096)
+            } else {
+                geometry.rows()
+            };
+            let limit = std::num::NonZeroU64::new(launch_rows).ok_or("empty W8 launch")?;
+            let scratch = geometry
+                .scratch_for_row_limit(limit)
+                .map_err(|e| e.to_string())?;
             Ok(Shape {
                 rows: geometry.rows(),
+                launch_rows,
                 inputs: k,
                 outputs: n,
                 rotated_activation: scratch.rotated_activation,
@@ -755,7 +780,7 @@ fn geometry(
                 row_scales: scratch.row_scales,
                 decoded_weight: None,
                 accumulator: scratch.accumulator,
-                fused_scratch_bytes: geometry.scratch_without_accumulator_bytes(),
+                fused_scratch_bytes: scratch.accumulator,
                 scratch_bytes: scratch.total_bytes,
                 arithmetic,
             })

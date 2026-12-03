@@ -31,7 +31,7 @@ cargo run --locked -p ferrum-kernels --example sage_dense_catalog_declaration --
   /absolute/path/to/new-sage-catalog.json /absolute/path/to/bf16-catalog.json
 ```
 
-Set `inference.attention` to `sage_dense_v1` for the Sage build. Self-attention and text cross-attention use Sage. Image cross-attention uses BF16 SDPA in both profiles. `inference.feed_forward_chunk_rows` controls the row count of each DiT feed-forward tile.
+Set `inference.attention` to `sage_dense_v1` for the Sage build. Self-attention and text cross-attention use Sage. Image cross-attention uses BF16 SDPA in both profiles. The default keeps each feed-forward projection in one graph node. The CUDA W8 provider reuses a workspace across at most 4096 rows per launch. Setting `inference.feed_forward_chunk_rows` also partitions the graph and can increase step memory on long clips.
 
 ## Generate a clip
 

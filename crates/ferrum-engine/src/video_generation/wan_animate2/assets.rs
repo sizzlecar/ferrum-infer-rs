@@ -133,7 +133,7 @@ impl Default for WanPipelineOptions {
             attention: Default::default(),
             pose_cache: Default::default(),
             retain_dit_between_requests: true,
-            feed_forward_chunk_rows: std::num::NonZeroU32::new(4096),
+            feed_forward_chunk_rows: None,
         }
     }
 }

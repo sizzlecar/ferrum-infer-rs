@@ -554,7 +554,8 @@ fn w8_bias_materialized_output_matches_cpu_before_bf16_rounding() {
         providers,
     )
     .unwrap();
-    verify_w8_bias(&runtime, &registry, 256, 4);
+    verify_w8_bias(&runtime, &registry, 3, 256, 4);
+    verify_w8_bias(&runtime, &registry, 4097, 256, 4);
 }
 
 #[cfg(feature = "cuda-cutlass-int8-fused-output")]
@@ -606,7 +607,7 @@ fn w8_bias_cutlass_output_matches_cpu_for_projection_shapes() {
     )
     .unwrap();
     for (k, n) in [(256, 8), (5120, 5120), (5120, 13824), (13824, 5120)] {
-        verify_w8_bias(&runtime, &registry, k, n);
+        verify_w8_bias(&runtime, &registry, 3, k, n);
     }
 }
 
@@ -615,11 +616,12 @@ fn w8_bias_cutlass_output_matches_cpu_for_projection_shapes() {
 fn verify_w8_bias(
     runtime: &Arc<CudaDeviceRuntime>,
     registry: &OperationRuntimeRegistry<CudaDeviceRuntime>,
+    row_count: usize,
     k: usize,
     n: usize,
 ) {
     let config = Config {
-        rows: 3,
+        rows: row_count as u64,
         inputs: k as u64,
         outputs: n as u64,
         kind: Kind::ComfyW8A8Bias,
@@ -647,7 +649,11 @@ fn verify_w8_bias(
             initialization(),
         )
         .unwrap();
-    let rows = [1.0f32, -0.5, 0.0];
+    let rows = [1.0f32, -0.5, 0.0]
+        .into_iter()
+        .cycle()
+        .take(row_count)
+        .collect::<Vec<_>>();
     let activation = rows
         .iter()
         .flat_map(|&value| std::iter::repeat_n(bf16::from_f32(value).to_bits(), k))

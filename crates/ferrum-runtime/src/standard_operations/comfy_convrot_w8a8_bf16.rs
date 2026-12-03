@@ -121,6 +121,39 @@ pub struct ComfyConvRotW8Scratch {
     pub accumulator: u64,
     pub total_bytes: u64,
 }
+impl ComfyConvRotW8Scratch {
+    fn new(rows: u64, k: u64, n: u64) -> Result<Self, VNextError> {
+        let bytes = |a: u64, b: u64, size: u64| {
+            a.checked_mul(b)
+                .and_then(|value| value.checked_mul(size))
+                .ok_or_else(|| invalid("scratch extent overflows"))
+        };
+        let mut end = 0_u64;
+        let mut reserve = |length: u64| -> Result<u64, VNextError> {
+            let offset = end
+                .checked_add(255)
+                .map(|value| value & !255)
+                .ok_or_else(|| invalid("alignment overflows"))?;
+            end = offset
+                .checked_add(length)
+                .filter(|value| *value <= isize::MAX as u64)
+                .ok_or_else(|| invalid("scratch exceeds address space"))?;
+            Ok(offset)
+        };
+        let rotated_activation = reserve(bytes(rows, k, 4)?)?;
+        let quantized_activation = reserve(bytes(rows, k, 1)?)?;
+        let row_scales = reserve(bytes(rows, 1, 4)?)?;
+        let accumulator = reserve(bytes(rows, n, 4)?)?;
+        Ok(Self {
+            rotated_activation,
+            quantized_activation,
+            row_scales,
+            accumulator,
+            total_bytes: end,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComfyConvRotW8A8Geometry {
     rows: u64,
@@ -271,34 +304,7 @@ impl ComfyConvRotW8A8Geometry {
                 return Err(invalid("tensor exceeds address space"));
             }
         }
-        let bytes = |a: u64, b: u64, size: u64| {
-            a.checked_mul(b)
-                .and_then(|value| value.checked_mul(size))
-                .ok_or_else(|| invalid("scratch extent overflows"))
-        };
-        let mut end = 0_u64;
-        let mut reserve = |length: u64| -> Result<u64, VNextError> {
-            let offset = end
-                .checked_add(255)
-                .map(|value| value & !255)
-                .ok_or_else(|| invalid("alignment overflows"))?;
-            end = offset
-                .checked_add(length)
-                .filter(|value| *value <= isize::MAX as u64)
-                .ok_or_else(|| invalid("scratch exceeds address space"))?;
-            Ok(offset)
-        };
-        let rotated_activation = reserve(bytes(*m, k, 4)?)?;
-        let quantized_activation = reserve(bytes(*m, k, 1)?)?;
-        let row_scales = reserve(bytes(*m, 1, 4)?)?;
-        let accumulator = reserve(bytes(*m, n, 4)?)?;
-        let scratch = ComfyConvRotW8Scratch {
-            rotated_activation,
-            quantized_activation,
-            row_scales,
-            accumulator,
-            total_bytes: end,
-        };
+        let scratch = ComfyConvRotW8Scratch::new(*m, k, n)?;
         let mut arithmetic = m
             .checked_mul(k)
             .and_then(|value| value.checked_mul(n))
@@ -335,6 +341,17 @@ impl ComfyConvRotW8A8Geometry {
     }
     pub const fn scratch(self) -> ComfyConvRotW8Scratch {
         self.scratch
+    }
+    /// Scratch for a single launch over at most this many complete activation rows.
+    /// The operation's full tensor extents and logical arithmetic remain unchanged.
+    pub fn scratch_for_row_limit(
+        self,
+        limit: std::num::NonZeroU64,
+    ) -> Result<ComfyConvRotW8Scratch, VNextError> {
+        if self.rows <= limit.get() {
+            return Ok(self.scratch);
+        }
+        ComfyConvRotW8Scratch::new(limit.get(), self.inputs, self.outputs)
     }
     /// Prefix used when GEMM stores the final scaled output directly. Every
     /// rotation/quantization/decoded-weight span remains unchanged; the trailing
@@ -429,6 +446,37 @@ mod tests {
         assert!(geometry(&tensor(&[8], ElementType::Bf16)).is_ok());
         assert!(geometry(&tensor(&[8], ElementType::F32)).is_err());
         assert!(geometry(&tensor(&[1, 8], ElementType::Bf16)).is_err());
+    }
+
+    #[test]
+    fn row_tile_workspace_matches_an_independent_short_projection() {
+        let projection = |rows| {
+            ComfyConvRotW8A8Geometry::new(
+                &[
+                    &tensor(&[rows, 256], ElementType::Bf16),
+                    &tensor(&[4, 256], ElementType::I8),
+                    &tensor(&[4, 1], ElementType::F32),
+                ],
+                &tensor(&[rows, 4], ElementType::Bf16),
+                256,
+                4,
+            )
+            .unwrap()
+        };
+        let limit = std::num::NonZeroU64::new(4096).unwrap();
+        let full = projection(4097);
+        assert_eq!(full.output_elements(), 4097 * 4);
+        assert_eq!(
+            full.scratch_for_row_limit(limit).unwrap(),
+            projection(4096).scratch()
+        );
+        assert!(
+            full.scratch_for_row_limit(limit).unwrap().total_bytes < full.scratch().total_bytes
+        );
+        assert_eq!(
+            projection(1).scratch_for_row_limit(limit).unwrap(),
+            projection(1).scratch()
+        );
     }
 
     #[test]
