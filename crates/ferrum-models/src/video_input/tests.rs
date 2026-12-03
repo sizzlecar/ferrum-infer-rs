@@ -666,3 +666,28 @@ fn driving_tail_holds_last_rgb_and_preserves_sound_only_during_source_interval()
         assert_eq!(value(offset + 19999), 0.);
     }
 }
+
+#[test]
+fn source_precision_preserves_declared_chroma_positions_and_float_edge_padding() {
+    let g = VideoInputGeometry {
+        width: 65,
+        height: 51,
+        frames: 1,
+        frame_rate_numerator: 24,
+        frame_rate_denominator: 1,
+    };
+    let left = FrameFormat::source_precision(Some("yuv420p"), Some("left"))
+        .conversion(g)
+        .unwrap();
+    let center = FrameFormat::source_precision(Some("yuv420p"), Some("center"))
+        .conversion(g)
+        .unwrap();
+    assert!(left.contains("in_h_chr_pos=0:in_v_chr_pos=128"));
+    assert!(center.contains("in_h_chr_pos=128:in_v_chr_pos=128"));
+    assert!(left.contains("fillborders=left=0:right=31:top=0:bottom=13:mode=smear"));
+    assert!(left.ends_with("format=gbrpf32le,crop=65:51:0:0"));
+    assert_eq!(
+        FrameFormat::source_precision(Some("yuvj420p"), None),
+        FrameFormat::Rgba8
+    );
+}

@@ -83,12 +83,12 @@ pub(super) fn encode<R: DeviceRuntime>(
         },
         &cancelled,
     )?;
-    plan.with_frames(frames, engine.host, &cancelled, |reader| {
+    plan.with_source_color_frames(frames, engine.host, &cancelled, |reader| {
         engine.encode_media(
             config,
             weights,
             init,
-            |t| Ok(WanVaeFrame::Image(reader.read(t)?)),
+            |t| Ok(reader.read_color(t)?.into()),
             mu,
         )
     })

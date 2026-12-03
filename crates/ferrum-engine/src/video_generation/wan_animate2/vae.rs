@@ -136,21 +136,24 @@ pub fn encode_conditioning<R: DeviceRuntime>(
     drop(anchor);
     live(cancelled)?;
     let driving = WanLatentBuffer::fill(host, shape, |mu| {
-        media
-            .driving()
-            .with_frames(usize::try_from(frames)?, host, cancelled, |reader| {
+        media.driving().with_source_color_frames(
+            usize::try_from(frames)?,
+            host,
+            cancelled,
+            |reader| {
                 execution.encode_media(
                     &full,
                     weights,
                     &ids(init, "driving")?,
                     |t| {
                         live(cancelled)?;
-                        Ok(WanVaeFrame::Image(reader.read(t)?))
+                        Ok(reader.read_color(t)?.into())
                     },
                     mu,
                 )?;
                 Ok(())
-            })
+            },
+        )
     })?
     .normalize(host)?;
     Ok(WanVaeConditioningLatents {

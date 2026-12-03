@@ -2,6 +2,7 @@
 //! spatial geometry using Comfy's symmetric center crop and area interpolation.
 use super::{WanVaeConfig, WanVaeDirection, WanVaeFamily};
 use crate::image_input::ManagedRgba8Image;
+use crate::video_input::{ManagedGbrF32Image, VideoColorFrame};
 use anyhow::{ensure, Context, Result};
 use ferrum_runtime::{
     ElementType, HostMemoryAccount, HostMemoryClass, ManagedHostTensor, ProgramValueId,
@@ -12,8 +13,18 @@ use half::bf16;
 #[derive(Clone, Debug)]
 pub enum WanVaeFrame {
     Image(ManagedRgba8Image),
+    FloatImage(ManagedGbrF32Image),
     /// Mid-grey RGB 0.5 is exactly zero in the model's [-1,1] domain.
     Neutral,
+}
+
+impl From<VideoColorFrame> for WanVaeFrame {
+    fn from(value: VideoColorFrame) -> Self {
+        match value {
+            VideoColorFrame::Rgba8(image) => Self::Image(image),
+            VideoColorFrame::GbrPlanarF32(image) => Self::FloatImage(image),
+        }
+    }
 }
 
 impl WanVaeConfig {
@@ -44,9 +55,37 @@ impl WanVaeConfig {
             .chunks_exact_mut(size / usize::try_from(dims[0])?)
             .enumerate()
         {
-            if let WanVaeFrame::Image(image) = frame(i)? {
-                image.validate_parent(host)?;
-                write_rgb(&image, width, height, plane)?;
+            match frame(i)? {
+                WanVaeFrame::Neutral => {}
+                WanVaeFrame::Image(image) => {
+                    image.validate_parent(host)?;
+                    let bytes = image.bytes().bytes();
+                    write_rgb(
+                        image.width() as usize,
+                        image.height() as usize,
+                        width,
+                        height,
+                        plane,
+                        |p| [0, 1, 2].map(|c| f32::from(bytes[4 * p + c]) / 255.),
+                    )?;
+                }
+                WanVaeFrame::FloatImage(image) => {
+                    ensure!(
+                        host.owns(image.bytes()),
+                        "driving frame belongs to another Host account"
+                    );
+                    let (sw, sh) = (image.width() as usize, image.height() as usize);
+                    let pixels = sw * sh;
+                    let raw = image.bytes().bytes();
+                    write_rgb(sw, sh, width, height, plane, |p| {
+                        [2, 0, 1].map(|c| {
+                            let b = 4 * (c * pixels + p);
+                            f32::from_le_bytes(
+                                raw[b..b + 4].try_into().expect("managed GBR float plane"),
+                            )
+                        })
+                    })?;
+                }
             }
         }
         Ok(ManagedHostTensor::new(
@@ -57,9 +96,14 @@ impl WanVaeConfig {
     }
 }
 
-fn write_rgb(image: &ManagedRgba8Image, width: usize, height: usize, out: &mut [u8]) -> Result<()> {
-    let sw = image.width() as usize;
-    let sh = image.height() as usize;
+fn write_rgb(
+    sw: usize,
+    sh: usize,
+    width: usize,
+    height: usize,
+    out: &mut [u8],
+    pixel: impl Fn(usize) -> [f32; 3],
+) -> Result<()> {
     let old = sw as f64 / sh as f64;
     let new = width as f64 / height as f64;
     let (left, top) = if old > new {
@@ -81,7 +125,6 @@ fn write_rgb(image: &ManagedRgba8Image, width: usize, height: usize, out: &mut [
         .checked_sub(2 * top)
         .filter(|h| *h > 0)
         .context("empty Wan center crop height")?;
-    let bytes = image.bytes().bytes();
     let plane = width * height;
     // PyTorch adaptive_avg_pool2d uses floor at the start and ceil at the end.
     // Nonintegral scale factors can share edge pixels between output cells.
@@ -93,15 +136,17 @@ fn write_rgb(image: &ManagedRgba8Image, width: usize, height: usize, out: &mut [
             let x1 = left + bin_end(x, cw, width);
             let mut sum = [0f32; 3];
             for sy in y0..y1 {
-                for rgba in bytes[(sy * sw + x0) * 4..(sy * sw + x1) * 4].chunks_exact(4) {
-                    for c in 0..3 {
-                        sum[c] += f32::from(rgba[c]) / 255.;
+                for sx in x0..x1 {
+                    let color = pixel(sy * sw + sx);
+                    for (s, v) in sum.iter_mut().zip(color) {
+                        *s += v;
                     }
                 }
             }
             let area = ((y1 - y0) * (x1 - x0)) as f32;
             for (c, v) in sum.into_iter().enumerate() {
                 let pixel = bf16::from_f32((v / area) * 2. - 1.);
+                ensure!(pixel.is_finite(), "nonfinite source video color");
                 let offset = 2 * (c * plane + y * width + x);
                 out[offset..offset + 2].copy_from_slice(&pixel.to_le_bytes());
             }

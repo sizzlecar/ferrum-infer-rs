@@ -71,6 +71,7 @@ pub enum VideoSegmentTail {
 #[derive(Clone)]
 pub struct VideoContainerPlan {
     tail: VideoSegmentTail,
+    color_format: FrameFormat,
     video_origin: Option<StreamTimestamp>,
     audio_origin: Option<StreamTimestamp>,
     codec: VideoInputCodec,
@@ -153,7 +154,7 @@ impl VideoInputCodec {
                 format!("%+{}", config.maximum_duration.as_secs_f64()).into(),
             ]);
         }
-        args.extend(["-show_entries", "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,nb_frames,nb_read_frames,sample_rate,channels,start_pts,time_base:stream_side_data=rotation", "-of", "json"].into_iter().map(OsString::from));
+        args.extend(["-show_entries", "stream=codec_type,width,height,pix_fmt,chroma_location,avg_frame_rate,r_frame_rate,nb_frames,nb_read_frames,sample_rate,channels,start_pts,time_base:stream_side_data=rotation", "-of", "json"].into_iter().map(OsString::from));
         let raw = process::run(
             self,
             &config.ffprobe,
@@ -256,6 +257,10 @@ impl VideoInputCodec {
             })
             .transpose()?;
         Ok(VideoContainerPlan {
+            color_format: FrameFormat::source_precision(
+                video.pix_fmt.as_deref(),
+                video.chroma_location.as_deref(),
+            ),
             tail,
             video_origin: video.origin(),
             audio_origin: soundtrack.and_then(Stream::origin),
@@ -295,6 +300,29 @@ impl VideoContainerPlan {
         cancelled: &AtomicBool,
         consume: impl FnOnce(&mut VideoFrameReader<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.decode_frames(frames, host, cancelled, FrameFormat::Rgba8, consume)
+    }
+
+    /// Decode lossy YUV and high-depth streams directly to floating RGB.
+    /// Full-range JPEG and packed byte RGB preserve their byte transfer.
+    pub fn with_source_color_frames<T>(
+        &self,
+        frames: usize,
+        host: &HostMemoryAccount,
+        cancelled: &AtomicBool,
+        consume: impl FnOnce(&mut VideoFrameReader<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.decode_frames(frames, host, cancelled, self.color_format, consume)
+    }
+
+    fn decode_frames<T>(
+        &self,
+        frames: usize,
+        host: &HostMemoryAccount,
+        cancelled: &AtomicBool,
+        format: FrameFormat,
+        consume: impl FnOnce(&mut VideoFrameReader<'_>) -> Result<T>,
+    ) -> Result<T> {
         ensure!(
             frames > 0 && frames <= self.geometry.frames && host.owns(&self.encoded),
             "video decode requires admitted source and bounded frame extent"
@@ -313,9 +341,16 @@ impl VideoContainerPlan {
                 use std::fmt::Write;
                 write!(filter, ",tpad=stop_mode=clone:stop={raw_frames}")?;
             }
+            if let Some(color_filter) = format.conversion(self.geometry) {
+                filter.push(',');
+                filter.push_str(&color_filter);
+            }
             args.extend(["-vf".into(), filter.into()]);
             raw_frames
         } else {
+            if let Some(filter) = format.conversion(self.geometry) {
+                args.extend(["-vf".into(), filter.into()]);
+            }
             frames
         };
         args.extend([
@@ -329,7 +364,7 @@ impl VideoContainerPlan {
             "-fps_mode".into(),
             "passthrough".into(),
             "-pix_fmt".into(),
-            "rgba".into(),
+            format.pixel_format().into(),
             "-threads".into(),
             self.codec.config().threads.to_string().into(),
             "-f".into(),
@@ -347,6 +382,7 @@ impl VideoContainerPlan {
                 let mut reader = VideoFrameReader {
                     stdout,
                     host,
+                    format,
                     geometry: self.geometry,
                     image: self.codec.config().image,
                     frames,
@@ -363,15 +399,99 @@ impl VideoContainerPlan {
         )
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameFormat {
+    Rgba8,
+    GbrPlanarF32 { chroma: Option<(u16, u16)> },
+}
+impl FrameFormat {
+    fn source_precision(name: Option<&str>, chroma: Option<&str>) -> Self {
+        match name {
+            Some("yuvj420p" | "yuvj422p" | "yuvj444p" | "rgb24" | "rgba" | "pal8") => Self::Rgba8,
+            _ => Self::GbrPlanarF32 {
+                chroma: match chroma {
+                    Some("left") => Some((0, 128)),
+                    Some("center") => Some((128, 128)),
+                    Some("topleft") => Some((0, 0)),
+                    Some("top") => Some((128, 0)),
+                    Some("bottomleft") => Some((0, 256)),
+                    Some("bottom") => Some((128, 256)),
+                    _ => None,
+                },
+            },
+        }
+    }
+    fn pixel_format(self) -> &'static str {
+        match self {
+            Self::Rgba8 => "rgba",
+            Self::GbrPlanarF32 { .. } => "gbrpf32le",
+        }
+    }
+    fn bytes_per_pixel(self) -> u64 {
+        match self {
+            Self::Rgba8 => 4,
+            Self::GbrPlanarF32 { .. } => 12,
+        }
+    }
+    fn conversion(self, geometry: VideoInputGeometry) -> Option<String> {
+        let Self::GbrPlanarF32 { chroma } = self else {
+            return None;
+        };
+        // The stream's AVChromaLocation is in units of 1/256 chroma sample.
+        // Pass it explicitly: ffmpeg's scale filter otherwise defaults to a
+        // centered horizontal location even for left-sited H.264 video.
+        let mut scale = String::from("scale=iw:ih:flags=bilinear");
+        if let Some((x, y)) = chroma {
+            use std::fmt::Write;
+            write!(scale, ":in_h_chr_pos={x}:in_v_chr_pos={y}").expect("writing a String");
+        }
+        scale.push_str(",format=gbrpf32le");
+        let (w, h) = (geometry.width, geometry.height);
+        // PyAV's VideoFrame.reformat uses bilinear chroma interpolation.
+        // For nonaligned widths its Comfy reader smears to multiples of 32
+        // in the original sample format before color conversion and cropping.
+        if w % 32 == 0 {
+            return Some(scale);
+        }
+        let (pw, ph) = (w.div_ceil(32) * 32, h.div_ceil(32) * 32);
+        Some(format!("pad={pw}:{ph}:0:0,fillborders=left=0:right={}:top=0:bottom={}:mode=smear,{scale},crop={w}:{h}:0:0",pw-w,ph-h))
+    }
+}
+
+/// A single immutable source frame retaining the original managed Host bytes.
+#[derive(Clone, Debug)]
+pub enum VideoColorFrame {
+    Rgba8(ManagedRgba8Image),
+    GbrPlanarF32(ManagedGbrF32Image),
+}
+#[derive(Clone, Debug)]
+pub struct ManagedGbrF32Image {
+    bytes: ManagedHostBytes,
+    width: u32,
+    height: u32,
+}
+impl ManagedGbrF32Image {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    pub fn bytes(&self) -> &ManagedHostBytes {
+        &self.bytes
+    }
+}
+
 pub struct VideoFrameReader<'a> {
     stdout: &'a mut dyn Read,
+    format: FrameFormat,
     host: &'a HostMemoryAccount,
     geometry: VideoInputGeometry,
     image: ImageInputLimits,
     frames: usize,
     raw_frames: usize,
     span: Option<VideoSourceSpan>,
-    cached: Option<ManagedRgba8Image>,
+    cached: Option<VideoColorFrame>,
     raw_next: usize,
     next: usize,
 }
@@ -380,7 +500,7 @@ impl VideoFrameReader<'_> {
         usize::try_from(
             u64::from(self.geometry.width)
                 .checked_mul(u64::from(self.geometry.height))
-                .and_then(|n| n.checked_mul(4))
+                .and_then(|n| n.checked_mul(self.format.bytes_per_pixel()))
                 .context("decoded frame bytes overflow")?,
         )
         .map_err(Into::into)
@@ -397,6 +517,17 @@ impl VideoFrameReader<'_> {
         Ok(())
     }
     pub fn read(&mut self, index: usize) -> Result<ManagedRgba8Image> {
+        ensure!(
+            self.format == FrameFormat::Rgba8,
+            "expected an RGBA8 reader"
+        );
+        match self.read_color(index)? {
+            VideoColorFrame::Rgba8(image) => Ok(image),
+            VideoColorFrame::GbrPlanarF32(_) => unreachable!("validated frame format"),
+        }
+    }
+
+    pub fn read_color(&mut self, index: usize) -> Result<VideoColorFrame> {
         ensure!(
             index >= self.next && index < self.frames,
             "video decoder frame order or extent differs from plan"
@@ -421,13 +552,21 @@ impl VideoFrameReader<'_> {
             .read_exact(pixels.as_mut())
             .context("truncated decoded video frame")?;
         self.raw_next += 1;
-        let image = ManagedRgba8Image::from_rgba8(
-            self.host,
-            pixels.freeze(),
-            self.geometry.width,
-            self.geometry.height,
-            self.image,
-        )?;
+        let bytes = pixels.freeze();
+        let image = match self.format {
+            FrameFormat::Rgba8 => VideoColorFrame::Rgba8(ManagedRgba8Image::from_rgba8(
+                self.host,
+                bytes,
+                self.geometry.width,
+                self.geometry.height,
+                self.image,
+            )?),
+            FrameFormat::GbrPlanarF32 { .. } => VideoColorFrame::GbrPlanarF32(ManagedGbrF32Image {
+                bytes,
+                width: self.geometry.width,
+                height: self.geometry.height,
+            }),
+        };
         if self.span.is_some_and(VideoSourceSpan::needs_repeat) {
             self.cached = Some(image.clone());
         }
@@ -452,6 +591,8 @@ struct Metadata {
 #[derive(Deserialize)]
 struct Stream {
     codec_type: String,
+    pix_fmt: Option<String>,
+    chroma_location: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     avg_frame_rate: Option<String>,
