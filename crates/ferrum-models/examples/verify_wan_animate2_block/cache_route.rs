@@ -85,29 +85,36 @@ pub(crate) fn run(
         };
         let mut px = first.pose;
         for i in 0..BLOCKS {
-            let input = if px.class() == HostMemoryClass::Output {
-                ManagedHostTensor::from_retained_output(port.clone(), key.bf16_spec()?, px.clone())?
-            } else {
-                ManagedHostTensor::new(port.clone(), key.bf16_spec()?, px.clone())?
-            };
-            fill.put(i, &input)?;
-            if i + 1 < BLOCKS {
-                let plan = forward_pose(i, pose, lengths)?;
-                px = read(
-                    &runner.execute(
-                        cp,
-                        &plan,
-                        &host,
-                        plan.pose_forward_inputs(
-                            cp,
-                            &host,
-                            px,
-                            &first.pose_time,
-                            first.pose_context.clone(),
-                        )?,
-                    )?,
-                    block::OUTPUT,
+            let packed = dtype == PoseCacheDtype::Int8ConvRot;
+            if !packed {
+                let input = if px.class() == HostMemoryClass::Output {
+                    ManagedHostTensor::from_retained_output(
+                        port.clone(),
+                        key.bf16_spec()?,
+                        px.clone(),
+                    )?
+                } else {
+                    ManagedHostTensor::new(port.clone(), key.bf16_spec()?, px.clone())?
+                };
+                fill.put(i, &input)?;
+            }
+            if packed || i + 1 < BLOCKS {
+                let mut plan = forward_pose(i, pose, lengths)?;
+                if packed {
+                    plan = plan.with_device_cache(DevicePosePhase::PopulateInt8)?;
+                }
+                let ports = plan.pose_forward_inputs(
+                    cp,
+                    &host,
+                    px,
+                    &first.pose_time,
+                    first.pose_context.clone(),
                 )?;
+                let outputs = runner.execute(cp, &plan, &host, ports)?;
+                if packed {
+                    fill.put_packed_outputs(i, &outputs)?;
+                }
+                px = read(&outputs, block::OUTPUT)?;
             }
             eprintln!("filled {route} pose block {i}");
         }

@@ -188,10 +188,17 @@ pub struct PoseCacheFill<'a, S: PoseBlockStorage> {
 }
 impl<S: PoseBlockStorage> PoseCacheFill<'_, S> {
     pub fn put(&mut self, index: usize, input: &S::Input) -> Result<(), VNextError> {
+        self.insert_with(index, |storage, key| storage.put(key, index, input))
+    }
+    fn insert_with(
+        &mut self,
+        index: usize,
+        make: impl FnOnce(&S, &PoseWindowKey) -> Result<S::Block, VNextError>,
+    ) -> Result<(), VNextError> {
         if index != self.window.blocks.len() || index >= self.cache.blocks {
             return Err(invalid("fill requires successive block indices"));
         }
-        let block = self.cache.storage.put(&self.window.key, index, input)?;
+        let block = make(&self.cache.storage, &self.window.key)?;
         self.window.blocks.push(block);
         Ok(())
     }

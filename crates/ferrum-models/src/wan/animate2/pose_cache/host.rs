@@ -65,6 +65,13 @@ impl HostPoseStorage {
         self.pin = Some(runtime);
         Ok(self)
     }
+    fn finish(&self, owned: ManagedHostBytes) -> Result<ManagedHostBytes, VNextError> {
+        #[cfg(feature = "cuda")]
+        if let Some(runtime) = &self.pin {
+            runtime.pin_tensor_input(&owned).map_err(invalid)?;
+        }
+        Ok(owned)
+    }
     pub fn bf16(host: HostMemoryAccount, projection_input: ProgramValueId) -> Self {
         Self::new(host, projection_input, PoseCacheDtype::Bf16)
     }
@@ -117,12 +124,7 @@ impl PoseBlockStorage for HostPoseStorage {
                 }
             }
         }
-        let owned = owned.freeze();
-        #[cfg(feature = "cuda")]
-        if let Some(runtime) = &self.pin {
-            runtime.pin_tensor_input(&owned).map_err(invalid)?;
-        }
-        Ok(owned)
+        self.finish(owned.freeze())
     }
     fn take(&self, window: &PoseWindowKey, block: &Self::Block) -> Result<Self::Read, VNextError> {
         let bytes = match self.dtype {
@@ -191,6 +193,53 @@ impl PoseCacheHit<'_, HostPoseStorage> {
             scales: block.slice(k.elements..block.len()).map_err(invalid)?,
             rows: k.rows as u64,
             width: k.hidden as u64,
+        })
+    }
+}
+
+impl PoseCacheFill<'_, HostPoseStorage> {
+    /// Retain the CUDA pack producer's original token codes and F32 scales.
+    /// Both completed Host outputs become one bounded, optionally pinned block.
+    pub fn put_packed_outputs(
+        &mut self,
+        index: usize,
+        outputs: &[ferrum_execution::TensorExecutionOutput],
+    ) -> Result<(), VNextError> {
+        self.insert_with(index, |storage, key| {
+            if storage.dtype != PoseCacheDtype::Int8ConvRot {
+                return Err(invalid("packed inputs require an INT8 pose cache"));
+            }
+            let read = |id: &str, ty: ElementType, dims: Vec<u64>| -> Result<&[u8], VNextError> {
+                let output = outputs
+                    .iter()
+                    .find(|o| o.value_id().as_str() == id)
+                    .ok_or_else(|| invalid(format!("missing cold output {id}")))?;
+                if output.tensor()
+                    != &ResolvedTensorSpec::new(dims, ty, ResolvedTensorLayout::Contiguous)?
+                {
+                    return Err(invalid(format!(
+                        "unexpected compact output {id} shape or dtype"
+                    )));
+                }
+                Ok(output.bytes().bytes())
+            };
+            let codes = read(
+                CODES,
+                ElementType::I8,
+                vec![key.rows() as u64, key.hidden() as u64],
+            )?;
+            let scales = read(SCALES, ElementType::F32, vec![key.rows() as u64])?;
+            let mut owned = storage
+                .host
+                .allocate_zeroed(
+                    HostMemoryClass::InputPreprocess,
+                    storage.dtype.block_bytes(key)?,
+                )
+                .map_err(invalid)?;
+            let (dst_codes, dst_scales) = owned.as_mut().split_at_mut(key.elements());
+            dst_codes.copy_from_slice(codes);
+            dst_scales.copy_from_slice(scales);
+            storage.finish(owned.freeze())
         })
     }
 }

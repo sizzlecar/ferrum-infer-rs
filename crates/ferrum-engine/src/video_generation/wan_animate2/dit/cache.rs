@@ -88,7 +88,7 @@ impl WanDitCache {
                     uploads: None,
                     pending: None,
                 },
-                PoseCacheSelection::Miss(fill) => Route::HostFill(fill),
+                PoseCacheSelection::Miss(fill) => Route::HostFill(*dtype, fill),
             },
             Storage::Gpu(dtype, c) => match c.select(key.clone()).map_err(prep)? {
                 PoseCacheSelection::Hit(h) => Route::GpuHit { dtype: *dtype, h },
@@ -107,7 +107,7 @@ pub(super) struct PoseStep<'a> {
 }
 enum Route<'a> {
     Off,
-    HostFill(PoseCacheFill<'a, HostPoseStorage>),
+    HostFill(PoseCacheDtype, PoseCacheFill<'a, HostPoseStorage>),
     HostHit {
         dtype: PoseCacheDtype,
         h: PoseCacheHit<'a, HostPoseStorage>,
@@ -303,8 +303,25 @@ impl PoseStep<'_> {
                         fill.put(lane.index, &entry).map_err(prep)?;
                         outputs
                     }
+                    Route::HostFill(PoseCacheDtype::Int8ConvRot, fill) => {
+                        let p = p
+                            .with_device_cache(DevicePosePhase::PopulateInt8)
+                            .map_err(prep)?;
+                        let ports = p
+                            .pose_forward_inputs(
+                                lane.checkpoint,
+                                &lane.cuda.device.host,
+                                src,
+                                time,
+                                context.bytes.clone(),
+                            )
+                            .map_err(prep)?;
+                        let out = lane.run(p, ports, "pose.pack")?;
+                        fill.put_packed_outputs(lane.index, &out).map_err(prep)?;
+                        out
+                    }
                     _ => {
-                        if let Route::HostFill(fill) = route {
+                        if let Route::HostFill(_, fill) = route {
                             let id = ProgramValueId::new(block::X).map_err(prep)?;
                             let spec = self.key.bf16_spec().map_err(prep)?;
                             let src = match src.class() {
@@ -336,7 +353,7 @@ impl PoseStep<'_> {
     }
     pub(super) fn commit(self) -> Result<()> {
         match self.route {
-            Route::HostFill(fill) => fill.commit().map_err(prep),
+            Route::HostFill(_, fill) => fill.commit().map_err(prep),
             Route::GpuFill { fill, .. } => fill.commit().map_err(prep),
             Route::HostHit {
                 uploads: Some(u),
