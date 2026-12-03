@@ -1,4 +1,5 @@
 use super::super::media_url;
+use super::registry::{PreparationError, PreparationStage};
 use super::*;
 mod multipart;
 use axum::{extract::Request, http::header};
@@ -14,6 +15,7 @@ use futures::StreamExt;
 use serde::Deserialize;
 use std::borrow::Cow;
 use tokio::sync::OwnedSemaphorePermit;
+use tracing::Instrument;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,11 +55,11 @@ struct MediaReference<'a> {
     data_url: Cow<'a, str>,
 }
 
-pub(super) async fn read(
+pub(super) async fn parse(
     request: Request,
     videos: &VideoHttpService,
     slot: Arc<OwnedSemaphorePermit>,
-) -> Result<(VideoGenerationRequest, Arc<OwnedSemaphorePermit>), ServerError> {
+) -> Result<Submission, ServerError> {
     Ingress {
         host: videos.service.host_account().clone(),
         config: videos.config.clone(),
@@ -66,7 +68,7 @@ pub(super) async fn read(
         slot,
         closing: videos.shutdown_signal.subscribe(),
     }
-    .read(request)
+    .parse(request)
     .await
 }
 
@@ -82,10 +84,20 @@ struct Ingress {
     closing: tokio::sync::watch::Receiver<bool>,
 }
 impl Ingress {
+    #[cfg(test)]
     async fn read(
         self,
         request: Request,
     ) -> Result<(VideoGenerationRequest, Arc<OwnedSemaphorePermit>), ServerError> {
+        let closing = self.closing.clone();
+        self.parse(request)
+            .await?
+            .resolve(closing)
+            .await
+            .map_err(PreparationError::into_server_error)
+    }
+
+    async fn parse(self, request: Request) -> Result<Submission, ServerError> {
         let deadline = tokio::time::Instant::now() + self.config.upload_timeout;
         let content_type = request
             .headers()
@@ -122,28 +134,11 @@ impl Ingress {
                 .await
                 .map_err(internal)??
         };
-        let mut references = self
-            .resolve_references(input.media, &input.parameters, deadline)
-            .await?;
-        let motion_control = input
-            .motion
-            .map(|m| {
-                m.try_map_anchor(|()| {
-                    references
-                        .pop()
-                        .map(|r| r.bytes().clone())
-                        .ok_or_else(|| internal("missing validated motion anchor"))
-                })
-            })
-            .transpose()?;
-        Ok((
-            VideoGenerationRequest {
-                parameters: input.parameters,
-                references,
-                motion_control,
-            },
-            self.slot,
-        ))
+        Ok(Submission {
+            input,
+            ingress: self,
+            deadline,
+        })
     }
 
     async fn resolve_references(
@@ -151,40 +146,40 @@ impl Ingress {
         inputs: Vec<MediaInput>,
         parameters: &VideoGenerationParameters,
         deadline: tokio::time::Instant,
-    ) -> Result<Vec<VideoReference>, ServerError> {
+        mut cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Vec<VideoReference>, PreparationError> {
+        let validation_error = |error| PreparationStage::ReferenceValidation.wrap(error);
         let mut remaining = self.config.maximum_body_bytes;
         let mut references = Vec::with_capacity(inputs.len());
-        for input in inputs {
+        for (index, input) in inputs.into_iter().enumerate() {
+            if *self.closing.borrow() {
+                return Err(validation_error(ServerError::ServiceUnavailable(
+                    "video service is shutting down".into(),
+                )));
+            }
+            if *cancelled.borrow() {
+                return Err(validation_error(invalid("video preparation cancelled")));
+            }
             let kind = input.kind();
+            let maximum = encoded_limit(kind, &self.config).min(remaining);
+            if maximum == 0 {
+                return Err(validation_error(invalid(
+                    "reference payloads exceed configured request limit",
+                )));
+            }
             let bytes = match input {
                 MediaInput::Encoded(_, bytes) => bytes,
-                MediaInput::Url(_, url) => {
-                    let maximum = encoded_limit(kind, &self.config).min(remaining);
-                    if maximum == 0 {
-                        return Err(invalid(
-                            "reference payloads exceed configured request limit",
-                        ));
-                    }
-                    let mut closing = self.closing.clone();
-                    if *closing.borrow() {
-                        return Err(ServerError::ServiceUnavailable(
-                            "video service is shutting down".into(),
-                        ));
-                    }
-                    let bytes = tokio::select! {
-                        biased;
-                        _=closing.changed()=>return Err(ServerError::ServiceUnavailable("video service is shutting down".into())),
-                        result=self.media_urls.download(url,&self.host,maximum,deadline,self.config.upload_idle_timeout)=>result?,
-                    };
-                    bytes
-                }
+                MediaInput::Url(_, url) => self
+                    .download(index, kind, url, maximum, deadline, &mut cancelled)
+                    .await
+                    .map_err(|e| PreparationStage::ReferenceDownload.wrap(e))?,
             };
-            if bytes.bytes().is_empty() || bytes.bytes().len() > encoded_limit(kind, &self.config) {
-                return Err(invalid("reference exceeds configured media limit"));
+            if bytes.is_empty() || bytes.len() > maximum {
+                return Err(validation_error(invalid(
+                    "reference exceeds configured media limit",
+                )));
             }
-            remaining = remaining
-                .checked_sub(bytes.bytes().len())
-                .ok_or_else(|| invalid("reference payloads exceed configured request limit"))?;
+            remaining -= bytes.len();
             let validation = self.clone();
             let parameters = parameters.clone();
             let reference = tokio::task::spawn_blocking(move || {
@@ -197,10 +192,109 @@ impl Ingress {
                 )
             })
             .await
-            .map_err(internal)??;
+            .map_err(|e| validation_error(internal(e)))?
+            .map_err(validation_error)?;
             references.push(reference);
         }
         Ok(references)
+    }
+
+    async fn download(
+        &self,
+        index: usize,
+        kind: VideoReferenceKind,
+        url: reqwest::Url,
+        maximum: usize,
+        deadline: tokio::time::Instant,
+        cancelled: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<ManagedHostBytes, ServerError> {
+        let mut closing = self.closing.clone();
+        let started = std::time::Instant::now();
+        let span = tracing::info_span!(target: "ferrum_video_jobs", "video_reference", media_index = index, media_kind = ?kind);
+        async {
+            tracing::info!(target: "ferrum_video_jobs", event = "reference_download_started", "video reference download started");
+            let result = tokio::select! {
+                biased;
+                _=closing.changed()=>Err(ServerError::ServiceUnavailable("video service is shutting down".into())),
+                _=cancelled.changed()=>Err(invalid("video preparation cancelled")),
+                result=self.media_urls.download(url, &self.host, maximum, deadline, self.config.upload_idle_timeout)=>result,
+            };
+            tracing::info!(target: "ferrum_video_jobs", event = "reference_download_finished", success = result.is_ok(),
+                bytes = result.as_ref().ok().map(|b| b.len()), elapsed_ms = started.elapsed().as_millis() as u64,
+                "video reference download finished");
+            result
+        }.instrument(span).await
+    }
+}
+
+/// A bounded, parsed request. Reading remote media and probing the codec can
+/// proceed after this request has acquired a durable job identity.
+pub(super) struct Submission {
+    input: ParsedVideo,
+    ingress: Ingress,
+    deadline: tokio::time::Instant,
+}
+impl Submission {
+    pub(super) fn parameters(&self) -> &VideoGenerationParameters {
+        &self.input.parameters
+    }
+
+    pub(super) fn has_remote_reference(&self) -> bool {
+        self.input
+            .media
+            .iter()
+            .any(|source| matches!(source, MediaInput::Url(..)))
+    }
+
+    pub(super) fn preflight(
+        &self,
+        preflight: &ferrum_engine::video_generation::VideoRequestPreflight,
+    ) -> Result<ferrum_engine::video_generation::VideoOutputGeometry, ServerError> {
+        let motion = self.input.motion.as_ref();
+        let anchor = motion.is_some_and(|m| m.continue_motion.is_some());
+        // A continuation anchor follows the ordered references on the wire.
+        let kinds: Vec<_> = self
+            .input
+            .media
+            .iter()
+            .take(self.input.media.len() - usize::from(anchor))
+            .map(MediaInput::kind)
+            .collect();
+        preflight(self.parameters(), motion, &kinds).map_err(invalid)
+    }
+
+    pub(super) async fn resolve(
+        self,
+        cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(VideoGenerationRequest, Arc<OwnedSemaphorePermit>), PreparationError> {
+        let Self {
+            input,
+            ingress,
+            deadline,
+        } = self;
+        let mut references = ingress
+            .resolve_references(input.media, &input.parameters, deadline, cancelled)
+            .await?;
+        let motion_control = input
+            .motion
+            .map(|m| {
+                m.try_map_anchor(|()| {
+                    references
+                        .pop()
+                        .map(|r| r.bytes().clone())
+                        .ok_or_else(|| internal("missing validated motion anchor"))
+                })
+            })
+            .transpose()
+            .map_err(|e| PreparationStage::ReferenceValidation.wrap(e))?;
+        Ok((
+            VideoGenerationRequest {
+                parameters: input.parameters,
+                references,
+                motion_control,
+            },
+            ingress.slot,
+        ))
     }
 }
 

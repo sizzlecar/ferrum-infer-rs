@@ -1,4 +1,5 @@
 use super::*;
+mod preparation;
 mod publication;
 
 pub(super) struct Directory(pub(super) std::path::PathBuf);

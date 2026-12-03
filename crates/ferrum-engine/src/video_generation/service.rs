@@ -58,6 +58,21 @@ impl VideoServiceConfig {
     }
 }
 
+/// A server-generated job identity that can be returned during media preparation
+/// and consumed once when the resolved request enters the worker queue.
+#[derive(Debug)]
+pub struct VideoSubmissionIdentity(RequestCorrelation);
+
+impl VideoSubmissionIdentity {
+    pub fn new(client_attempt_id: Option<Uuid>) -> Self {
+        Self(RequestCorrelation::new(client_attempt_id))
+    }
+
+    pub fn request_id(&self) -> Uuid {
+        self.0.request_id
+    }
+}
+
 pub struct VideoService {
     memory: Option<super::memory::VideoDeviceMemoryProbe>,
     core: Core,
@@ -111,7 +126,15 @@ impl VideoService {
         output: VideoOutputPlan,
         attempt: Option<Uuid>,
     ) -> Result<VideoJob, ServiceError> {
-        let correlation = RequestCorrelation::new(attempt);
+        self.try_submit_with_identity(VideoSubmissionIdentity::new(attempt), request, output)
+    }
+    pub fn try_submit_with_identity(
+        &self,
+        identity: VideoSubmissionIdentity,
+        request: VideoGenerationRequest,
+        output: VideoOutputPlan,
+    ) -> Result<VideoJob, ServiceError> {
+        let correlation = identity.0;
         request
             .validate(self.config.ingress, &self.host, output.spec())
             .map_err(|e| self.core.submission_error(correlation, e))?;

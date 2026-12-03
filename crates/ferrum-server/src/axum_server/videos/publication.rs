@@ -87,18 +87,17 @@ impl Publication {
         let upload = async move {
             // A lost PUT response can leave an object at the deterministic key.
             *state = State::Unconfirmed;
+            let started = Instant::now();
+            let bytes = artifact.encoded_bytes();
+            tracing::info!(target: "ferrum_video_jobs", job_id = %id, event = "publication_started", bytes, "video object upload started");
             let result = storage
-                .put_reopenable(
-                    &object_key(id),
-                    "video/mp4",
-                    artifact.encoded_bytes(),
-                    move || artifact.open(),
-                )
+                .put_reopenable(&object_key(id), "video/mp4", bytes, move || artifact.open())
                 .await;
             let published = match result {
                 Ok(()) => {
                     *state = State::Uploaded(target.clone());
-                    tracing::info!("video object publication succeeded");
+                    tracing::info!(target: "ferrum_video_jobs", job_id = %id, event = "publication_confirmed", bytes,
+                        elapsed_ms = started.elapsed().as_millis() as u64, "video object publication succeeded");
                     Some(target)
                 }
                 Err(error) => {
@@ -106,7 +105,9 @@ impl Publication {
                         at: Instant::now() + delay,
                         delay,
                     };
-                    tracing::warn!(%error, "video object publication pending; retained MP4 available");
+                    tracing::warn!(target: "ferrum_video_jobs", job_id = %id, event = "publication_pending", %error,
+                        elapsed_ms = started.elapsed().as_millis() as u64, retry_in_s = delay.as_secs(),
+                        "video object publication pending; retained MP4 available");
                     None
                 }
             };

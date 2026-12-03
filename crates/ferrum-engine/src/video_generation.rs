@@ -17,7 +17,9 @@ pub mod wan_animate2;
 pub use motion::{VideoAudioPolicy, VideoMotionControl};
 mod output;
 mod pipeline;
-pub use pipeline::{VideoOutputSpecResolver, VideoPipeline};
+pub use pipeline::{
+    VideoOutputGeometry, VideoOutputSpecResolver, VideoPipeline, VideoRequestPreflight,
+};
 mod reference;
 mod request;
 mod service;
@@ -31,5 +33,5 @@ pub use request::{
 };
 pub use service::{
     VideoCancellationHandle, VideoGeneratorOwner, VideoJob, VideoJobError, VideoService,
-    VideoServiceConfig, VideoServiceRun, VideoServiceShutdown,
+    VideoServiceConfig, VideoServiceRun, VideoServiceShutdown, VideoSubmissionIdentity,
 };

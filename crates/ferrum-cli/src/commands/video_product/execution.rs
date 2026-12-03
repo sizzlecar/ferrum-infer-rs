@@ -288,6 +288,7 @@ pub(super) async fn serve(
         .input
         .prepare(config.output, &output.encoder.ffmpeg)?;
     let pipeline = document.open(input)?;
+    let preflight = pipeline.request_preflight();
     let geometry = pipeline.output_spec_resolver();
     let resolve: VideoOutputPlanResolver = Arc::new(move |parameters| {
         let spec = geometry(parameters).map_err(|e| VideoPlanError::Invalid(e.to_string()))?;
@@ -330,6 +331,7 @@ pub(super) async fn serve(
         },
         resolve,
     )
+    .map(|service| service.with_request_preflight(preflight))
     .and_then(|service| match storage {
         Some(store) => service.with_s3(store),
         None => Ok(service),

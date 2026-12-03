@@ -3,6 +3,7 @@ use super::{
     registry::{Snapshot, Status},
     ServerError,
 };
+use ferrum_engine::video_generation::{VideoDurationGeometry, VideoOutputGeometry};
 use ferrum_output::mp4::VideoAudioSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -12,6 +13,8 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Presentation {
     pub sdk: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) queued: bool,
     model: String,
     size: String,
     seconds: String,
@@ -24,17 +27,21 @@ impl Presentation {
         model: &str,
         output: VideoAudioSpec,
         sdk: bool,
-        geometry: ferrum_engine::video_generation::VideoDurationGeometry,
+        geometry: VideoDurationGeometry,
     ) -> Self {
-        let seconds = geometry.seconds(
-            output.frames,
-            ferrum_engine::video_generation::VideoFrameRate {
-                numerator: output.fps_numerator,
-                denominator: output.fps_denominator,
-            },
-        );
+        Self::from_geometry(model, output.into(), sdk, geometry)
+    }
+
+    pub(super) fn from_geometry(
+        model: &str,
+        output: VideoOutputGeometry,
+        sdk: bool,
+        geometry: VideoDurationGeometry,
+    ) -> Self {
+        let seconds = geometry.seconds(output.frames, output.frame_rate);
         Self {
             sdk,
+            queued: false,
             model: model.to_owned(),
             size: format!("{}x{}", output.width, output.height),
             seconds: seconds.to_string(),

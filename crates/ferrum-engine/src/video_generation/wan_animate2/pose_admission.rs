@@ -2,7 +2,10 @@
 use super::assets::{
     WanGeometryProfiles, WanPipelineOptions, WanPoseCacheConfig, WanPoseReadbackLayout,
 };
-use crate::video_generation::VideoGenerationRequest;
+use crate::video_generation::{
+    VideoGenerationParameters, VideoGenerationRequest, VideoMotionControl, VideoOutputGeometry,
+    VideoReferenceKind,
+};
 use anyhow::Result;
 use ferrum_models::wan::animate2::{
     block::X,
@@ -47,16 +50,39 @@ impl WanGeometryProfiles {
         host: &HostMemoryAccount,
     ) -> Result<WanPipelineOptions> {
         let p = &request.parameters;
+        let motion = request.motion_control.as_ref();
+        let geometry = super::WanRequestGeometry::new(p, motion)?;
+        self.for_geometry(base, p, motion, geometry.layout, host)
+    }
+
+    pub(super) fn preflight(
+        &self,
+        base: WanPipelineOptions,
+        p: &VideoGenerationParameters,
+        motion: Option<&VideoMotionControl<()>>,
+        references: &[VideoReferenceKind],
+        maximum_duration: std::time::Duration,
+        host: &HostMemoryAccount,
+    ) -> Result<VideoOutputGeometry> {
+        super::REFERENCE_LIMITS.validate_kinds(references.iter().copied())?;
+        let geometry = super::WanRequestGeometry::new(p, motion)?;
+        geometry.check_duration(maximum_duration)?;
+        self.for_geometry(base, p, motion, geometry.layout, host)?;
+        Ok(geometry.output)
+    }
+
+    fn for_geometry<T>(
+        &self,
+        base: WanPipelineOptions,
+        p: &VideoGenerationParameters,
+        motion: Option<&VideoMotionControl<T>>,
+        layout: Animate2LatentLayout,
+        host: &HostMemoryAccount,
+    ) -> Result<WanPipelineOptions> {
         let options = self.select(base, p.width, p.height, p.num_frames);
         if matches!(options.pose_cache, WanPoseCacheConfig::Off) {
             return Ok(options);
         }
-        let layout = Animate2LatentLayout::from_video(
-            p.width as usize,
-            p.height as usize,
-            p.num_frames as usize,
-        )?;
-        let motion = request.motion_control.as_ref();
         let Some(rows) = options.sampling.maximum_pose_rows(
             layout,
             motion.and_then(|m| m.pose_start_percent).unwrap_or(0.0),
@@ -106,6 +132,7 @@ mod tests {
     use crate::video_generation::{VideoFrameRate, VideoGenerationParameters, VideoMotionControl};
     use ferrum_models::wan::animate2::sampling::WanContextWindow;
     use ferrum_runtime::{HostMemoryClassLimits, HostMemoryLimits};
+    use std::time::Duration;
 
     fn host() -> HostMemoryAccount {
         let limits = HostMemoryLimits::new(
@@ -192,6 +219,59 @@ mod tests {
     }
 
     #[test]
+    fn static_media_geometry_validates_the_pose_interval_refs_and_continuation_trim() {
+        let host = host();
+        let profiles = WanGeometryProfiles::default();
+        let base = WanPipelineOptions {
+            pose_cache: WanPoseCacheConfig::Off,
+            ..Default::default()
+        };
+        let kinds = [VideoReferenceKind::Video, VideoReferenceKind::Image];
+        let mut p = request(480, 832, 5).parameters;
+        let mut motion = VideoMotionControl {
+            continue_motion: Some(()),
+            ..Default::default()
+        };
+        let check = |p: &VideoGenerationParameters,
+                     m: &VideoMotionControl<()>,
+                     k: &[VideoReferenceKind]| {
+            profiles.preflight(base, p, Some(m), k, Duration::from_secs(16), &host)
+        };
+        let geometry = check(&p, &motion, &kinds).unwrap();
+        assert_eq!(geometry.frames, 4);
+        assert!(profiles
+            .preflight(
+                base,
+                &p,
+                Some(&motion),
+                &kinds,
+                Duration::from_millis(200),
+                &host
+            )
+            .is_err());
+        assert_eq!(geometry.frame_rate, p.frame_rate);
+        assert!(check(&p, &motion, &kinds[..1]).is_err());
+        motion.pose_start_percent = Some(0.7);
+        motion.pose_end_percent = Some(0.3);
+        assert!(check(&p, &motion, &kinds).is_err());
+        motion.pose_end_percent = None;
+        motion.pose_strength = Some(11.0);
+        assert!(check(&p, &motion, &kinds)
+            .unwrap_err()
+            .to_string()
+            .contains("pose_strength"));
+        motion.pose_strength = None;
+        p.num_frames = 1;
+        assert!(check(&p, &motion, &kinds).is_err());
+        p.num_frames = 4;
+        assert!(check(&p, &motion, &kinds).is_err());
+        p.num_frames = 5;
+        p.frame_rate.numerator = 25;
+        assert!(check(&p, &motion, &kinds).is_err());
+        assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    }
+
+    #[test]
     fn selected_profile_charges_the_largest_causal_window_with_its_own_storage_layout() {
         let host = host();
         let base = WanPipelineOptions::default();
@@ -233,8 +313,25 @@ mod tests {
                     "width":1024, "height":576, "num_frames":121, "context_window":{"length":9, "overlap":3},
                     "pose_cache":cache, "retain_dit_between_requests":true
                 }])).unwrap();
+                let kinds = [VideoReferenceKind::Image, VideoReferenceKind::Video];
+                let before_media = profiles.preflight(
+                    base,
+                    &input.parameters,
+                    None,
+                    &kinds,
+                    Duration::from_secs(16),
+                    &host,
+                );
                 let decision = profiles.for_request(base, &input, &host);
                 if capacity < needed {
+                    let rejected = before_media
+                        .unwrap_err()
+                        .downcast::<PoseWindowTooLarge>()
+                        .unwrap();
+                    assert_eq!(
+                        (rejected.rows, rejected.needed, rejected.capacity),
+                        (rows, needed, capacity)
+                    );
                     let failure = decision.unwrap_err();
                     let failure = failure.downcast_ref::<PoseWindowTooLarge>().unwrap();
                     assert_eq!(
@@ -242,6 +339,11 @@ mod tests {
                         (rows, needed, capacity)
                     );
                 } else {
+                    let geometry = before_media.unwrap();
+                    assert_eq!(
+                        (geometry.width, geometry.height, geometry.frames),
+                        (1024, 576, 121)
+                    );
                     decision.unwrap();
                 }
             }

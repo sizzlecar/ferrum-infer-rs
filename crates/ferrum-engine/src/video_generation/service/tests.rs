@@ -306,18 +306,37 @@ async fn video_queue_cancellation_refunds_original_ingress_and_output_admission(
     let visits = worker.visits.clone();
     let service =
         VideoService::start_worker(Box::new(worker), config(), host.clone(), None).unwrap();
+    let attempt = Uuid::new_v4();
+    let invalid_identity = VideoSubmissionIdentity::new(Some(attempt));
+    let invalid_id = invalid_identity.request_id();
+    let mut invalid = request(&host, 0);
+    invalid.parameters.width = 0;
+    let rejected = service
+        .try_submit_with_identity(invalid_identity, invalid, output(&spool, &budget))
+        .err()
+        .expect("invalid input rejected before enqueue");
+    let rejected = rejected.correlation().unwrap();
+    assert_eq!(rejected.request_id, invalid_id);
+    assert_eq!(rejected.client_attempt_id, Some(attempt));
     let active = service
         .try_submit(request(&host, 1), output(&spool, &budget))
         .unwrap();
     boundary.recv_timeout(Duration::from_secs(10)).unwrap();
+    let identity = VideoSubmissionIdentity::new(Some(attempt));
+    let expected_id = identity.request_id();
     let queued = service
-        .try_submit(request(&host, 2), output(&spool, &budget))
+        .try_submit_with_identity(identity, request(&host, 2), output(&spool, &budget))
         .unwrap();
+    assert_eq!(queued.correlation().request_id, expected_id);
+    assert_eq!(queued.correlation().client_attempt_id, Some(attempt));
     let cancel = queued.cancellation_handle();
     let waiter = tokio::spawn(queued.wait());
     cancel.cancel();
     assert_eq!(service.snapshot().pending_requests, 0);
-    assert!(waiter.await.unwrap().unwrap_err().is_cancelled());
+    let cancelled = waiter.await.unwrap().unwrap_err();
+    assert!(cancelled.is_cancelled());
+    assert!(matches!(cancelled, VideoJobError::Generation(e)
+        if e.correlation().is_some_and(|c| c.request_id == expected_id)));
     let observed = service.memory_observation(false).unwrap();
     assert!(observed.device.is_none());
     assert_eq!(

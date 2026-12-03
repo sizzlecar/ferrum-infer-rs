@@ -82,6 +82,12 @@ pub(super) fn run<T>(
         "encoded video exceeds declared input capacity"
     );
     let maximum_decoder_pixels = decoder_pixel_limit(config.image)?;
+    // An HTTP preparation span carries the job ID. Per-frame decoder invocations
+    // outside submission do not need these admission diagnostics.
+    let trace_probe = !decode
+        && tracing::Span::current()
+            .metadata()
+            .is_some_and(|metadata| metadata.target() == "ferrum_video_jobs");
     let started = Instant::now();
     let check = || -> Result<()> {
         if cancelled.load(Ordering::Acquire) {
@@ -94,12 +100,19 @@ pub(super) fn run<T>(
     };
     // Shared codec staging is bounded to one source file per owner. Pressure
     // waits for its original owner rather than rejecting another valid input.
+    if trace_probe {
+        tracing::info!(target: "ferrum_video_jobs", event = "codec_wait_started", "video probe waiting for codec");
+    }
     let _serial = loop {
         check()?;
         if let Some(guard) = codec.0.gate.try_lock_for(Duration::from_millis(10)) {
             break guard;
         }
     };
+    if trace_probe {
+        tracing::info!(target: "ferrum_video_jobs", event = "codec_acquired", wait_ms = started.elapsed().as_millis() as u64,
+            "video probe acquired codec");
+    }
     let mut staged = tempfile::NamedTempFile::new_in(&config.staging_directory)?;
     for chunk in encoded.bytes().chunks(64 << 10) {
         check()?;
@@ -133,6 +146,10 @@ pub(super) fn run<T>(
     } else {
         command.args(arguments).arg(staged.path());
     }
+    let probe_started = Instant::now();
+    if trace_probe {
+        tracing::info!(target: "ferrum_video_jobs", event = "probe_started", "ffprobe started");
+    }
     let mut child = ChildOwner(Some(
         command
             .stdin(Stdio::null())
@@ -162,7 +179,7 @@ pub(super) fn run<T>(
         .take()
         .context("missing codec stderr")?;
     let abort = AtomicBool::new(false);
-    thread::scope(|scope| -> Result<T> {
+    let result = thread::scope(|scope| -> Result<T> {
         // This guard also runs if the consumer panics or a reader cannot start.
         let _abort_on_drop = Abort(&abort);
         let abort_signal = &abort;
@@ -222,7 +239,12 @@ pub(super) fn run<T>(
             String::from_utf8_lossy(&stderr)
         );
         Ok(result)
-    })
+    });
+    if trace_probe {
+        tracing::info!(target: "ferrum_video_jobs", event = "probe_finished", elapsed_ms = probe_started.elapsed().as_millis() as u64,
+            success = result.is_ok(), "ffprobe finished");
+    }
+    result
 }
 pub(super) fn read_capped(source: &mut dyn Read, maximum: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();

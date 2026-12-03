@@ -1,0 +1,224 @@
+use super::*;
+use ferrum_engine::video_generation::VideoSubmissionIdentity;
+use std::future::Future;
+use tokio::sync::watch;
+use tracing::Instrument;
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::axum_server::videos) enum PreparationStage {
+    ReferenceDownload,
+    ReferenceValidation,
+    OutputProbe,
+    EngineAdmission,
+}
+
+impl PreparationStage {
+    pub(in crate::axum_server::videos) fn wrap(self, error: ServerError) -> PreparationError {
+        PreparationError { stage: self, error }
+    }
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::ReferenceDownload => "reference_download",
+            Self::ReferenceValidation => "reference_validation",
+            Self::OutputProbe => "output_probe",
+            Self::EngineAdmission => "engine_admission",
+        }
+    }
+}
+
+pub(in crate::axum_server::videos) struct PreparationError {
+    stage: PreparationStage,
+    error: ServerError,
+}
+
+impl std::fmt::Debug for PreparationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparationError")
+            .field("stage", &self.stage)
+            .field("reason", &public_error(&self.error))
+            .finish()
+    }
+}
+
+impl PreparationError {
+    pub(in crate::axum_server::videos) fn into_server_error(self) -> ServerError {
+        self.error
+    }
+    fn into_outcome(self) -> Outcome {
+        Outcome::PreparationFailed(self.stage, public_error(&self.error))
+    }
+}
+
+enum Prepared {
+    Job(VideoJob, Option<&'static str>),
+    Terminal(Outcome),
+}
+
+impl Registry {
+    /// Commit public status and attach the preparation owner before acknowledging this job.
+    /// The caller owns and joins any blocking probes before its preparation future returns.
+    pub(in crate::axum_server::videos) fn accept<Prepare, F, Submit>(
+        self: &Arc<Self>,
+        identity: VideoSubmissionIdentity,
+        slot: Arc<OwnedSemaphorePermit>,
+        seed: u64,
+        presentation: super::super::sdk::Presentation,
+        storage: Option<crate::storage::S3ObjectStore>,
+        prepare: Prepare,
+    ) -> Result<Snapshot, ServerError>
+    where
+        Prepare: FnOnce(VideoSubmissionIdentity, watch::Receiver<bool>) -> F + Send + 'static,
+        F: Future<Output = Result<Submit, PreparationError>> + Send + 'static,
+        Submit: FnOnce() -> Result<VideoJob, ServiceError> + Send + 'static,
+    {
+        if let Some(storage) = &storage {
+            self.start_publication_recovery(storage.clone());
+        }
+        let id = identity.request_id();
+        let snapshot = Snapshot {
+            id,
+            status: Status::Queued,
+            created_at: chrono::Utc::now().timestamp(),
+            finished_at: None,
+            seed,
+            presentation: Some(presentation),
+            cancel_requested: false,
+            delete_requested: false,
+            error: None,
+            encoded_bytes: None,
+            url: None,
+            object: storage.as_ref().map(|_| ObjectPublication::Pending),
+        };
+        let (signal, cancelled) = watch::channel(false);
+        let mut state = self.state();
+        self.accepting(&state)?;
+        if let Err(error) = self.store.write(&snapshot) {
+            state.drain_error = Some(format!("video acceptance persistence failed: {error}"));
+            return Err(internal("video acceptance could not be persisted"));
+        }
+        tracing::info!(target: "ferrum_video_jobs", job_id=%id, event="queued", "video job accepted");
+        state.entries.insert(
+            id,
+            Entry {
+                publication: Default::default(),
+                timing: Default::default(),
+                snapshot: snapshot.clone(),
+                cancel: Some(CancellationOwner::Preparing(signal)),
+                outcome: None,
+                _slot: Some(slot),
+            },
+        );
+        let jobs = self.clone();
+        let span = tracing::info_span!(target:"ferrum_video_jobs","video_preparation",job_id=%id);
+        let task = async move {
+            let work = async {
+                if *cancelled.borrow() {
+                    return Outcome::Finished(Err(VideoJobError::Cancelled));
+                }
+                let submit = match prepare(identity, cancelled).await {
+                    Ok(submit) => submit,
+                    Err(error) => return error.into_outcome(),
+                };
+                let registry = jobs.clone();
+                let prepared =
+                    tokio::task::spawn_blocking(move || registry.install_prepared(id, submit))
+                        .await;
+                match prepared {
+                    Ok(Prepared::Job(job, rejected)) => {
+                        let outcome = Outcome::Finished(job.wait().await);
+                        if let Some(reason) = rejected {
+                            if !outcome.requires_retention() {
+                                return Outcome::PreparationFailed(
+                                    PreparationStage::EngineAdmission,
+                                    reason,
+                                );
+                            }
+                        }
+                        outcome
+                    }
+                    Ok(Prepared::Terminal(outcome)) => outcome,
+                    Err(join) if join.is_panic() => Outcome::Panicked {
+                        _payload: join.into_panic(),
+                    },
+                    Err(_) => Outcome::PreparationFailed(
+                        PreparationStage::EngineAdmission,
+                        "video preparation interrupted",
+                    ),
+                }
+            };
+            let outcome = match AssertUnwindSafe(work).catch_unwind().await {
+                Ok(outcome) => outcome,
+                Err(_payload) => Outcome::Panicked { _payload },
+            };
+            jobs.finish_and_publish(id, outcome, storage.as_ref()).await;
+        };
+        state.tasks.push(tokio::spawn(task.instrument(span)));
+        Ok(snapshot)
+    }
+
+    fn install_prepared(
+        &self,
+        id: Uuid,
+        submit: impl FnOnce() -> Result<VideoJob, ServiceError>,
+    ) -> Prepared {
+        let mut state = self.state();
+        let entry = &state.entries[&id];
+        if state.closing || entry.snapshot.cancel_requested || entry.snapshot.delete_requested {
+            return Prepared::Terminal(Outcome::Finished(Err(VideoJobError::Cancelled)));
+        }
+        if self.accepting(&state).is_err() {
+            return Prepared::Terminal(Outcome::PreparationFailed(
+                PreparationStage::EngineAdmission,
+                "video service unavailable",
+            ));
+        }
+        let job = match submit() {
+            Ok(job) => job,
+            Err(error) => {
+                return Prepared::Terminal(
+                    PreparationStage::EngineAdmission
+                        .wrap(service_error(error))
+                        .into_outcome(),
+                )
+            }
+        };
+        let entry = state
+            .entries
+            .get_mut(&id)
+            .expect("queued job owns its worker");
+        entry.cancel = Some(CancellationOwner::Running(job.cancellation_handle()));
+        entry.snapshot.status = Status::InProgress;
+        let rejected = if job.correlation().request_id != id {
+            state.drain_error =
+                Some("engine returned a different video submission identity".into());
+            Some("video submission identity mismatch")
+        } else if let Err(error) = self.store.write(&entry.snapshot) {
+            state.drain_error = Some(format!("video job persistence failed: {error}"));
+            Some("video submission could not be persisted")
+        } else {
+            None
+        };
+        if rejected.is_some() {
+            job.cancel();
+        } else {
+            tracing::info!(target:"ferrum_video_jobs",job_id=%id,event="engine_admitted","prepared video entered engine");
+        }
+        // Even a rejected transition must join the original encoder and retain a failed owner.
+        Prepared::Job(job, rejected)
+    }
+}
+
+// Never persist access URLs, arbitrary decoder messages, or request bodies.
+fn public_error(error: &ServerError) -> &'static str {
+    match error {
+        ServerError::InvalidRequest { .. }
+        | ServerError::UnsupportedFeature { .. }
+        | ServerError::ContextLengthExceeded(_) => {
+            "video input is invalid or could not be prepared"
+        }
+        ServerError::RequestTimeout(_) => "video input preparation timed out",
+        ServerError::CapacityExceeded(_) => "video preparation or generation capacity exhausted",
+        ServerError::ServiceUnavailable(_) => "video service unavailable during preparation",
+        ServerError::InternalError(_) => "video input preparation failed",
+    }
+}

@@ -824,6 +824,7 @@ pub(crate) fn worker_loop<R: ServiceRequest, O: Send + 'static>(
             for (batch_index, job) in batch.into_iter().enumerate() {
                 if prepared.is_ok() {
                     job.request.record_admission(AdmissionTiming {
+                        correlation: job.trace.correlation,
                         batch_index,
                         batch_size,
                         queue_wait_us: u64::try_from(

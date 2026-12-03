@@ -17,8 +17,9 @@ pub mod vae;
 mod window_registration;
 
 use super::{
-    VideoAudioPolicy, VideoGenerationRequest, VideoGeometryDefaults, VideoMotionControl,
-    VideoReference, VideoReferenceLimits,
+    VideoAudioPolicy, VideoFrameRate, VideoGenerationParameters, VideoGenerationRequest,
+    VideoGeometryDefaults, VideoMotionControl, VideoOutputGeometry, VideoReference,
+    VideoReferenceLimits,
 };
 use anyhow::{ensure, Context, Result};
 use ferrum_models::{
@@ -62,6 +63,86 @@ fn validate_strengths<T>(motion: &VideoMotionControl<T>) -> Result<()> {
     Ok(())
 }
 
+/// The same temporal span is used for static admission and real driving media.
+struct WanRequestGeometry {
+    layout: Animate2LatentLayout,
+    segment: VideoSegmentRequest,
+    output: VideoOutputGeometry,
+}
+impl WanRequestGeometry {
+    fn check_duration(&self, limit: std::time::Duration) -> Result<()> {
+        ensure!(
+            u128::from(self.segment.output_frames) * 1_000_000_000
+                <= limit
+                    .as_nanos()
+                    .saturating_mul(u128::from(self.segment.output_fps)),
+            "video segment exceeds configured duration"
+        );
+        Ok(())
+    }
+
+    fn new<T>(
+        p: &VideoGenerationParameters,
+        motion: Option<&VideoMotionControl<T>>,
+    ) -> Result<Self> {
+        if let Some(m) = motion {
+            validate_strengths(m)?;
+            m.validate(true, usize::MAX)?;
+        }
+        ensure!(
+            p.frame_rate.denominator > 0
+                && u64::from(p.frame_rate.numerator) == 24 * u64::from(p.frame_rate.denominator),
+            "Animate-2 requires 24 fps"
+        );
+        let layout = Animate2LatentLayout::from_video(
+            p.width as usize,
+            p.height as usize,
+            p.num_frames as usize,
+        )?;
+        let overlap = u32::from(motion.is_some_and(|m| m.continue_motion.is_some()));
+        ensure!(
+            p.num_frames > overlap,
+            "continuation requires at least one new frame"
+        );
+        let segment = VideoSegmentRequest {
+            source_frame_offset: motion.map_or(0, |m| m.video_frame_offset),
+            overlap_source_frames: overlap,
+            output_fps: 24,
+            output_frames: p.num_frames,
+            trim_output_frames: overlap,
+        };
+        let output = VideoOutputGeometry {
+            width: p.width,
+            height: p.height,
+            frames: u64::from(segment.output_frames - segment.trim_output_frames),
+            frame_rate: VideoFrameRate {
+                numerator: segment.output_fps,
+                denominator: 1,
+            },
+        };
+        // Output sizing must work even when driving audio has not been inspected.
+        output_spec(output, None)
+            .rgb_bytes()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(Self {
+            layout,
+            segment,
+            output,
+        })
+    }
+}
+
+fn output_spec(geometry: VideoOutputGeometry, audio: Option<AudioTrackSpec>) -> VideoAudioSpec {
+    VideoAudioSpec {
+        width: geometry.width,
+        height: geometry.height,
+        frames: geometry.frames,
+        fps_numerator: geometry.frame_rate.numerator,
+        fps_denominator: geometry.frame_rate.denominator,
+        audio,
+    }
+}
+
 pub struct WanMediaPlan {
     reference: ManagedHostBytes,
     continuation: Option<ManagedHostBytes>,
@@ -78,37 +159,17 @@ impl WanMediaPlan {
         cancelled: &AtomicBool,
     ) -> Result<Self> {
         let motion = request.motion_control.as_ref();
-        if let Some(motion) = motion {
-            validate_strengths(motion)?;
-        }
-        let p = &request.parameters;
-        ensure!(
-            p.frame_rate.denominator > 0
-                && u64::from(p.frame_rate.numerator) == 24 * u64::from(p.frame_rate.denominator),
-            "Animate-2 requires 24 fps"
-        );
-        let layout = Animate2LatentLayout::from_video(
-            p.width as usize,
-            p.height as usize,
-            p.num_frames as usize,
-        )?;
+        let geometry = WanRequestGeometry::new(&request.parameters, motion)?;
+        geometry.check_duration(codec.config().maximum_duration)?;
         let (reference, driving) = match request.references.as_slice() {
             [VideoReference::Image(i), VideoReference::Video(v)]
             | [VideoReference::Video(v), VideoReference::Image(i)] => (i, v),
             _ => anyhow::bail!("Animate-2 requires one reference image and one driving video"),
         };
         let continuation = request.continuation_frame().cloned();
-        let overlap = u32::from(continuation.is_some());
-        let segment = VideoSegmentRequest {
-            source_frame_offset: motion.map_or(0, |m| m.video_frame_offset),
-            overlap_source_frames: overlap,
-            output_fps: 24,
-            output_frames: p.num_frames,
-            trim_output_frames: overlap,
-        };
         let driving = codec.inspect_segment_with_tail(
             driving.clone(),
-            segment,
+            geometry.segment,
             VideoSegmentTail::HoldLast,
             cancelled,
         )?;
@@ -128,21 +189,17 @@ impl WanMediaPlan {
         } else {
             None
         };
-        let output = VideoAudioSpec {
-            width: p.width,
-            height: p.height,
-            frames: span.effective_frames().len() as u64,
-            fps_numerator: 24,
-            fps_denominator: 1,
-            audio,
-        };
-        output.rgb_bytes().map_err(|e| anyhow::anyhow!("{e}"))?;
+        ensure!(
+            geometry.output.frames == span.effective_frames().len() as u64,
+            "driving segment differs from requested output frame span"
+        );
+        let output = output_spec(geometry.output, audio);
         output.pcm_bytes().map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(Self {
             reference: reference.clone(),
             continuation,
             driving,
-            layout,
+            layout: geometry.layout,
             output,
         })
     }

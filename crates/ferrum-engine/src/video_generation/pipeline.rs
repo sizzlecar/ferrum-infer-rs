@@ -1,5 +1,6 @@
 use super::{
-    RawVideoOutput, VideoGenerationRequest, VideoOutputPlan, VideoService, VideoServiceConfig,
+    RawVideoOutput, VideoFrameRate, VideoGenerationParameters, VideoGenerationRequest,
+    VideoMotionControl, VideoOutputPlan, VideoReferenceKind, VideoService, VideoServiceConfig,
     VideoServiceRun,
 };
 use crate::iterative_service::{BatchWorker, ServiceError};
@@ -11,6 +12,39 @@ use std::sync::Arc;
 pub type VideoOutputSpecResolver =
     Arc<dyn Fn(&VideoGenerationRequest) -> anyhow::Result<VideoAudioSpec> + Send + Sync>;
 
+/// Output known before fetching any media or selecting an audio track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoOutputGeometry {
+    pub width: u32,
+    pub height: u32,
+    pub frames: u64,
+    pub frame_rate: VideoFrameRate,
+}
+impl From<VideoAudioSpec> for VideoOutputGeometry {
+    fn from(spec: VideoAudioSpec) -> Self {
+        Self {
+            width: spec.width,
+            height: spec.height,
+            frames: spec.frames,
+            frame_rate: VideoFrameRate {
+                numerator: spec.fps_numerator,
+                denominator: spec.fps_denominator,
+            },
+        }
+    }
+}
+
+/// A model family's static admission check. The unit anchor denotes its presence.
+pub type VideoRequestPreflight = Arc<
+    dyn Fn(
+            &VideoGenerationParameters,
+            Option<&VideoMotionControl<()>>,
+            &[VideoReferenceKind],
+        ) -> anyhow::Result<VideoOutputGeometry>
+        + Send
+        + Sync,
+>;
+
 /// A loaded family supplies the original worker, Host account and output planner.
 pub struct VideoPipeline {
     pub(super) memory: super::memory::VideoDeviceMemoryProbe,
@@ -18,6 +52,7 @@ pub struct VideoPipeline {
         Box<dyn BatchWorker<Request = VideoGenerationRequest, Output = RawVideoOutput>>,
     pub(super) host: HostMemoryAccount,
     pub(super) resolver: VideoOutputSpecResolver,
+    pub(super) preflight: VideoRequestPreflight,
 }
 impl VideoPipeline {
     pub fn host_account(&self) -> &HostMemoryAccount {
@@ -25,6 +60,9 @@ impl VideoPipeline {
     }
     pub fn output_spec_resolver(&self) -> VideoOutputSpecResolver {
         self.resolver.clone()
+    }
+    pub fn request_preflight(&self) -> VideoRequestPreflight {
+        self.preflight.clone()
     }
     pub async fn run(
         self,

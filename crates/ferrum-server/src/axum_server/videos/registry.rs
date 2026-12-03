@@ -17,6 +17,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod preparation;
+pub(super) use preparation::{PreparationError, PreparationStage};
 mod store;
 pub(super) use store::Artifact;
 
@@ -57,10 +59,24 @@ struct Entry {
     publication: super::publication::Publication,
     timing: CancellationTiming,
     snapshot: Snapshot,
-    cancel: Option<VideoCancellationHandle>,
+    cancel: Option<CancellationOwner>,
     outcome: Option<Outcome>,
     // Only live work and unreaped/panicked owners retain active admission.
     _slot: Option<Arc<OwnedSemaphorePermit>>,
+}
+enum CancellationOwner {
+    Preparing(tokio::sync::watch::Sender<bool>),
+    Running(VideoCancellationHandle),
+}
+impl CancellationOwner {
+    fn cancel(&self) {
+        match self {
+            Self::Preparing(signal) => {
+                signal.send_replace(true);
+            }
+            Self::Running(handle) => handle.cancel(),
+        }
+    }
 }
 impl Entry {
     fn artifact(&self) -> Option<&Artifact> {
@@ -76,6 +92,7 @@ impl Entry {
 }
 enum Outcome {
     Finished(Result<VideoGenerationResult, VideoJobError>),
+    PreparationFailed(PreparationStage, &'static str),
     Stored(Artifact),
     Retired,
     Panicked { _payload: Box<dyn Any + Send> },
@@ -89,6 +106,7 @@ impl Outcome {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Status {
+    Queued,
     InProgress,
     Completed,
     Failed,
@@ -187,6 +205,13 @@ impl Registry {
     pub fn available_slots(&self) -> usize {
         self.slots.available_permits()
     }
+    pub fn preparing_jobs(&self) -> usize {
+        self.state()
+            .entries
+            .values()
+            .filter(|entry| entry.snapshot.status == Status::Queued)
+            .count()
+    }
     pub fn retained_jobs(&self) -> usize {
         self.state()
             .entries
@@ -268,26 +293,17 @@ impl Registry {
                 publication: Default::default(),
                 snapshot: snapshot.clone(),
                 timing: Default::default(),
-                cancel: Some(cancel),
+                cancel: Some(CancellationOwner::Running(cancel)),
                 outcome: None,
                 _slot: Some(slot),
             },
         );
         let registry = self.clone();
         state.tasks.push(tokio::spawn(async move {
-            let result = AssertUnwindSafe(job.wait()).catch_unwind().await;
-            let waiter_terminal = Instant::now();
-            let outcome = match result {
+            let outcome = match AssertUnwindSafe(job.wait()).catch_unwind().await {
                 Ok(result) => Outcome::Finished(result),
                 Err(_payload) => Outcome::Panicked { _payload },
             };
-            if matches!(&outcome, Outcome::Finished(Err(e)) if e.is_cancelled())
-                && !outcome.requires_retention()
-            {
-                if let Some(entry) = registry.state().entries.get_mut(&id) {
-                    entry.timing.cancelled_waiter = Some(waiter_terminal);
-                }
-            }
             registry
                 .finish_and_publish(id, outcome, storage.as_ref())
                 .await;
@@ -301,6 +317,13 @@ impl Registry {
         outcome: Outcome,
         storage: Option<&crate::storage::S3ObjectStore>,
     ) {
+        if matches!(&outcome, Outcome::Finished(Err(e)) if e.is_cancelled())
+            && !outcome.requires_retention()
+        {
+            if let Some(entry) = self.state().entries.get_mut(&id) {
+                entry.timing.cancelled_waiter = Some(Instant::now());
+            }
+        }
         let upload = storage.is_some() && matches!(outcome, Outcome::Finished(Ok(_)));
         let registry = self.clone();
         let completed = tokio::task::spawn_blocking(move || {
@@ -428,10 +451,22 @@ impl Registry {
     ) {
         let mut state = self.state();
         let closing = state.closing;
+        let preparation_error = match &outcome {
+            Outcome::PreparationFailed(stage, reason) => Some((*stage, *reason)),
+            _ => None,
+        };
         let entry = state
             .entries
             .get_mut(&id)
             .expect("live video job cannot be removed before completion");
+        let outcome = if matches!(outcome, Outcome::PreparationFailed(..))
+            && entry.snapshot.cancel_requested
+        {
+            entry.timing.cancelled_waiter = Some(Instant::now());
+            Outcome::Finished(Err(VideoJobError::Cancelled))
+        } else {
+            outcome
+        };
         entry.snapshot.finished_at = Some(chrono::Utc::now().timestamp());
         if let Some((seed, bytes)) = result_details {
             entry.snapshot.status = Status::Completed;
@@ -453,6 +488,10 @@ impl Registry {
                         entry.snapshot.error =
                             Some("video generation interrupted by server shutdown".into());
                     }
+                }
+                Outcome::PreparationFailed(stage, message) => {
+                    entry.snapshot.status = Status::Failed;
+                    entry.snapshot.error = Some(format!("{}: {message}", stage.name()));
                 }
                 Outcome::Finished(Err(error)) => {
                     tracing::error!(job_id=%id, %error, "video job failed");
@@ -488,6 +527,14 @@ impl Registry {
             );
             state.drain_error = Some(format!("video completion persistence failed: {error}"));
             return;
+        }
+        if let Some((stage, reason)) =
+            preparation_error.filter(|_| entry.snapshot.status == Status::Failed)
+        {
+            tracing::warn!(target:"ferrum_video_jobs", job_id=%id, event="preparation_failed", stage=stage.name(), reason, "video preparation failed");
+        }
+        if entry.artifact().is_some() {
+            tracing::info!(target:"ferrum_video_jobs", job_id=%id, event="mp4_ready", encoded_bytes=entry.snapshot.encoded_bytes, "completed MP4 is available");
         }
         if remove {
             let elapsed = (entry.snapshot.status == Status::Cancelled)

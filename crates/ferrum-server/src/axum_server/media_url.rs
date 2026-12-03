@@ -74,10 +74,19 @@ impl MediaUrlPolicy {
         maximum: usize,
         idle: Duration,
     ) -> Result<ManagedHostBytes, ServerError> {
+        let trace_job = tracing::Span::current()
+            .metadata()
+            .is_some_and(|metadata| metadata.target() == "ferrum_video_jobs");
         for hop in 0..=MAX_REDIRECTS {
+            let started = Instant::now();
             let response = timeout(idle, self.connect(&url))
                 .await
                 .map_err(|_| timed_out())??;
+            if trace_job {
+                tracing::info!(target: "ferrum_video_jobs", event = "reference_http_headers", hop,
+                    http_status = response.status().as_u16(), elapsed_ms = started.elapsed().as_millis() as u64,
+                    "remote media response headers received");
+            }
             match response.status() {
                 StatusCode::MOVED_PERMANENTLY
                 | StatusCode::FOUND

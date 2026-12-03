@@ -194,6 +194,17 @@ impl Store {
                 "invalid video job record identity"
             );
             let mut snapshot = record.snapshot;
+            if snapshot
+                .presentation
+                .as_mut()
+                .is_some_and(|m| std::mem::take(&mut m.queued))
+            {
+                ensure!(
+                    snapshot.status == Status::InProgress,
+                    "invalid queued video status"
+                );
+                snapshot.status = Status::Queued;
+            }
             snapshot.object = snapshot
                 .presentation
                 .as_mut()
@@ -244,7 +255,7 @@ impl Store {
                 snapshot.status = Status::Completed;
                 snapshot.finished_at = Some(chrono::Utc::now().timestamp());
                 self.write(&snapshot)?;
-            } else if snapshot.status == Status::InProgress {
+            } else if matches!(snapshot.status, Status::Queued | Status::InProgress) {
                 remove_if_exists(&self.path(id, "mp4"))?;
                 snapshot.status = Status::Failed;
                 snapshot.finished_at = Some(chrono::Utc::now().timestamp());
@@ -269,6 +280,15 @@ impl Store {
             version: 1,
             snapshot: snapshot.clone(),
         };
+        if record.snapshot.status == Status::Queued {
+            let meta = record
+                .snapshot
+                .presentation
+                .as_mut()
+                .context("queued video has no request metadata")?;
+            meta.queued = true;
+            record.snapshot.status = Status::InProgress;
+        }
         if let Some(meta) = &mut record.snapshot.presentation {
             meta.publication = snapshot.object.clone();
         }

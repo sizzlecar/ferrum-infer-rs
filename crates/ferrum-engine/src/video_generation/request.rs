@@ -206,6 +206,15 @@ impl ServiceRequest for VideoGenerationRequest {
                     .saturating_mul(std::mem::size_of::<VideoReference>()),
             )
     }
+    fn record_admission(&self, timing: crate::iterative_service::AdmissionTiming) {
+        timing.record(self.kind());
+        tracing::info!(target: "ferrum_video_jobs",
+            job_id = %timing.correlation.request_id, event = "worker_started",
+            wait_ms = timing.queue_and_prepare_us / 1000,
+            queue_wait_ms = timing.queue_wait_us / 1000,
+            preparation_ms = timing.preparation_us / 1000,
+            "video worker execution started");
+    }
     fn kind(&self) -> &'static str {
         "video"
     }

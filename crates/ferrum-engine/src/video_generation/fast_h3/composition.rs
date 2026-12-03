@@ -1,5 +1,6 @@
 //! Original FastH3 stages on one Core runtime and serial actor. The existing
 //! iterative service owns membership, cancellation, completion and shutdown.
+pub use super::output_spec::FastH3OutputSpecResolver;
 use super::{
     assets::FastH3Assets,
     cuda::{FastH3CudaComposition, FastH3CudaConfig},
@@ -15,14 +16,13 @@ use crate::{
         VideoServiceConfig, VideoServiceRun,
     },
 };
-use anyhow::{ensure, Context};
 use ferrum_execution::{
     component::ComponentInitializationConfig, TensorExecutorConfig, TensorSerialActor,
 };
 use ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime;
 use ferrum_models::fast_h3::{vsa::*, *};
 use ferrum_models::spatial_tiles::SpatialTileBatch;
-use ferrum_output::mp4::{AudioTrackSpec, VideoAudioSpec};
+use ferrum_output::mp4::VideoAudioSpec;
 use ferrum_runtime::*;
 use std::{
     any::Any,
@@ -45,59 +45,6 @@ type Worker = dyn BatchWorker<
     Request = VideoGenerationRequest,
     Output = crate::video_generation::RawVideoOutput,
 >;
-
-/// Pure output geometry survives transfer of the pipeline into its service.
-/// It owns no runtime, weight installation, native plan or request payload.
-#[derive(Clone)]
-pub struct FastH3OutputSpecResolver {
-    width: u32,
-    height: u32,
-    frames: u32,
-    audio_sample_rate: u32,
-    audio_hop: u64,
-}
-impl FastH3OutputSpecResolver {
-    pub fn resolve(
-        &self,
-        parameters: &VideoGenerationParameters,
-    ) -> anyhow::Result<VideoAudioSpec> {
-        let geometry = self.geometry(parameters)?;
-        let spec = VideoAudioSpec {
-            width: parameters.width,
-            height: parameters.height,
-            frames: geometry.aligned_frames() as u64,
-            fps_numerator: 24,
-            fps_denominator: 1,
-            audio: Some(AudioTrackSpec {
-                sample_rate: self.audio_sample_rate,
-                sample_frames: (geometry.audio_latents_per_channel() as u64)
-                    .checked_mul(self.audio_hop)
-                    .context("audio output extent overflow")?,
-            }),
-        };
-        spec.rgb_bytes()
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        spec.pcm_bytes()
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        Ok(spec)
-    }
-    fn geometry(&self, p: &VideoGenerationParameters) -> anyhow::Result<FastH3VideoGeometry> {
-        ensure!(
-            p.width <= self.width && p.height <= self.height && p.num_frames <= self.frames,
-            "video exceeds the declared pipeline geometry limits"
-        );
-        ensure!(
-            p.frame_rate.denominator > 0
-                && u64::from(p.frame_rate.numerator) == 24 * u64::from(p.frame_rate.denominator),
-            "original FastH3 pipeline requires 24 fps"
-        );
-        let geometry =
-            FastH3VideoGeometry::new(p.width as usize, p.height as usize, p.num_frames as usize)?;
-        ensure!(geometry.aligned_frames() == p.num_frames as usize,
-            "FastH3 frame count must already follow 5 + 17*n; resolve the requested duration explicitly");
-        Ok(geometry)
-    }
-}
 
 /// Construction may already have submitted cold Time work. Retained variants
 /// preserve the original failure together with its actor and runtime owner.
@@ -244,10 +191,12 @@ impl FastH3Pipeline {
     }
     pub fn into_video_pipeline(self) -> crate::video_generation::VideoPipeline {
         let resolver = self.resolver;
+        let preflight = resolver.clone();
         crate::video_generation::VideoPipeline {
             worker: self.worker,
             memory: self.memory,
             host: self.host,
+            preflight: Arc::new(move |p, motion, kinds| preflight.preflight(p, motion, kinds)),
             resolver: Arc::new(move |request| resolver.resolve(&request.parameters)),
         }
     }

@@ -10,6 +10,8 @@ pub mod conditioning;
 pub mod cuda;
 pub mod decode;
 pub mod denoising;
+#[cfg(any(feature = "cuda-fast-h3", test))]
+mod output_spec;
 #[cfg(feature = "cuda-fast-h3")]
 mod worker;
 

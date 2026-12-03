@@ -631,13 +631,21 @@ async fn multipart_form_dispatches_reference_urls_to_the_same_host_backing() {
     ingress.media_urls = media_url::MediaUrlPolicy::default()
         .with_trusted_endpoint(&endpoint)
         .unwrap();
+    let request = sdk_image_form(&endpoint.join("ref.png").unwrap());
+    let (job, slot) = ingress.read(request).await.unwrap();
+    assert_eq!(job.parameters.seed, 17);
+    assert_eq!(job.references[0].bytes().bytes(), png);
+    assert!(host.owns(job.references[0].bytes()));
+    drop((job, slot, signal));
+    assert_eq!(slots.available_permits(), 1);
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+fn sdk_image_form(url: &reqwest::Url) -> Request<axum::body::Body> {
     let mut body = Vec::new();
     for (field, value) in [
         ("prompt", "lake"),
-        (
-            "input_reference[image_url]",
-            endpoint.join("ref.png").unwrap().as_str(),
-        ),
+        ("input_reference[image_url]", url.as_str()),
         ("seed", "17"),
     ] {
         body.extend_from_slice(
@@ -648,15 +656,10 @@ async fn multipart_form_dispatches_reference_urls_to_the_same_host_backing() {
         );
     }
     body.extend_from_slice(b"--wire-123--\r\n");
-    let request = Request::builder()
+    Request::post("/v1/videos")
         .header("content-type", "multipart/form-data; boundary=\"wire-123\"")
         .body(axum::body::Body::from(body))
-        .unwrap();
-    let (job, slot) = ingress.read(request).await.unwrap();
-    assert_eq!(job.parameters.seed, 17);
-    assert_eq!(job.references[0].bytes().bytes(), png);
-    assert!(host.owns(job.references[0].bytes()));
-    drop((job, slot, signal));
-    assert_eq!(slots.available_permits(), 1);
-    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+        .unwrap()
 }
+
+mod queued_download;

@@ -135,6 +135,8 @@ Poll `GET /v1/videos/{id}` until the status is `completed`, then download `GET /
 
 Install `openai==2.41.1`. Set `FERRUM_BASE_URL` to the Ferrum service URL including `/v1` (for the command above, `http://127.0.0.1:8092/v1`). Load `FERRUM_API_KEY` from the service's separate bearer-key configuration, `server.api_key`. The S3 credentials in `server.s3` stay on the server.
 
+For SDK submissions and JSON submissions with remote references, Ferrum reads the request body, checks the model parameters and capacity, and persists a `queued` job before retrieving the media. Use the returned ID to poll or cancel immediately. The job enters `in_progress` after media validation and admission to the inference queue. A reference download or probe failure appears on that same job. The HTTP status for an accepted SDK request is 200. The JSON endpoint returns 202.
+
 Set `REFERENCE_IMAGE_URL` to an HTTPS URL for a character PNG and `DRIVING_VIDEO_URL` to an HTTPS URL for a driving video, for example `https://media.example.com/character.png` and `https://media.example.com/driving.mp4` on your own media host. Ferrum downloads both inputs. The example uses a 10-second driving clip from the beginning and the 1024 × 576 landscape profile at 24 fps on the 5090. Wan includes both endpoints of a five-second interval, giving 121 output frames.
 
 ```python
@@ -181,6 +183,14 @@ with OpenAI(
 SDK 2.41.1 processes the named `input_reference` argument as a file upload. Putting the image URL object in `extra_body` sends the `input_reference[image_url]` multipart field. Use the served Wan model ID and one of its supported geometries. The SDK's Sora model, size and duration literals describe OpenAI's hosted service.
 
 Ferrum retains the encoded MP4 locally before publishing it to S3. After publication, the completed job includes the S3 download link in its top-level `url`. If object storage is temporarily unavailable, the job can still complete and the SDK can download the retained bytes using the authenticated `GET /v1/videos/{id}/content` route. The server retries publication in the background while the artifact is retained. Retrieve the same job after publication to obtain its download link.
+
+To trace a submission in production, include `ferrum_video_jobs=info` in the service's `RUST_LOG` filter. Each job records submission time, reference download start and completion, time waiting for the codec, probe duration, engine admission, execution wait, local MP4 completion and object publication. Filter by the job UUID, for example:
+
+```sh
+journalctl --user -u ferrum-wan-video.service --since today --no-pager | rg -F "$JOB_ID"
+```
+
+In `/health`, `videos.preparing_jobs` counts accepted jobs whose references or output plans are being prepared. `videos.scheduler.pending_requests` counts jobs in the engine queue. Both contribute to the overall admission and resource accounting.
 
 Each video PUT can make up to three attempts on a connection failure, timeout, or retryable HTTP response. Ferrum reopens the same retained file from byte zero for each attempt. Set `server.s3.request_timeout_seconds` to adjust the time available for one S3 HTTP request (default 300 seconds).
 

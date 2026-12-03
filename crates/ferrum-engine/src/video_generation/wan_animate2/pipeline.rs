@@ -11,7 +11,7 @@ use crate::{
     iterative_service::{BatchError, GeneratorError},
     video_generation::{
         conditioning::ConditioningFailure, worker::*, RawVideoOutput, VideoCudaRuntimeConfig,
-        VideoGenerationRequest, VideoPipeline,
+        VideoGenerationRequest, VideoPipeline, VideoRequestPreflight,
     },
 };
 use anyhow::{Context, Result};
@@ -185,6 +185,12 @@ pub fn open_with_profiles(
     let memory =
         crate::video_generation::cuda::VideoCudaRuntime::memory_probe(&cuda, |c| &c.device);
     let inspect_codec = codec.clone();
+    let maximum_duration = codec.config().maximum_duration;
+    let static_profiles = profiles.clone();
+    let preflight_host = host.clone();
+    let preflight: VideoRequestPreflight = Arc::new(move |p, motion, kinds| {
+        static_profiles.preflight(options, p, motion, kinds, maximum_duration, &preflight_host)
+    });
     let request_profiles = profiles.clone();
     let inspect_host = host.clone();
     let resolver = Arc::new(move |request: &VideoGenerationRequest| {
@@ -198,5 +204,6 @@ pub fn open_with_profiles(
         memory,
         host,
         resolver,
+        preflight,
     })
 }

@@ -101,11 +101,7 @@ pub trait ServiceRequest: Send + 'static {
     fn admission_bytes(&self) -> usize;
     fn kind(&self) -> &'static str;
     fn record_admission(&self, timing: AdmissionTiming) {
-        tracing::debug!(target: "ferrum_engine::iterative_service::timing",
-            request_kind = self.kind(), batch_index = timing.batch_index,
-            batch_size = timing.batch_size, queue_wait_us = timing.queue_wait_us,
-            queue_and_prepare_us = timing.queue_and_prepare_us,
-            preparation_us = timing.preparation_us, "request admitted to execution");
+        timing.record(self.kind());
     }
 }
 
@@ -113,11 +109,22 @@ pub trait ServiceRequest: Send + 'static {
 /// with the request adapter, which may record its own stable observation schema.
 #[derive(Clone, Copy, Debug)]
 pub struct AdmissionTiming {
+    pub correlation: RequestCorrelation,
     pub batch_index: usize,
     pub batch_size: usize,
     pub queue_wait_us: u64,
     pub queue_and_prepare_us: u64,
     pub preparation_us: u64,
+}
+
+impl AdmissionTiming {
+    pub(crate) fn record(&self, kind: &'static str) {
+        tracing::debug!(target: "ferrum_engine::iterative_service::timing",
+            request_kind = kind, batch_index = self.batch_index,
+            batch_size = self.batch_size, queue_wait_us = self.queue_wait_us,
+            queue_and_prepare_us = self.queue_and_prepare_us,
+            preparation_us = self.preparation_us, "request admitted to execution");
+    }
 }
 
 fn host_admission_error(error: ferrum_runtime::HostMemoryError) -> BatchError {
