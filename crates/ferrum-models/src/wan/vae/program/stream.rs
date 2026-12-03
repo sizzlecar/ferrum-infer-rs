@@ -1,53 +1,73 @@
 use super::*;
 
 impl Graph {
-    fn previous(
-        &mut self,
-        n: &str,
-        x: &FrameTensor,
-        frames: u64,
-    ) -> Result<FrameTensor, VNextError> {
-        let [_, c, h, w] = x.dims;
-        let dims = [frames, c, h, w];
-        let id = ProgramValueId::new(format!("value.wan.vae.cache.in.{n}"))?;
-        let spec = tensor(dims, ElementType::Bf16);
-        spec.validate(n)?;
-        self.specs.insert(id.clone(), spec.clone());
-        self.cache_inputs.insert(id.clone(), spec);
-        Ok(FrameTensor { id, dims })
+    fn plane_matrix(&mut self, name: &str, x: &FrameTensor) -> Result<ProgramValueId, VNextError> {
+        let [t, c, h, w] = x.dims;
+        let rows = self.planes(&format!("{name}.rows"), x)?;
+        self.emit(
+            &format!("{name}.matrix"),
+            MERGE_LEADING_BATCH_BF16_OPERATION_ID,
+            vec![rows],
+            [t * c, h * w],
+            attrs([])?,
+        )
     }
     fn remember(&mut self, n: &str, x: &FrameTensor, window: Window) -> Result<(), VNextError> {
-        let y = self.halo(&format!("cache.out.{n}"), x, window)?;
-        self.cache_outputs
-            .insert(y.id, tensor(y.dims, ElementType::Bf16));
+        let name = format!("cache.out.{n}");
+        let (id, spec) = if self.device_history {
+            let (rows, [t, c, h, w]) = self.gather_planes(&name, x, window)?;
+            let dims = [t * c, h * w];
+            let id = self.emit(
+                &name,
+                MERGE_LEADING_BATCH_BF16_OPERATION_ID,
+                vec![rows],
+                dims,
+                attrs([])?,
+            )?;
+            (id, tensor(dims, ElementType::Bf16))
+        } else {
+            let y = self.halo(&name, x, window)?;
+            (y.id, tensor(y.dims, ElementType::Bf16))
+        };
+        self.cache_outputs.insert(id, spec);
         Ok(())
     }
-    /// Concatenate whole TCHW time planes, preserving every BF16 bit.
+    /// Fixed request state has the concat operator's input shape. Its first
+    /// consumer reads the original allocation and writes a distinct activation.
     fn with_previous(
         &mut self,
         n: &str,
         x: &FrameTensor,
         frames: u64,
     ) -> Result<FrameTensor, VNextError> {
-        let prev = self.previous(n, x, frames)?;
         let [t, c, h, w] = x.dims;
         let name = format!("{n}.stream");
-        let mut matrices = vec![];
-        for (part, v) in [("past", &prev), ("current", x)] {
-            let rows = self.planes(&format!("{name}.{part}.rows"), v)?;
-            matrices.push(self.emit(
-                &format!("{name}.{part}.matrix"),
-                MERGE_LEADING_BATCH_BF16_OPERATION_ID,
-                vec![rows],
-                [v.dims[0] * c, h * w],
-                attrs([])?,
-            )?);
-        }
+        let id = ProgramValueId::new(format!("value.wan.vae.cache.in.{n}"))?;
+        let spec = if self.device_history {
+            tensor([frames * c, h * w], ElementType::Bf16)
+        } else {
+            tensor([frames, c, h, w], ElementType::Bf16)
+        };
+        spec.validate(n)?;
+        self.specs.insert(id.clone(), spec.clone());
+        self.cache_inputs.insert(id.clone(), spec);
+        let past = if self.device_history {
+            id
+        } else {
+            self.plane_matrix(
+                &format!("{name}.past"),
+                &FrameTensor {
+                    id,
+                    dims: [frames, c, h, w],
+                },
+            )?
+        };
+        let current = self.plane_matrix(&format!("{name}.current"), x)?;
         let all = (t + frames) * c;
         let matrix = self.emit(
             &format!("{name}.concat"),
             BATCHED_ROW_CONCAT_BF16_OPERATION_ID,
-            matrices,
+            vec![past, current],
             [all, h * w],
             attrs([("batch", SemanticValue::Unsigned(1))])?,
         )?;

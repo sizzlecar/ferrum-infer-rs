@@ -49,8 +49,9 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
                 let start = Instant::now();
                 let (outputs, setup_us, forward_us, core, bytes) = if chunk.latent_index == 0 {
                     // A single-frame graph has no observable temporal history.
-                    let config = if t == 1 { full } else { &chunk.config };
-                    first = Some(self.install(config, weights, init)?);
+                    let mut config = if t == 1 { *full } else { chunk.config };
+                    config.device_history = t > 1;
+                    first = Some(self.install(&config, weights, init)?);
                     let head = first.as_mut().unwrap();
                     let input = ports(head, input);
                     if let Some(pending) = clock.continuation() {

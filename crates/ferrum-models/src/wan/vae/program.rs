@@ -21,6 +21,7 @@ struct FrameTensor {
 #[derive(Default)]
 struct Graph {
     phase: WanVaePhase,
+    device_history: bool,
     cache_inputs: Specs,
     cache_outputs: Specs,
     nodes: Vec<ProgramNode>,
@@ -268,6 +269,7 @@ pub(super) fn build(c: &WanVaeConfig) -> Result<Built, VNextError> {
     c.validate()?;
     let mut g = Graph {
         phase: c.phase,
+        device_history: c.device_history,
         ..Graph::default()
     };
     let mut x = FrameTensor {

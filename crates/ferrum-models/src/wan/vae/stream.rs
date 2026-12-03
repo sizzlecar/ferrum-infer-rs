@@ -161,7 +161,10 @@ mod tests {
             let mut config = stream.tail;
             config.device_history = true;
             let resident = program::build(&config).unwrap();
-            assert_eq!(resident.cache_outputs, first.cache_outputs);
+            let mut head = stream.first;
+            head.device_history = true;
+            let head = program::build(&head).unwrap();
+            assert_eq!(resident.cache_outputs, head.cache_outputs);
             assert_eq!(resident.program.states().len(), first.cache_outputs.len());
             assert_eq!(first.cache_outputs, tail.cache_outputs);
             for (id, spec) in &first.cache_outputs {
@@ -174,7 +177,22 @@ mod tests {
                     .iter()
                     .find(|s| s.value_id == previous)
                     .unwrap();
-                assert_eq!(&state.tensor, spec);
+                let [t, c, h, w] = spec.dimensions.as_slice() else {
+                    panic!("Host history must be TCHW")
+                };
+                assert_eq!(state.tensor.dimensions, [t * c, h * w]);
+                assert_eq!(&state.tensor, &head.cache_outputs[id]);
+                let readers: Vec<_> = resident
+                    .program
+                    .nodes()
+                    .iter()
+                    .filter(|node| node.inputs.contains(&previous))
+                    .collect();
+                assert_eq!(readers.len(), 1);
+                assert_eq!(
+                    readers[0].operation_id.as_str(),
+                    BATCHED_ROW_CONCAT_BF16_OPERATION_ID
+                );
                 assert_eq!(state.lifetime, StateLifetime::Request);
                 assert!(!resident
                     .program

@@ -102,7 +102,7 @@ impl WanVaeConfig {
             WanVaePhase::First => self.frames == 1,
             WanVaePhase::Continue => self.frames == 4,
         };
-        if (self.device_history && self.phase != WanVaePhase::Continue)
+        if (self.device_history && self.phase == WanVaePhase::Whole)
             || !valid_clock
             || self.height == 0
             || self.width == 0
