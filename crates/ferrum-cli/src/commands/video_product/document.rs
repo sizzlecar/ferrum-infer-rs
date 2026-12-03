@@ -9,7 +9,7 @@ use serde::Deserialize;
 use std::{
     fs::File,
     io::Read,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 #[derive(Deserialize, Default)]

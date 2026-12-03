@@ -12,7 +12,7 @@ mod tests;
 
 #[derive(Debug, Default, Args)]
 pub struct VideoProductArgs {
-    /// FastH3 video configuration: an RTX 5090 preset or a full configuration.
+    /// Video model configuration or an RTX 5090 preset.
     #[arg(long, value_name = "JSON")]
     pub video_config: Option<PathBuf>,
 }
@@ -21,10 +21,10 @@ pub struct VideoProductArgs {
 pub struct VideoRunArgs {
     #[command(flatten)]
     pub product: VideoProductArgs,
-    /// Exact video frame count (FastH3 default: 124). Never rounded or truncated.
+    /// Exact video frame count. The selected video family supplies its default.
     #[arg(long, requires = "video_config")]
     pub num_frames: Option<u32>,
-    /// Integer video frame rate (FastH3 default: 24).
+    /// Integer video frame rate. The selected video family supplies its default.
     #[arg(long, requires = "video_config")]
     pub fps: Option<u32>,
     /// Ordered reference: image=FILE.png, video=FILE.mp4 or audio=FILE.wav (32 kHz).
