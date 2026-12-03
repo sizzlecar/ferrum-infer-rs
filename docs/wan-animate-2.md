@@ -50,7 +50,7 @@ The default geometry is 480 × 832 at 24 fps for 81 frames. Width and height mus
 | 1024 × 576 | 121 | 9 / 3 | CPU, 20 GiB | No |
 | 480 × 832 | 121 | 21 / 8 | CPU, 13 GiB | No |
 
-All three geometries produced full-length decodable H.264/AAC clips on the RTX 5090. The 81-frame BF16 CLI and HTTP outputs matched byte for byte. The first release measurements for this geometry reached 25.94 GiB of process RSS in the CLI and 24.29 GiB in the server, above the 20 GiB target. Qualification of the other two HTTP geometries, paired performance and repeated requests continues. See the [qualification log](goal-wan-animate-2-5090.zh.md).
+All three geometries produced full-length decodable H.264/AAC clips on the RTX 5090. The 81-frame BF16 CLI and HTTP outputs matched byte for byte. The first release measurements for this geometry reached 25.94 GiB of process RSS in the CLI and 24.29 GiB in the server, above the 20 GiB target. PCM comparisons subsequently found a stereo sample-ordering error in the initial three clips. Corrected driving audio, continuation audio and the other two HTTP geometries are undergoing qualification. Paired performance and repeated-request tests continue. See the [qualification log](goal-wan-animate-2-5090.zh.md).
 
 To declare another geometry, add a `geometry_profiles` entry. Other geometries use `inference`. The server sizes its shared host registration budget for the largest declared CPU pose cache. Each request allocates its own cache as it runs. Attention, LCM steps and shift apply to every geometry.
 
