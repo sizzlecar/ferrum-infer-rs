@@ -17,7 +17,8 @@ impl WanBlockPlan {
         ensure!(
             matches!(self.config.branch, Branch::Reproject)
                 && !self.config.cache_phase.reprojects()
-                && self.config.cache_phase != DevicePosePhase::UploadedInt8,
+                && self.config.cache_phase != DevicePosePhase::UploadedInt8
+                && !self.config.pose_residual_state,
             "pose_inputs requires the cache reprojection plan"
         );
         self.common_inputs(checkpoint, host.into(), Some(x), time_projection)
@@ -192,7 +193,8 @@ impl WanBlockPlan {
         time_projection: &[bf16],
     ) -> Result<Vec<ManagedHostTensor>> {
         ensure!(
-            matches!(self.config.branch, Branch::Reproject) && self.config.cache_phase.reprojects(),
+            matches!(self.config.branch, Branch::Reproject)
+                && (self.config.cache_phase.reprojects() || self.config.pose_residual_state),
             "resident inputs require a device-state pose projection"
         );
         self.common_inputs(checkpoint, input_host.into(), None, time_projection)

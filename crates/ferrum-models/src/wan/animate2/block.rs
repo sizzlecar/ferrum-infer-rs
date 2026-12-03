@@ -90,6 +90,15 @@ struct Configuration {
     generation_pose_state: bool,
 }
 impl Configuration {
+    fn consumes_pose_residual(&self) -> bool {
+        matches!(self.branch, Branch::Pose { .. })
+            || matches!(self.branch, Branch::Reproject)
+                && matches!(
+                    self.cache_phase,
+                    DevicePosePhase::PopulateInt8 | DevicePosePhase::PopulateWindowInt8
+                )
+    }
+
     fn profile_id(&self) -> &'static str {
         match self.attention {
             WanAttentionProfile::Bf16Sdpa => PROFILE,
@@ -136,7 +145,7 @@ impl Configuration {
             {
                 return Err(invalid("generation state requires a generation block"));
             }
-            if self.pose_residual_state && !matches!(self.branch, Branch::Pose { .. }) {
+            if self.pose_residual_state && !self.consumes_pose_residual() {
                 return Err(invalid("pose residual requires a pose block"));
             }
             if self.generation_pose_state
@@ -362,8 +371,6 @@ pub fn forward_gen(
 }
 fn prepare(config: Configuration) -> Result<WanBlockPlan, VNextError> {
     if matches!(config.branch, Branch::Generation { .. }) && !config.cache_phase.direct()
-        || config.cache_phase == DevicePosePhase::PopulateWindowInt8
-            && !matches!(config.branch, Branch::Pose { .. })
         || matches!(config.branch, Branch::Pose { .. })
             && (config.cache_phase.reprojects()
                 || config.cache_phase == DevicePosePhase::UploadedInt8)
@@ -691,6 +698,60 @@ mod tests {
             assert_eq!(node("live.raw_k").inputs[1..], node("raw_k").inputs[1..]);
             assert_eq!(node("live.v").inputs[1..], node("v").inputs[1..]);
             assert_eq!(program.states()[0].value_id.as_str(), X);
+        }
+    }
+    #[test]
+    fn terminal_int8_pose_preserves_the_full_blocks_cache_and_kv_computation() {
+        use crate::wan::animate2::pose_cache::{CODES, SCALES};
+        let context = ContextLengths {
+            image: 257,
+            text: 512,
+        };
+        for grid in [
+            WanPatchGrid {
+                frames: 2,
+                height: 2,
+                width: 3,
+            },
+            WanPatchGrid {
+                frames: 9,
+                height: 36,
+                width: 64,
+            },
+        ] {
+            for phase in [
+                DevicePosePhase::PopulateInt8,
+                DevicePosePhase::PopulateWindowInt8,
+            ] {
+                let layer = BLOCKS - 1;
+                let full = WanBlockSpec::pose(layer, grid, context, phase)
+                    .with_pose_residual_state()
+                    .prepare()
+                    .unwrap();
+                let tail = WanBlockSpec::reproject(layer, grid, phase)
+                    .with_pose_residual_state()
+                    .prepare()
+                    .unwrap();
+                let full = full.family().program();
+                let tail = tail.family().program();
+                assert_eq!(tail.states(), full.states());
+                assert_eq!(tail.outputs(), &full.outputs()[1..]);
+                assert_eq!(
+                    tail.outputs()
+                        .iter()
+                        .map(|id| id.as_str())
+                        .collect::<Vec<_>>(),
+                    [K, V, CODES, SCALES]
+                );
+                assert!(tail.inputs().iter().all(|port| port.as_str() != CONTEXT));
+                for node in &tail.blocks()[0].nodes {
+                    assert!(
+                        full.blocks()[0].nodes.contains(node),
+                        "unexpected terminal node {}",
+                        node.id
+                    );
+                }
+            }
         }
     }
     #[test]

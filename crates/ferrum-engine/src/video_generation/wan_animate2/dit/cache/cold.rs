@@ -17,7 +17,13 @@ impl PoseLayer {
         context: &WanProjectedContext,
         phase: DevicePosePhase,
     ) -> Result<Self> {
-        let spec = WanBlockSpec::pose(lane.index, grid, context.lengths, phase);
+        // The final pose input is archived and projected for generation. Its
+        // output residual has no consumer.
+        let spec = if lane.index + 1 == BLOCKS {
+            WanBlockSpec::reproject(lane.index, grid, phase)
+        } else {
+            WanBlockSpec::pose(lane.index, grid, context.lengths, phase)
+        };
         let plan = lane.prepare(if lane.index == 0 {
             spec
         } else {
@@ -112,16 +118,20 @@ impl ColdPoseChain {
             .current
             .as_mut()
             .ok_or_else(|| prep("missing published pose residual"))?;
-        let ports = current
-            .plan
-            .pose_forward_inputs(
+        let ports = if lane.index + 1 == BLOCKS {
+            current
+                .plan
+                .resident_pose_inputs(lane.checkpoint, lane.rotary, time)
+        } else {
+            current.plan.pose_forward_inputs(
                 lane.checkpoint,
                 lane.rotary,
                 patch.take(),
                 time,
                 context.bytes.clone(),
             )
-            .map_err(prep)?;
+        }
+        .map_err(prep)?;
         let residual = [TensorRequestStateMapping {
             source_output: ProgramValueId::new(block::OUTPUT).map_err(prep)?,
             destination_state: ProgramValueId::new(block::X).map_err(prep)?,

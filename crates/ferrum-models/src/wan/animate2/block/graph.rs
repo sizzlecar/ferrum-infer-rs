@@ -230,7 +230,6 @@ impl Builder {
         x: Id,
         p: &Id,
         freqs: &Id,
-        out: Id,
         rows: u64,
     ) -> Result<Vec<Id>, VNextError> {
         use crate::wan::animate2::pose_cache::{pose_codec_node, CODES, SCALES};
@@ -256,7 +255,7 @@ impl Builder {
         )?);
         let z = self.modulate("window_self_input", &restored, p, 0, rows)?;
         let (k, v) = self.project_kv("", &z, freqs, rows)?;
-        Ok(vec![out, k, v, codes, scales])
+        Ok(vec![k, v, codes, scales])
     }
     fn modulate(
         &mut self,
@@ -376,8 +375,12 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
         g.input(PARAMS, &[6, WIDTH], ElementType::Bf16)?
     };
     let f = g.input(ROPE, &[rows, HEAD_DIM / 2, 2], ElementType::F32)?;
-    let z = g.modulate("self_input", &x, &p, 0, rows)?;
     let window_fill = c.cache_phase == DevicePosePhase::PopulateWindowInt8;
+    if window_fill && matches!(c.branch, Branch::Reproject) {
+        let outputs = g.publish_window_pose(x, &p, &f, rows)?;
+        return g.finish(outputs);
+    }
+    let z = g.modulate("self_input", &x, &p, 0, rows)?;
     // Pose self-attention keeps its uncompressed Q/K/V. In the windowed INT8
     // prepass only the pose residual is forwarded; generation reads the cache.
     let (k, v) = g.project_kv(if window_fill { "live." } else { "" }, &z, &f, rows)?;
@@ -420,7 +423,9 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
             let down = g.feed_forward(&ff, rows, c.feed_forward_chunk_rows)?;
             let out = g.residual("output", cross, p.clone(), down, 5, rows)?;
             let outputs = if window_fill {
-                g.publish_window_pose(x, &p, &f, out, rows)?
+                let mut outputs = vec![out];
+                outputs.extend(g.publish_window_pose(x, &p, &f, rows)?);
+                outputs
             } else if matches!(branch, Branch::Pose { .. }) {
                 vec![out, k, v]
             } else {

@@ -65,6 +65,30 @@ pub(crate) fn run(
     };
     let original = forward(DevicePosePhase::PopulateInt8)?;
     let mut window = forward(DevicePosePhase::PopulateWindowInt8)?;
+    // Reuse the layer-0 capture to exercise the K/V-only lowering with actual
+    // weights. Earlier layers' residuals still follow the full pose graph.
+    for (phase, full) in [
+        (DevicePosePhase::PopulateInt8, &original),
+        (DevicePosePhase::PopulateWindowInt8, &window),
+    ] {
+        let plan = block::WanBlockSpec::reproject(0, grid, phase).prepare()?;
+        let ports = plan.pose_inputs(cp, &host, x.clone(), &t)?;
+        let terminal = runner.execute(cp, &plan, &host, ports)?;
+        for output in &terminal {
+            let port = output.value_id().as_str();
+            ensure!(
+                output.bytes().bytes() == read(full, port)?.bytes(),
+                "terminal pose {port} changed for {phase:?}"
+            );
+        }
+        ensure!(
+            terminal.len() + 1 == full.len()
+                && terminal
+                    .iter()
+                    .all(|out| out.value_id().as_str() != block::OUTPUT),
+            "terminal pose output contract"
+        );
+    }
     let dtype = PoseCacheDtype::Int8ConvRot;
     let key = crate::cache::window_key(
         &crate::cache::CacheProbe {
@@ -99,7 +123,7 @@ pub(crate) fn run(
         read(&original, block::OUTPUT)?.bytes() == read(&window, block::OUTPUT)?.bytes(),
         "live residual changed"
     );
-    let mut report = json!({"grid":grid,"live_residual_exact":true,"packed_cache_exact":true});
+    let mut report = json!({"grid":grid,"live_residual_exact":true,"packed_cache_exact":true, "terminal_pose_kv_and_cache_exact":true});
     for (id, name) in [(block::K, "k"), (block::V, "v")] {
         let target = hot.tensor(&format!("block0.hit.{name}"))?;
         let actual = read(&window, id)?;
