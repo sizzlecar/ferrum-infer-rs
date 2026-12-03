@@ -2,7 +2,7 @@
 //! is installed and the report keeps modeled pool demand distinct from GPU RSS.
 use super::*;
 use ferrum_models::wan::animate2::{pose_cache::DevicePosePhase, projections::WanProjection};
-pub(super) fn run(source: &SafetensorsArchive, cudnn: &Path, budget: u64) -> Result<Value> {
+pub(crate) fn run(source: &SafetensorsArchive, cudnn: &Path, budget: u64) -> Result<Value> {
     let (g, p, l, _) = full_cache::geometry(source, source)?;
     let r = Runner::with_budget(cudnn, CudaTensorRuntimeOptions::default(), budget)?;
     let plans = [
