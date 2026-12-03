@@ -2346,6 +2346,12 @@ fn validate_package_spec(spec: &NativeOperatorPackageSpec) -> Result<()> {
     if let Some(unit) = CudaNativeBuildUnit::from_artifact_operator(&spec.operator) {
         unit.validate_package_contract(&spec.operator_abi_version, &spec.required_exports)
             .map_err(|error| NativeOperatorBuilderError::Invalid(error.to_string()))?;
+    } else if spec.operator == ferrum_native_ops::layer_norm_f32_affine_bf16_io::OPERATOR {
+        ferrum_native_ops::layer_norm_f32_affine_bf16_io::validate_package_contract(
+            &spec.operator_abi_version,
+            &spec.required_exports,
+        )
+        .map_err(|error| NativeOperatorBuilderError::Invalid(error.to_string()))?;
     } else if spec.operator == ferrum_native_ops::cutlass_spatial_bf16::OPERATOR {
         ferrum_native_ops::cutlass_spatial_bf16::validate_package_contract(
             &spec.operator_abi_version,

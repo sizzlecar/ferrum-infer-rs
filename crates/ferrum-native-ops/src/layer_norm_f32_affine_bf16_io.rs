@@ -14,12 +14,13 @@ pub struct Request {
     pub reserved: u32,
 }
 impl Request {
-    pub fn new(rows: u64, width: u64, epsilon: f32) -> Result<Self, &'static str> {
-        if !(1..=i32::MAX as u64).contains(&rows) || !(1..=(1 << 24)).contains(&width) {
-            return Err("LayerNorm dimensions exceed the CUDA row grid or F32 reduction bound");
+    pub fn new(rows: u64, width: u64, epsilon: f32) -> Result<Self, String> {
+        if rows == 0 || !(1..=(1 << 24)).contains(&width) || rows > (i64::MAX as u64) / (width * 2)
+        {
+            return Err("LayerNorm shape exceeds the population or address-space bound".into());
         }
-        if !epsilon.is_finite() || epsilon <= 0.0 {
-            return Err("LayerNorm epsilon must be finite and positive");
+        if !(1e-12..=1.).contains(&epsilon) {
+            return Err("LayerNorm epsilon must be in [1e-12,1]".into());
         }
         Ok(Self {
             abi: 1,
@@ -78,7 +79,7 @@ mod tests {
         assert_eq!(size_of::<Bindings>(), 64);
         for (rows, width, eps) in [
             (0, 1, 1.),
-            (i32::MAX as u64 + 1, 1, 1.),
+            (u64::MAX, 1, 1.),
             (1, 0, 1.),
             (1, (1 << 24) + 1, 1.),
             (1, 1, 0.),

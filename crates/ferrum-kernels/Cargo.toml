@@ -88,6 +88,7 @@ cuda-sage-vsa-fp4 = ["cuda"] # Explicit immutable checked Host sparse pattern; n
 cuda-nvfp4-diagnostics = ["cuda"] # Explicit independent qualification provider; never selected by product factories.
 cuda-cutlass-fused-f32-attention = ["cuda"] # Optional locked FastF32 attention; separate numerical profile.
 cuda-cutlass-spatial-bf16-attention = ["cuda"]
+cuda-layer-norm-f32-affine-bf16-io = ["cuda"]
 cuda-sage-dense-attention = ["cuda"] # Locked rectangular SageAttention 1.0.6 profile.
 cuda-cutlass-int8-fused-output = ["cuda"] # Locked INT8 GEMM with exact scaled BF16 output.
 cuda-q4-shared-weight-decode = ["cuda-upstream-linear"] # Additive opt-in Q4 MMVQ M8 dot export.

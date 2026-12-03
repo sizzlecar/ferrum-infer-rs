@@ -60,6 +60,9 @@ enum Command {
         /// Require the optional C384 BF16 spatial attention package.
         #[arg(long)]
         require_spatial_bf16: bool,
+        /// Require the independently packaged BF16 I/O F32 affine LayerNorm.
+        #[arg(long)]
+        require_layer_norm_bf16_io: bool,
         /// Compare the resolved release with a provider catalog exported from the candidate source.
         #[arg(long)]
         expected_catalog: Option<PathBuf>,
@@ -190,6 +193,7 @@ fn main() -> Result<()> {
             architecture,
             require_dense_sage,
             require_spatial_bf16,
+            require_layer_norm_bf16_io,
             expected_catalog,
         } => {
             let set = resolve(&lock, architecture, true)?;
@@ -203,6 +207,17 @@ fn main() -> Result<()> {
                     )
                     .into());
                 }
+            }
+            if require_layer_norm_bf16_io
+                && (!matches!(architecture, Architecture::Sm120)
+                    || !set.artifacts.iter().any(|a| {
+                        a.lock.operator
+                            == ferrum_native_ops::layer_norm_f32_affine_bf16_io::OPERATOR
+                    }))
+            {
+                return Err(
+                    "this profile requires the SM120 BF16 I/O affine LayerNorm artifact".into(),
+                );
             }
             if require_spatial_bf16
                 && (!matches!(architecture, Architecture::Sm120)

@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "operator": "ferrum.cuda.layer_norm_f32_affine_bf16_io",
+  "operator_abi_version": "1",
+  "backend": "cuda",
+  "compute_capabilities": [
+    "sm_120"
+  ],
+  "provider_bindings": [
+    {
+      "operation_id": "operation.layer_norm.f32_affine_bf16_io",
+      "provider_id": "provider.cuda.layer_norm_f32_affine_bf16_io.native",
+      "entrypoints": [
+        "ferrum_layer_norm_f32_affine_bf16_io_launch"
+      ]
+    }
+  ],
+  "required_exports": [
+    "ferrum_layer_norm_f32_affine_bf16_io_launch"
+  ],
+  "license_files": [
+    {
+      "source_path": "LICENSE",
+      "output_path": "licenses/Ferrum-MIT.txt"
+    }
+  ],
+  "cuda_toolkit": "12.8",
+  "cuda_runtime_min": "12.8",
+  "system_libraries": [
+    "cuda_runtime",
+    "std_cxx"
+  ]
+}

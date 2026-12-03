@@ -14,10 +14,15 @@ mod common {
                 ferrum_native_ops::cutlass_spatial_bf16::OPERATOR,
                 ferrum_native_ops::cutlass_spatial_bf16::EXPORTS.as_slice(),
             ),
+            (
+                cfg!(feature = "cuda-layer-norm-f32-affine-bf16-io"),
+                ferrum_native_ops::layer_norm_f32_affine_bf16_io::OPERATOR,
+                ferrum_native_ops::layer_norm_f32_affine_bf16_io::EXPORTS.as_slice(),
+            ),
         ];
         if selected.iter().any(|(enabled, _, _)| *enabled) {
             let path = optional_non_empty_env(NATIVE_OPERATOR_SET_LOCK_ENV)
-                .expect("selected CUDA attention requires a native operator-set lock");
+                .expect("selected CUDA operator requires a native operator-set lock");
             let capability = normalize_compute_capability(
                 &env::var("CUDA_COMPUTE_CAP").unwrap_or_else(|_| detect_cuda_compute_cap()),
             );
@@ -27,7 +32,7 @@ mod common {
                 Some(&capability),
                 &target,
             )
-            .expect("resolve pinned attention artifacts");
+            .expect("resolve pinned CUDA artifacts");
             for (_, operator, exports) in selected.into_iter().filter(|entry| entry.0) {
                 let mut matches = set
                     .artifacts

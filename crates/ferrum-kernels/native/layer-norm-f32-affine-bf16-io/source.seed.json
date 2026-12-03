@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "operator": "ferrum.cuda.layer_norm_f32_affine_bf16_io",
+  "source_package_kind": "ferrum-native-layer-norm-f32-affine-bf16-io",
+  "source_package_revision": "layer-norm-v1+sha256.f79e66371ec8a515fd6f969a5befedb3162646aa978351063f84dc2647a72d21",
+  "upstream_sources": [],
+  "translation_units": [
+    "kernels/boundary.cu"
+  ],
+  "headers": [
+    "kernels/abi.h"
+  ],
+  "dependency_closures": [
+    {
+      "translation_unit": "kernels/boundary.cu",
+      "headers": [
+        "kernels/abi.h"
+      ]
+    }
+  ],
+  "include_dirs": [
+    "kernels"
+  ],
+  "defines": [],
+  "nvcc_policy": {
+    "cpp_standard": "cpp17",
+    "optimization": "o3",
+    "use_fast_math": false,
+    "relaxed_constexpr": true,
+    "extended_lambda": true,
+    "host_position_independent_code": true,
+    "host_default_visibility": false
+  },
+  "architecture": "device_compute_capability",
+  "archive_file": "libferrum_layer_norm_f32_affine_bf16_io.a"
+}
