@@ -101,7 +101,7 @@ pub(crate) fn run(
         std::sync::Arc::new(std::sync::Mutex::new(stream)),
         [stage()?, stage()?],
     )?;
-    let enqueue = |layer,
+    let enqueue = |layer: usize,
                    window: &PoseCacheHit<'_, HostPoseStorage>,
                    uploads: &mut PoseUploadLane<CudaDeviceRuntime>|
      -> Result<_> {
