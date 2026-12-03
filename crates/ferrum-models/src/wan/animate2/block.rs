@@ -82,6 +82,8 @@ struct Configuration {
     attention: WanAttentionProfile,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     generation_state: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    generation_pose_state: bool,
 }
 impl Configuration {
     fn profile_id(&self) -> &'static str {
@@ -124,25 +126,48 @@ impl Configuration {
             g.schema = inventory.schema;
         }
         self.cache_phase.configure(&mut g.program, &mut g.specs)?;
-        if self.generation_state {
+        if self.generation_state || self.generation_pose_state {
             if !matches!(self.branch, Branch::Generation { .. }) {
                 return Err(invalid("state input requires a generation block"));
             }
-            let x = ProgramValueId::new(X)?;
+            if self.generation_pose_state
+                && !matches!(self.branch, Branch::Generation { pose: true, .. })
+            {
+                return Err(invalid(
+                    "pose state requires a pose-conditioned generation block",
+                ));
+            }
             let mut inputs = g.program.input_tensor_specs().clone();
-            let tensor = inputs
-                .remove(&x)
-                .ok_or_else(|| invalid("missing generation residual input"))?;
             let mut states = g.program.states().to_vec();
-            states.push(StateSpec {
-                id: StateId::new("state.wan.generation_residual")?,
-                value_id: x,
-                tensor,
-                lifetime: StateLifetime::Request,
-                capacity_demand: StateCapacityDemand::FixedPerScope,
-                initialization: StateInitialization::None,
-                checkpoint: StateCheckpointCapability::Unsupported,
-            });
+            for (enabled, port, state) in [
+                (self.generation_state, X, "state.wan.generation_residual"),
+                (
+                    self.generation_pose_state,
+                    POSE_K,
+                    "state.wan.generation_pose_k",
+                ),
+                (
+                    self.generation_pose_state,
+                    POSE_V,
+                    "state.wan.generation_pose_v",
+                ),
+            ] {
+                if enabled {
+                    let value_id = ProgramValueId::new(port)?;
+                    let tensor = inputs
+                        .remove(&value_id)
+                        .ok_or_else(|| invalid(format!("missing generation port {port}")))?;
+                    states.push(StateSpec {
+                        id: StateId::new(state)?,
+                        value_id,
+                        tensor,
+                        lifetime: StateLifetime::Request,
+                        capacity_demand: StateCapacityDemand::FixedPerScope,
+                        initialization: StateInitialization::None,
+                        checkpoint: StateCheckpointCapability::Unsupported,
+                    });
+                }
+            }
             g.program = ModelProgram::new(
                 g.program.family_id().clone(),
                 inputs.keys().cloned().collect(),
@@ -172,6 +197,7 @@ impl WanBlockSpec {
             feed_forward_chunk_rows: None,
             attention: WanAttentionProfile::Bf16Sdpa,
             generation_state: false,
+            generation_pose_state: false,
         })
     }
     pub fn reproject(layer: usize, grid: WanPatchGrid, phase: DevicePosePhase) -> Self {
@@ -224,6 +250,12 @@ impl WanBlockSpec {
         self.0.generation_state = true;
         self
     }
+    /// Consume the pose producer's unscaled BF16 key and value on device.
+    pub fn with_generation_pose_state(mut self) -> Self {
+        self.0.generation_pose_state = true;
+        self
+    }
+
     pub fn layer(self) -> usize {
         self.0.layer
     }
@@ -575,6 +607,53 @@ mod tests {
         assert_eq!(a.blocks(), b.blocks());
         assert_eq!(a.weights(), b.weights());
         assert_eq!(a.outputs(), b.outputs());
+    }
+    #[test]
+    fn fixed_pose_inputs_preserve_first_and_subsequent_generation_blocks() {
+        let grid = WanPatchGrid {
+            frames: 4,
+            height: 2,
+            width: 3,
+        };
+        let context = ContextLengths {
+            image: 257,
+            text: 512,
+        };
+        let spec = WanBlockSpec::generation(0, grid, context, true, 1.0)
+            .resident(WanAttentionProfile::Bf16Sdpa);
+        let original = spec.prepare().unwrap();
+        let original = original.family().program();
+        for (residual, states) in [
+            (false, vec![POSE_K, POSE_V]),
+            (true, vec![X, POSE_K, POSE_V]),
+        ] {
+            let mut spec = spec.with_generation_pose_state();
+            if residual {
+                spec = spec.with_generation_state();
+            }
+            let plan = spec.prepare().unwrap();
+            let p = plan.family().program();
+            assert_eq!(p.states().len(), states.len());
+            assert_eq!(
+                p.inputs().contains(&ProgramValueId::new(X).unwrap()),
+                !residual
+            );
+            for (state, port) in p.states().iter().zip(states) {
+                assert_eq!(state.value_id.as_str(), port);
+                assert_eq!(state.tensor, original.input_tensor_specs()[&state.value_id]);
+                assert_eq!(
+                    state.tensor.dimensions,
+                    [if port == X { 24 } else { 18 }, WIDTH]
+                );
+            }
+            assert_eq!(p.blocks(), original.blocks());
+            assert_eq!(p.weights(), original.weights());
+            assert_eq!(p.outputs(), original.outputs());
+        }
+        assert!(WanBlockSpec::generation(0, grid, context, false, 1.0)
+            .with_generation_pose_state()
+            .prepare()
+            .is_err());
     }
     #[test]
     fn sage_uses_its_own_profile_and_keeps_image_attention_in_bf16() {

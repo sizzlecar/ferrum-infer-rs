@@ -65,7 +65,8 @@ impl WanBlockPlan {
             anyhow::bail!("expected generation plan")
         };
         ensure!(
-            pose == pose_kv.is_some()
+            pose_kv.is_some() == (pose && !self.config.generation_pose_state)
+                && (!self.config.generation_pose_state || pose_strength == 1.0)
                 && pose_strength.is_finite()
                 && (0.0..=10.0).contains(&pose_strength),
             "unexpected generation pose inputs or strength"
