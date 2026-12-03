@@ -108,15 +108,6 @@ impl<'a> WanDitLayer<'a> {
         )
     }
 
-    pub(super) fn run(
-        &mut self,
-        plan: Arc<CachedBlock>,
-        inputs: Vec<ManagedHostTensor>,
-        label: &str,
-    ) -> Result<Vec<TensorExecutionOutput>> {
-        self.run_to(plan, inputs, label, None)
-    }
-
     pub(super) fn run_to(
         &mut self,
         plan: Arc<CachedBlock>,
