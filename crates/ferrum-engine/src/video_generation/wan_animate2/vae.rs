@@ -2,7 +2,7 @@
 use super::WanMediaPlan;
 use anyhow::{ensure, Context, Result};
 use ferrum_diffusion::SpatiotemporalLatentShape;
-use ferrum_execution::component::ComponentInitializationConfig;
+use ferrum_execution::{component::ComponentInitializationConfig, TensorSerialActor};
 use ferrum_models::{
     image_input::ImageInputLimits,
     video_input::VideoInputInterruption,
@@ -175,6 +175,21 @@ pub fn decode_output<R: DeviceRuntime>(
     init: &ComponentInitializationConfig,
     denoised: &[f32],
     cancelled: &AtomicBool,
+    emit: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<WanVaeRunReport> {
+    decode_output_with_actor(
+        media, execution, weights, init, denoised, cancelled, None, emit,
+    )
+}
+
+pub(super) fn decode_output_with_actor<R: DeviceRuntime>(
+    media: &WanMediaPlan,
+    execution: &WanVaeExecution<'_, R>,
+    weights: &WanVaeCheckpoint<'_>,
+    init: &ComponentInitializationConfig,
+    denoised: &[f32],
+    cancelled: &AtomicBool,
+    actor: Option<&mut TensorSerialActor<R>>,
     mut emit: impl FnMut(usize, &[u8]) -> Result<()>,
 ) -> Result<WanVaeRunReport> {
     live(cancelled)?;
@@ -193,10 +208,11 @@ pub fn decode_output<R: DeviceRuntime>(
     let mut rgb = host.allocate_zeroed(HostMemoryClass::Output, usize::try_from(h * w * 3)?)?;
     let config = WanVaeConfig::new(WanVaeDirection::Decode, frames, h, w)?;
     let mut published = 0;
-    let report = execution.decode_latents(
+    let report = execution.decode_latents_with_actor(
         &config,
         weights,
         &ids(init, "output")?,
+        actor,
         raw.values(),
         |t, frame| {
             live(cancelled)?;

@@ -159,6 +159,8 @@ pub struct WanPipelineOptions {
     pub convrot_output_policy: crate::ConvRotOutputPolicy,
     /// Fuse the two activation casts with F32 affine LayerNorm in wide DiT blocks.
     pub fuse_modulation_layer_norm: bool,
+    /// Run the output VAE on the worker lane that completed denoising.
+    pub reuse_worker_for_vae_decode: bool,
     pub pose_cache: WanPoseCacheConfig,
     pub retain_dit_between_requests: bool,
     /// Maximum token rows processed by each feed-forward projection tile.
@@ -174,6 +176,7 @@ impl Default for WanPipelineOptions {
             vae_spatial_attention: Default::default(),
             convrot_output_policy: crate::ConvRotOutputPolicy::Separate,
             fuse_modulation_layer_norm: cfg!(feature = "cuda-layer-norm-f32-affine-bf16-io"),
+            reuse_worker_for_vae_decode: false,
             pose_cache: Default::default(),
             retain_dit_between_requests: true,
             feed_forward_chunk_rows: None,
@@ -360,6 +363,30 @@ mod pin_tests {
             .unwrap();
             assert_eq!(options.fuse_modulation_layer_norm, fused);
             assert_eq!(options.validate().is_ok(), !fused || available);
+        }
+    }
+
+    #[test]
+    fn output_vae_worker_reuse_is_an_explicit_geometry_independent_choice() {
+        let base = WanPipelineOptions::default();
+        assert!(!base.reuse_worker_for_vae_decode);
+        let profiles: WanGeometryProfiles = serde_json::from_value(serde_json::json!([{
+            "width": 128, "height": 96, "num_frames": 5,
+            "pose_cache": {"store":"off"}, "retain_dit_between_requests": false
+        }]))
+        .unwrap();
+        for enabled in [false, true] {
+            let options: WanPipelineOptions = serde_json::from_value(serde_json::json!({
+                "reuse_worker_for_vae_decode": enabled
+            }))
+            .unwrap();
+            profiles.validate(options).unwrap();
+            assert_eq!(
+                profiles
+                    .select(options, 128, 96, 5)
+                    .reuse_worker_for_vae_decode,
+                enabled
+            );
         }
     }
 

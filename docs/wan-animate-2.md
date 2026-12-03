@@ -40,6 +40,8 @@ Set `inference.attention` to `sage_dense_v1` for the Sage build. Self-attention 
 
 For fused INT8 projection output, build with `cuda-cutlass-int8-fused-output` and set `inference.convrot_output_policy` to `cutlass_fused` in the shared run/serve configuration. The SM120 package must bind the biased W8 and GELU-biased W8 operations to the current implementation. This mode writes the scaled BF16 result directly from GEMM and reuses scratch across 4096-row tiles and their remainder. The default `separate` uses the original epilogue. The `auto` policy selects fusion when the build contains both matching bindings.
 
+Set `inference.reuse_worker_for_vae_decode` to `true` to run the output VAE on the CUDA execution stream that completed denoising. The default `false` gives the decoder its own stream. Both modes use the configured device budget and the same temporal history, weights, and completion fences.
+
 For CPU INT8 ConvRot pose caching, `pose_cache.readback_layout` selects how cold windows are archived. The default `per_layer` registers each layer's outputs. The opt-in `window` layout registers one buffer for the window and copies each layer's codes and scales directly into it. Set the field on the selected geometry's CPU pose cache when a geometry profile overrides the base inference configuration. Both layouts use the configured host and pinned-memory budgets.
 
 ## Generate a clip

@@ -318,6 +318,7 @@ fn decode(
     assets: &WanAssets,
     ready: &mut Ready,
     cancelled: &AtomicBool,
+    worker: &mut TensorSerialActor<Device>,
 ) -> Result<Option<RawVideoOutput>, BatchError> {
     if cancelled.load(Ordering::Acquire) {
         return Ok(None);
@@ -331,13 +332,18 @@ fn decode(
         .map_err(|e| scope_error(&ready.host, e))?;
     let frame_bytes = spec.width as usize * spec.height as usize * 3;
     let vae = WanVaeCheckpoint::new(assets.vae()).map_err(invalid)?;
-    let decoded = decode_output(
+    let decoded = decode_output_with_actor(
         media,
         &cuda.vae_for(ready.context.options).map_err(invalid)?,
         &vae,
         &ready.context.init,
         ready.continuation.sampling.latent().values(),
         cancelled,
+        ready
+            .context
+            .options
+            .reuse_worker_for_vae_decode
+            .then_some(worker),
         |index, frame| {
             let n = index * frame_bytes;
             rgb.as_mut()
@@ -469,6 +475,6 @@ pub(super) fn build(
             Ok(vec![advance(&step_cuda, s, l, h, r)?])
         }),
         can_retain_for_decode: Box::new(|r| Ok(r.context.options.retain_dit_between_requests)),
-        decode: Box::new(move |r, c, _| decode(&cuda, &assets, r, c)),
+        decode: Box::new(move |r, c, worker| decode(&cuda, &assets, r, c, worker)),
     }
 }

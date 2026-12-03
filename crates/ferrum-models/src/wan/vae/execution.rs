@@ -9,7 +9,7 @@ use ferrum_execution::{
         CompiledTensorComponent, ComponentInitializationConfig, ComponentWeightSource,
         RetainedTensorComponentSession, TensorComponentPolicy,
     },
-    TensorExecutionOutput,
+    TensorExecutionOutput, TensorSerialActor,
 };
 use ferrum_runtime::*;
 use serde::Serialize;
@@ -160,11 +160,7 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
         mut bind: impl FnMut(WanVaeChunk) -> Result<ManagedHostTensor>,
         mut consume: impl FnMut(WanVaeChunk, &TensorExecutionOutput) -> Result<()>,
     ) -> Result<WanVaeRunReport> {
-        ensure!(
-            full.phase == WanVaePhase::Whole,
-            "stream needs a complete video geometry"
-        );
-        self.execute_recurrent(full, weights, init, &mut bind, &mut consume)
+        self.execute_recurrent(full, weights, init, None, &mut bind, &mut consume)
     }
     /// Write raw posterior means, in [1,16,T,H/8,W/8] order. The frame
     /// provider receives absolute pixel-frame indices within the selected
@@ -221,6 +217,20 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
         weights: &WanVaeCheckpoint<'_>,
         init: &ComponentInitializationConfig,
         mu: &[f32],
+        frame: impl FnMut(usize, super::WanDecodedFrame<'_>) -> Result<()>,
+    ) -> Result<WanVaeRunReport> {
+        self.decode_latents_with_actor(config, weights, init, None, mu, frame)
+    }
+
+    /// Optionally borrow the worker's existing serial lane for all decoder chunks.
+    /// Failed submissions retain the actor's original failure and retirement semantics.
+    pub fn decode_latents_with_actor(
+        &self,
+        config: &WanVaeConfig,
+        weights: &WanVaeCheckpoint<'_>,
+        init: &ComponentInitializationConfig,
+        actor: Option<&mut TensorSerialActor<R>>,
+        mu: &[f32],
         mut frame: impl FnMut(usize, super::WanDecodedFrame<'_>) -> Result<()>,
     ) -> Result<WanVaeRunReport> {
         ensure!(
@@ -228,12 +238,13 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
             "expected a decoder"
         );
         let layout = super::frames::LatentFrames::new(config.input_dims(), mu.len())?;
-        self.execute_stream(
+        self.execute_recurrent(
             config,
             weights,
             init,
-            |chunk| layout.input_frame(self.host, chunk.latent_index, mu),
-            |chunk, out| {
+            actor,
+            &mut |chunk| layout.input_frame(self.host, chunk.latent_index, mu),
+            &mut |chunk, out| {
                 let [t, _, h, w] = chunk.config.output_dims();
                 let (h, w) = (usize::try_from(h)?, usize::try_from(w)?);
                 let frames = out.bytes().bytes().chunks_exact(3 * h * w * 2);

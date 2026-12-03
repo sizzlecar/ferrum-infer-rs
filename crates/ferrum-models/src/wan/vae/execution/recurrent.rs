@@ -1,5 +1,5 @@
 use super::*;
-use ferrum_execution::{tensor::TensorExecutionProfile, TensorRequestSession, TensorSerialActor};
+use ferrum_execution::{tensor::TensorExecutionProfile, TensorRequestSession};
 
 #[derive(Debug, Serialize)]
 pub struct WanVaeChunkTiming {
@@ -28,9 +28,24 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
         full: &WanVaeConfig,
         weights: &WanVaeCheckpoint<'_>,
         init: &ComponentInitializationConfig,
+        mut worker: Option<&mut TensorSerialActor<R>>,
         bind: &mut impl FnMut(WanVaeChunk) -> Result<ManagedHostTensor>,
         consume: &mut impl FnMut(WanVaeChunk, &TensorExecutionOutput) -> Result<()>,
     ) -> Result<WanVaeRunReport> {
+        ensure!(
+            full.phase == WanVaePhase::Whole,
+            "stream needs a complete video geometry"
+        );
+        if let Some(actor) = worker.as_deref() {
+            ensure!(
+                actor.belongs_to_runtime(self.runtime),
+                "Wan VAE actor belongs to another runtime"
+            );
+            ensure!(
+                !actor.is_failed(),
+                "Wan VAE actor failed a previous submission"
+            );
+        }
         let [t, _, h, w] = match full.direction {
             WanVaeDirection::Encode => full.input_dims(),
             WanVaeDirection::Decode => full.output_dims(),
@@ -40,7 +55,7 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
         let mut tail = None;
         let mut request: Option<TensorRequestSession<R>> = None;
         let mut report = WanVaeRunReport::default();
-        let mut actor = None;
+        let mut private = None;
         let result = (|| {
             while let Some(chunk) = clock.next_chunk() {
                 let start = Instant::now();
@@ -70,11 +85,14 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
                                 .map_err(WanVaeNativeError::new)?,
                         );
                     }
-                    // Both static installations finish before the execution lane is retained.
-                    let lane = actor.insert(
-                        TensorSerialActor::new(self.runtime.clone())
-                            .map_err(WanVaeNativeError::new)?,
-                    );
+                    // Standalone execution admits its private lane after both installations.
+                    let lane = match worker.as_deref_mut() {
+                        Some(lane) => lane,
+                        None => private.insert(
+                            TensorSerialActor::new(self.runtime.clone())
+                                .map_err(WanVaeNativeError::new)?,
+                        ),
+                    };
                     let setup = elapsed(start);
                     let forward = Instant::now();
                     let session = head.session.session_mut();
@@ -111,7 +129,10 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
                     let forward = Instant::now();
                     let out = fixed
                         .execute_recurrent_on_actor(
-                            actor.as_mut().context("missing Wan execution lane")?,
+                            worker
+                                .as_deref_mut()
+                                .or(private.as_mut())
+                                .context("missing Wan execution lane")?,
                             input,
                             &tail.plan.history,
                         )

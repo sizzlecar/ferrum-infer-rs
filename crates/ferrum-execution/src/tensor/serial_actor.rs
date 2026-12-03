@@ -43,6 +43,11 @@ impl<R: DeviceRuntime> TensorSerialActor<R> {
         })
     }
 
+    /// The same device descriptor can belong to independent runtime ledgers.
+    pub fn belongs_to_runtime(&self, runtime: &Arc<R>) -> bool {
+        self.lane.belongs_to_runtime(runtime)
+    }
+
     pub const fn is_failed(&self) -> bool {
         self.failed
     }
