@@ -105,9 +105,7 @@ fn condition(
     let image = ferrum_models::video_input::VideoColorFrame::Rgba8(
         media.reference_image(host, limits).map_err(invalid)?,
     );
-    let vision = cuda
-        .encode_image(assets.clip_vision(), &image, geometry, &init, lane)
-        .map_err(fatal)?;
+    let reference_patches = cuda.clip_image_input(&image, geometry).map_err(fatal)?;
     drop(image);
     if cancelled.load(Ordering::Acquire) {
         return Ok(Outcome::Cancelled);
@@ -122,16 +120,25 @@ fn condition(
             }
             result => result.map_err(invalid)?,
         };
-    let pose_vision = cuda
-        .encode_image(
-            assets.clip_vision(),
-            &driving_frame,
-            geometry,
-            &pose_init,
-            lane,
-        )
+    let driving_patches = cuda
+        .clip_image_input(&driving_frame, geometry)
         .map_err(fatal)?;
     drop(driving_frame);
+    let Some([vision, pose_vision]) = cuda
+        .encode_image_pair(
+            assets.clip_vision(),
+            [reference_patches, driving_patches],
+            &init,
+            lane,
+            cancelled,
+        )
+        .map_err(fatal)?
+    else {
+        return Ok(Outcome::Cancelled);
+    };
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(Outcome::Cancelled);
+    }
     record_stage(&init.request_id, "clip_with_input_decode", &mut stage_start);
     let project = WanDit::new(assets.diffusion_model().clone()).with_attention(options.attention);
     let context = project

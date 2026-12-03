@@ -1,8 +1,8 @@
 //! UMT5 and OpenCLIP conditioning on the pipeline's shared execution lane.
 use super::cuda::WanCudaComposition;
-use crate::video_generation::conditioning::{forward, ConditioningFailure};
+use crate::video_generation::conditioning::{forward, with_retained_session, ConditioningFailure};
 use ferrum_execution::{
-    component::{CompiledTensorComponent, ComponentInitializationConfig},
+    component::{CompiledTensorComponent, ComponentInitializationConfig, ComponentWeightSource},
     TensorExecutionOutput, TensorSerialActor,
 };
 use ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime;
@@ -23,6 +23,21 @@ fn prep(stage: &'static str, error: impl std::fmt::Display) -> ConditioningFailu
 }
 
 type CompiledEncoder = Arc<CompiledTensorComponent<CudaDeviceRuntime>>;
+
+fn encoder_initialization(
+    init: &ComponentInitializationConfig,
+    label: &str,
+) -> Result<ComponentInitializationConfig, ConditioningFailure> {
+    Ok(ComponentInitializationConfig {
+        request_id: init.request_id.clone(),
+        run_id: RunId::new(format!("{}.{}", init.run_id.as_str(), label))
+            .map_err(|e| prep("Wan encoder run", e))?,
+        transaction_id: TransactionId::new(format!("{}.{}", init.transaction_id.as_str(), label))
+            .map_err(|e| prep("Wan encoder transaction", e))?,
+        static_policy: init.static_policy.clone(),
+        executor: init.executor.clone(),
+    })
+}
 
 #[derive(Default)]
 pub(super) struct EncoderPlans {
@@ -84,19 +99,7 @@ impl WanCudaComposition {
         lane: &mut TensorSerialActor<CudaDeviceRuntime>,
         label: &str,
     ) -> Result<TensorExecutionOutput, ConditioningFailure> {
-        let initialization = ComponentInitializationConfig {
-            request_id: init.request_id.clone(),
-            run_id: RunId::new(format!("{}.{}", init.run_id.as_str(), label))
-                .map_err(|e| prep("Wan encoder run", e))?,
-            transaction_id: TransactionId::new(format!(
-                "{}.{}",
-                init.transaction_id.as_str(),
-                label
-            ))
-            .map_err(|e| prep("Wan encoder transaction", e))?,
-            static_policy: init.static_policy.clone(),
-            executor: init.executor.clone(),
-        };
+        let initialization = encoder_initialization(init, label)?;
         let run = RunId::new(format!("{}.forward", initialization.run_id.as_str()))
             .map_err(|e| prep("Wan encoder forward", e))?;
         let outputs = forward(
@@ -181,13 +184,7 @@ impl WanCudaComposition {
         let source = checkpoint
             .weight_source(&self.device.host)
             .map_err(|e| prep("CLIP weights", e))?;
-        let input = ClipVisionFamily::fitted_frame_input(
-            &self.device.host,
-            image,
-            geometry.0 as usize,
-            geometry.1 as usize,
-        )
-        .map_err(|e| prep("CLIP input", e))?;
+        let input = self.clip_image_input(image, geometry)?;
         let output = self.encoder_forward(
             compiled,
             &source,
@@ -198,5 +195,81 @@ impl WanCudaComposition {
             "clip",
         )?;
         ClipVisionFamily::batched_output(&output).map_err(|e| prep("CLIP output", e))
+    }
+
+    /// Produces one managed patch tensor so the source frame can retire before
+    /// reading the next image or installing the vision weights.
+    pub fn clip_image_input(
+        &self,
+        image: &VideoColorFrame,
+        geometry: (u32, u32),
+    ) -> Result<ManagedHostTensor, ConditioningFailure> {
+        ClipVisionFamily::fitted_frame_input(
+            &self.device.host,
+            image,
+            geometry.0 as usize,
+            geometry.1 as usize,
+        )
+        .map_err(|e| prep("CLIP input", e))
+    }
+
+    /// Execute two original image graphs on one request-local weight session.
+    /// Both patch tensors and the archive are retained on native errors.
+    pub fn encode_image_pair(
+        &self,
+        archive: &Arc<SafetensorsArchive>,
+        inputs: [ManagedHostTensor; 2],
+        init: &ComponentInitializationConfig,
+        lane: &mut TensorSerialActor<CudaDeviceRuntime>,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<[ManagedHostTensor; 2]>, ConditioningFailure> {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let initialization = encoder_initialization(init, "clip")?;
+        let run = |role: &str| {
+            RunId::new(format!("{}.{role}.forward", initialization.run_id))
+                .map_err(|e| prep("CLIP forward", e))
+        };
+        let runs = [run("reference")?, run("driving")?];
+        let checkpoint =
+            ClipVisionCheckpoint::new(archive).map_err(|e| prep("CLIP checkpoint", e))?;
+        let compiled = self.clip_plan()?;
+        let source = checkpoint
+            .weight_source(&self.device.host)
+            .map_err(|e| prep("CLIP weights", e))?;
+        let result = with_retained_session(
+            compiled,
+            self.device.runtime.clone(),
+            &self.device.host,
+            initialization,
+            ComponentWeightSource::Stored(&source),
+            (archive.clone(), inputs.clone()),
+            |session| {
+                let mut outputs = [Vec::new(), Vec::new()];
+                for ((run, input), output) in runs.into_iter().zip(inputs).zip(&mut outputs) {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    *output = session.execute_on_actor(
+                        lane,
+                        run,
+                        init.request_id.clone(),
+                        vec![input],
+                    )?;
+                }
+                Ok(Some(outputs))
+            },
+        )?;
+        let Some([reference, driving]) = result else {
+            return Ok(None);
+        };
+        let hidden = |outputs: Vec<TensorExecutionOutput>| {
+            let [output] = outputs.as_slice() else {
+                return Err(prep("CLIP output", "expected one hidden state per image"));
+            };
+            ClipVisionFamily::batched_output(output).map_err(|e| prep("CLIP output", e))
+        };
+        Ok(Some([hidden(reference)?, hidden(driving)?]))
     }
 }

@@ -1,7 +1,10 @@
 //! Component execution and native retirement shared by video conditioning stages.
 use ferrum_execution::{
-    component::{CompiledTensorComponent, ComponentInitializationConfig, ComponentWeightSource},
-    TensorExecutionOutput, TensorSerialActor,
+    component::{
+        CompiledTensorComponent, ComponentInitializationConfig, ComponentWeightSource,
+        TensorComponentSession,
+    },
+    TensorExecutionError, TensorExecutionOutput, TensorSerialActor,
 };
 use ferrum_runtime::*;
 use std::{any::Any, fmt, sync::Arc};
@@ -103,7 +106,31 @@ pub(crate) fn forward_with_source<R: DeviceRuntime, P: Send + 'static>(
     phase: P,
     inputs: Vec<ManagedHostTensor>,
 ) -> Result<Vec<TensorExecutionOutput>, ConditioningFailure> {
-    let phase = (compiled.clone(), runtime.clone(), phase, inputs.clone());
+    let retained_inputs = inputs.clone();
+    with_retained_session(
+        compiled,
+        runtime,
+        host,
+        initialization,
+        source,
+        (phase, retained_inputs),
+        |session| session.execute_on_actor(actor, run, request, inputs),
+    )
+}
+
+/// Several serial executions can share one installation. A native forward
+/// error retains the exact session and phase. An ordinary early return still
+/// closes the session and distinguishes an unconfirmed native retirement.
+pub(crate) fn with_retained_session<R: DeviceRuntime, P: Send + 'static, T>(
+    compiled: Arc<CompiledTensorComponent<R>>,
+    runtime: Arc<R>,
+    host: &HostMemoryAccount,
+    initialization: ComponentInitializationConfig,
+    source: ComponentWeightSource<'_>,
+    phase: P,
+    execute: impl FnOnce(&mut TensorComponentSession<R>) -> Result<T, TensorExecutionError<R>>,
+) -> Result<T, ConditioningFailure> {
+    let phase = (compiled.clone(), runtime.clone(), phase);
     let mut session = compiled
         .initialize_retained_with_pool_policy(
             runtime,
@@ -114,10 +141,7 @@ pub(crate) fn forward_with_source<R: DeviceRuntime, P: Send + 'static>(
             ferrum_execution::component::ColdPoolInitializationPolicy::OnExecutionAdmission,
         )
         .map_err(|e| ConditioningFailure::retain("conditioning initialization", e, ()))?;
-    let outputs = match session
-        .session_mut()
-        .execute_on_actor(actor, run, request, inputs)
-    {
+    let outputs = match execute(session.session_mut()) {
         Ok(outputs) => outputs,
         Err(e) => {
             return Err(ConditioningFailure::retain(
