@@ -513,19 +513,22 @@ pub(super) fn build(
     let step_cuda = cuda.clone();
     let batch_host = cuda.device.host.clone();
     let admit_host = batch_host.clone();
+    let request_host = batch_host.clone();
     VideoWorkerStages {
         maximum_batch_size: NonZeroUsize::MIN,
         references: REFERENCE_LIMITS,
         compatible: |_, _| false,
         prepare: Box::new(move |request| {
+            let selected = profiles
+                .for_request(options, request, &request_host)
+                .map_err(invalid)?;
             let media =
                 WanMediaPlan::inspect(request, &codec, &AtomicBool::new(false)).map_err(invalid)?;
             sequence = sequence
                 .checked_add(1)
                 .ok_or_else(|| invalid("Wan request identity exhausted"))?;
-            let p = &request.parameters;
             Ok(Prepared {
-                options: profiles.select(options, p.width, p.height, p.num_frames),
+                options: selected,
                 init: init(sequence).map_err(invalid)?,
                 media,
             })

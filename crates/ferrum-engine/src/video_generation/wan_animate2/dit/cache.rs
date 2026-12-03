@@ -127,19 +127,11 @@ impl WanDitCache {
         capacity_bytes: usize,
         layout: WanPoseReadbackLayout,
     ) -> Result<Self> {
-        let store = HostPoseStorage::new(
-            cuda.device.host.clone(),
-            ProgramValueId::new(block::X).map_err(prep)?,
-            dtype,
-        )
-        .with_cuda_pinning(cuda.device.runtime.clone())
-        .map_err(prep)?;
-        let store = match layout {
-            WanPoseReadbackLayout::PerLayer => store.retain_packed_readbacks(),
-            WanPoseReadbackLayout::Window | WanPoseReadbackLayout::WindowLookahead => {
-                store.packed_windows()
-            }
-        };
+        let store = layout
+            .host_storage(&cuda.device.host, dtype)
+            .map_err(prep)?
+            .with_cuda_pinning(cuda.device.runtime.clone())
+            .map_err(prep)?;
         Ok(Self {
             pending_retirement: vec![],
             uploads: HostUploads::default(),

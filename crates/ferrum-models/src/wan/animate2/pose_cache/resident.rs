@@ -120,6 +120,10 @@ impl<R: DeviceRuntime> PoseBlockStorage for DevicePoseStorage<R> {
     fn block_bytes(&self, window: &PoseWindowKey) -> Result<usize, VNextError> {
         self.0.block_bytes(window)
     }
+    fn window_bytes(&self, key: &PoseWindowKey, blocks: usize) -> Result<usize, VNextError> {
+        self.0
+            .encoded_window_bytes(key.rows(), key.hidden(), blocks)
+    }
     fn put(
         &self,
         window: &PoseWindowKey,

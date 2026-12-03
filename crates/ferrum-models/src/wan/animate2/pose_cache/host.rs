@@ -30,6 +30,17 @@ impl PoseCacheDtype {
         self.bytes_for_rows(window.rows, window.hidden)
     }
 
+    pub fn encoded_window_bytes(
+        self,
+        rows: usize,
+        hidden: usize,
+        blocks: usize,
+    ) -> Result<usize, VNextError> {
+        self.bytes_for_rows(rows, hidden)?
+            .checked_mul(blocks)
+            .ok_or_else(|| invalid("window size overflow"))
+    }
+
     fn bytes_for_rows(self, rows: usize, hidden: usize) -> Result<usize, VNextError> {
         let elements = rows
             .checked_mul(hidden)
@@ -87,6 +98,39 @@ impl HostPoseStorage {
             self.layout = PackedLayout::Window;
         }
         self
+    }
+
+    /// Read exactly the same physical Host charge as a cache miss, without reserving it.
+    pub fn physical_window_bytes(
+        &self,
+        rows: usize,
+        hidden: usize,
+        blocks: usize,
+    ) -> Result<usize, VNextError> {
+        if self.layout == PackedLayout::Window {
+            let logical = self.dtype.encoded_window_bytes(rows, hidden, blocks)?;
+            return self.host.backing_bytes(logical).map_err(invalid);
+        }
+        self.physical_block_bytes(rows, hidden)?
+            .checked_mul(blocks)
+            .ok_or_else(|| invalid("window size overflow"))
+    }
+
+    fn physical_block_bytes(&self, rows: usize, hidden: usize) -> Result<usize, VNextError> {
+        let logical = self.dtype.bytes_for_rows(rows, hidden)?;
+        if self.layout == PackedLayout::Readbacks {
+            let codes = rows
+                .checked_mul(hidden)
+                .ok_or_else(|| invalid("pose size overflow"))?;
+            let scale_backing = self.host.backing_bytes(logical - codes).map_err(invalid)?;
+            return self
+                .host
+                .backing_bytes(codes)
+                .map_err(invalid)?
+                .checked_add(scale_backing)
+                .ok_or_else(|| invalid("packed backing extent overflow"));
+        }
+        self.host.backing_bytes(logical).map_err(invalid)
     }
     #[cfg(feature = "cuda")]
     pub fn with_cuda_pinning(
@@ -241,33 +285,10 @@ impl PoseBlockStorage for HostPoseStorage {
     type Block = HostPoseBlock;
     type Read = ManagedHostTensor;
     fn block_bytes(&self, window: &PoseWindowKey) -> Result<usize, VNextError> {
-        if self.layout == PackedLayout::Readbacks {
-            let logical_bytes = self.dtype.block_bytes(window)?;
-            let codes = self.host.backing_bytes(window.elements).map_err(invalid)?;
-            let scales = self
-                .host
-                .backing_bytes(logical_bytes - window.elements)
-                .map_err(invalid)?;
-            return codes
-                .checked_add(scales)
-                .ok_or_else(|| invalid("packed backing extent overflow"));
-        }
-        self.host
-            .backing_bytes(self.dtype.block_bytes(window)?)
-            .map_err(invalid)
+        self.physical_block_bytes(window.rows, window.hidden)
     }
     fn window_bytes(&self, key: &PoseWindowKey, blocks: usize) -> Result<usize, VNextError> {
-        if self.layout == PackedLayout::Window {
-            let logical = self
-                .dtype
-                .block_bytes(key)?
-                .checked_mul(blocks)
-                .ok_or_else(|| invalid("window size overflow"))?;
-            return self.host.backing_bytes(logical).map_err(invalid);
-        }
-        self.block_bytes(key)?
-            .checked_mul(blocks)
-            .ok_or_else(|| invalid("window size overflow"))
+        self.physical_window_bytes(key.rows, key.hidden, blocks)
     }
     fn put(
         &self,

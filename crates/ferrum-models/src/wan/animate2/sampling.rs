@@ -84,6 +84,30 @@ impl WanSamplingConfig {
         )?)
     }
 
+    /// Largest pose block actually evaluated by this request. Each forward window uses its
+    /// first slot for the reference, including when a later window adds a causal prefix.
+    pub fn maximum_pose_rows(
+        self,
+        layout: Animate2LatentLayout,
+        start: f32,
+        end: f32,
+    ) -> Result<Option<usize>> {
+        let schedule = self.schedule()?;
+        if !schedule.sigmas()[..self.steps]
+            .iter()
+            .any(|&sigma| self.pose_active_at_sigma(sigma, start, end))
+        {
+            return Ok(None);
+        }
+        let frames = self.context_plan(layout)?.maximum_forward_frames() - 1;
+        let [_, height, width] = layout.denoise().patch_grid();
+        let rows = frames
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(width))
+            .context("Wan pose token count overflow")?;
+        Ok((rows > 0).then_some(rows))
+    }
+
     /// Predict only the empty archive extent, using precisely the schedule and temporal span
     /// consumed by the first denoiser invocation. No noise is drawn and no cache key is minted.
     pub fn first_pose_window(

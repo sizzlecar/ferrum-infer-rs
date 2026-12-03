@@ -10,6 +10,8 @@ pub mod dit;
 pub mod noise;
 #[cfg(feature = "cuda")]
 pub mod pipeline;
+#[cfg(any(feature = "cuda", test))]
+mod pose_admission;
 pub mod vae;
 #[cfg(any(feature = "cuda", test))]
 mod window_registration;

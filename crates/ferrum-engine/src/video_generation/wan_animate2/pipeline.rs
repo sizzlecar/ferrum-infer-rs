@@ -185,7 +185,10 @@ pub fn open_with_profiles(
     let memory =
         crate::video_generation::cuda::VideoCudaRuntime::memory_probe(&cuda, |c| &c.device);
     let inspect_codec = codec.clone();
+    let request_profiles = profiles.clone();
+    let inspect_host = host.clone();
     let resolver = Arc::new(move |request: &VideoGenerationRequest| {
+        request_profiles.for_request(options, request, &inspect_host)?;
         Ok(WanMediaPlan::inspect(request, &inspect_codec, &AtomicBool::new(false))?.output_spec())
     });
     let worker =
