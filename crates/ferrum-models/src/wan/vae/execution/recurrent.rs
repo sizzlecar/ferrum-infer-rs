@@ -44,8 +44,7 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
         let mut tail = None;
         let mut request: Option<TensorRequestSession<R>> = None;
         let mut report = WanVaeRunReport::default();
-        let mut actor =
-            TensorSerialActor::new(self.runtime.clone()).map_err(WanVaeNativeError::new)?;
+        let mut actor = None;
         let result = (|| {
             let mut buffered = None;
             while let Some(chunk) = clock.next_chunk() {
@@ -84,12 +83,17 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
                         );
                         buffered = Some((next_input, reading_us));
                     }
+                    // Both static installations finish before the execution lane is retained.
+                    let lane = actor.insert(
+                        TensorSerialActor::new(self.runtime.clone())
+                            .map_err(WanVaeNativeError::new)?,
+                    );
                     let setup = elapsed(start).saturating_sub(lookahead_us);
                     let forward = Instant::now();
                     let session = head.session.session_mut();
                     let out = if let Some(receiver) = &mut request {
                         session.execute_initializing_request_on_actor(
-                            &mut actor,
+                            lane,
                             init.run_id.clone(),
                             init.request_id.clone(),
                             input,
@@ -98,7 +102,7 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
                         )
                     } else {
                         session.execute_on_actor(
-                            &mut actor,
+                            lane,
                             init.run_id.clone(),
                             init.request_id.clone(),
                             input,
@@ -119,7 +123,11 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
                     let setup = elapsed(start);
                     let forward = Instant::now();
                     let out = fixed
-                        .execute_recurrent_on_actor(&mut actor, input, &tail.plan.history)
+                        .execute_recurrent_on_actor(
+                            actor.as_mut().context("missing Wan execution lane")?,
+                            input,
+                            &tail.plan.history,
+                        )
                         .map_err(WanVaeNativeError::new)?;
                     (
                         out,
