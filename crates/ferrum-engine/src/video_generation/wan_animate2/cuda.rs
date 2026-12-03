@@ -16,7 +16,8 @@ pub struct WanCudaComposition {
 }
 impl VideoCudaFamily for WanCudaComposition {
     const OPAQUE_MEMORY_PROFILE: &'static str = "wan.animate2.product.cuda.v1";
-    const MAXIMUM_STREAMS: usize = 2;
+    // The generation and cache transfer actors can overlap a static weight initialization.
+    const MAXIMUM_STREAMS: usize = 3;
 
     fn configure_device(_: &mut CudaDeviceRuntimeConfig) -> Result<()> {
         Ok(())

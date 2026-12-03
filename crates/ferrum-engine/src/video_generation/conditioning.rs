@@ -76,12 +76,39 @@ pub(crate) fn forward<R: DeviceRuntime, P: Send + 'static>(
     phase: P,
     inputs: Vec<ManagedHostTensor>,
 ) -> Result<Vec<TensorExecutionOutput>, ConditioningFailure> {
+    forward_with_source(
+        compiled,
+        runtime,
+        host,
+        actor,
+        initialization,
+        run,
+        request,
+        ComponentWeightSource::Stored(source),
+        phase,
+        inputs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_with_source<R: DeviceRuntime, P: Send + 'static>(
+    compiled: Arc<CompiledTensorComponent<R>>,
+    runtime: Arc<R>,
+    host: &HostMemoryAccount,
+    actor: &mut TensorSerialActor<R>,
+    initialization: ComponentInitializationConfig,
+    run: RunId,
+    request: RequestIdentity,
+    source: ComponentWeightSource<'_>,
+    phase: P,
+    inputs: Vec<ManagedHostTensor>,
+) -> Result<Vec<TensorExecutionOutput>, ConditioningFailure> {
     let phase = (compiled.clone(), runtime.clone(), phase, inputs.clone());
     let mut session = compiled
         .initialize_retained_with_pool_policy(
             runtime,
             host.clone(),
-            ComponentWeightSource::Stored(source),
+            source,
             initialization,
             phase,
             ferrum_execution::component::ColdPoolInitializationPolicy::OnExecutionAdmission,

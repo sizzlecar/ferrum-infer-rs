@@ -13,14 +13,44 @@ impl WanLatentBuffer {
         shape: SpatiotemporalLatentShape,
         write: impl FnOnce(&mut [f32]) -> Result<()>,
     ) -> Result<Self> {
-        let mut storage =
-            host.allocate_zeroed(HostMemoryClass::InputPreprocess, shape.byte_len::<f32>()?)?;
+        Self::try_fill(host, shape, write)
+    }
+    pub fn try_fill<E: From<anyhow::Error>>(
+        host: &HostMemoryAccount,
+        shape: SpatiotemporalLatentShape,
+        write: impl FnOnce(&mut [f32]) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let length = shape.byte_len::<f32>().map_err(anyhow::Error::from)?;
+        let mut storage = host
+            .allocate_zeroed(HostMemoryClass::InputPreprocess, length)
+            .map_err(anyhow::Error::from)?;
         let values = bytemuck::try_cast_slice_mut(storage.as_mut())
             .map_err(|_| anyhow::anyhow!("Wan F32 latent storage alignment"))?;
         write(values)?;
         Ok(Self {
             shape,
             bytes: storage.freeze(),
+        })
+    }
+    /// Adopt the contiguous F32 output of the CUDA normal generator without
+    /// making a second copy of all the request's latent noise values.
+    pub fn from_noise_output(
+        host: &HostMemoryAccount,
+        shape: SpatiotemporalLatentShape,
+        output: &ferrum_execution::TensorExecutionOutput,
+    ) -> Result<Self> {
+        let bytes = output.bytes();
+        anyhow::ensure!(
+            host.owns(bytes)
+                && output.tensor().element_type() == ferrum_runtime::ElementType::F32
+                && output.tensor().dimensions() == [1, 1, 1, shape.element_count() as u64]
+                && bytes.len() == shape.byte_len::<f32>()?
+                && bytemuck::try_cast_slice::<u8, f32>(bytes.bytes()).is_ok(),
+            "invalid Wan CUDA noise output"
+        );
+        Ok(Self {
+            shape,
+            bytes: bytes.clone(),
         })
     }
     pub fn shape(&self) -> SpatiotemporalLatentShape {
