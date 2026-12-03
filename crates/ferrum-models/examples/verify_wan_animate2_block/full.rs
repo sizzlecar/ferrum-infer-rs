@@ -54,13 +54,21 @@ impl Runner {
         Self::with_budget(cudnn, options, 8u64 << 30)
     }
     fn with_budget(cudnn: &Path, options: CudaTensorRuntimeOptions, budget: u64) -> Result<Self> {
+        Self::with_streams(cudnn, options, budget, 1)
+    }
+    fn with_streams(
+        cudnn: &Path,
+        options: CudaTensorRuntimeOptions,
+        budget: u64,
+        maximum_streams: usize,
+    ) -> Result<Self> {
         let runtime = Arc::new(CudaDeviceRuntime::new_tensor_eager_with_options(
             CudaTensorRuntimeConfig {
                 device: cuda_tensor_runtime_config(0, DeviceId::new("device.cuda.0")?)?,
                 usable_memory_bytes: budget,
                 bootstrap_memory_bytes: 384 << 20,
                 stream_memory_bytes: 64 << 20,
-                maximum_streams: 1,
+                maximum_streams,
                 maximum_in_flight_per_stream: 1,
                 maximum_commands_per_submission: 2048,
                 opaque_memory_profile: "wan.animate2.dual_block.verification".into(),
@@ -179,6 +187,25 @@ impl Runner {
         host: &HostMemoryAccount,
         inputs: Vec<ManagedHostTensor>,
     ) -> Result<Vec<TensorExecutionOutput>> {
+        let session = self.open(
+            family,
+            options,
+            ComponentWeightSource::Stored(source),
+            host,
+            ferrum_execution::component::ColdPoolInitializationPolicy::BeforeStaticUpload,
+        )?;
+        Self::run_session(session, inputs)
+    }
+    fn open(
+        &self,
+        family: PreparedModelFamily,
+        options: &ProgramPlanCompileOptions,
+        source: ComponentWeightSource<'_>,
+        host: &HostMemoryAccount,
+        pools: ferrum_execution::component::ColdPoolInitializationPolicy,
+    ) -> Result<ferrum_execution::component::TensorComponentSession<CudaDeviceRuntime>> {
+        let name = family.family_id().as_str().to_owned();
+        let profile = family.numerical_profile().id.as_str().to_owned();
         let compiled = CompiledTensorComponent::compile(
             family,
             &self.registry,
@@ -186,16 +213,17 @@ impl Runner {
             &self.policy,
             &self.mat,
             options,
-        )?;
-        let session = compiled
-            .initialize(
+        )
+        .with_context(|| format!("compile {name} with {profile}"))?;
+        compiled
+            .initialize_with_pool_policy(
                 self.runtime.clone(),
                 host.clone(),
-                ComponentWeightSource::Stored(source),
+                source,
                 initialization()?,
+                pools,
             )
-            .map_err(|e| anyhow::anyhow!("initialize Wan full block: {e:?}"))?;
-        Self::run_session(session, inputs)
+            .map_err(|e| anyhow::anyhow!("initialize {name} with {profile}: {e:?}"))
     }
     fn execute_layer(
         &self,

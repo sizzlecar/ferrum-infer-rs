@@ -1,7 +1,9 @@
 use super::full_cache::geometry;
 use super::*;
+use ferrum_execution::component::{ColdPoolInitializationPolicy, TensorComponentSession};
 use ferrum_models::wan::animate2::pose_cache::{
     DevicePosePhase, HostPoseStorage, PoseBranchCache, PoseCacheDtype, PoseCacheSelection,
+    PosePrefetchTicket, PoseUploadPlan, PoseWindowUploads,
 };
 use std::io::Write;
 
@@ -59,7 +61,13 @@ pub(crate) fn run(
     } else {
         CudaTensorRuntimeOptions::default()
     };
-    let runner = Runner::with_budget(cudnn, options, device_budget)?;
+    // One upload actor and one ordinary execution/initialization lane.
+    let runner = Runner::with_streams(
+        cudnn,
+        options,
+        device_budget,
+        if dtype.is_some() { 2 } else { 1 },
+    )?;
     let mut report = json!({"cache_hit":false,"route":route,"layers":BLOCKS,"grid":gen,"device_budget":device_budget,"stage_comparisons":{}});
     let mut cache = None;
     if let Some(dtype) = dtype {
@@ -109,7 +117,7 @@ pub(crate) fn run(
     }
     let hit = match cache.as_mut() {
         None => None,
-        Some(c) => match c.select(key)? {
+        Some(c) => match c.select(key.clone())? {
             PoseCacheSelection::Hit(hit) => Some(hit),
             PoseCacheSelection::Miss(_) => anyhow::bail!("completed window missed on warm step"),
         },
@@ -118,44 +126,69 @@ pub(crate) fn run(
     let next = full_inputs::project(&runner, cp, &host, hot, gen, pose, lengths, &mut report)?;
     let mut px = next.pose;
     let mut gx = next.gen;
+    let mut uploads = match (hit.as_ref(), dtype) {
+        (Some(h), Some(d)) => {
+            let (f, o) = PoseUploadPlan::new(&key, d)?.prepare()?;
+            let open = || {
+                runner.open(
+                    f.clone(),
+                    &o,
+                    ComponentWeightSource::None,
+                    &host,
+                    ColdPoolInitializationPolicy::OnExecutionAdmission,
+                )
+            };
+            Some(PoseWindowUploads::new(
+                h,
+                runner.runtime.clone(),
+                [open()?, open()?],
+            )?)
+        }
+        _ => None,
+    };
+    let submit = |i: usize,
+                  u: &mut PoseWindowUploads<'_, '_, CudaDeviceRuntime>|
+     -> Result<PrefetchedLayer> {
+        let plan = block::kv_with_device_cache(i, pose, DevicePosePhase::Reproject)?;
+        let ports = plan.resident_pose_inputs(cp, &host, &next.pose_time)?;
+        let component = runner.open(
+            plan.family().clone(),
+            plan.compile_options(),
+            ComponentWeightSource::Stored(cp.weight_source()),
+            &host,
+            ColdPoolInitializationPolicy::OnExecutionAdmission,
+        )?;
+        let run = RunId::new("run.wan.pose.upload")?;
+        let id = RequestIdentity::new(format!("request.wan.pose.upload.{i}"))?;
+        let receiver = component.begin_request(run.clone(), id.clone(), ports.clone())?;
+        let transfer = u.submit(i, run, id, receiver)?;
+        Ok(PrefetchedLayer {
+            component,
+            ports,
+            transfer,
+        })
+    };
+    let mut pending = uploads.as_mut().map(|u| submit(0, u)).transpose()?;
     for i in 0..BLOCKS {
-        let outputs = match (&hit, dtype) {
-            (None, None) => {
-                let p = forward_pose(i, pose, lengths)?;
-                let out = runner.execute(
-                    cp,
-                    &p,
-                    &host,
-                    p.pose_forward_inputs(
-                        cp,
-                        &host,
-                        px,
-                        &next.pose_time,
-                        next.pose_context.clone(),
-                    )?,
-                )?;
-                px = read(&out, block::OUTPUT)?;
-                out
+        let outputs = if let Some(u) = uploads.as_mut() {
+            let out = pending
+                .take()
+                .context("absent pose prefetch")?
+                .reproject()?;
+            if i + 1 < BLOCKS {
+                pending = Some(submit(i + 1, u)?);
             }
-            (Some(h), Some(PoseCacheDtype::Bf16)) => {
-                let p = block::kv_from_input(i, pose)?;
-                runner.execute(
-                    cp,
-                    &p,
-                    &host,
-                    p.pose_inputs(cp, &host, h.take(i)?.bytes().clone(), &next.pose_time)?,
-                )?
-            }
-            (Some(h), Some(PoseCacheDtype::Int8ConvRot)) => {
-                let p = block::kv_with_device_cache(i, pose, DevicePosePhase::UploadedInt8)?;
-                runner.execute(
-                    cp,
-                    &p,
-                    &host,
-                    p.uploaded_pose_inputs(cp, &host, h.encoded(i)?, &next.pose_time)?,
-                )?
-            }
-            _ => anyhow::bail!("cache selection does not match requested route"),
+            out
+        } else {
+            let p = forward_pose(i, pose, lengths)?;
+            let out = runner.execute(
+                cp,
+                &p,
+                &host,
+                p.pose_forward_inputs(cp, &host, px, &next.pose_time, next.pose_context.clone())?,
+            )?;
+            px = read(&out, block::OUTPUT)?;
+            out
         };
         let g = forward_gen(i, gen, lengths, true, 1.0)?;
         let ports = g.generation_inputs(
@@ -169,6 +202,11 @@ pub(crate) fn run(
         )?;
         gx = read(&runner.execute(cp, &g, &host, ports)?, block::OUTPUT)?;
         eprintln!("completed {route} generation block {i}");
+    }
+    if let Some(uploads) = uploads {
+        uploads.finish()?;
+        report["prefetched_layers"] = json!(BLOCKS);
+        report["upload_slots"] = json!(2);
     }
     let data = full_inputs::velocity_output(&runner, cp, &host, gen, gx, &next.head_time)?;
     let expected = hot.tensor("velocity")?;
@@ -198,4 +236,30 @@ pub(crate) fn run(
     f.write_all(&bytes)?;
     f.sync_all()?;
     Ok(report)
+}
+
+struct PrefetchedLayer {
+    transfer: PosePrefetchTicket<CudaDeviceRuntime>,
+    component: TensorComponentSession<CudaDeviceRuntime>,
+    ports: Vec<ManagedHostTensor>,
+}
+impl PrefetchedLayer {
+    fn reproject(self) -> Result<Vec<TensorExecutionOutput>> {
+        let Self {
+            component,
+            ports,
+            transfer,
+        } = self;
+        let mut request = transfer.wait()?;
+        let out = request.execute(ports)?;
+        request.close()?;
+        let closed = component
+            .close()
+            .map_err(|e| anyhow::anyhow!("close cached K/V: {:?}", e.failure()))?;
+        ensure!(
+            matches!(closed, PlanRuntimeCloseOutcome::Closed(_)),
+            "cache consumer retains device owners"
+        );
+        Ok(out)
+    }
 }
