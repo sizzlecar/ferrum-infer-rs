@@ -12,10 +12,42 @@ use ferrum_runtime::*;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{channel, sync_channel, Receiver, Sender, SyncSender},
-    Arc,
+    Arc, Mutex,
 };
 use std::thread::{Builder, JoinHandle};
 
+/// A failed native transfer keeps the original submission error, reaper and
+/// resource owners together. Both the ticket and the worker can report it.
+#[derive(Clone)]
+pub struct PoseTransferFailure {
+    reason: Arc<str>,
+    _owner: Arc<Mutex<Box<dyn std::any::Any + Send>>>,
+}
+impl PoseTransferFailure {
+    fn retained(owner: impl Send + 'static, reason: impl Into<String>) -> Self {
+        Self {
+            reason: Arc::from(reason.into()),
+            _owner: Arc::new(Mutex::new(Box::new(owner))),
+        }
+    }
+}
+impl std::fmt::Display for PoseTransferFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+impl std::fmt::Debug for PoseTransferFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+impl std::error::Error for PoseTransferFailure {}
+impl From<VNextError> for PoseTransferFailure {
+    fn from(e: VNextError) -> Self {
+        let msg = e.to_string();
+        Self::retained(e, msg)
+    }
+}
 struct Credit(Arc<AtomicBool>);
 impl Drop for Credit {
     fn drop(&mut self) {
@@ -29,16 +61,16 @@ struct Upload<R: DeviceRuntime> {
     request: TensorRequestSession<R>,
     run: RunId,
     id: RequestIdentity,
-    reply: Sender<Result<(TensorRequestSession<R>, Credit), VNextError>>,
+    reply: Sender<Result<(TensorRequestSession<R>, Credit), PoseTransferFailure>>,
     credit: Credit,
 }
 /// Holds the layer's slot until the upload completes, even when its waiting
 /// caller is cancelled or unwinds.
 pub struct PosePrefetchTicket<R: DeviceRuntime> {
-    ready: Option<Receiver<Result<(TensorRequestSession<R>, Credit), VNextError>>>,
+    ready: Option<Receiver<Result<(TensorRequestSession<R>, Credit), PoseTransferFailure>>>,
 }
 impl<R: DeviceRuntime> PosePrefetchTicket<R> {
-    pub fn wait(mut self) -> Result<TensorRequestSession<R>, VNextError> {
+    pub fn wait(mut self) -> Result<TensorRequestSession<R>, PoseTransferFailure> {
         let (request, _credit) = self
             .ready
             .take()
@@ -47,10 +79,11 @@ impl<R: DeviceRuntime> PosePrefetchTicket<R> {
             .map_err(invalid)??;
         Ok(request)
     }
-    pub fn cancel(self) -> Result<(), VNextError> {
-        self.wait()?
-            .close()
-            .map_err(|e| invalid(format!("cancel completed pose input: {e}")))
+    pub fn cancel(self) -> Result<(), PoseTransferFailure> {
+        self.wait()?.close().map_err(|e| {
+            let msg = format!("cancel completed pose input: {e}");
+            PoseTransferFailure::retained(e, msg)
+        })
     }
 }
 impl<R: DeviceRuntime> Drop for PosePrefetchTicket<R> {
@@ -69,7 +102,7 @@ pub struct PoseWindowUploads<'cache, R: DeviceRuntime> {
     hit: PoseCacheHit<'cache, HostPoseStorage>,
     plan: PoseUploadPlan,
     queue: Option<SyncSender<Upload<R>>>,
-    worker: Option<JoinHandle<Result<(), VNextError>>>,
+    worker: Option<JoinHandle<Result<(), PoseTransferFailure>>>,
     slots: [Arc<AtomicBool>; 2],
     next: usize,
 }
@@ -102,36 +135,46 @@ impl<'cache, R: DeviceRuntime> PoseWindowUploads<'cache, R> {
                         reply,
                         credit,
                     } = job;
-                    let result = staging[slot]
-                        .execute_initializing_request_on_actor(
-                            &mut actor,
-                            run,
-                            id,
-                            inputs,
-                            &mut request,
-                            &mapping,
-                        )
-                        .map_err(|e| invalid(format!("pose upload failed: {e:?}")))
-                        .and_then(|outputs| {
-                            if outputs.is_empty() {
-                                Ok((request, credit))
-                            } else {
-                                Err(invalid("pose upload returned unmapped outputs"))
-                            }
-                        });
-                    let failed = result.is_err();
-                    let _ = reply.send(result);
-                    if failed {
-                        break;
+                    let result = staging[slot].execute_initializing_request_on_actor(
+                        &mut actor,
+                        run,
+                        id,
+                        inputs,
+                        &mut request,
+                        &mapping,
+                    );
+                    match result {
+                        Ok(outputs) if outputs.is_empty() => {
+                            let _ = reply.send(Ok((request, credit)));
+                        }
+                        other => {
+                            let reason = match &other {
+                                Ok(_) => "pose upload returned unmapped outputs".to_owned(),
+                                Err(e) => format!("pose upload failed: {e}"),
+                            };
+                            let failure = PoseTransferFailure::retained(
+                                (other, request, staging, actor, credit),
+                                reason,
+                            );
+                            let _ = reply.send(Err(failure.clone()));
+                            return Err(failure);
+                        }
                     }
                 }
                 drop(actor);
                 for stage in staging {
-                    let closed = stage.close().map_err(|e| {
-                        invalid(format!("pose upload slot retirement: {:?}", e.failure()))
-                    })?;
-                    if !matches!(closed, PlanRuntimeCloseOutcome::Closed(_)) {
-                        return Err(invalid("pose upload slot retained its resource plan"));
+                    match stage.close() {
+                        Ok(PlanRuntimeCloseOutcome::Closed(_)) => {}
+                        Ok(other) => {
+                            return Err(PoseTransferFailure::retained(
+                                other,
+                                "pose upload slot retained its resource plan",
+                            ))
+                        }
+                        Err(e) => {
+                            let msg = format!("pose upload slot retirement: {:?}", e.failure());
+                            return Err(PoseTransferFailure::retained(e, msg));
+                        }
                     }
                 }
                 Ok(())
@@ -181,7 +224,7 @@ impl<'cache, R: DeviceRuntime> PoseWindowUploads<'cache, R> {
         self.next = 1 - slot;
         Ok(PosePrefetchTicket { ready: Some(ready) })
     }
-    fn drain(&mut self) -> Result<(), VNextError> {
+    fn drain(&mut self) -> Result<(), PoseTransferFailure> {
         self.queue.take();
         if let Some(worker) = self.worker.take() {
             worker
@@ -190,7 +233,7 @@ impl<'cache, R: DeviceRuntime> PoseWindowUploads<'cache, R> {
         }
         Ok(())
     }
-    pub fn finish(mut self) -> Result<(), VNextError> {
+    pub fn finish(mut self) -> Result<(), PoseTransferFailure> {
         self.drain()
     }
 }

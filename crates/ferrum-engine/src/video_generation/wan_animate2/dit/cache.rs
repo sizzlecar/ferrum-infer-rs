@@ -344,7 +344,7 @@ impl PoseStep<'_> {
                 ..
             } => {
                 drop(pending);
-                u.finish().map_err(prep)
+                u.finish().map_err(|e| retain(e, ()))
             }
             _ => Ok(()),
         }
