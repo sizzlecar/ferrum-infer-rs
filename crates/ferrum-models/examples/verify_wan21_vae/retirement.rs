@@ -34,7 +34,7 @@ pub(super) fn check(checkpoint: &WanVaeCheckpoint<'_>, device: &DeviceOptions) -
             .execute_stream(
                 &config,
                 checkpoint,
-                &init()?,
+                &init(device.timing)?,
                 |chunk| {
                     if input_failure && chunk.latent_index == 2 {
                         return Err(VideoInputInterruption::Cancelled.into());

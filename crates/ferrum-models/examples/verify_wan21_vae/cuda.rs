@@ -22,6 +22,7 @@ pub(super) struct DeviceOptions {
     pub lib: PathBuf,
     pub deps: Vec<PathBuf>,
     pub bytes: u64,
+    pub timing: DeviceTimingMode,
 }
 pub(super) struct Composition {
     runtime: Arc<CudaDeviceRuntime>,
@@ -163,12 +164,15 @@ impl Composition {
         }
     }
 }
-pub(super) fn init() -> Result<ComponentInitializationConfig> {
+pub(super) fn init(timing: DeviceTimingMode) -> Result<ComponentInitializationConfig> {
     Ok(ComponentInitializationConfig {
         run_id: "run.wan.vae.init".to_owned().try_into()?,
         request_id: "request.wan.vae.init".to_owned().try_into()?,
         transaction_id: "transaction.wan.vae.init".to_owned().try_into()?,
         static_policy: StaticInitializationPolicy::new(16 << 20, 128)?,
-        executor: TensorExecutorConfig::default(),
+        executor: TensorExecutorConfig {
+            device_timing_mode: timing,
+            ..Default::default()
+        },
     })
 }

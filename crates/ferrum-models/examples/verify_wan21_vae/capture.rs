@@ -6,7 +6,9 @@ use super::{
 use anyhow::{bail, ensure, Context, Result};
 use ferrum_models::wan::vae::{WanVaeCheckpoint, WanVaeConfig, WanVaeDirection};
 use ferrum_quantization::SafetensorsArchive;
-use ferrum_runtime::{HostMemoryAccount, HostMemoryClassLimits, HostMemoryLimits};
+use ferrum_runtime::{
+    DeviceTimingMode, HostMemoryAccount, HostMemoryClassLimits, HostMemoryLimits,
+};
 use half::bf16;
 use safetensors::{
     tensor::{serialize_to_file, TensorView},
@@ -79,6 +81,7 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
     let lib = PathBuf::from(required()?);
     let mut deps = vec![];
     let mut device_gib = 28u64;
+    let mut timing = DeviceTimingMode::Off;
     let mut direction = String::from("both");
     let mut execution = String::from("whole");
     let mut media = None;
@@ -86,6 +89,14 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
     while let Some(flag) = args.next() {
         let value = args.next().context("missing option value")?;
         match flag.to_str() {
+            Some("--device-timing") => {
+                timing = match value.to_str() {
+                    Some("off") => DeviceTimingMode::Off,
+                    Some("completion") => DeviceTimingMode::Completion,
+                    Some("kernel") => DeviceTimingMode::Kernel,
+                    _ => bail!("--device-timing expects off, completion or kernel"),
+                }
+            }
             Some("--cudnn-dependency") => deps.push(PathBuf::from(value)),
             Some("--device-gib") => device_gib = value.to_str().context("device GiB")?.parse()?,
             Some("--media") => media = Some(PathBuf::from(value)),
@@ -109,6 +120,7 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
     );
     ensure!(device_gib > 0, "device GiB must be positive");
     let device = DeviceOptions {
+        timing,
         lib,
         deps,
         bytes: device_gib
@@ -260,7 +272,7 @@ fn run_paths(
 ) -> Result<(Vec<f32>, serde_json::Value, bool)> {
     let composition = Composition::new(config, dir, device)?;
     let engine = composition.execution(host);
-    let init = init()?;
+    let init = init(device.timing)?;
     let bytes = usize::try_from(config.output_dims().iter().product::<u64>())?;
     let whole = if mode != "stream" {
         let (y, report) = engine.execute_whole(config, checked, &init, input)?;
