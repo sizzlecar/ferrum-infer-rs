@@ -30,6 +30,26 @@ pub struct VideoCudaRuntime {
 }
 
 impl VideoCudaRuntime {
+    pub(crate) fn memory_probe<T: Send + Sync + 'static>(
+        composition: &Arc<T>,
+        device: fn(&T) -> &Self,
+    ) -> super::memory::VideoDeviceMemoryProbe {
+        let weak = Arc::downgrade(composition);
+        Arc::new(move |physical| {
+            let Some(composition) = weak.upgrade() else {
+                return Ok(None);
+            };
+            let device = device(&composition);
+            let managed = device.capacity.usage()?;
+            let physical = if physical {
+                device.runtime.memory_availability()?
+            } else {
+                None
+            };
+            Ok(Some(super::VideoDeviceMemory { managed, physical }))
+        })
+    }
+
     pub(crate) fn open<F: VideoCudaFamily>(c: &VideoCudaRuntimeConfig) -> Result<F> {
         c.validate()?;
         let mut device = cuda_tensor_runtime_config(

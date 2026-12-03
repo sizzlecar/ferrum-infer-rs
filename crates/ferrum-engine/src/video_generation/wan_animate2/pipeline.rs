@@ -162,6 +162,8 @@ pub fn open_with_profiles(
     let actor = TensorSerialActor::new(cuda.device.runtime.clone())
         .map_err(|e| ConditioningFailure::retain("Wan CUDA lane", e, cuda.clone()))?;
     let host = cuda.device.host.clone();
+    let memory =
+        crate::video_generation::cuda::VideoCudaRuntime::memory_probe(&cuda, |c| &c.device);
     let inspect_codec = codec.clone();
     let resolver = Arc::new(move |request: &VideoGenerationRequest| {
         Ok(WanMediaPlan::inspect(request, &inspect_codec, &AtomicBool::new(false))?.output_spec())
@@ -170,6 +172,7 @@ pub fn open_with_profiles(
         IterativeVideoWorker::new(actor, stages::build(assets, cuda, codec, options, profiles));
     Ok(VideoPipeline {
         worker: Box::new(worker),
+        memory,
         host,
         resolver,
     })

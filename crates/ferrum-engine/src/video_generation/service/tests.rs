@@ -304,7 +304,8 @@ async fn video_queue_cancellation_refunds_original_ingress_and_output_admission(
     worker.entered = Some(entered);
     worker.release = Some(released);
     let visits = worker.visits.clone();
-    let service = VideoService::start_worker(Box::new(worker), config(), host.clone()).unwrap();
+    let service =
+        VideoService::start_worker(Box::new(worker), config(), host.clone(), None).unwrap();
     let active = service
         .try_submit(request(&host, 1), output(&spool, &budget))
         .unwrap();
@@ -317,6 +318,17 @@ async fn video_queue_cancellation_refunds_original_ingress_and_output_admission(
     cancel.cancel();
     assert_eq!(service.snapshot().pending_requests, 0);
     assert!(waiter.await.unwrap().unwrap_err().is_cancelled());
+    let observed = service.memory_observation(false).unwrap();
+    assert!(observed.device.is_none());
+    assert_eq!(
+        observed.host.committed_bytes,
+        host.usage().unwrap().committed_bytes()
+    );
+    assert!(observed.host.queue_backing_reserved_bytes > 0);
+    assert!(
+        observed.host.queue_backing_reserved_bytes
+            <= observed.host.input_preprocess.committed_bytes
+    );
     let replacement = service
         .try_submit(request(&host, 3), output(&spool, &budget))
         .unwrap();
@@ -344,7 +356,8 @@ async fn cancellation_after_raw_publication_prevents_codec_start_and_releases_ra
     let (finished, published) = mpsc::channel();
     let mut worker = worker(&host);
     worker.completed = Some(Arc::new(Completed(finished)));
-    let service = VideoService::start_worker(Box::new(worker), config(), host.clone()).unwrap();
+    let service =
+        VideoService::start_worker(Box::new(worker), config(), host.clone(), None).unwrap();
     let job = service
         .try_submit(request(&host, 1), output(&spool, &budget))
         .unwrap();
@@ -375,6 +388,7 @@ async fn finite_video_run_uses_original_worker_and_retains_original_failure() {
         Box::new(worker),
         config(),
         host.clone(),
+        None,
         request(&host, 11),
         output(&spool, &budget),
     )

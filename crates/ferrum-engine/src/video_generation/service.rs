@@ -59,6 +59,7 @@ impl VideoServiceConfig {
 }
 
 pub struct VideoService {
+    memory: Option<super::memory::VideoDeviceMemoryProbe>,
     core: Core,
     config: VideoServiceConfig,
     host: HostMemoryAccount,
@@ -69,8 +70,10 @@ impl VideoService {
         worker: Box<Worker>,
         config: VideoServiceConfig,
         host: HostMemoryAccount,
+        memory: Option<super::memory::VideoDeviceMemoryProbe>,
     ) -> Result<Self, ServiceError> {
         Ok(Self {
+            memory,
             core: Core::start_with_host(worker, config.service, Some(host.clone()))?,
             config,
             host,
@@ -78,6 +81,19 @@ impl VideoService {
     }
     pub fn host_account(&self) -> &HostMemoryAccount {
         &self.host
+    }
+    /// Independent read-only samples. Callers request driver counters after
+    /// active jobs and encoders have retired; unsupported device probes return None.
+    pub fn memory_observation(
+        &self,
+        physical: bool,
+    ) -> anyhow::Result<super::VideoMemoryObservation> {
+        super::VideoMemoryObservation::sample(
+            &self.host,
+            self.core.queue_backing_bytes(),
+            self.memory.as_ref(),
+            physical,
+        )
     }
     pub fn snapshot(&self) -> ServiceSnapshot {
         self.core.snapshot()
@@ -140,11 +156,17 @@ impl VideoService {
         worker: Box<Worker>,
         config: VideoServiceConfig,
         host: HostMemoryAccount,
+        memory: Option<super::memory::VideoDeviceMemoryProbe>,
         request: VideoGenerationRequest,
         output: VideoOutputPlan,
     ) -> VideoServiceRun {
         let core = Core::unstarted(worker.as_ref(), config.service, Some(host.clone()));
-        let service = Self { core, config, host };
+        let service = Self {
+            core,
+            config,
+            host,
+            memory,
+        };
         let job = service.try_submit(request, output);
         let shutdown = VideoServiceShutdown {
             inner: service.core.run_to_completion(worker),
@@ -153,6 +175,9 @@ impl VideoService {
             Ok(job) => job.wait().await,
             Err(error) => Err(VideoJobError::Generation(error)),
         };
+        if tracing::enabled!(target:"ferrum_engine::video_memory",tracing::Level::DEBUG) {
+            tracing::debug!(target:"ferrum_engine::video_memory", observation=?service.memory_observation(true), "finite video run reached terminal waiter");
+        }
         VideoServiceRun { result, shutdown }
     }
 }

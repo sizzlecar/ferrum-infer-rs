@@ -13,6 +13,7 @@ pub type VideoOutputSpecResolver =
 
 /// A loaded family supplies the original worker, Host account and output planner.
 pub struct VideoPipeline {
+    pub(super) memory: super::memory::VideoDeviceMemoryProbe,
     pub(super) worker:
         Box<dyn BatchWorker<Request = VideoGenerationRequest, Output = RawVideoOutput>>,
     pub(super) host: HostMemoryAccount,
@@ -31,9 +32,17 @@ impl VideoPipeline {
         request: VideoGenerationRequest,
         output: VideoOutputPlan,
     ) -> VideoServiceRun {
-        VideoService::run_with_worker(self.worker, config, self.host, request, output).await
+        VideoService::run_with_worker(
+            self.worker,
+            config,
+            self.host,
+            Some(self.memory),
+            request,
+            output,
+        )
+        .await
     }
     pub fn into_service(self, config: VideoServiceConfig) -> Result<VideoService, ServiceError> {
-        VideoService::start_worker(self.worker, config, self.host)
+        VideoService::start_worker(self.worker, config, self.host, Some(self.memory))
     }
 }

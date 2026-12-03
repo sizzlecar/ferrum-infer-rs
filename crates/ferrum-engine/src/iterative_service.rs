@@ -656,6 +656,13 @@ impl<R: ServiceRequest, O: Send + 'static> ServiceCore<R, O> {
         worker_loop(worker, self.shared.clone())
     }
 
+    pub(crate) fn queue_backing_bytes(&self) -> usize {
+        self.shared
+            .lock()
+            .queue_backing
+            .as_ref()
+            .map_or(0, HostMemoryReservation::backing_bytes)
+    }
     pub(crate) fn snapshot(&self) -> ServiceSnapshot {
         let state = self.shared.lock();
         ServiceSnapshot {

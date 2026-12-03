@@ -222,19 +222,31 @@ impl VideoHttpService {
         self.registry.clone()
     }
     pub(super) fn health(&self) -> serde_json::Value {
+        let scheduler = self.service.snapshot();
+        let active_jobs = self
+            .config
+            .maximum_jobs
+            .saturating_sub(self.jobs.available_slots());
+        let idle =
+            active_jobs == 0 && scheduler.active_requests == 0 && scheduler.pending_requests == 0;
+        let memory = match self.service.memory_observation(idle) {
+            Ok(snapshot) => serde_json::json!(snapshot),
+            Err(error) => serde_json::json!({"error":error.to_string()}),
+        };
         serde_json::json!({
             "model": self.model_name(),
             "ready": self.is_accepting(),
             "protocol": "ferrum-video-jobs-v1",
             "jobs": self.jobs.len(),
-            "active_jobs": self.config.maximum_jobs.saturating_sub(self.jobs.available_slots()),
+            "active_jobs": active_jobs,
+            "memory": memory,
             "maximum_jobs": self.config.maximum_jobs,
             "retained_jobs": self.jobs.retained_jobs(),
             "retained_bytes": self.jobs.retained_bytes(),
             "maximum_retained_jobs": self.config.retention.maximum_jobs,
             "maximum_retained_bytes": self.config.retention.maximum_bytes,
             "retention_seconds": self.config.retention.ttl.as_secs(),
-            "scheduler": self.service.snapshot(),
+            "scheduler": scheduler,
         })
     }
     /// Cancellation of an observer leaves this sole shutdown task installed.

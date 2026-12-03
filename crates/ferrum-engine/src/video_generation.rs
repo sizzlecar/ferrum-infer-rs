@@ -8,6 +8,10 @@ pub mod cuda;
 mod cuda_config;
 pub use cuda_config::VideoCudaRuntimeConfig;
 pub mod fast_h3;
+mod memory;
+pub use memory::{
+    VideoDeviceMemory, VideoHostMemory, VideoHostMemoryClass, VideoMemoryObservation,
+};
 mod motion;
 pub mod wan_animate2;
 pub use motion::{VideoAudioPolicy, VideoMotionControl};

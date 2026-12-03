@@ -139,6 +139,7 @@ impl fmt::Debug for FastH3PipelineError {
 impl std::error::Error for FastH3PipelineError {}
 
 pub struct FastH3Pipeline {
+    memory: super::super::memory::VideoDeviceMemoryProbe,
     worker: Box<Worker>,
     host: HostMemoryAccount,
     resolver: FastH3OutputSpecResolver,
@@ -237,6 +238,7 @@ impl FastH3Pipeline {
         Ok(Self {
             worker: Box::new(IterativeVideoWorker::new(actor, stages)),
             host: cuda.host.clone(),
+            memory: crate::video_generation::cuda::VideoCudaRuntime::memory_probe(&cuda, |c| c),
             resolver,
         })
     }
@@ -244,6 +246,7 @@ impl FastH3Pipeline {
         let resolver = self.resolver;
         crate::video_generation::VideoPipeline {
             worker: self.worker,
+            memory: self.memory,
             host: self.host,
             resolver: Arc::new(move |request| resolver.resolve(&request.parameters)),
         }

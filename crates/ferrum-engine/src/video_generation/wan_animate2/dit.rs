@@ -132,9 +132,22 @@ impl WanDit {
                 close_session(session)?;
             }
         }
+        self.trace_weight_owners();
         Ok(())
     }
 
+    fn trace_weight_owners(&self) {
+        if tracing::enabled!(target: "ferrum_engine::video_memory", tracing::Level::DEBUG) {
+            let bytes: u128 = self
+                .weights
+                .iter()
+                .flatten()
+                .map(|w| u128::from(w.evidence().physical_bytes()))
+                .sum();
+            tracing::debug!(target: "ferrum_engine::video_memory", installed_layers = self.installed_layers(),
+                resident_dit_weight_bytes = bytes, "observed installed Wan DiT weight owners");
+        }
+    }
     pub fn installed_layers(&self) -> usize {
         self.weights.iter().flatten().count()
     }
@@ -166,6 +179,7 @@ impl WanDit {
                 }
             }
         }
+        self.trace_weight_owners();
         if referenced != 0 {
             return Err(invalid(format!(
                 "{referenced} Wan layer installations still have active references"
