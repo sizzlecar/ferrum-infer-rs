@@ -53,13 +53,17 @@ pub(crate) fn run(
     let sample = ManagedHostTensor::new(xid.clone(), key.bf16_spec()?, x)?;
     let t = time(source, "block0.pose.time_projection")?;
     let k = block::kv_with_device_cache(0, pose, DevicePosePhase::Reproject)?;
-    let kv = runner.open(
-        k.family().clone(),
-        k.compile_options(),
-        ComponentWeightSource::Stored(cp.weight_source()),
-        &host,
-        ColdPoolInitializationPolicy::OnExecutionAdmission,
-    )?;
+    let open_kv = || {
+        runner.open(
+            k.family().clone(),
+            k.compile_options(),
+            ComponentWeightSource::Stored(cp.weight_source()),
+            &host,
+            ColdPoolInitializationPolicy::OnExecutionAdmission,
+        )
+    };
+    // Each live layer has its own single-request component in the product.
+    let kv = [open_kv()?, open_kv()?];
     let inputs = k.resident_pose_inputs(cp, &host, &t)?;
     let base = host.usage()?.allocated_bytes();
     let storage =
@@ -103,7 +107,7 @@ pub(crate) fn run(
      -> Result<_> {
         let run = RunId::new("run.wan.pose.cancel")?;
         let id = RequestIdentity::new(format!("request.wan.pose.cancel.{layer}"))?;
-        let target = kv.begin_request(run.clone(), id.clone(), inputs.clone())?;
+        let target = kv[layer].begin_request(run.clone(), id.clone(), inputs.clone())?;
         Ok(uploads.submit(window, layer, run, id, target)?)
     };
     let project = |layer,
@@ -175,14 +179,18 @@ pub(crate) fn run(
             && host.usage()?.allocated_bytes() == base,
         "teardown left charged cache storage"
     );
-    ensure!(
-        matches!(
-            kv.close()
-                .map_err(|e| anyhow::anyhow!("close cancellation verifier: {:?}", e.failure()))?,
-            PlanRuntimeCloseOutcome::Closed(_)
-        ),
-        "consumer retained after cancel"
-    );
+    for session in kv {
+        ensure!(
+            matches!(
+                session.close().map_err(|e| anyhow::anyhow!(
+                    "close cancellation verifier: {:?}",
+                    e.failure()
+                ))?,
+                PlanRuntimeCloseOutcome::Closed(_)
+            ),
+            "consumer retained after cancel"
+        );
+    }
     Ok(
         json!({"dtype":dtype,"cancelled_transfers":2,"registered_after_fill":filled,"registered_after_evict":after_evict,"registered_after_drop":runner.runtime.pinned_host_registered_bytes(),"host_cache_bytes_after_drop":host.usage()?.allocated_bytes().saturating_sub(base)}),
     )

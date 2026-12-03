@@ -163,18 +163,24 @@ impl<R: DeviceRuntime> PoseUploadLane<R> {
                         credit,
                     } = job;
                     let started = Instant::now();
-                    let result = {
-                        let mut stream = actor
-                            .lock()
-                            .map_err(|_| invalid("pose upload stream poisoned"))?;
-                        staging[slot].execute_initializing_request_on_actor(
+                    let result = match actor.lock() {
+                        Ok(mut stream) => staging[slot].execute_initializing_request_on_actor(
                             &mut stream,
                             run,
                             id,
                             inputs,
                             &mut request,
                             &mapping,
-                        )
+                        ),
+                        Err(poison) => {
+                            drop(poison);
+                            let failure = PoseTransferFailure::retained(
+                                (staging, request, actor.clone(), credit),
+                                "pose upload stream poisoned",
+                            );
+                            let _ = reply.send(Err(failure.clone()));
+                            return Err(failure);
+                        }
                     };
                     match result {
                         Ok(outputs) if outputs.is_empty() => {
@@ -201,18 +207,19 @@ impl<R: DeviceRuntime> PoseUploadLane<R> {
                     }
                 }
                 drop(actor);
-                for stage in staging {
+                let mut stages = staging.into_iter();
+                while let Some(stage) = stages.next() {
                     match stage.close() {
                         Ok(PlanRuntimeCloseOutcome::Closed(_)) => {}
                         Ok(other) => {
                             return Err(PoseTransferFailure::retained(
-                                other,
+                                (other, stages),
                                 "pose upload slot retained its resource plan",
                             ))
                         }
                         Err(e) => {
                             let msg = format!("pose upload slot retirement: {:?}", e.failure());
-                            return Err(PoseTransferFailure::retained(e, msg));
+                            return Err(PoseTransferFailure::retained((e, stages), msg));
                         }
                     }
                 }
