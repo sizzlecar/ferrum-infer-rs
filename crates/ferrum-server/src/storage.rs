@@ -232,6 +232,10 @@ impl S3ObjectStore {
         self.endpoint.origin().ascii_serialization()
     }
 
+    pub fn public_base(&self) -> Option<&Url> {
+        self.public_base.as_ref()
+    }
+
     pub fn public_origin(&self) -> Option<String> {
         self.public_base
             .as_ref()
