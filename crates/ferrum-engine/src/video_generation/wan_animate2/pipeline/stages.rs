@@ -56,6 +56,65 @@ fn condition(
     cancelled: &Arc<AtomicBool>,
     lane: &mut TensorSerialActor<Device>,
 ) -> Result<Outcome, BatchError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(Outcome::Cancelled);
+    }
+    let motion = request.motion_control.as_ref();
+    let first = prepared
+        .options
+        .first_pose_window(
+            prepared.media.latent_layout(),
+            motion.and_then(|m| m.pose_start_percent).unwrap_or(0.0),
+            motion.and_then(|m| m.pose_end_percent).unwrap_or(1.0),
+        )
+        .map_err(invalid)?;
+    let Some(first) = first else {
+        return condition_inputs(
+            cuda, assets, limits, prepared, request, cancelled, lane, None,
+        );
+    };
+    let cache = make_cache(cuda, prepared.options.pose_cache).map_err(fatal)?;
+    let registration = cache.first_registration(first);
+    let request_id = prepared.init.request_id.clone();
+    let work = || {
+        condition_inputs(
+            cuda,
+            assets,
+            limits,
+            prepared,
+            request,
+            cancelled,
+            lane,
+            Some(cache),
+        )
+    };
+    match registration {
+        None => work(),
+        Some(registration) => {
+            registration.during_conditioning(request_id.as_str(), work, |outcome| {
+                if cancelled.load(Ordering::Acquire) {
+                    *outcome = Outcome::Cancelled;
+                }
+                match outcome {
+                    Outcome::Ready(ready) => ready.continuation.cache.prepared_window_slot(),
+                    Outcome::Cancelled => None,
+                }
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn condition_inputs(
+    cuda: &WanCudaComposition,
+    assets: &WanAssets,
+    limits: ImageInputLimits,
+    prepared: Prepared,
+    request: &VideoGenerationRequest,
+    cancelled: &Arc<AtomicBool>,
+    lane: &mut TensorSerialActor<Device>,
+    early_cache: Option<WanDitCache>,
+) -> Result<Outcome, BatchError> {
     let Prepared {
         media,
         init,
@@ -196,7 +255,10 @@ fn condition(
         noise.offset_advance(),
     )
     .map_err(invalid)?;
-    let cache = make_cache(cuda, options.pose_cache).map_err(fatal)?;
+    let cache = match early_cache {
+        Some(cache) => cache,
+        None => make_cache(cuda, options.pose_cache).map_err(fatal)?,
+    };
     let continuation = Continuation {
         id: init.request_id.clone(),
         timesteps: Default::default(),

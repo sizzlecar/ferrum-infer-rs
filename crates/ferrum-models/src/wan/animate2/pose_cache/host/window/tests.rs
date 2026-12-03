@@ -485,3 +485,44 @@ fn unconfirmed_pressure_retirement_keeps_charge_and_original_native_owner() {
     }
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }
+
+#[test]
+fn first_window_plan_uses_b_physical_extent_without_reserving_or_publishing_anything() {
+    use crate::wan::animate2::{
+        conditioning::Animate2LatentLayout,
+        sampling::{WanContextWindow, WanSamplingConfig},
+        BLOCKS, WIDTH,
+    };
+    let host = host();
+    let config = WanSamplingConfig {
+        context_window: Some(WanContextWindow {
+            length: 9,
+            overlap: 3,
+        }),
+        ..Default::default()
+    };
+    let first = || {
+        config
+            .first_pose_window(
+                Animate2LatentLayout::from_video(1024, 576, 121).unwrap(),
+                0.0,
+                1.0,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let length = 8 * 2304 * (WIDTH as usize + 4) * BLOCKS;
+    let limit = host.backing_bytes(length).unwrap();
+    let rejected = cache(&host, BLOCKS, limit - 1);
+    assert!(rejected
+        .first_window_preparation(first(), WIDTH as usize)
+        .is_none());
+    let normal = cache(&host, BLOCKS, limit);
+    let plan = normal
+        .first_window_preparation(first(), WIDTH as usize)
+        .unwrap();
+    assert_eq!(plan.length, length);
+    assert_eq!(plan.physical, limit);
+    assert_eq!(normal.resident_bytes(), 0);
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}

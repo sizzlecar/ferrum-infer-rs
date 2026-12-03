@@ -197,6 +197,23 @@ pub(super) struct WanVaePolicy {
 
 impl WanPipelineOptions {
     #[cfg(any(feature = "cuda", test))]
+    pub(super) fn first_pose_window(
+        self,
+        layout: ferrum_models::wan::animate2::conditioning::Animate2LatentLayout,
+        start: f32,
+        end: f32,
+    ) -> Result<Option<ferrum_models::wan::animate2::sampling::FirstPoseWindow>> {
+        match self.pose_cache {
+            WanPoseCacheConfig::Cpu {
+                dtype: PoseCacheDtype::Int8ConvRot,
+                readback_layout: WanPoseReadbackLayout::WindowLookahead,
+                ..
+            } => self.sampling.first_pose_window(layout, start, end),
+            _ => Ok(None),
+        }
+    }
+
+    #[cfg(any(feature = "cuda", test))]
     pub(super) fn vae_policy(self, default_workspace: u64) -> WanVaePolicy {
         WanVaePolicy {
             workspace_bytes: self
@@ -366,6 +383,52 @@ impl WanGeometryProfiles {
 #[cfg(test)]
 mod pin_tests {
     use super::*;
+    #[test]
+    fn first_pose_registration_uses_selected_cpu_policy_and_the_real_active_context() {
+        use ferrum_models::wan::animate2::{
+            conditioning::Animate2LatentLayout, sampling::WanContextWindow,
+        };
+        let layout = Animate2LatentLayout::from_video(1024, 576, 121).unwrap();
+        let mut options = WanPipelineOptions::default();
+        options.sampling.context_window = Some(WanContextWindow {
+            length: 9,
+            overlap: 3,
+        });
+        let cpu = |readback_layout| WanPoseCacheConfig::Cpu {
+            dtype: PoseCacheDtype::Int8ConvRot,
+            capacity_bytes: 20 << 30,
+            readback_layout,
+        };
+        for policy in [
+            options.pose_cache,
+            WanPoseCacheConfig::Off,
+            cpu(WanPoseReadbackLayout::PerLayer),
+            cpu(WanPoseReadbackLayout::Window),
+        ] {
+            options.pose_cache = policy;
+            assert!(options
+                .first_pose_window(layout, 0.0, 1.0)
+                .unwrap()
+                .is_none());
+        }
+        options.pose_cache = cpu(WanPoseReadbackLayout::WindowLookahead);
+        let first = options
+            .first_pose_window(layout, 0.0, 1.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.frames, 0..8);
+        assert_eq!(first.tokens_per_frame, 2304);
+        assert!(options
+            .first_pose_window(layout, 0.2, 1.0)
+            .unwrap()
+            .is_none());
+        options.sampling.context_window = None;
+        assert!(options
+            .first_pose_window(layout, 0.0, 1.0)
+            .unwrap()
+            .is_none());
+    }
+
     #[test]
     fn modulation_layer_norm_respects_build_capability_and_explicit_selection() {
         let available = cfg!(feature = "cuda-layer-norm-f32-affine-bf16-io");

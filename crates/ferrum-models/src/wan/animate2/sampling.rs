@@ -32,6 +32,12 @@ impl Default for WanSamplingConfig {
         }
     }
 }
+/// Shape only. The source identity is computed from actual conditioned pixels at the DiT.
+pub struct FirstPoseWindow {
+    pub frames: std::ops::Range<usize>,
+    pub tokens_per_frame: usize,
+}
+
 impl WanSamplingConfig {
     pub fn validate(self) -> Result<()> {
         self.schedule()?;
@@ -51,11 +57,58 @@ impl WanSamplingConfig {
     }
     /// A motion control range is expressed on the original scheduler's percentage clock.
     pub fn pose_active(self, step: LcmStep, start: f32, end: f32) -> bool {
+        self.pose_active_at_sigma(step.sigma(), start, end)
+    }
+
+    fn pose_active_at_sigma(self, step_sigma: f32, start: f32, end: f32) -> bool {
         let sigma = |percent: f32| {
             let time = 1.0 - f64::from(percent);
             (f64::from(self.shift) * time / (1.0 + (f64::from(self.shift) - 1.0) * time)) as f32
         };
-        step.sigma() <= sigma(start) && step.sigma() >= sigma(end)
+        step_sigma <= sigma(start) && step_sigma >= sigma(end)
+    }
+
+    fn context_plan(self, layout: Animate2LatentLayout) -> Result<StaticContextPlan> {
+        let frames = layout.denoise().ncthw_dims()[2];
+        let window = self.context_window.unwrap_or(WanContextWindow {
+            length: frames,
+            overlap: 0,
+        });
+        Ok(StaticContextPlan::new(
+            frames,
+            window.length,
+            window.overlap,
+            true,
+            &[0],
+            &[],
+        )?)
+    }
+
+    /// Predict only the empty archive extent, using precisely the schedule and temporal span
+    /// consumed by the first denoiser invocation. No noise is drawn and no cache key is minted.
+    pub fn first_pose_window(
+        self,
+        layout: Animate2LatentLayout,
+        start: f32,
+        end: f32,
+    ) -> Result<Option<FirstPoseWindow>> {
+        let plan = self.context_plan(layout)?;
+        let first = plan
+            .window(0)
+            .context("Wan schedule has no first context")?;
+        if !first.is_windowed()
+            || first.forward_frames() <= 1
+            || !self.pose_active_at_sigma(self.schedule()?.sigmas()[0], start, end)
+        {
+            return Ok(None);
+        }
+        let [_, height, width] = layout.denoise().patch_grid();
+        Ok(Some(FirstPoseWindow {
+            frames: first.offset_conditioning_indices(std::num::NonZeroUsize::MIN),
+            tokens_per_frame: height
+                .checked_mul(width)
+                .context("Wan patch plane overflow")?,
+        }))
     }
 }
 
@@ -75,12 +128,7 @@ impl WanSamplingState {
     ) -> Result<Self> {
         config.validate()?;
         let shape = layout.denoise();
-        let frames = shape.ncthw_dims()[2];
-        let window = config.context_window.unwrap_or(WanContextWindow {
-            length: frames,
-            overlap: 0,
-        });
-        let plan = StaticContextPlan::new(frames, window.length, window.overlap, true, &[0], &[])?;
+        let plan = config.context_plan(layout)?;
         let solver = config.schedule()?.start(seed, cuda_noise_offset_advance)?;
         let latent = WanLatentBuffer::fill(host, shape, |noise| {
             let mut state = [0u8; cpu_mt19937::SCRATCH_BYTES];

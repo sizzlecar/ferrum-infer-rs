@@ -28,7 +28,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 mod cold;
 mod uploads;
-use crate::video_generation::wan_animate2::window_registration::WindowRegistration;
+use crate::video_generation::wan_animate2::window_registration::{
+    retire_prepared_window, WindowRegistration,
+};
 use uploads::HostUploads;
 type Failure = ConditioningFailure;
 type Result<T> = std::result::Result<T, Failure>;
@@ -75,6 +77,26 @@ enum Storage {
     Gpu(PoseCacheDtype, PoseBranchCache<GpuStorage>),
 }
 impl WanDitCache {
+    pub(in crate::video_generation::wan_animate2) fn first_registration(
+        &self,
+        geometry: ferrum_models::wan::animate2::sampling::FirstPoseWindow,
+    ) -> Option<WindowRegistration> {
+        let Storage::Host(_, WanPoseReadbackLayout::WindowLookahead, cache) = &self.storage else {
+            return None;
+        };
+        cache
+            .first_window_preparation(geometry, ferrum_models::wan::animate2::WIDTH as usize)
+            .and_then(WindowRegistration::start)
+    }
+
+    pub(in crate::video_generation::wan_animate2) fn prepared_window_slot(
+        &mut self,
+    ) -> Option<&mut Option<PreparedHostWindow>> {
+        self.prepared_window
+            .is_none()
+            .then_some(&mut self.prepared_window)
+    }
+
     pub fn transfer_timings(&self) -> WanPoseTransferTimings {
         self.transfers
     }
@@ -713,12 +735,7 @@ enum Retirement {
 impl Retirement {
     fn close(self) -> Result<()> {
         match self {
-            Self::Preparation(window) => {
-                match window.into_retirement().map_err(|e| retain(e, ()))? {
-                    Some(block) => Self::Host(vec![block]).close(),
-                    None => Ok(()),
-                }
-            }
+            Self::Preparation(window) => retire_prepared_window(window),
             Self::Failed(e) => Err(e),
             Self::Uploads(uploads) => uploads.close(),
             Self::Host(mut blocks) => {

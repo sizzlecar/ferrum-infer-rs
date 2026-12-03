@@ -256,6 +256,52 @@ impl<'a> PoseCacheFill<'a, HostPoseStorage> {
     }
 }
 
+impl PoseBranchCache<HostPoseStorage> {
+    /// Only a request's empty cache may plan a first-window target before conditioning.
+    pub fn first_window_preparation(
+        &self,
+        geometry: crate::wan::animate2::sampling::FirstPoseWindow,
+        hidden: usize,
+    ) -> Option<HostWindowPreparation> {
+        if self.storage.layout != PackedLayout::Window || !self.windows.is_empty() || self.used != 0
+        {
+            return None;
+        }
+        self.plan_window(
+            geometry.frames,
+            geometry.tokens_per_frame,
+            hidden,
+            self.capacity,
+        )
+    }
+
+    fn plan_window(
+        &self,
+        frames: Range<usize>,
+        tokens_per_frame: usize,
+        hidden: usize,
+        available: usize,
+    ) -> Option<HostWindowPreparation> {
+        let rows = frames.len().checked_mul(tokens_per_frame)?;
+        let length = self
+            .storage
+            .dtype
+            .bytes_for_rows(rows, hidden)
+            .ok()?
+            .checked_mul(self.blocks)?;
+        let physical = self.storage.host.backing_bytes(length).ok()?;
+        (physical <= available).then(|| HostWindowPreparation {
+            storage: self.storage.clone(),
+            frames,
+            tokens_per_frame,
+            hidden,
+            layers: self.blocks,
+            length,
+            physical,
+        })
+    }
+}
+
 impl HostPoseWindowFill<'_> {
     /// Schedule at most one additional owner, only after this writer has its
     /// own allocation. No speculative LRU change or eviction is permitted.
@@ -274,32 +320,13 @@ impl HostPoseWindowFill<'_> {
         {
             return None;
         }
-        let rows = frames.len().checked_mul(key.tokens_per_frame)?;
-        let length = cache
-            .storage
-            .dtype
-            .bytes_for_rows(rows, key.hidden)
-            .ok()?
-            .checked_mul(self.layers)?;
-        let physical = cache.storage.host.backing_bytes(length).ok()?;
-        if cache
-            .used
-            .checked_add(fill.window.bytes)?
-            .checked_add(physical)?
-            > cache.capacity
-        {
-            return None;
-        }
+        let available = cache
+            .capacity
+            .checked_sub(cache.used)?
+            .checked_sub(fill.window.bytes)?;
+        let plan = cache.plan_window(frames, key.tokens_per_frame, key.hidden, available)?;
         self.next_preparation_issued = true;
-        Some(HostWindowPreparation {
-            storage: cache.storage.clone(),
-            frames,
-            tokens_per_frame: key.tokens_per_frame,
-            hidden: key.hidden,
-            layers: self.layers,
-            length,
-            physical,
-        })
+        Some(plan)
     }
 
     /// Both returned ranges are relative to this exclusive whole-window target.

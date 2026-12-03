@@ -25,7 +25,7 @@ impl Animate2Conditioning<'_> {
         window: StaticContextWindow<'_>,
         with_pose: bool,
     ) -> Result<WanWindowPatches> {
-        let [_, _, _, h, w] = self.layout.denoise.ncthw_dims();
+        let [_, height, width] = self.layout.denoise.patch_grid();
         let frames = window.forward_frames();
         let frame_elements = PATCH_CHANNELS
             .checked_mul(self.layout.plane())
@@ -63,8 +63,8 @@ impl Animate2Conditioning<'_> {
         Ok(WanWindowPatches {
             grid: WanPatchGrid {
                 frames: frames.try_into()?,
-                height: (h / 2).try_into()?,
-                width: (w / 2).try_into()?,
+                height: height.try_into()?,
+                width: width.try_into()?,
             },
             generation,
             pose,
