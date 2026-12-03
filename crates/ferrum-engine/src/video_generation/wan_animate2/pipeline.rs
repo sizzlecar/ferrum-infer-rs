@@ -4,7 +4,7 @@ use super::{
     cuda::WanCudaComposition,
     dit::{WanDit, WanDitCache, WanDitContext, WanDitPoseWindow, WanDitWindow, WanTextInput},
     noise::WanStepNoise,
-    vae::{decode_output_with_actor, encode_conditioning, WanVaeConditioningLatents},
+    vae::{decode_output_with_actor, encode_conditioning_with_actor, WanVaeConditioningLatents},
     WanMediaPlan, REFERENCE_LIMITS,
 };
 use crate::{

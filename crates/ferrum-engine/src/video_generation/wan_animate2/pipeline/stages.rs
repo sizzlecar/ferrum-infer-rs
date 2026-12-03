@@ -166,7 +166,15 @@ fn condition(
     }
     let vae = WanVaeCheckpoint::new(assets.vae()).map_err(invalid)?;
     let execution = cuda.vae_for(options).map_err(invalid)?;
-    let latents = match encode_conditioning(&media, &execution, &vae, &init, limits, cancelled) {
+    let latents = match encode_conditioning_with_actor(
+        &media,
+        &execution,
+        &vae,
+        &init,
+        limits,
+        cancelled,
+        options.reuse_worker_for_vae_encode.then_some(lane),
+    ) {
         Ok(v) => v,
         Err(e) if cancelled.load(Ordering::Acquire) && clean_cancel(&e) => {
             return Ok(Outcome::Cancelled)

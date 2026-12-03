@@ -159,6 +159,8 @@ pub struct WanPipelineOptions {
     pub convrot_output_policy: crate::ConvRotOutputPolicy,
     /// Fuse the two activation casts with F32 affine LayerNorm in wide DiT blocks.
     pub fuse_modulation_layer_norm: bool,
+    /// Run the three input VAE sequences on the worker lane used for conditioning.
+    pub reuse_worker_for_vae_encode: bool,
     /// Run the output VAE on the worker lane that completed denoising.
     pub reuse_worker_for_vae_decode: bool,
     pub pose_cache: WanPoseCacheConfig,
@@ -176,6 +178,7 @@ impl Default for WanPipelineOptions {
             vae_spatial_attention: Default::default(),
             convrot_output_policy: crate::ConvRotOutputPolicy::Separate,
             fuse_modulation_layer_norm: cfg!(feature = "cuda-layer-norm-f32-affine-bf16-io"),
+            reuse_worker_for_vae_encode: false,
             reuse_worker_for_vae_decode: false,
             pose_cache: Default::default(),
             retain_dit_between_requests: true,
@@ -239,6 +242,7 @@ struct WanGeometryProfile {
     num_frames: u32,
     vae_spatial_attention: Option<ferrum_types::SpatialAttentionProfile>,
     vae_convolution_workspace_bytes: Option<u64>,
+    reuse_worker_for_vae_encode: Option<bool>,
     reuse_worker_for_vae_decode: Option<bool>,
     context_window: Option<ferrum_models::wan::animate2::sampling::WanContextWindow>,
     pose_cache: WanPoseCacheConfig,
@@ -257,6 +261,9 @@ impl WanGeometryProfile {
         options.vae_spatial_attention = self
             .vae_spatial_attention
             .unwrap_or(options.vae_spatial_attention);
+        options.reuse_worker_for_vae_encode = self
+            .reuse_worker_for_vae_encode
+            .unwrap_or(options.reuse_worker_for_vae_encode);
         options.reuse_worker_for_vae_decode = self
             .reuse_worker_for_vae_decode
             .unwrap_or(options.reuse_worker_for_vae_decode);
@@ -367,6 +374,38 @@ mod pin_tests {
             .unwrap();
             assert_eq!(options.fuse_modulation_layer_norm, fused);
             assert_eq!(options.validate().is_ok(), !fused || available);
+        }
+    }
+
+    #[test]
+    fn input_vae_worker_reuse_is_independent_of_decoder_and_geometry_scoped() {
+        assert!(!WanPipelineOptions::default().reuse_worker_for_vae_encode);
+        for (base, override_value, expected) in [
+            (false, None, false),
+            (true, None, true),
+            (false, Some(true), true),
+            (true, Some(false), false),
+        ] {
+            let options: WanPipelineOptions = serde_json::from_value(serde_json::json!({
+                "reuse_worker_for_vae_encode": base,
+                "reuse_worker_for_vae_decode": true,
+            }))
+            .unwrap();
+            let mut geometry = serde_json::json!({
+                "width": 128, "height": 96, "num_frames": 5,
+                "pose_cache": {"store":"off"}, "retain_dit_between_requests": false,
+            });
+            if let Some(value) = override_value {
+                geometry["reuse_worker_for_vae_encode"] = value.into();
+            }
+            let profiles: WanGeometryProfiles =
+                serde_json::from_value(serde_json::json!([geometry])).unwrap();
+            profiles.validate(options).unwrap();
+            let matched = profiles.select(options, 128, 96, 5);
+            let unmatched = profiles.select(options, 64, 64, 5);
+            assert_eq!(matched.reuse_worker_for_vae_encode, expected);
+            assert_eq!(unmatched.reuse_worker_for_vae_encode, base);
+            assert!(matched.reuse_worker_for_vae_decode && unmatched.reuse_worker_for_vae_decode);
         }
     }
 

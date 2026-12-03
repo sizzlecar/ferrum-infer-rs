@@ -170,17 +170,27 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
         config: &WanVaeConfig,
         weights: &WanVaeCheckpoint<'_>,
         init: &ComponentInitializationConfig,
+        frame: impl FnMut(usize) -> Result<WanVaeFrame>,
+        mu: &mut [f32],
+    ) -> Result<WanVaeRunReport> {
+        self.encode_media_with_actor(config, weights, init, None, frame, mu)
+    }
+
+    /// Run this input sequence on the caller's serial lane when supplied.
+    pub fn encode_media_with_actor(
+        &self,
+        config: &WanVaeConfig,
+        weights: &WanVaeCheckpoint<'_>,
+        init: &ComponentInitializationConfig,
+        actor: Option<&mut TensorSerialActor<R>>,
         mut frame: impl FnMut(usize) -> Result<WanVaeFrame>,
         mu: &mut [f32],
     ) -> Result<WanVaeRunReport> {
-        ensure!(
-            config.direction == WanVaeDirection::Encode,
-            "expected an encoder"
-        );
-        self.encode_chunks(
+        self.encode_chunks_with_actor(
             config,
             weights,
             init,
+            actor,
             |chunk| {
                 let first = usize::try_from(chunk.video_start)?;
                 chunk
@@ -200,14 +210,32 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
         bind: impl FnMut(WanVaeChunk) -> Result<ManagedHostTensor>,
         mu: &mut [f32],
     ) -> Result<WanVaeRunReport> {
+        self.encode_chunks_with_actor(config, weights, init, None, bind, mu)
+    }
+
+    /// Encode prebound chunks with a new causal history on the supplied lane.
+    pub fn encode_chunks_with_actor(
+        &self,
+        config: &WanVaeConfig,
+        weights: &WanVaeCheckpoint<'_>,
+        init: &ComponentInitializationConfig,
+        actor: Option<&mut TensorSerialActor<R>>,
+        mut bind: impl FnMut(WanVaeChunk) -> Result<ManagedHostTensor>,
+        mu: &mut [f32],
+    ) -> Result<WanVaeRunReport> {
         ensure!(
             config.direction == WanVaeDirection::Encode,
             "expected an encoder"
         );
         let layout = super::frames::LatentFrames::new(config.output_dims(), mu.len())?;
-        self.execute_stream(config, weights, init, bind, |chunk, output| {
-            layout.write_mean(chunk.latent_index, output, mu)
-        })
+        self.execute_recurrent(
+            config,
+            weights,
+            init,
+            actor,
+            &mut bind,
+            &mut |chunk, output| layout.write_mean(chunk.latent_index, output, mu),
+        )
     }
     /// Decode raw VAE latents and publish frames in video order as soon as
     /// their chunk completes. No full RGB clip is retained by this executor.

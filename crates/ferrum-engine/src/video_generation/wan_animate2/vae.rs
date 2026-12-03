@@ -87,6 +87,26 @@ pub fn encode_conditioning<R: DeviceRuntime>(
     image_limits: ImageInputLimits,
     cancelled: &AtomicBool,
 ) -> Result<WanVaeConditioningLatents> {
+    encode_conditioning_with_actor(
+        media,
+        execution,
+        weights,
+        init,
+        image_limits,
+        cancelled,
+        None,
+    )
+}
+
+pub(super) fn encode_conditioning_with_actor<R: DeviceRuntime>(
+    media: &WanMediaPlan,
+    execution: &WanVaeExecution<'_, R>,
+    weights: &WanVaeCheckpoint<'_>,
+    init: &ComponentInitializationConfig,
+    image_limits: ImageInputLimits,
+    cancelled: &AtomicBool,
+    mut actor: Option<&mut TensorSerialActor<R>>,
+) -> Result<WanVaeConditioningLatents> {
     live(cancelled)?;
     let (frames, h, w) = video_geometry(media)?;
     let full = WanVaeConfig::new(WanVaeDirection::Encode, frames, h, w)?;
@@ -97,10 +117,11 @@ pub fn encode_conditioning<R: DeviceRuntime>(
     let host = execution.host;
     let original = media.reference_image(host, image_limits)?;
     let reference = WanLatentBuffer::fill(host, image_shape, |mu| {
-        execution.encode_media(
+        execution.encode_media_with_actor(
             &one,
             weights,
             &ids(init, "reference")?,
+            actor.as_deref_mut(),
             |_| {
                 live(cancelled)?;
                 Ok(WanVaeFrame::Image(original.clone()))
@@ -115,10 +136,11 @@ pub fn encode_conditioning<R: DeviceRuntime>(
     let anchor = media.continuation_image(host, image_limits)?;
     let known_continuation = anchor.is_some();
     let motion_reference = WanLatentBuffer::fill(host, shape, |mu| {
-        execution.encode_chunks(
+        execution.encode_chunks_with_actor(
             &full,
             weights,
             &ids(init, "motion")?,
+            actor.as_deref_mut(),
             |chunk| {
                 live(cancelled)?;
                 media.motion_reference_chunk(
@@ -141,10 +163,11 @@ pub fn encode_conditioning<R: DeviceRuntime>(
             host,
             cancelled,
             |reader| {
-                execution.encode_media(
+                execution.encode_media_with_actor(
                     &full,
                     weights,
                     &ids(init, "driving")?,
+                    actor,
                     |t| {
                         live(cancelled)?;
                         Ok(reader.read_color(t)?.into())
