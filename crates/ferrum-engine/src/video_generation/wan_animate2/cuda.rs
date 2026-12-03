@@ -179,7 +179,7 @@ impl WanCudaComposition {
     ) -> Result<Self> {
         let fused = output.resolve(cuda_cutlass_int8_fused_output_has_bias())?;
         let opaque = match (attention, fused) {
-            (WanAttentionProfile::Bf16Sdpa, false, &[]) => return Self::new(c),
+            (WanAttentionProfile::Bf16Sdpa, false) => Self::OPAQUE_MEMORY_PROFILE,
             (WanAttentionProfile::Bf16Sdpa, true) => "wan.animate2.product.cuda.cutlass_w8",
             (WanAttentionProfile::SageDenseV1, false) => "wan.animate2.product.cuda.sage_dense_v1",
             (WanAttentionProfile::SageDenseV1, true) => {
@@ -227,10 +227,10 @@ impl WanCudaComposition {
         };
         Ok(self.vae_execution(selected))
     }
-    fn vae_execution(
-        &self,
-        alternate: Option<&VaeRegistry>,
-    ) -> WanVaeExecution<'_, CudaDeviceRuntime> {
+    fn vae_execution<'a>(
+        &'a self,
+        alternate: Option<&'a VaeRegistry>,
+    ) -> WanVaeExecution<'a, CudaDeviceRuntime> {
         let device = &self.device;
         WanVaeExecution {
             runtime: &device.runtime,
