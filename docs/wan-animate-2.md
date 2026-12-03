@@ -24,13 +24,13 @@ FERRUM_NATIVE_OPERATOR_SET_LOCK=/absolute/path/to/14-package/native-operator-set
   cargo build --locked --release -p ferrum-cli --bin ferrum --features cuda-sage-dense-attention
 ```
 
-For release packaging, generate the provider catalog from the checkout used for the executable and the native code. When extending a released BF16 catalog, refresh the ConvRot bindings and add both Sage operations. Each command writes a new file. Rebuild all package receipts against the resulting catalog, then verify the assembled lock with that same catalog.
+For release packaging, start with the pinned SM120 reference lock. Run the SM120 source-catalog step from the same checkout as the executable. It writes `combined-catalog.json` after generating the FlashInfer XQA, CUTLASS FP8, fused F32 attention, ConvRot, CUTLASS NVFP4 and sparse Sage declarations. An older release can have different implementation fingerprints for any of these providers. See the [CUDA release workflow](../.github/workflows/release-cuda.yml).
+
+Extend that catalog with dense Sage. Materialize the Sage package from its SM120 definition, rebuild the package receipts against the extended catalog, assemble the set, and verify its lock against the same catalog. The exporter creates a new file. See the [dense Sage package definition](../native-operators/cuda/package-definitions/sage-dense-attention.json).
 
 ```sh
-cargo run --locked -p ferrum-kernels --example cutlass_int8_fused_output_catalog_declaration -- \
-  /absolute/path/to/current-convrot-catalog.json /absolute/path/to/bf16-catalog.json
 cargo run --locked -p ferrum-kernels --example sage_dense_catalog_declaration -- \
-  /absolute/path/to/new-sage-catalog.json /absolute/path/to/current-convrot-catalog.json
+  /absolute/path/to/new-sage-catalog.json /absolute/path/to/combined-catalog.json
 cargo run --locked -p ferrum-native-ops-builder --example release_cuda_native -- verify \
   --require-dense-sage --lock /absolute/path/to/14-package/native-operator-set.lock.json \
   --expected-catalog /absolute/path/to/new-sage-catalog.json
