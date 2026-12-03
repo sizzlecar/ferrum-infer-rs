@@ -43,6 +43,10 @@ pub enum WanProjection {
     Head {
         grid: WanPatchGrid,
     },
+    /// The final transformer block publishes its hidden rows as request state.
+    HeadFromState {
+        grid: WanPatchGrid,
+    },
     Timestep,
     /// Number of text rows produced by the text encoder; CLIP supplies 257 rows.
     Context {
@@ -63,7 +67,7 @@ impl WanProjection {
     }
     fn validate(self) -> Result<(), VNextError> {
         match self {
-            Self::Patch { grid } | Self::Head { grid } => {
+            Self::Patch { grid } | Self::Head { grid } | Self::HeadFromState { grid } => {
                 let rows = grid.rows().map_err(invalid)?;
                 if rows > i32::MAX as u64 {
                     return Err(invalid("too many patch tokens"));
@@ -150,7 +154,7 @@ impl ModelFamilyProvider for Family {
                 version: VERSION,
                 primary_activation: g.program.outputs()[0].clone(),
                 boundaries,
-                states: vec![],
+                states: g.program.states().to_vec(),
                 kv_storage: vec![],
                 operations: operations.into_values().collect(),
             }],

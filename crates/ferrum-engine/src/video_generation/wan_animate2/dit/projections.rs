@@ -106,7 +106,7 @@ pub(crate) struct ProjectionPlans(
     >,
 );
 impl ProjectionPlans {
-    fn get(
+    pub(super) fn get(
         &self,
         cuda: &WanCudaComposition,
         p: WanProjection,

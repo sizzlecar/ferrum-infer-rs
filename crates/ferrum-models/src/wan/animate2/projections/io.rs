@@ -103,8 +103,28 @@ pub fn head_inputs(
     hidden: ManagedHostBytes,
     time: &[bf16],
 ) -> Result<Vec<ManagedHostTensor>, VNextError> {
-    if !host.owns(&hidden) || time.len() != WIDTH as usize {
-        return Err(invalid("invalid hidden owner or time embedding"));
+    if !host.owns(&hidden) {
+        return Err(invalid("invalid hidden owner"));
+    }
+    let rows = grid.rows().map_err(invalid)?;
+    let mut ports = vec![port(
+        HEAD_INPUT,
+        vec![rows, WIDTH],
+        ElementType::Bf16,
+        hidden,
+    )?];
+    ports.extend(head_modulation_inputs(grid, checkpoint, host, time)?);
+    Ok(ports)
+}
+
+pub fn head_modulation_inputs(
+    grid: WanPatchGrid,
+    checkpoint: &WanAnimate2Checkpoint,
+    host: &HostMemoryAccount,
+    time: &[bf16],
+) -> Result<Vec<ManagedHostTensor>, VNextError> {
+    if time.len() != WIDTH as usize {
+        return Err(invalid("invalid head time embedding"));
     }
     let rows = grid.rows().map_err(invalid)?;
     let raw = checkpoint
@@ -112,12 +132,7 @@ pub fn head_inputs(
         .archive()
         .tensor("head.modulation")
         .map_err(invalid)?;
-    let mut ports = vec![port(
-        HEAD_INPUT,
-        vec![rows, WIDTH],
-        ElementType::Bf16,
-        hidden,
-    )?];
+    let mut ports = Vec::new();
     let full_precision = use_fp32_modulation(rows);
     let ty = if full_precision {
         ElementType::F32
@@ -246,6 +261,18 @@ mod tests {
                 .find(|node| node.id.as_str() == "node.wan.projections.head_norm")
                 .unwrap();
             assert_eq!(node.operation_id.as_str(), expected);
+            let (device, options) = (WanProjection::HeadFromState { grid }).prepare().unwrap();
+            let device = device.program();
+            assert_eq!(device.blocks(), program.blocks());
+            assert_eq!(device.weights(), program.weights());
+            assert_eq!(device.outputs(), program.outputs());
+            let [state] = device.states() else {
+                panic!("expected hidden row state")
+            };
+            assert_eq!(state.value_id.as_str(), HEAD_INPUT);
+            assert!(!device.inputs().contains(&state.value_id));
+            assert_eq!(state.tensor, program.input_tensor_specs()[&state.value_id]);
+            assert_eq!(state.tensor, options.tensor_specs()[&state.value_id]);
         }
     }
     #[test]

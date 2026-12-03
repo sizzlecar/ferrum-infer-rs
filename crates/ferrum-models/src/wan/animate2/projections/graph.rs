@@ -254,7 +254,7 @@ pub(super) fn build(config: WanProjection) -> Result<Graph, VNextError> {
             let x = b.input(PATCHES, &[rows, 144], ElementType::F32)?;
             vec![b.affine("patch_output", "patch_embedding", x, rows, 144, WIDTH)?]
         }
-        WanProjection::Head { grid } => {
+        WanProjection::Head { grid } | WanProjection::HeadFromState { grid } => {
             let rows = grid.rows().map_err(invalid)?;
             let x = b.input(HEAD_INPUT, &[rows, WIDTH], ElementType::Bf16)?;
             let x = b.head_modulation(x, rows)?;
@@ -319,6 +319,24 @@ pub(super) fn build(config: WanProjection) -> Result<Graph, VNextError> {
         tensors: b.tensors,
     };
     weights.validate(&family)?;
+    let states = if matches!(config, WanProjection::HeadFromState { .. }) {
+        let value_id = Id::new(HEAD_INPUT)?;
+        let tensor = b
+            .inputs
+            .remove(&value_id)
+            .ok_or_else(|| invalid("missing velocity head input"))?;
+        vec![StateSpec {
+            id: StateId::new("state.wan.projections.head_input")?,
+            value_id,
+            tensor,
+            lifetime: StateLifetime::Request,
+            capacity_demand: StateCapacityDemand::FixedPerScope,
+            initialization: StateInitialization::None,
+            checkpoint: StateCheckpointCapability::Unsupported,
+        }]
+    } else {
+        vec![]
+    };
     let program = ModelProgram::new(
         family,
         b.inputs.keys().cloned().collect(),
@@ -326,7 +344,7 @@ pub(super) fn build(config: WanProjection) -> Result<Graph, VNextError> {
             id: "block.wan.projections".into(),
             nodes: b.nodes,
         }],
-        vec![],
+        states,
         b.references,
         outputs,
     )?

@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 mod cache;
 mod execution;
 mod generation;
+mod head;
 mod plans;
 pub(crate) use plans::BlockPlans;
 mod projections;
@@ -327,6 +328,7 @@ impl WanDit {
             context: &context.generation,
             grid: g,
             time: gen_time,
+            head_time: io::bf16_values(&head_time).map_err(invalid)?,
             pose_strength: window.pose_strength,
             device_pose: selection.is_some() && window.pose_strength == 1.0,
             reference_strength: window.reference_strength,
@@ -405,27 +407,11 @@ impl WanDit {
         if let Err(failure) = layers {
             return Err(generation.retire_after_failure(failure));
         }
-        let generation = generation.finish()?;
         segment = Instant::now();
-        check_cancelled()?;
-        let head_inputs = io::head_inputs(
-            g,
-            &self.checkpoint,
-            host,
-            generation,
-            io::bf16_values(&head_time).map_err(invalid)?,
-        )
-        .map_err(invalid)?;
-        let head = self.project(
-            cuda,
-            init,
-            actor,
-            WanProjection::Head { grid: g },
-            head_inputs,
-            "head",
-            None,
-        )?;
-        let bytes = output(&head, projection::HEAD_OUTPUT)?;
+        if let Err(cancelled) = check_cancelled() {
+            return Err(generation.retire_after_failure(cancelled));
+        }
+        let bytes = generation.finish(actor)?;
         io::unpack_velocity(g, io::bf16_values(&bytes).map_err(invalid)?, dst).map_err(invalid)?;
         gen_wall += segment.elapsed();
         segment = Instant::now();

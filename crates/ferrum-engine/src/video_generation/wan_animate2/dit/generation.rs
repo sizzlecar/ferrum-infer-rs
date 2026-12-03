@@ -2,8 +2,7 @@
 use super::plans::CachedBlock;
 use super::*;
 use ferrum_execution::{
-    component::TensorComponentSession, TensorExecutionOutput, TensorRequestInitialization,
-    TensorRequestSession,
+    component::TensorComponentSession, TensorRequestInitialization, TensorRequestSession,
 };
 
 type Session = TensorComponentSession<CudaDeviceRuntime>;
@@ -15,6 +14,7 @@ pub(super) struct GenerationWindow<'a> {
     pub(super) context: &'a WanProjectedContext,
     pub(super) grid: WanPatchGrid,
     pub(super) time: &'a [bf16],
+    pub(super) head_time: &'a [bf16],
     pub(super) pose_strength: f32,
     pub(super) device_pose: bool,
     pub(super) reference_strength: f32,
@@ -97,29 +97,29 @@ impl Layer {
         }
         close_session(self.session)
     }
+}
 
-    fn execute(
-        &mut self,
-        actor: &mut TensorSerialActor<CudaDeviceRuntime>,
-        ports: Vec<ManagedHostTensor>,
-        next: Option<&mut Request>,
-        mappings: &[TensorRequestStateMapping],
-    ) -> std::result::Result<
-        Vec<TensorExecutionOutput>,
-        ferrum_execution::TensorExecutionError<CudaDeviceRuntime>,
-    > {
-        match next {
-            Some(next) => self
-                .request
-                .execute_initializing_request_on_actor(actor, ports, next, mappings),
-            None => self.request.execute_on_actor(actor, ports),
+enum Destination {
+    Block(Layer),
+    Head(head::VelocityHead),
+}
+impl Destination {
+    fn port(&mut self) -> (&mut Request, &'static str) {
+        match self {
+            Self::Block(layer) => (&mut layer.request, block::X),
+            Self::Head(head) => (&mut head.request, projection::HEAD_INPUT),
+        }
+    }
+    fn close(self) -> Result<()> {
+        match self {
+            Self::Block(layer) => layer.close(),
+            Self::Head(head) => head.close(),
         }
     }
 }
 
 pub(super) struct GenerationResidual {
-    bytes: Option<ManagedHostBytes>,
-    layer: Option<Layer>,
+    destination: Option<Destination>,
 }
 impl GenerationResidual {
     pub(super) fn from_patch(
@@ -149,8 +149,7 @@ impl GenerationResidual {
             }),
         );
         let generation = Self {
-            bytes: None,
-            layer: Some(layer),
+            destination: Some(Destination::Block(layer)),
         };
         match result {
             Ok(outputs) if outputs.is_empty() => Ok(generation),
@@ -168,7 +167,10 @@ impl GenerationResidual {
     }
 
     pub(super) fn pose_destination(&mut self) -> Option<&mut Request> {
-        self.layer.as_mut().map(|layer| &mut layer.request)
+        match self.destination.as_mut() {
+            Some(Destination::Block(layer)) => Some(&mut layer.request),
+            _ => None,
+        }
     }
 
     pub(super) fn step(
@@ -180,7 +182,9 @@ impl GenerationResidual {
         kv: Option<(ManagedHostBytes, ManagedHostBytes)>,
     ) -> Result<()> {
         let pose = window.device_pose || kv.is_some();
-        let current = self.layer.as_mut().expect("generation layer opened");
+        let Some(Destination::Block(current)) = self.destination.as_mut() else {
+            return Err(invalid("no generation block to execute"));
+        };
         let ports = current
             .plan
             .generation_inputs(
@@ -193,55 +197,57 @@ impl GenerationResidual {
                 window.pose_strength,
             )
             .map_err(invalid)?;
+        let mut next = if index + 1 < BLOCKS {
+            Destination::Block(Layer::open(dit, window, index + 1, pose)?)
+        } else {
+            Destination::Head(head::VelocityHead::open(dit, window)?)
+        };
+        let (request, state) = next.port();
         let mappings = [TensorRequestStateMapping {
             source_output: ProgramValueId::new(block::OUTPUT).map_err(invalid)?,
-            destination_state: ProgramValueId::new(block::X).map_err(invalid)?,
+            destination_state: ProgramValueId::new(state).map_err(invalid)?,
             selection: TensorOutputSelection::Whole,
         }];
-        let mut next = if index + 1 < BLOCKS {
-            Some(Layer::open(dit, window, index + 1, pose)?)
-        } else {
-            None
-        };
-        let outputs = match current.execute(
-            actor,
-            ports,
-            next.as_mut().map(|owner| &mut owner.request),
-            &mappings,
-        ) {
+        let outputs = match current
+            .request
+            .execute_initializing_request_on_actor(actor, ports, request, &mappings)
+        {
             Ok(outputs) => outputs,
             Err(e) => {
                 return Err(ConditioningFailure::retain(
                     "Wan generation layer forward",
                     format!("{} layer {index}: {e:?}", window.init.run_id),
-                    (e, self.layer.take(), next, dit.checkpoint.clone()),
+                    (e, self.destination.take(), next, dit.checkpoint.clone()),
                 ))
             }
         };
         execution::trace_layer_memory(&current.session, &window.init.run_id, index, "gen");
-        let completed =
-            std::mem::replace(&mut self.layer, next).expect("completed generation layer");
+        let completed = self
+            .destination
+            .replace(next)
+            .expect("completed generation layer");
         completed.close()?;
-        if self.layer.is_some() {
-            if !outputs.is_empty() {
-                return Err(invalid(
-                    "mapped generation residual produced a Host readback",
-                ));
-            }
-        } else {
-            self.bytes = Some(output(&outputs, block::OUTPUT)?);
+        if !outputs.is_empty() {
+            return Err(invalid(
+                "mapped generation residual produced a Host readback",
+            ));
         }
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Result<ManagedHostBytes> {
-        self.bytes
-            .ok_or_else(|| invalid("missing final generation output"))
+    pub(super) fn finish(
+        self,
+        actor: &mut TensorSerialActor<CudaDeviceRuntime>,
+    ) -> Result<ManagedHostBytes> {
+        match self.destination {
+            Some(Destination::Head(head)) => head.execute(actor),
+            _ => Err(self.retire_after_failure(invalid("missing final velocity head"))),
+        }
     }
 
     pub(super) fn retire_after_failure(self, failure: ConditioningFailure) -> ConditioningFailure {
-        if let Some(layer) = self.layer {
-            if let Err(close) = layer.close() {
+        if let Some(destination) = self.destination {
+            if let Err(close) = destination.close() {
                 return ConditioningFailure::retain(
                     "Wan generation interrupted retirement",
                     format!("{failure}; {close}"),
