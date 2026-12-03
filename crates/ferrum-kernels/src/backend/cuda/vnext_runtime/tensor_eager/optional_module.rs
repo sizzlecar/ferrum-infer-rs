@@ -13,49 +13,60 @@ impl CudaOptionalModuleRetention {
         &self.context
     }
 }
+enum NativeModule {
+    DenseSage,
+    SpatialFmha,
+    LayerNorm,
+}
+
 impl CudaDeviceRuntime {
     pub(crate) fn retain_dense_sage_module(
         &self,
         identity: &str,
         bytes: u64,
     ) -> Result<Arc<CudaOptionalModuleRetention>, CudaDeviceRuntimeError> {
-        self.retain_optional_attention_module(identity, bytes, false)
+        self.retain_optional_module(identity, bytes, NativeModule::DenseSage)
     }
     pub(crate) fn retain_spatial_fmha_module(
         &self,
         identity: &str,
         bytes: u64,
     ) -> Result<Arc<CudaOptionalModuleRetention>, CudaDeviceRuntimeError> {
-        self.retain_optional_attention_module(identity, bytes, true)
+        self.retain_optional_module(identity, bytes, NativeModule::SpatialFmha)
     }
-    fn retain_optional_attention_module(
+    pub(crate) fn retain_layer_norm_module(
         &self,
         identity: &str,
         bytes: u64,
-        spatial: bool,
+    ) -> Result<Arc<CudaOptionalModuleRetention>, CudaDeviceRuntimeError> {
+        self.retain_optional_module(identity, bytes, NativeModule::LayerNorm)
+    }
+    fn retain_optional_module(
+        &self,
+        identity: &str,
+        bytes: u64,
+        kind: NativeModule,
     ) -> Result<Arc<CudaOptionalModuleRetention>, CudaDeviceRuntimeError> {
         if identity.is_empty() || identity.len() > 256 || !identity.is_ascii() || bytes == 0 {
             return Err(CudaDeviceRuntimeError::contract(
-                "invalid optional CUDA attention static module policy",
+                "invalid optional CUDA static module policy",
             ));
         }
         let owner = self.tensor_eager.as_ref().ok_or_else(|| {
-            CudaDeviceRuntimeError::contract(
-                "optional CUDA attention requires a bounded tensor runtime",
-            )
+            CudaDeviceRuntimeError::contract("optional CUDA requires a bounded tensor runtime")
         })?;
-        let slot = if spatial {
-            &owner.spatial_fmha_module
-        } else {
-            &owner.sage_module
+        let slot = match kind {
+            NativeModule::DenseSage => &owner.sage_module,
+            NativeModule::SpatialFmha => &owner.spatial_fmha_module,
+            NativeModule::LayerNorm => &owner.layer_norm_module,
         };
-        let mut slot = slot.lock().map_err(|_| {
-            CudaDeviceRuntimeError::contract("optional CUDA attention module owner poisoned")
-        })?;
+        let mut slot = slot
+            .lock()
+            .map_err(|_| CudaDeviceRuntimeError::contract("optional CUDA module owner poisoned"))?;
         if let Some(installation) = slot.as_ref() {
             if installation.identity != identity || installation.capacity.bytes() != bytes {
                 return Err(CudaDeviceRuntimeError::contract(
-                    "optional CUDA attention module policy differs from the active installation",
+                    "optional CUDA module policy differs from the active installation",
                 ));
             }
             return Ok(Arc::clone(installation));
