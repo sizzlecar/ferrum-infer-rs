@@ -57,6 +57,7 @@ pub(super) fn close_session(session: TensorComponentSession<CudaDeviceRuntime>) 
 
 pub(super) struct WanDitLayer<'a> {
     pub(super) cuda: &'a WanCudaComposition,
+    pub(super) rotary: &'a WanWindowRotary,
     pub(super) checkpoint: &'a Arc<WanAnimate2Checkpoint>,
     pub(super) index: usize,
     pub(super) init: &'a ComponentInitializationConfig,
@@ -68,6 +69,7 @@ pub(super) struct WanDitLayer<'a> {
 impl<'a> WanDitLayer<'a> {
     pub(super) fn new(
         cuda: &'a WanCudaComposition,
+        rotary: &'a WanWindowRotary,
         checkpoint: &'a Arc<WanAnimate2Checkpoint>,
         init: &'a ComponentInitializationConfig,
         actor: &'a mut TensorSerialActor<CudaDeviceRuntime>,
@@ -77,6 +79,7 @@ impl<'a> WanDitLayer<'a> {
     ) -> Self {
         Self {
             cuda,
+            rotary,
             checkpoint,
             index,
             init,

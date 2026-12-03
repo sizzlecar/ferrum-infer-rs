@@ -5,7 +5,7 @@ use ferrum_execution::{component::ComponentInitializationConfig, TensorSerialAct
 use ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime;
 use ferrum_models::wan::{
     animate2::{
-        block::{self, WanBlockSpec},
+        block::{self, WanBlockSpec, WanWindowRotary},
         pose_cache::PoseWindowKey,
         projections::{self as projection, io, WanProjection},
         ContextLengths, WanAnimate2Checkpoint, BLOCKS, WIDTH,
@@ -323,8 +323,12 @@ impl WanDit {
             self.project_time(cuda, init, actor, window.timestep, "gen.time")
         })?;
         let gen_time = io::bf16_values(&gen_time).map_err(invalid)?;
+        let rotary =
+            WanWindowRotary::new(&cuda.device.host, g, selection.as_ref().map(|_| pose_grid))
+                .map_err(invalid)?;
         let gen_window = generation::GenerationWindow {
             cuda,
+            rotary: &rotary,
             init,
             context: &context.generation,
             grid: g,
@@ -357,6 +361,7 @@ impl WanDit {
                 {
                     let mut next = WanDitLayer::new(
                         cuda,
+                        &rotary,
                         &self.checkpoint,
                         init,
                         actor,
@@ -368,6 +373,7 @@ impl WanDit {
                 }
                 let mut layer = WanDitLayer::new(
                     cuda,
+                    &rotary,
                     &self.checkpoint,
                     init,
                     actor,
@@ -398,6 +404,7 @@ impl WanDit {
                 {
                     let mut next = WanDitLayer::new(
                         cuda,
+                        &rotary,
                         &self.checkpoint,
                         init,
                         actor,

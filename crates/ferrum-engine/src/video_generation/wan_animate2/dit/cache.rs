@@ -300,7 +300,7 @@ impl PoseStep<'_> {
             DevicePosePhase::Reproject,
         ))?;
         let inputs = p
-            .resident_pose_inputs(lane.checkpoint, &lane.cuda.device.host, time)
+            .resident_pose_inputs(lane.checkpoint, lane.rotary, time)
             .map_err(prep)?;
         let session = lane.open(p, "pose.cached")?;
         let run = RunId::new(format!(
@@ -415,7 +415,7 @@ impl PoseStep<'_> {
                 let p =
                     lane.prepare(WanBlockSpec::reproject(lane.index, grid, reproject(*dtype)))?;
                 let inputs = p
-                    .resident_pose_inputs(lane.checkpoint, &lane.cuda.device.host, time)
+                    .resident_pose_inputs(lane.checkpoint, lane.rotary, time)
                     .map_err(prep)?;
                 let mut owner = entry
                     .owner
@@ -458,14 +458,14 @@ impl PoseStep<'_> {
                         let ports = cold
                             .pose_forward_inputs(
                                 lane.checkpoint,
-                                &lane.cuda.device.host,
+                                lane.rotary,
                                 src,
                                 time,
                                 context.bytes.clone(),
                             )
                             .map_err(prep)?;
                         let warm_ports = warm
-                            .resident_pose_inputs(lane.checkpoint, &lane.cuda.device.host, time)
+                            .resident_pose_inputs(lane.checkpoint, lane.rotary, time)
                             .map_err(prep)?;
                         let run = RunId::new(format!(
                             "{}.pose.publish.{}",
@@ -539,7 +539,7 @@ impl PoseStep<'_> {
                         let ports = p
                             .pose_forward_inputs(
                                 lane.checkpoint,
-                                &lane.cuda.device.host,
+                                lane.rotary,
                                 src,
                                 time,
                                 context.bytes.clone(),

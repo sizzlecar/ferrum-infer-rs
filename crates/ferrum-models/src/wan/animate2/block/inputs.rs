@@ -20,17 +20,19 @@ impl WanBlockPlan {
                 && self.config.cache_phase != DevicePosePhase::UploadedInt8,
             "pose_inputs requires the cache reprojection plan"
         );
-        self.common_inputs(checkpoint, host, Some(x), time_projection)
+        self.common_inputs(checkpoint, host.into(), Some(x), time_projection)
     }
     /// Projected context concatenates the image and text rows, in that order.
-    pub fn pose_forward_inputs(
+    pub fn pose_forward_inputs<'a>(
         &self,
         checkpoint: &WanAnimate2Checkpoint,
-        host: &HostMemoryAccount,
+        input_host: impl Into<WanBlockInputHost<'a>>,
         x: impl Into<Option<ManagedHostBytes>>,
         time_projection: &[bf16],
         context: ManagedHostBytes,
     ) -> Result<Vec<ManagedHostTensor>> {
+        let input_host = input_host.into();
+        let host = input_host.host;
         let Branch::Pose { context: lengths } = self.config.branch else {
             anyhow::bail!("expected pose-forward plan")
         };
@@ -39,7 +41,7 @@ impl WanBlockPlan {
             x.is_none() == self.config.pose_residual_state,
             "pose residual binding differs from the selected plan"
         );
-        let mut inputs = self.common_inputs(checkpoint, host, x, time_projection)?;
+        let mut inputs = self.common_inputs(checkpoint, input_host, x, time_projection)?;
         inputs.push(port(
             host,
             CONTEXT,
@@ -51,16 +53,18 @@ impl WanBlockPlan {
     }
     /// Pose inputs are the unscaled output ports of the pose K/V projection.
     /// The reference strength is applied only to the generation reference slot.
-    pub fn generation_inputs(
+    pub fn generation_inputs<'a>(
         &self,
         checkpoint: &WanAnimate2Checkpoint,
-        host: &HostMemoryAccount,
+        input_host: impl Into<WanBlockInputHost<'a>>,
         x: impl Into<Option<ManagedHostBytes>>,
         time_projection: &[bf16],
         context: ManagedHostBytes,
         pose_kv: Option<(ManagedHostBytes, ManagedHostBytes)>,
         pose_strength: f32,
     ) -> Result<Vec<ManagedHostTensor>> {
+        let input_host = input_host.into();
+        let host = input_host.host;
         let Branch::Generation {
             context: lengths,
             pose,
@@ -83,7 +87,7 @@ impl WanBlockPlan {
         );
         let grid = self.config.grid;
         let hw = u64::from(grid.height) * u64::from(grid.width);
-        let mut inputs = self.common_inputs(checkpoint, host, x, time_projection)?;
+        let mut inputs = self.common_inputs(checkpoint, input_host, x, time_projection)?;
         inputs.push(port(
             host,
             CONTEXT,
@@ -163,7 +167,7 @@ impl WanBlockPlan {
             encoded.rows() == rows && encoded.width() == WIDTH,
             "encoded cache input geometry differs"
         );
-        let mut ports = self.common_inputs(checkpoint, host, None, time_projection)?;
+        let mut ports = self.common_inputs(checkpoint, host.into(), None, time_projection)?;
         ports.push(port(
             host,
             CODES,
@@ -181,25 +185,26 @@ impl WanBlockPlan {
         Ok(ports)
     }
     /// Bind all per-step ports. X is already initialized in device request state.
-    pub fn resident_pose_inputs(
+    pub fn resident_pose_inputs<'a>(
         &self,
         checkpoint: &WanAnimate2Checkpoint,
-        host: &HostMemoryAccount,
+        input_host: impl Into<WanBlockInputHost<'a>>,
         time_projection: &[bf16],
     ) -> Result<Vec<ManagedHostTensor>> {
         ensure!(
             matches!(self.config.branch, Branch::Reproject) && self.config.cache_phase.reprojects(),
             "resident inputs require a device-state pose projection"
         );
-        self.common_inputs(checkpoint, host, None, time_projection)
+        self.common_inputs(checkpoint, input_host.into(), None, time_projection)
     }
     fn common_inputs(
         &self,
         checkpoint: &WanAnimate2Checkpoint,
-        host: &HostMemoryAccount,
+        input_host: WanBlockInputHost<'_>,
         x: Option<ManagedHostBytes>,
         time_projection: &[bf16],
     ) -> Result<Vec<ManagedHostTensor>> {
+        let host = input_host.host;
         let grid = self.config.grid;
         let rows = grid.rows()?;
         if let Some(x) = &x {
@@ -234,7 +239,7 @@ impl WanBlockPlan {
             target.copy_from_slice(&value.to_le_bytes());
         }
         let pose = !matches!(self.config.branch, Branch::Generation { .. });
-        let f = grid.frequencies(host, u32::from(pose), if pose { grid.width } else { 0 })?;
+        let f = input_host.frequencies(grid, pose)?;
         let table = table.freeze();
         let mut ports = Vec::new();
         if let Some(x) = x {

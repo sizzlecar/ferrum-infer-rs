@@ -116,7 +116,7 @@ impl ColdPoseChain {
             .plan
             .pose_forward_inputs(
                 lane.checkpoint,
-                &lane.cuda.device.host,
+                lane.rotary,
                 patch.take(),
                 time,
                 context.bytes.clone(),

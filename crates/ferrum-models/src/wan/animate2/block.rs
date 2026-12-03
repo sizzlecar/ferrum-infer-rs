@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod graph;
 mod inputs;
+mod rotary;
+pub use rotary::{WanBlockInputHost, WanWindowRotary};
 const VERSION: ContractVersion = ContractVersion::new(1, 0);
 const FAMILY: &str = "family.wan.animate2.block";
 const PROFILE: &str = "wan.animate2.block.convrot_bf16.v1";

@@ -10,6 +10,7 @@ type Request = TensorRequestSession<CudaDeviceRuntime>;
 
 pub(super) struct GenerationWindow<'a> {
     pub(super) cuda: &'a WanCudaComposition,
+    pub(super) rotary: &'a WanWindowRotary,
     pub(super) init: &'a ComponentInitializationConfig,
     pub(super) context: &'a WanProjectedContext,
     pub(super) grid: WanPatchGrid,
@@ -189,7 +190,7 @@ impl GenerationResidual {
             .plan
             .generation_inputs(
                 &dit.checkpoint,
-                &window.cuda.device.host,
+                window.rotary,
                 None,
                 window.time,
                 window.context.bytes.clone(),
