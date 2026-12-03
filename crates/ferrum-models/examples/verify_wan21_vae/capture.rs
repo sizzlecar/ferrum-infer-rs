@@ -92,9 +92,8 @@ pub(super) fn run(args: Vec<OsString>) -> Result<()> {
             Some("--device-timing") => {
                 timing = match value.to_str() {
                     Some("off") => DeviceTimingMode::Off,
-                    Some("completion") => DeviceTimingMode::Completion,
                     Some("kernel") => DeviceTimingMode::Kernel,
-                    _ => bail!("--device-timing expects off, completion or kernel"),
+                    _ => bail!("--device-timing expects off or kernel"),
                 }
             }
             Some("--cudnn-dependency") => deps.push(PathBuf::from(value)),
