@@ -1,5 +1,6 @@
 use super::*;
 mod branches;
+mod feed_forward;
 use ferrum_quantization::comfy_convrot::COMFY_CONVROT_CANONICAL_WEIGHT_FORMAT_ID;
 type Id = ProgramValueId;
 type Specs = BTreeMap<Id, ProgramTensorSpec>;
@@ -355,17 +356,7 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
             let a = g.residual("self_residual", x, p.clone(), a, 2, rows)?;
             let cross = g.cross(a, ctx, context, rows)?;
             let ff = g.modulate("ffn_input", &cross, &p, 3, rows)?;
-            let fc = g.w8("ffn_up", "ffn.0", &ff, rows, WIDTH, super::super::INNER)?;
-            let width = super::super::INNER;
-            let down = g.w8_with_input(
-                "ffn_down",
-                "ffn.2",
-                &fc,
-                rows,
-                width,
-                WIDTH,
-                COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID,
-            )?;
+            let down = g.feed_forward(&ff, rows, c.feed_forward_chunk_rows)?;
             let out = g.residual("output", cross, p, down, 5, rows)?;
             let outputs = if matches!(branch, Branch::Pose { .. }) {
                 vec![out, k, v]

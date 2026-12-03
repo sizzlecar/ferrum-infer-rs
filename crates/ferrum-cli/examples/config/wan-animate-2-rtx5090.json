@@ -17,6 +17,7 @@
       "dtype": "int8_convrot",
       "capacity_bytes": 7516192768
     },
+    "feed_forward_chunk_rows": 4096,
     "retain_dit_between_requests": true
   },
   "cuda": {

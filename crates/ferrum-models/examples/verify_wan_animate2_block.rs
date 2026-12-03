@@ -112,11 +112,18 @@ fn main() -> Result<()> {
             || a == "--resident-from-inputs"
             || a == "--shared-prefix-from-inputs"
     }) {
-        let [_, model, capture, cudnn, layers] = args.as_slice() else {
+        let [_, model, capture, cudnn, layers, tile @ ..] = args.as_slice() else {
             anyhow::bail!("usage: verify_wan_animate2_block --full|--from-inputs|--resident-from-inputs|--shared-prefix-from-inputs DIT.safetensors COLD.safetensors CUDNN_LIBRARY LAYERS");
         };
         let cp = WanAnimate2Checkpoint::new(Arc::new(open(Path::new(model))?))?;
         let layers = layers.to_str().context("invalid layer count")?.parse()?;
+        let chunk_rows = match tile {
+            [] => None,
+            [flag, rows] if flag == "--ffn-chunk-rows" => {
+                Some(rows.to_str().context("invalid tile length")?.parse()?)
+            }
+            _ => anyhow::bail!("expected --ffn-chunk-rows ROWS"),
+        };
         println!(
             "{}",
             full::run(
@@ -126,7 +133,8 @@ fn main() -> Result<()> {
                 layers,
                 args[0] != "--full",
                 args[0] == "--resident-from-inputs",
-                args[0] == "--shared-prefix-from-inputs"
+                args[0] == "--shared-prefix-from-inputs",
+                chunk_rows,
             )?
         );
         return Ok(());

@@ -377,6 +377,7 @@ pub(super) fn run(
     from_inputs: bool,
     resident: bool,
     shared_prefix: bool,
+    chunk_rows: Option<std::num::NonZeroU32>,
 ) -> Result<Value> {
     ensure!(
         (1..=BLOCKS).contains(&layers),
@@ -437,7 +438,14 @@ pub(super) fn run(
         )
     };
     for i in 0..layers {
-        let pp = forward_pose(i, pose, lengths)?;
+        let pp = block::WanBlockSpec::pose(
+            i,
+            pose,
+            lengths,
+            ferrum_models::wan::animate2::pose_cache::DevicePosePhase::Direct,
+        )
+        .with_feed_forward_chunk_rows(chunk_rows)
+        .prepare()?;
         let inputs = pp.pose_forward_inputs(cp, &host, p, &ep, pc.clone())?;
         let mut out =
             runner.execute_layer(cp, pp, &host, inputs, resident.then(|| &mut weights[i]))?;
@@ -445,7 +453,9 @@ pub(super) fn run(
         let pk = read(&out, block::K)?;
         let pv = read(&out, block::V)?;
         out.clear();
-        let gp = forward_gen(i, gen, lengths, true, 1.0)?;
+        let gp = block::WanBlockSpec::generation(i, gen, lengths, true, 1.0)
+            .with_feed_forward_chunk_rows(chunk_rows)
+            .prepare()?;
         let gp = if shared_prefix {
             gp.with_shared_prefix_attention()?
         } else {

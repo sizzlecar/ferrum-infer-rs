@@ -45,7 +45,13 @@ impl Builder {
             vec![("broadcast", SemanticValue::Text("row".into()))],
         )
     }
-    fn concat(&mut self, label: &str, a: Id, b: Id, rows: u64) -> Result<Id, VNextError> {
+    pub(super) fn concat(
+        &mut self,
+        label: &str,
+        a: Id,
+        b: Id,
+        rows: u64,
+    ) -> Result<Id, VNextError> {
         self.emit(
             label,
             BATCHED_ROW_CONCAT_BF16_OPERATION_ID,

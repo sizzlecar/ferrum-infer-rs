@@ -29,6 +29,7 @@ impl BlockPlans {
         cuda: &WanCudaComposition,
         spec: WanBlockSpec,
     ) -> Result<Arc<CachedBlock>> {
+        let spec = spec.with_feed_forward_chunk_rows(cuda.feed_forward_chunk_rows);
         let mut entries = self
             .0
             .get(spec.layer())

@@ -11,6 +11,7 @@ mod operations;
 
 pub struct WanCudaComposition {
     pub device: VideoCudaRuntime,
+    pub(super) feed_forward_chunk_rows: Option<std::num::NonZeroU32>,
     pub registry: OperationRuntimeRegistry<CudaDeviceRuntime>,
     pub(super) encoder_plans: super::conditioning::EncoderPlans,
     pub(super) projection_plans: super::dit::ProjectionPlans,
@@ -70,6 +71,7 @@ impl VideoCudaFamily for WanCudaComposition {
         Ok(Self {
             device,
             registry,
+            feed_forward_chunk_rows: None,
             encoder_plans: Default::default(),
             projection_plans: Default::default(),
             block_plans: Default::default(),

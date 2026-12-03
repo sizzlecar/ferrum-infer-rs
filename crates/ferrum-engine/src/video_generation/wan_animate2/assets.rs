@@ -122,6 +122,8 @@ pub struct WanPipelineOptions {
     pub sampling: WanSamplingConfig,
     pub pose_cache: WanPoseCacheConfig,
     pub retain_dit_between_requests: bool,
+    /// Maximum token rows processed by each feed-forward projection tile.
+    pub feed_forward_chunk_rows: Option<std::num::NonZeroU32>,
 }
 impl Default for WanPipelineOptions {
     fn default() -> Self {
@@ -129,6 +131,7 @@ impl Default for WanPipelineOptions {
             sampling: Default::default(),
             pose_cache: Default::default(),
             retain_dit_between_requests: true,
+            feed_forward_chunk_rows: std::num::NonZeroU32::new(4096),
         }
     }
 }

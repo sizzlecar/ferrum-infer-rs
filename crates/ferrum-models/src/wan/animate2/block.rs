@@ -71,6 +71,8 @@ struct Configuration {
     share_layer_weights: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     shared_prefix_attention: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feed_forward_chunk_rows: Option<std::num::NonZeroU32>,
 }
 impl Configuration {
     fn build(&self) -> Result<graph::Built, VNextError> {
@@ -123,6 +125,7 @@ impl WanBlockSpec {
             cache_phase,
             share_layer_weights: false,
             shared_prefix_attention: false,
+            feed_forward_chunk_rows: None,
         })
     }
     pub fn reproject(layer: usize, grid: WanPatchGrid, phase: DevicePosePhase) -> Self {
@@ -161,6 +164,13 @@ impl WanBlockSpec {
             matches!(self.0.branch, Branch::Generation { pose: true, .. });
         self
     }
+    /// Partition the two per-row feed-forward projections. Each row retains its
+    /// original rotation, activation scale, accumulator and bias.
+    pub fn with_feed_forward_chunk_rows(mut self, rows: Option<std::num::NonZeroU32>) -> Self {
+        self.0.feed_forward_chunk_rows = rows;
+        self
+    }
+
     pub fn layer(self) -> usize {
         self.0.layer
     }
@@ -389,6 +399,41 @@ impl ModelFamilyProvider for Family {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn feed_forward_tiles_share_the_original_weights_and_cover_the_tail() {
+        let grid = WanPatchGrid {
+            frames: 1,
+            height: 2,
+            width: 7,
+        };
+        let spec = WanBlockSpec::pose(
+            0,
+            grid,
+            ContextLengths {
+                image: 257,
+                text: 512,
+            },
+            DevicePosePhase::Direct,
+        );
+        let flat = spec.prepare().unwrap();
+        let tiled = spec
+            .with_feed_forward_chunk_rows(std::num::NonZeroU32::new(6))
+            .prepare()
+            .unwrap();
+        assert_eq!(
+            flat.family().stored_weight_schema().unwrap(),
+            tiled.family().stored_weight_schema().unwrap()
+        );
+        let nodes = &tiled.family().program().blocks()[0].nodes;
+        let lengths: Vec<_> = nodes
+            .iter()
+            .filter(|n| {
+                n.operation_id.as_str() == COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID
+            })
+            .map(|n| tiled.compile_options().tensor_specs()[&n.outputs[0]].dimensions[0])
+            .collect();
+        assert_eq!(lengths, [6, 6, 2]);
+    }
     #[test]
     fn resident_generation_uses_a_single_shared_prefix_and_preserves_two_cross_softmaxes() {
         let grid = WanPatchGrid {
