@@ -52,7 +52,7 @@ The default geometry is 480 × 832 at 24 fps for 81 frames. Width and height mus
 
 All three geometries produced full-length decodable H.264/AAC clips on the RTX 5090. At 480 × 832, BF16 CLI and HTTP outputs matched byte for byte for both 81 and 121 frames. Limiting each DiT weight mapping to its materialization reduced peak server RSS from 24.29 to 11.48 GiB on the same 81-frame request, within the 20 GiB target. The 1024 × 576 release CLI used 25.70 GiB against a 32 GiB target, with HTTP parity pending.
 
-Comparison with the original driving soundtracks found a stereo sample-ordering error in the initial clips from all three geometries. The correction passed a real-media PCM regression. Full CLI and HTTP renders with corrected driving and continuation audio, paired performance measurements and repeated-request tests are still in progress. See the [qualification log](goal-wan-animate-2-5090.zh.md).
+Comparison with the original driving soundtracks found a stereo sample-ordering error in the initial clips from all three geometries. After correction, an eight-frame continuation from driving frame 81 matched across CLI and HTTP, and all 17 AAC packets matched an independent encoding of the corresponding source samples. Full-length soundtracks for all three geometries, paired performance and repeated requests are still undergoing qualification. See the [qualification log](goal-wan-animate-2-5090.zh.md).
 
 To declare another geometry, add a `geometry_profiles` entry. Other geometries use `inference`. The server sizes its shared host registration budget for the largest declared CPU pose cache. Each request allocates its own cache as it runs. Attention, LCM steps and shift apply to every geometry.
 
