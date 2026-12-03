@@ -23,6 +23,8 @@ const X: &str = "value.layer_norm.fixture.x";
 const Y: &str = "value.layer_norm.fixture.y";
 const G: &str = "value.layer_norm.fixture.gamma";
 const B: &str = "value.layer_norm.fixture.beta";
+const WIDE: &str = "value.layer_norm.fixture.wide";
+const NORMALIZED: &str = "value.layer_norm.fixture.normalized";
 const PROFILE: &str = "fixture.layer_norm.f32.two_pass.separate_affine.v1";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,11 +33,23 @@ struct Config {
 }
 struct Family {
     id: ModelFamilyId,
+    io: ElementType,
+    normalization: &'static str,
+    casts: bool,
 }
 impl Family {
     fn new() -> Self {
         Self {
             id: id("family.fixture.layer_norm.f32"),
+            io: ElementType::F32,
+            normalization: LAYER_NORM_F32_OPERATION_ID,
+            casts: false,
+        }
+    }
+    fn activation(&self, width: u64) -> ProgramTensorSpec {
+        ProgramTensorSpec {
+            element_type: self.io,
+            ..tensor(vec![2, width])
         }
     }
 }
@@ -118,6 +132,11 @@ impl ModelFamilyProvider for Family {
         }))
     }
     fn numerical_profiles(&self, _: &Config) -> Result<FamilyNumericalProfiles, VNextError> {
+        let mut boundaries = BTreeMap::from([(id(Y), self.io)]);
+        if self.casts {
+            boundaries.insert(id(WIDE), ElementType::F32);
+            boundaries.insert(id(NORMALIZED), ElementType::F32);
+        }
         FamilyNumericalProfiles::new(
             &self.id,
             ContractVersion::new(1, 0),
@@ -126,17 +145,21 @@ impl ModelFamilyProvider for Family {
                 family_id: self.id.clone(),
                 version: ContractVersion::new(1, 0),
                 primary_activation: id(Y),
-                boundaries: BTreeMap::from([(id(Y), ElementType::F32)]),
+                boundaries,
                 states: vec![],
                 kv_storage: vec![],
-                operations: vec![NumericalOperationContract {
-                    operation_id: id(LAYER_NORM_F32_OPERATION_ID),
-                    version: ContractVersion::new(1, 0),
-                    multiplication_type: Some(ElementType::F32),
-                    accumulation_type: Some(ElementType::F32),
-                    staged_arithmetic: None,
-                    composite_arithmetic: None,
-                }],
+                operations: std::iter::once(self.normalization)
+                    .chain(self.casts.then_some(CAST_BF16_TO_F32_OPERATION_ID))
+                    .chain(self.casts.then_some(CAST_F32_TO_BF16_OPERATION_ID))
+                    .map(|op| NumericalOperationContract {
+                        operation_id: id(op),
+                        version: ContractVersion::new(1, 0),
+                        multiplication_type: (op == self.normalization).then_some(ElementType::F32),
+                        accumulation_type: (op == self.normalization).then_some(ElementType::F32),
+                        staged_arithmetic: None,
+                        composite_arithmetic: None,
+                    })
+                    .collect(),
             }],
             vec![id(PROFILE)],
         )
@@ -149,23 +172,54 @@ impl ModelFamilyProvider for Family {
         if self.numerical_profiles(c)?.resolve(&p.id)? != p {
             return Err(invalid("fixture profile differs"));
         }
+        let node = |name, op, inputs, output, attributes| ProgramNode {
+            id: id(name),
+            operation_id: id(op),
+            required_version: ContractVersion::new(1, 0),
+            work: ProgramNodeWorkSpec::Fixed,
+            inputs,
+            outputs: vec![id(output)],
+            attributes,
+        };
+        let normalize = |x, y| -> Result<ProgramNode, VNextError> {
+            Ok(node(
+                "node.layer_norm.fixture",
+                self.normalization,
+                vec![id(x), id(G), id(B)],
+                y,
+                BTreeMap::from([(
+                    id("epsilon"),
+                    SemanticValue::Rational(CanonicalRational::new(1, 4)?),
+                )]),
+            ))
+        };
+        let nodes = if self.casts {
+            vec![
+                node(
+                    "node.layer_norm.widen",
+                    CAST_BF16_TO_F32_OPERATION_ID,
+                    vec![id(X)],
+                    WIDE,
+                    BTreeMap::new(),
+                ),
+                normalize(WIDE, NORMALIZED)?,
+                node(
+                    "node.layer_norm.narrow",
+                    CAST_F32_TO_BF16_OPERATION_ID,
+                    vec![id(NORMALIZED)],
+                    Y,
+                    BTreeMap::new(),
+                ),
+            ]
+        } else {
+            vec![normalize(X, Y)?]
+        };
         ModelProgram::new(
             self.id.clone(),
             vec![id(X)],
             vec![ProgramBlock {
                 id: "block.layer_norm.fixture".into(),
-                nodes: vec![ProgramNode {
-                    id: id("node.layer_norm.fixture"),
-                    operation_id: id(LAYER_NORM_F32_OPERATION_ID),
-                    required_version: ContractVersion::new(1, 0),
-                    work: ProgramNodeWorkSpec::Fixed,
-                    inputs: vec![id(X), id(G), id(B)],
-                    outputs: vec![id(Y)],
-                    attributes: BTreeMap::from([(
-                        id("epsilon"),
-                        SemanticValue::Rational(CanonicalRational::new(1, 4)?),
-                    )]),
-                }],
+                nodes,
             }],
             vec![],
             ["gamma", "beta"]
@@ -178,7 +232,7 @@ impl ModelFamilyProvider for Family {
                 .collect(),
             vec![id(Y)],
         )?
-        .with_input_tensor_specs(BTreeMap::from([(id(X), tensor(vec![2, c.width]))]))
+        .with_input_tensor_specs(BTreeMap::from([(id(X), self.activation(c.width))]))
     }
     fn semantic_metadata(&self, _: &Config) -> Result<ModelSemanticMetadata, VNextError> {
         Ok(ModelSemanticMetadata::TensorComponent)
@@ -282,6 +336,166 @@ fn oracle(x: &[f32], gamma: &[f32], beta: &[f32]) -> Vec<f32> {
         })
         .collect()
 }
+pub fn compare_bf16<R: DeviceRuntime>(
+    runtime: Arc<R>,
+    registry: &OperationRuntimeRegistry<R>,
+    catalog: &CapabilityCatalog,
+    materializers: &WeightMaterializerRegistry,
+    native_operation: Option<&'static str>,
+) {
+    use half::bf16;
+    for width in [1, 3, 4, 257, 5120] {
+        let c = Config { width };
+        let w = width as usize;
+        let (gamma, mut beta) = parameters(w);
+        for (i, bias) in beta.iter_mut().take(w - 1).enumerate() {
+            let sign = ((i % 2) as u32) << 31;
+            *bias = f32::from_bits(sign | (0x3f80_8000 + (i as u32 % 2) * 0x10000));
+        }
+        let source = Parameters {
+            gamma: bytes(&gamma),
+            beta: bytes(&beta),
+        };
+        let raw: Vec<u8> = input(w, false)
+            .into_iter()
+            .flat_map(|value| bf16::from_f32(value - 2.0).to_le_bytes())
+            .collect();
+        let execute = |family: Family| {
+            let account = host();
+            let mut session = open(
+                &runtime,
+                registry,
+                catalog,
+                materializers,
+                family,
+                &c,
+                &source,
+                &account,
+            );
+            let mut allocation = account
+                .allocate_zeroed(HostMemoryClass::InputPreprocess, raw.len())
+                .unwrap();
+            allocation.as_mut().copy_from_slice(&raw);
+            let x = ManagedHostTensor::new(
+                id(X),
+                ResolvedTensorSpec::new(
+                    vec![2, width],
+                    ElementType::Bf16,
+                    ResolvedTensorLayout::Contiguous,
+                )
+                .unwrap(),
+                allocation.freeze(),
+            )
+            .unwrap();
+            let y = session
+                .execute(
+                    id("run.layer_norm.bf16.fixture"),
+                    id("request.layer_norm.bf16.fixture"),
+                    vec![x],
+                )
+                .unwrap();
+            assert_eq!(y[0].tensor().dimensions(), [2, width]);
+            assert_eq!(y[0].tensor().element_type(), ElementType::Bf16);
+            let words: Vec<u16> = y[0]
+                .bytes()
+                .bytes()
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            drop(y);
+            session
+                .close()
+                .unwrap_or_else(|e| panic!("LayerNorm close: {:?}", e.failure()));
+            assert_eq!(account.usage().unwrap().committed_bytes(), 0);
+            words
+        };
+        let staged = execute(Family {
+            id: id("family.fixture.layer_norm.cast_chain"),
+            io: ElementType::Bf16,
+            normalization: LAYER_NORM_F32_OPERATION_ID,
+            casts: true,
+        });
+        if let Some(operation) = native_operation {
+            let fused = execute(Family {
+                id: id("family.fixture.layer_norm.bf16_io"),
+                io: ElementType::Bf16,
+                normalization: operation,
+                casts: false,
+            });
+            assert_eq!(fused, staged, "width {width}");
+        }
+        for (&word, &bias) in staged[w..].iter().zip(&beta) {
+            assert_eq!(word, bf16::from_f32(bias).to_bits(), "constant row");
+        }
+        if w % 4 == 0 {
+            assert_eq!(staged[w - 1], 0, "separate F32 affine must cancel exactly");
+        }
+    }
+}
+fn open<R: DeviceRuntime>(
+    runtime: &Arc<R>,
+    registry: &OperationRuntimeRegistry<R>,
+    catalog: &CapabilityCatalog,
+    materializers: &WeightMaterializerRegistry,
+    family: Family,
+    c: &Config,
+    source: &Parameters,
+    account: &HostMemoryAccount,
+) -> ferrum_execution::component::TensorComponentSession<R> {
+    let width = c.width;
+    let mut specs = BTreeMap::from([
+        (id(X), family.activation(width)),
+        (id(Y), family.activation(width)),
+    ]);
+    if family.casts {
+        specs.insert(id(WIDE), tensor(vec![2, width]));
+        specs.insert(id(NORMALIZED), tensor(vec![2, width]));
+    }
+    let family = TypedFamilyRegistration::new(family)
+        .prepare_with_profile(&serde_json::to_value(c).unwrap(), &id(PROFILE))
+        .unwrap();
+    let d = runtime.descriptor();
+    let storage = d
+        .dynamic_storage_profiles
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
+    let options = ProgramPlanCompileOptions::new(specs).unwrap();
+    // Less than the two original parameter vectors cannot admit this real
+    // Stored program, before allocating device storage or reading inputs.
+    assert!(CompiledTensorComponent::compile(
+        family.clone(),
+        registry,
+        catalog,
+        &TensorComponentPolicy::new(width * 8 - 1, storage.clone()).unwrap(),
+        materializers,
+        &options
+    )
+    .is_err());
+    let compiled = CompiledTensorComponent::compile(
+        family,
+        registry,
+        catalog,
+        &TensorComponentPolicy::new(d.total_memory_bytes, storage).unwrap(),
+        materializers,
+        &options,
+    )
+    .unwrap();
+    compiled
+        .initialize(
+            runtime.clone(),
+            account.clone(),
+            ComponentWeightSource::Stored(source),
+            ComponentInitializationConfig {
+                run_id: id(format!("run.layer_norm.init.{width}")),
+                request_id: id(format!("request.layer_norm.init.{width}")),
+                transaction_id: id(format!("transaction.layer_norm.init.{width}")),
+                static_policy: StaticInitializationPolicy::new(128 << 10, 8).unwrap(),
+                executor: TensorExecutorConfig::default(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("LayerNorm init: {e:?}"))
+}
 pub fn run<R: DeviceRuntime>(
     runtime: Arc<R>,
     registry: &OperationRuntimeRegistry<R>,
@@ -295,53 +509,17 @@ pub fn run<R: DeviceRuntime>(
             gamma: bytes(&gamma),
             beta: bytes(&beta),
         };
-        let family = TypedFamilyRegistration::new(Family::new())
-            .prepare_with_profile(&serde_json::to_value(&c).unwrap(), &id(PROFILE))
-            .unwrap();
-        let d = runtime.descriptor();
-        let storage = d
-            .dynamic_storage_profiles
-            .iter()
-            .copied()
-            .collect::<Vec<_>>();
-        let options =
-            ProgramPlanCompileOptions::new(BTreeMap::from([(id(X), tensor(vec![2, width]))]))
-                .unwrap();
-        // Less than the two original parameter vectors cannot admit this real
-        // Stored program, before allocating device storage or reading inputs.
-        assert!(CompiledTensorComponent::compile(
-            family.clone(),
-            registry,
-            catalog,
-            &TensorComponentPolicy::new(width * 8 - 1, storage.clone()).unwrap(),
-            materializers,
-            &options
-        )
-        .is_err());
-        let compiled = CompiledTensorComponent::compile(
-            family,
-            registry,
-            catalog,
-            &TensorComponentPolicy::new(d.total_memory_bytes, storage).unwrap(),
-            materializers,
-            &options,
-        )
-        .unwrap();
         let account = host();
-        let mut session = compiled
-            .initialize(
-                runtime.clone(),
-                account.clone(),
-                ComponentWeightSource::Stored(&source),
-                ComponentInitializationConfig {
-                    run_id: id(format!("run.layer_norm.init.{width}")),
-                    request_id: id(format!("request.layer_norm.init.{width}")),
-                    transaction_id: id(format!("transaction.layer_norm.init.{width}")),
-                    static_policy: StaticInitializationPolicy::new(128 << 10, 8).unwrap(),
-                    executor: TensorExecutorConfig::default(),
-                },
-            )
-            .unwrap_or_else(|e| panic!("LayerNorm init: {e:?}"));
+        let mut session = open(
+            &runtime,
+            registry,
+            catalog,
+            materializers,
+            Family::new(),
+            &c,
+            &source,
+            &account,
+        );
         for nonfinite in [false, true] {
             let x = input(width as usize, nonfinite);
             let expected = oracle(&x, &gamma, &beta);
