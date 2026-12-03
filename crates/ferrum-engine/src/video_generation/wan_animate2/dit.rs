@@ -352,6 +352,19 @@ impl WanDit {
                 };
                 gen_wall += segment.elapsed();
                 segment = Instant::now();
+                if let (Some(pass), Some(owner)) = (&mut selection, self.weights.get_mut(index + 1))
+                {
+                    let mut next = WanDitLayer::new(
+                        cuda,
+                        &self.checkpoint,
+                        init,
+                        actor,
+                        index + 1,
+                        owner,
+                        self.attention,
+                    );
+                    pass.prepare_cold_successor(&mut next, pose_grid, &context.pose)?;
+                }
                 let mut layer = WanDitLayer::new(
                     cuda,
                     &self.checkpoint,

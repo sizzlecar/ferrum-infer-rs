@@ -1,0 +1,179 @@
+//! A CPU INT8 cache retains packed bytes on Host. During the initial
+//! forward, the uncompressed BF16 residual goes directly to the next block.
+use super::super::plans::CachedBlock;
+use super::*;
+
+struct PoseLayer {
+    plan: Arc<CachedBlock>,
+    run: RunId,
+    session: Session,
+    request: Option<Request>,
+}
+
+impl PoseLayer {
+    fn open(
+        lane: &mut WanDitLayer<'_>,
+        grid: WanPatchGrid,
+        context: &WanProjectedContext,
+    ) -> Result<Self> {
+        let spec = WanBlockSpec::pose(
+            lane.index,
+            grid,
+            context.lengths,
+            DevicePosePhase::PopulateInt8,
+        );
+        let plan = lane.prepare(if lane.index == 0 {
+            spec
+        } else {
+            spec.with_pose_residual_state()
+        })?;
+        let run = RunId::new(format!(
+            "{}.dit.layer.{}.pose.pack.forward",
+            lane.init.run_id, lane.index
+        ))
+        .map_err(prep)?;
+        let session = lane.open(plan.clone(), "pose.pack")?;
+        let request = if lane.index == 0 {
+            None
+        } else {
+            match session
+                .begin_request_from_compiled_shape(run.clone(), lane.init.request_id.clone())
+            {
+                Ok(request) => Some(request),
+                Err(e) => return Err(retain(e, session)),
+            }
+        };
+        Ok(Self {
+            plan,
+            run,
+            session,
+            request,
+        })
+    }
+
+    fn close(self) -> Result<()> {
+        if let Some(request) = self.request {
+            if let Err(e) = request.close() {
+                return Err(retain(e, self.session));
+            }
+        }
+        close_session(self.session)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ColdPoseChain {
+    current: Option<PoseLayer>,
+    next: Option<PoseLayer>,
+}
+
+impl ColdPoseChain {
+    pub(super) fn prepare_next(
+        &mut self,
+        lane: &mut WanDitLayer<'_>,
+        grid: WanPatchGrid,
+        context: &WanProjectedContext,
+    ) -> Result<()> {
+        if self.next.is_some() {
+            return Err(prep(
+                "previous pose successor has not received its residual",
+            ));
+        }
+        self.next = Some(PoseLayer::open(lane, grid, context)?);
+        Ok(())
+    }
+
+    pub(super) fn execute(
+        &mut self,
+        lane: &mut WanDitLayer<'_>,
+        grid: WanPatchGrid,
+        context: &WanProjectedContext,
+        time: &[bf16],
+        patch: &mut Option<ManagedHostBytes>,
+        generation: Option<TensorRequestInitialization<'_, CudaDeviceRuntime>>,
+    ) -> Result<Vec<TensorExecutionOutput>> {
+        if self.next.is_some() != (lane.index + 1 < BLOCKS) {
+            return Err(prep(
+                "packed pose successor differs from the block position",
+            ));
+        }
+        if lane.index == 0 {
+            self.current = Some(PoseLayer::open(lane, grid, context)?);
+        }
+        let current = self
+            .current
+            .as_mut()
+            .ok_or_else(|| prep("missing published pose residual"))?;
+        let ports = current
+            .plan
+            .pose_forward_inputs(
+                lane.checkpoint,
+                &lane.cuda.device.host,
+                patch.take(),
+                time,
+                context.bytes.clone(),
+            )
+            .map_err(prep)?;
+        let residual = [TensorRequestStateMapping {
+            source_output: ProgramValueId::new(block::OUTPUT).map_err(prep)?,
+            destination_state: ProgramValueId::new(block::X).map_err(prep)?,
+            selection: TensorOutputSelection::Whole,
+        }];
+        let mut destinations = Vec::with_capacity(2);
+        if let Some(next) = &mut self.next {
+            destinations.push(TensorRequestInitialization {
+                request: next
+                    .request
+                    .as_mut()
+                    .expect("successor owns its pose residual"),
+                mappings: &residual,
+            });
+        }
+        destinations.extend(generation);
+        let result = if let Some(producer) = &mut current.request {
+            if destinations.is_empty() {
+                producer.execute_on_actor(lane.actor, ports)
+            } else {
+                producer.execute_initializing_requests_on_actor(
+                    lane.actor,
+                    ports,
+                    &mut destinations,
+                )
+            }
+        } else {
+            current.session.execute_initializing_requests_on_actor(
+                lane.actor,
+                current.run.clone(),
+                lane.init.request_id.clone(),
+                ports,
+                &mut destinations,
+            )
+        };
+        let outputs = match result {
+            Ok(outputs) => outputs,
+            Err(e) => return Err(retain(e, (std::mem::take(self), lane.checkpoint.clone()))),
+        };
+        super::super::execution::trace_layer_memory(
+            &current.session,
+            &lane.init.run_id,
+            lane.index,
+            "pose.pack",
+        );
+        let finished = std::mem::replace(&mut self.current, self.next.take())
+            .expect("completed pose producer");
+        finished.close()?;
+        Ok(outputs)
+    }
+
+    pub(super) fn close(&mut self) -> Result<()> {
+        if let Some(current) = self.current.take() {
+            if let Err(e) = current.close() {
+                return Err(retain(e, self.next.take()));
+            }
+        }
+        if let Some(next) = self.next.take() {
+            next.close()?;
+        }
+        Ok(())
+    }
+}

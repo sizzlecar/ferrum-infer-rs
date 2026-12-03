@@ -231,9 +231,11 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
 enum FrameOutput<'a, R: DeviceRuntime> {
     Host,
     Recurrent(&'a [TensorRequestStateMapping]),
-    Successor(
-        &'a TensorRequestStateTarget<R>,
-        &'a [TensorRequestStateMapping],
+    Successors(
+        &'a [(
+            &'a TensorRequestStateTarget<R>,
+            &'a [TensorRequestStateMapping],
+        )],
     ),
 }
 
@@ -294,11 +296,41 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
             self.execute_with_lane(
                 inputs,
                 Some(lane),
-                FrameOutput::Successor(&destination.target, mappings),
+                FrameOutput::Successors(&[(&destination.target, mappings)]),
             )
         });
         if result.is_err() {
             destination.failed = true;
+        }
+        result
+    }
+
+    /// Publish disjoint outputs of a stateful producer to multiple successors
+    /// using one submission and completion fence.
+    pub fn execute_initializing_requests_on_actor(
+        &mut self,
+        actor: &mut TensorSerialActor<R>,
+        inputs: Vec<ManagedHostTensor>,
+        destinations: &mut [TensorRequestInitialization<'_, R>],
+    ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
+        if destinations.is_empty()
+            || destinations
+                .iter()
+                .any(|d| d.request.failed || d.request.session.is_none())
+        {
+            return Err(invalid("expected live tensor request destinations").into());
+        }
+        let targets: Vec<_> = destinations
+            .iter()
+            .map(|d| (&d.request.target, d.mappings))
+            .collect();
+        let result = actor.execute(|lane| {
+            self.execute_with_lane(inputs, Some(lane), FrameOutput::Successors(&targets))
+        });
+        if result.is_err() {
+            for dest in destinations {
+                dest.request.failed = true;
+            }
         }
         result
     }
@@ -319,16 +351,12 @@ impl<R: DeviceRuntime> TensorRequestSession<R> {
             .as_ref()
             .ok_or_else(|| invalid("fixed request is closed"))?
             .clone();
-        let targets;
         let publication = match output {
             FrameOutput::Host => None,
             FrameOutput::Recurrent(mappings) => {
                 Some(StatePublication::Advance(&self.target, mappings))
             }
-            FrameOutput::Successor(target, mappings) => {
-                targets = [(target, mappings)];
-                Some(StatePublication::Initialize(&targets))
-            }
+            FrameOutput::Successors(targets) => Some(StatePublication::Initialize(targets)),
         };
         let result = self.executor.execute_bound(
             self.run_id.clone(),

@@ -24,6 +24,7 @@ use ferrum_runtime::*;
 use half::bf16;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+mod cold;
 type Failure = ConditioningFailure;
 type Result<T> = std::result::Result<T, Failure>;
 type Session = TensorComponentSession<CudaDeviceRuntime>;
@@ -189,6 +190,7 @@ impl WanDitCache {
         Ok(PoseStep {
             key,
             route,
+            cold: cold::ColdPoseChain::default(),
             abandoned: &mut self.pending_retirement,
             transfers: &mut self.transfers,
         })
@@ -197,6 +199,7 @@ impl WanDitCache {
 pub(super) struct PoseStep<'a> {
     key: PoseWindowKey,
     route: Route<'a>,
+    cold: cold::ColdPoseChain,
     abandoned: &'a mut Vec<Retirement>,
     transfers: &'a mut WanPoseTransferTimings,
 }
@@ -219,6 +222,17 @@ enum Route<'a> {
     },
 }
 impl PoseStep<'_> {
+    pub(super) fn prepare_cold_successor(
+        &mut self,
+        lane: &mut WanDitLayer<'_>,
+        grid: WanPatchGrid,
+        context: &WanProjectedContext,
+    ) -> Result<()> {
+        if matches!(&self.route, Route::HostFill(PoseCacheDtype::Int8ConvRot, _)) {
+            self.cold.prepare_next(lane, grid, context)?;
+        }
+        Ok(())
+    }
     pub(super) fn hit(&self) -> bool {
         matches!(self.route, Route::HostHit { .. } | Route::GpuHit { .. })
     }
@@ -378,6 +392,14 @@ impl PoseStep<'_> {
     ) -> Result<Vec<TensorExecutionOutput>> {
         self.prefetch(lane, grid, time)?;
         let outputs = match &mut self.route {
+            Route::HostFill(PoseCacheDtype::Int8ConvRot, fill) => {
+                let outputs = self
+                    .cold
+                    .execute(lane, grid, context, time, x, destination)?;
+                fill.put_packed_outputs(lane.index, &outputs)
+                    .map_err(prep)?;
+                outputs
+            }
             Route::HostHit { pending, .. } => pending
                 .take()
                 .ok_or_else(|| prep("missing CPU prefetch"))?
@@ -489,26 +511,6 @@ impl PoseStep<'_> {
                         fill.put(lane.index, &entry).map_err(|e| retain(e, entry))?;
                         outputs
                     }
-                    Route::HostFill(PoseCacheDtype::Int8ConvRot, fill) => {
-                        let p = lane.prepare(WanBlockSpec::pose(
-                            lane.index,
-                            grid,
-                            context.lengths,
-                            DevicePosePhase::PopulateInt8,
-                        ))?;
-                        let ports = p
-                            .pose_forward_inputs(
-                                lane.checkpoint,
-                                &lane.cuda.device.host,
-                                src,
-                                time,
-                                context.bytes.clone(),
-                            )
-                            .map_err(prep)?;
-                        let out = lane.run_to(p, ports, "pose.pack", destination)?;
-                        fill.put_packed_outputs(lane.index, &out).map_err(prep)?;
-                        out
-                    }
                     _ => {
                         let p = lane.prepare(WanBlockSpec::pose(
                             lane.index,
@@ -574,6 +576,9 @@ impl PoseStep<'_> {
 }
 impl Drop for PoseStep<'_> {
     fn drop(&mut self) {
+        if let Err(e) = self.cold.close() {
+            self.abandoned.push(Retirement::Failed(e));
+        }
         match std::mem::replace(&mut self.route, Route::Off) {
             Route::HostFill(_, f) => self
                 .abandoned

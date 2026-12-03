@@ -83,6 +83,8 @@ struct Configuration {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     generation_state: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pose_residual_state: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     generation_pose_state: bool,
 }
 impl Configuration {
@@ -126,9 +128,14 @@ impl Configuration {
             g.schema = inventory.schema;
         }
         self.cache_phase.configure(&mut g.program, &mut g.specs)?;
-        if self.generation_state || self.generation_pose_state {
-            if !matches!(self.branch, Branch::Generation { .. }) {
-                return Err(invalid("state input requires a generation block"));
+        if self.generation_state || self.generation_pose_state || self.pose_residual_state {
+            if (self.generation_state || self.generation_pose_state)
+                && !matches!(self.branch, Branch::Generation { .. })
+            {
+                return Err(invalid("generation state requires a generation block"));
+            }
+            if self.pose_residual_state && !matches!(self.branch, Branch::Pose { .. }) {
+                return Err(invalid("pose residual requires a pose block"));
             }
             if self.generation_pose_state
                 && !matches!(self.branch, Branch::Generation { pose: true, .. })
@@ -141,6 +148,7 @@ impl Configuration {
             let mut states = g.program.states().to_vec();
             for (enabled, port, state) in [
                 (self.generation_state, X, "state.wan.generation_residual"),
+                (self.pose_residual_state, X, "state.wan.pose_residual"),
                 (
                     self.generation_pose_state,
                     POSE_K,
@@ -197,6 +205,7 @@ impl WanBlockSpec {
             feed_forward_chunk_rows: None,
             attention: WanAttentionProfile::Bf16Sdpa,
             generation_state: false,
+            pose_residual_state: false,
             generation_pose_state: false,
         })
     }
@@ -248,6 +257,11 @@ impl WanBlockSpec {
     /// device publication. All other generation ports keep their source ABI.
     pub fn with_generation_state(mut self) -> Self {
         self.0.generation_state = true;
+        self
+    }
+    /// Consume the previous pose block's hidden rows on device during a cold pass.
+    pub fn with_pose_residual_state(mut self) -> Self {
+        self.0.pose_residual_state = true;
         self
     }
     /// Consume the pose producer's unscaled BF16 key and value on device.
@@ -608,6 +622,41 @@ mod tests {
         assert_eq!(a.weights(), b.weights());
         assert_eq!(a.outputs(), b.outputs());
     }
+    #[test]
+    fn packed_pose_residual_matches_the_previous_block_output() {
+        let grid = WanPatchGrid {
+            frames: 8,
+            height: 2,
+            width: 3,
+        };
+        let context = ContextLengths {
+            image: 257,
+            text: 512,
+        };
+        let plan = |layer| {
+            WanBlockSpec::pose(layer, grid, context, DevicePosePhase::PopulateInt8)
+                .resident(WanAttentionProfile::SageDenseV1)
+        };
+        let source = plan(0).prepare().unwrap();
+        let ordinary = plan(1).prepare().unwrap();
+        let resident = plan(1).with_pose_residual_state().prepare().unwrap();
+        let target = resident.family().program();
+        let prior = ordinary.family().program();
+        let [state] = target.states() else {
+            panic!("expected a pose residual state")
+        };
+        assert_eq!(state.value_id.as_str(), X);
+        assert_eq!(
+            state.tensor,
+            source.compile_options().tensor_specs()[&ProgramValueId::new(OUTPUT).unwrap()]
+        );
+        assert_eq!(state.tensor, prior.input_tensor_specs()[&state.value_id]);
+        assert_eq!(target.blocks(), prior.blocks());
+        assert_eq!(target.weights(), prior.weights());
+        assert_eq!(target.outputs(), prior.outputs());
+        assert!(!target.inputs().contains(&state.value_id));
+    }
+
     #[test]
     fn fixed_pose_inputs_preserve_first_and_subsequent_generation_blocks() {
         use crate::wan::animate2::projections::{WanProjection, PATCH_OUTPUT};
