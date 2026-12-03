@@ -16,61 +16,48 @@ pub(crate) fn run(
     hot: &SafetensorsArchive,
     cudnn: &Path,
 ) -> Result<Value> {
-    let shape = cold.tensor("dit.x")?;
-    let [1, 36, t, h, w] = *shape.shape() else {
-        anyhow::bail!("invalid source clip")
-    };
-    ensure!(
-        hot.tensor("dit.x")?.shape() == shape.shape() && t >= 2 && h % 2 == 0 && w % 2 == 0,
-        "cache verifier requires matching adjacent steps"
+    let (gen, pose, lengths, key) = geometry(cold, hot)?;
+    let (t, h, w) = (
+        u64::from(gen.frames),
+        2 * u64::from(gen.height),
+        2 * u64::from(gen.width),
     );
-    let gen = WanPatchGrid {
-        frames: t.try_into()?,
-        height: (h / 2).try_into()?,
-        width: (w / 2).try_into()?,
-    };
-    let pose = WanPatchGrid {
-        frames: gen.frames - 1,
-        ..gen
-    };
-    let lengths = ContextLengths {
-        image: cold.tensor("dit.clip_fea")?.shape()[1].try_into()?,
-        text: cold.tensor("dit.context")?.shape()[1].try_into()?,
-    };
-    let source = cold.tensor("dit.pose_latents")?;
-    let next = hot.tensor("dit.pose_latents")?;
-    ensure!(
-        source.shape() == next.shape()
-            && source.dtype() == next.dtype()
-            && source.bytes() == next.bytes(),
-        "pose source changes between selected steps"
-    );
-    let key = PoseWindowKey::new(
-        Sha256::digest(source.bytes()).into(),
-        (0..pose.frames as usize).collect(),
-        usize::try_from(pose.rows()? / u64::from(pose.frames))?,
-        WIDTH as usize,
-    )?;
     let ceiling = 4 << 30;
-    let host = HostMemoryAccount::new(HostMemoryLimits::new(
-        ceiling,
-        HostMemoryClassLimits {
-            input_preprocess_bytes: ceiling,
-            output_bytes: ceiling,
-            transfer_staging_bytes: 64 << 20,
-            weight_backing_bytes: ceiling,
-        },
-    )?);
-    let runner = Runner::new(cudnn)?;
+    let host = HostMemoryAccount::with_allocation_alignment(
+        HostMemoryLimits::new(
+            ceiling,
+            HostMemoryClassLimits {
+                input_preprocess_bytes: ceiling,
+                output_bytes: ceiling,
+                transfer_staging_bytes: 64 << 20,
+                weight_backing_bytes: ceiling,
+            },
+        )?,
+        CudaDeviceRuntime::pinned_weight_upload_alignment()?,
+    )?;
+    let bf_bytes = host.backing_bytes(PoseCacheDtype::Bf16.block_bytes(&key)?)?;
+    let i8_bytes = host.backing_bytes(PoseCacheDtype::Int8ConvRot.block_bytes(&key)?)?;
+    // Register the cache explicitly and bound any eligible weight
+    // registrations with the same overall host ceiling.
+    let max = bf_bytes.max(i8_bytes);
+    let options = CudaTensorRuntimeOptions {
+        pinned_weight_upload: Some(CudaPinnedWeightUploadConfig {
+            minimum_allocation_bytes: max,
+            maximum_allocation_bytes: max.try_into()?,
+            maximum_registered_bytes: ceiling.try_into()?,
+        }),
+        ..Default::default()
+    };
+    let runner = Runner::with_options(cudnn, options)?;
     let mut report = json!({"cache_hit":false,"layers":BLOCKS,"grid":gen,"stage_comparisons":{}});
     let first = full_inputs::project(&runner, cp, &host, cold, gen, pose, lengths, &mut report)?;
     let port = ProgramValueId::new(block::X)?;
     let build_cache = |dtype: PoseCacheDtype| -> Result<_> {
         Ok(PoseBranchCache::new(
-            HostPoseStorage::new(host.clone(), port.clone(), dtype),
+            HostPoseStorage::new(host.clone(), port.clone(), dtype)
+                .with_cuda_pinning(runner.runtime.clone())?,
             BLOCKS,
-            dtype
-                .block_bytes(&key)?
+            host.backing_bytes(dtype.block_bytes(&key)?)?
                 .checked_mul(BLOCKS)
                 .context("cache byte extent")?,
         )?)
@@ -141,7 +128,17 @@ pub(crate) fn run(
             )
         };
         let bf_kv = cached(bf_hit.take(i)?)?;
-        let i8_kv = cached(i8_hit.take(i)?)?;
+        let uploaded = block::kv_with_device_cache(
+            i,
+            pose,
+            ferrum_models::wan::animate2::pose_cache::DevicePosePhase::UploadedInt8,
+        )?;
+        let i8_kv = runner.execute(
+            cp,
+            &uploaded,
+            &host,
+            uploaded.uploaded_pose_inputs(cp, &host, i8_hit.encoded(i)?, &next.pose_time)?,
+        )?;
         let g = forward_gen(i, gen, lengths, true, 1.0)?;
         for (current, kv) in generation.iter_mut().zip([&live, &bf_kv, &i8_kv]) {
             let ports = g.generation_inputs(
@@ -195,4 +192,46 @@ pub(crate) fn run(
     report["bf16_vs_uncached"]["max_relative_error"] = json!(max_rel);
     report["bf16_vs_uncached"]["unequal_elements"] = json!(unequal);
     Ok(report)
+}
+
+pub(super) fn geometry(
+    cold: &SafetensorsArchive,
+    hot: &SafetensorsArchive,
+) -> Result<(WanPatchGrid, WanPatchGrid, ContextLengths, PoseWindowKey)> {
+    let shape = cold.tensor("dit.x")?;
+    let [1, 36, t, h, w] = *shape.shape() else {
+        anyhow::bail!("invalid source clip")
+    };
+    ensure!(
+        hot.tensor("dit.x")?.shape() == shape.shape() && t >= 2 && h % 2 == 0 && w % 2 == 0,
+        "cache verifier requires matching adjacent steps"
+    );
+    let gen = WanPatchGrid {
+        frames: t.try_into()?,
+        height: (h / 2).try_into()?,
+        width: (w / 2).try_into()?,
+    };
+    let pose = WanPatchGrid {
+        frames: gen.frames - 1,
+        ..gen
+    };
+    let lengths = ContextLengths {
+        image: cold.tensor("dit.clip_fea")?.shape()[1].try_into()?,
+        text: cold.tensor("dit.context")?.shape()[1].try_into()?,
+    };
+    let source = cold.tensor("dit.pose_latents")?;
+    let next = hot.tensor("dit.pose_latents")?;
+    ensure!(
+        source.shape() == next.shape()
+            && source.dtype() == next.dtype()
+            && source.bytes() == next.bytes(),
+        "pose source changes between selected steps"
+    );
+    let key = PoseWindowKey::new(
+        Sha256::digest(source.bytes()).into(),
+        (0..pose.frames as usize).collect(),
+        usize::try_from(pose.rows()? / u64::from(pose.frames))?,
+        WIDTH as usize,
+    )?;
+    Ok((gen, pose, lengths, key))
 }

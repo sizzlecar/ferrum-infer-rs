@@ -12,6 +12,27 @@ use std::{
 };
 
 impl CudaDeviceRuntime {
+    /// Pin an existing managed activation for asynchronous H2D. It shares the
+    /// process-configured registration ceiling with uploads. Each command must
+    /// retain its original immutable owner through the checked device fence.
+    pub fn pin_tensor_input(
+        &self,
+        source: &ManagedHostBytes,
+    ) -> Result<(), CudaDeviceRuntimeError> {
+        let (registry, policy) = self.pinned_weight_upload.as_ref().ok_or_else(|| {
+            CudaDeviceRuntimeError::contract(
+                "tensor input pinning requires a bounded pinned upload policy",
+            )
+        })?;
+        if source.class() != HostMemoryClass::InputPreprocess
+            || source.backing_bytes() > policy.maximum_allocation_bytes.get()
+        {
+            return Err(CudaDeviceRuntimeError::contract(
+                "tensor input class or backing extent exceeds pinned upload policy",
+            ));
+        }
+        registry.register(source)
+    }
     /// Register existing charged immutable metadata through the runtime's one
     /// bounded Host registration policy. No new backing or quota is created.
     /// Commands retain original allocations through completion/quarantine.
@@ -117,10 +138,12 @@ impl CudaPinnedHostRegistry {
     pub(super) fn register(&self, source: &ManagedHostBytes) -> Result<(), CudaDeviceRuntimeError> {
         if !matches!(
             source.class(),
-            HostMemoryClass::WeightBacking | HostMemoryClass::TransferStaging
+            HostMemoryClass::WeightBacking
+                | HostMemoryClass::TransferStaging
+                | HostMemoryClass::InputPreprocess
         ) {
             return Err(CudaDeviceRuntimeError::contract(
-                "CUDA bounded pinned upload requires accounted weight or transfer staging storage",
+                "CUDA bounded pinned upload requires accounted input, weight or transfer staging storage",
             ));
         }
         // This Arc is retained by every successful attachment. Its address

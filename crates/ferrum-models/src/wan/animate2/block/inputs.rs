@@ -16,7 +16,8 @@ impl WanBlockPlan {
     ) -> Result<Vec<ManagedHostTensor>> {
         ensure!(
             matches!(self.config.branch, Branch::Reproject)
-                && !self.config.cache_phase.reprojects(),
+                && !self.config.cache_phase.reprojects()
+                && self.config.cache_phase != DevicePosePhase::UploadedInt8,
             "pose_inputs requires the cache reprojection plan"
         );
         self.common_inputs(checkpoint, host, Some(x), time_projection)
@@ -130,6 +131,43 @@ impl WanBlockPlan {
             )?);
         }
         Ok(inputs)
+    }
+    /// Upload only the retained I8 data and token scales. The graph decodes
+    /// these ports on the device directly before modulation and reprojection.
+    pub fn uploaded_pose_inputs(
+        &self,
+        checkpoint: &WanAnimate2Checkpoint,
+        host: &HostMemoryAccount,
+        encoded: crate::wan::animate2::pose_cache::EncodedHostPose,
+        time_projection: &[bf16],
+    ) -> Result<Vec<ManagedHostTensor>> {
+        use crate::wan::animate2::pose_cache::{CODES, SCALES};
+        ensure!(
+            self.config.cache_phase == DevicePosePhase::UploadedInt8
+                && matches!(self.config.branch, Branch::Reproject),
+            "uploaded INT8 data requires a host-cache reprojection"
+        );
+        let rows = self.config.grid.rows()?;
+        ensure!(
+            encoded.rows() == rows && encoded.width() == WIDTH,
+            "encoded cache input geometry differs"
+        );
+        let mut ports = self.common_inputs(checkpoint, host, None, time_projection)?;
+        ports.push(port(
+            host,
+            CODES,
+            vec![rows, WIDTH],
+            ElementType::I8,
+            encoded.codes().clone(),
+        )?);
+        ports.push(port(
+            host,
+            SCALES,
+            vec![rows],
+            ElementType::F32,
+            encoded.scales().clone(),
+        )?);
+        Ok(ports)
     }
     /// Bind all per-step ports. X is already initialized in device request state.
     pub fn resident_pose_inputs(

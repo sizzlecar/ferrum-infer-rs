@@ -7,7 +7,8 @@ mod device_plan;
 mod host;
 mod resident;
 pub use device_plan::{device_pose_input_mapping, device_pose_mappings, DevicePosePhase};
-pub use host::{HostPoseStorage, PoseCacheDtype};
+pub(crate) use device_plan::{CODES, SCALES};
+pub use host::{EncodedHostPose, HostPoseStorage, PoseCacheDtype};
 pub use resident::{DevicePoseStorage, ResidentPoseBlock, ResidentPoseHandoff};
 
 fn invalid(reason: impl std::fmt::Display) -> VNextError {

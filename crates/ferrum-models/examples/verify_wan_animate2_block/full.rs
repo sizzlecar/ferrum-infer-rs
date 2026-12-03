@@ -12,7 +12,8 @@ use ferrum_kernels::backend::cuda::{
         CudaCudnnOperation, CudaTensorOperation as Op,
     },
     vnext_runtime::{
-        CudaCudnnConfig, CudaDeviceRuntime, CudaTensorRuntimeConfig, CudnnSdpaPlanPolicy,
+        CudaCudnnConfig, CudaDeviceRuntime, CudaPinnedWeightUploadConfig, CudaTensorRuntimeConfig,
+        CudaTensorRuntimeOptions, CudnnSdpaPlanPolicy,
     },
 };
 use ferrum_models::wan::{
@@ -32,6 +33,9 @@ mod full_cache;
 #[path = "full_inputs.rs"]
 mod full_inputs;
 pub(super) use full_cache::run as run_cache;
+#[path = "cache_route.rs"]
+mod cache_route;
+pub(super) use cache_route::run as run_cache_route;
 struct Runner {
     runtime: Arc<CudaDeviceRuntime>,
     registry: OperationRuntimeRegistry<CudaDeviceRuntime>,
@@ -41,10 +45,13 @@ struct Runner {
 }
 impl Runner {
     fn new(cudnn: &Path) -> Result<Self> {
-        Self::with_budget(cudnn, 8u64 << 30)
+        Self::with_options(cudnn, CudaTensorRuntimeOptions::default())
     }
-    fn with_budget(cudnn: &Path, budget: u64) -> Result<Self> {
-        let runtime = Arc::new(CudaDeviceRuntime::new_tensor_eager(
+    fn with_options(cudnn: &Path, options: CudaTensorRuntimeOptions) -> Result<Self> {
+        Self::with_budget(cudnn, options, 8u64 << 30)
+    }
+    fn with_budget(cudnn: &Path, options: CudaTensorRuntimeOptions, budget: u64) -> Result<Self> {
+        let runtime = Arc::new(CudaDeviceRuntime::new_tensor_eager_with_options(
             CudaTensorRuntimeConfig {
                 device: cuda_tensor_runtime_config(0, DeviceId::new("device.cuda.0")?)?,
                 usable_memory_bytes: budget,
@@ -55,6 +62,7 @@ impl Runner {
                 maximum_commands_per_submission: 2048,
                 opaque_memory_profile: "wan.animate2.dual_block.verification".into(),
             },
+            options,
         )?);
         let config = CudaCudnnConfig {
             library_path: cudnn.canonicalize()?,
@@ -83,6 +91,7 @@ impl Runner {
                 Op::RowRmsNormSingleRound,
                 Op::AdjacentRope,
                 Op::ComfyConvRotW8A8Bias,
+                Op::ComfyUnpackRows,
                 Op::ComfyConvRotW8A8F32InputBias,
                 Op::PlainResidualAdd,
                 Op::CastBf16ToF32,
@@ -105,6 +114,7 @@ impl Runner {
                 Box::new(row_rms_norm_single_round_bf16_contract()?),
                 Box::new(adjacent_rope_bf16_contract()?),
                 Box::new(comfy_convrot_w8a8_bias_bf16_contract()?),
+                Box::new(ComfyConvRotRowOperation::Unpack.contract()?),
                 Box::new(cross_attention_fused_bf16_contract()?),
                 Box::new(comfy_convrot_w8a8_f32_input_bias_bf16_contract()?),
                 Box::new(plain_residual_add_bf16_contract()?),
@@ -133,7 +143,8 @@ impl Runner {
         let policy = TensorComponentPolicy::new(
             budget,
             desc.dynamic_storage_profiles.iter().copied().collect(),
-        )?;
+        )?
+        .with_execution_order(PlanExecutionOrder::Serial);
         Ok(Self {
             runtime,
             registry,
@@ -359,7 +370,7 @@ pub(super) fn run(
         text: a.tensor("dit.context")?.shape()[1].try_into()?,
     };
     let context_rows = u64::from(lengths.image) + u64::from(lengths.text);
-    let runner = Runner::with_budget(cudnn, if resident { 28u64 << 30 } else { 8u64 << 30 })?;
+    let runner = Runner::with_budget(cudnn, CudaTensorRuntimeOptions::default(), 28u64 << 30)?;
     let mut weights: Vec<_> = (0..layers).map(|_| None).collect();
     let mut report = json!({"executed_blocks":layers,"grid":gen,"from_model_inputs":from_inputs,"stage_comparisons":{}});
     let (mut p, mut g, ep, eg, pc, gc, head_time) = if from_inputs {

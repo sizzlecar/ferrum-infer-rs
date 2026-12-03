@@ -4,6 +4,8 @@ use ferrum_runtime::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub(crate) const CODES: &str = "value.wan.block.cache_codes";
+pub(crate) const SCALES: &str = "value.wan.block.cache_scales";
 const SAVED_INPUT: &str = "value.wan.block.cache_input";
 
 /// The ordinary path keeps its original input/output ABI. Populate emits the
@@ -18,6 +20,8 @@ pub enum DevicePosePhase {
     Reproject,
     PopulateInt8,
     ReprojectInt8,
+    /// Host-stored codes and their per-token scales are ordinary bounded uploads.
+    UploadedInt8,
 }
 impl DevicePosePhase {
     pub(crate) fn direct(&self) -> bool {
@@ -68,9 +72,9 @@ impl DevicePosePhase {
                     checkpoint: StateCheckpointCapability::Unsupported,
                 });
             }
-            Self::PopulateInt8 | Self::ReprojectInt8 => {
-                let codes = ProgramValueId::new("value.wan.block.cache_codes")?;
-                let scales = ProgramValueId::new("value.wan.block.cache_scales")?;
+            Self::PopulateInt8 | Self::ReprojectInt8 | Self::UploadedInt8 => {
+                let codes = ProgramValueId::new(CODES)?;
+                let scales = ProgramValueId::new(SCALES)?;
                 let code_spec = ProgramTensorSpec {
                     element_type: ElementType::I8,
                     ..input.clone()
@@ -92,6 +96,10 @@ impl DevicePosePhase {
                     for (name, value, tensor) in
                         [("codes", codes, code_spec), ("scales", scales, scale_spec)]
                     {
+                        if self == Self::UploadedInt8 {
+                            inputs.insert(value, tensor);
+                            continue;
+                        }
                         states.push(StateSpec {
                             id: StateId::new(format!("state.wan.pose_{name}"))?,
                             value_id: value,
@@ -252,6 +260,19 @@ mod tests {
                 .unwrap();
             assert_eq!(state.tensor.element_type, ty);
         }
+        let uploaded = kv_with_device_cache(0, grid, DevicePosePhase::UploadedInt8).unwrap();
+        let graph = uploaded.family().program();
+        assert!(graph.states().is_empty());
+        assert!(maps
+            .iter()
+            .all(|map| graph.inputs().contains(&map.source_output)));
+        assert!(!graph
+            .inputs()
+            .contains(&ProgramValueId::new(block::X).unwrap()));
+        assert_eq!(
+            graph.blocks()[0].nodes[0].operation_id.as_str(),
+            ComfyConvRotRowOperation::Unpack.id()
+        );
         assert_eq!(consumer.states().len(), 2);
         assert!(!consumer
             .inputs()

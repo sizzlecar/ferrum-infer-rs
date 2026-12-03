@@ -28,6 +28,32 @@ fn open(path: &Path) -> Result<SafetensorsArchive> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(feature = "cuda")]
+    if args.first().is_some_and(|a| a == "--cache-route") {
+        let [_, model, cold, hot, cudnn, route, out, mib] = args.as_slice() else {
+            anyhow::bail!("usage: verify_wan_animate2_block --cache-route MODEL COLD HOT CUDNN live|bf16|int8 OUTPUT.safetensors DEVICE_MIB");
+        };
+        let cp = WanAnimate2Checkpoint::new(Arc::new(open(Path::new(model))?))?;
+        let budget = mib
+            .to_str()
+            .context("invalid device MiB")?
+            .parse::<u64>()?
+            .checked_mul(1 << 20)
+            .context("device MiB overflow")?;
+        println!(
+            "{}",
+            full::run_cache_route(
+                &cp,
+                &open(Path::new(cold))?,
+                &open(Path::new(hot))?,
+                Path::new(cudnn),
+                route.to_str().context("invalid route")?,
+                Path::new(out),
+                budget
+            )?
+        );
+        return Ok(());
+    }
+    #[cfg(feature = "cuda")]
     if args.first().is_some_and(|a| a == "--cache-velocity") {
         let [_, model, cold, hot, cudnn] = args.as_slice() else {
             anyhow::bail!("usage: verify_wan_animate2_block --cache-velocity DIT.safetensors COLD.safetensors HOT.safetensors CUDNN_LIBRARY")
