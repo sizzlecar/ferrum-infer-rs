@@ -15,6 +15,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread::{Builder, JoinHandle};
+use std::time::{Duration, Instant};
 
 /// A failed native transfer keeps the original submission error, reaper and
 /// resource owners together. Both the ticket and the worker can report it.
@@ -55,29 +56,59 @@ impl Drop for Credit {
     }
 }
 
+struct ReadyUpload<R: DeviceRuntime> {
+    request: TensorRequestSession<R>,
+    _credit: Credit,
+    started: Instant,
+    completed: Instant,
+}
+
+/// Host wall times for one completed upload, including decode and D2D publication.
+pub struct PoseUploadTiming {
+    pub payload_bytes: usize,
+    pub worker: Duration,
+    pub consumer_wait: Duration,
+    pub work_before_wait: Duration,
+}
+
 struct Upload<R: DeviceRuntime> {
     slot: usize,
     inputs: Vec<ManagedHostTensor>,
     request: TensorRequestSession<R>,
     run: RunId,
     id: RequestIdentity,
-    reply: Sender<Result<(TensorRequestSession<R>, Credit), PoseTransferFailure>>,
+    reply: Sender<Result<ReadyUpload<R>, PoseTransferFailure>>,
     credit: Credit,
 }
 /// Holds the layer's slot until the upload completes, even when its waiting
 /// caller is cancelled or unwinds.
 pub struct PosePrefetchTicket<R: DeviceRuntime> {
-    ready: Option<Receiver<Result<(TensorRequestSession<R>, Credit), PoseTransferFailure>>>,
+    ready: Option<Receiver<Result<ReadyUpload<R>, PoseTransferFailure>>>,
+    payload_bytes: usize,
 }
 impl<R: DeviceRuntime> PosePrefetchTicket<R> {
-    pub fn wait(mut self) -> Result<TensorRequestSession<R>, PoseTransferFailure> {
-        let (request, _credit) = self
+    pub fn wait(self) -> Result<TensorRequestSession<R>, PoseTransferFailure> {
+        self.wait_with_timing().map(|(request, _)| request)
+    }
+    pub fn wait_with_timing(
+        mut self,
+    ) -> Result<(TensorRequestSession<R>, PoseUploadTiming), PoseTransferFailure> {
+        let waiting = Instant::now();
+        let upload = self
             .ready
             .take()
             .expect("active pose transfer ticket")
             .recv()
             .map_err(invalid)??;
-        Ok(request)
+        let timing = PoseUploadTiming {
+            payload_bytes: self.payload_bytes,
+            worker: upload.completed - upload.started,
+            consumer_wait: waiting.elapsed(),
+            work_before_wait: waiting
+                .min(upload.completed)
+                .saturating_duration_since(upload.started),
+        };
+        Ok((upload.request, timing))
     }
     pub fn cancel(self) -> Result<(), PoseTransferFailure> {
         self.wait()?.close().map_err(|e| {
@@ -89,8 +120,8 @@ impl<R: DeviceRuntime> PosePrefetchTicket<R> {
 impl<R: DeviceRuntime> Drop for PosePrefetchTicket<R> {
     fn drop(&mut self) {
         if let Some(ready) = self.ready.take() {
-            if let Ok(Ok((request, _credit))) = ready.recv() {
-                let _ = request.close();
+            if let Ok(Ok(upload)) = ready.recv() {
+                let _ = upload.request.close();
             }
         }
     }
@@ -135,6 +166,7 @@ impl<'cache, R: DeviceRuntime> PoseWindowUploads<'cache, R> {
                         reply,
                         credit,
                     } = job;
+                    let started = Instant::now();
                     let result = staging[slot].execute_initializing_request_on_actor(
                         &mut actor,
                         run,
@@ -145,7 +177,13 @@ impl<'cache, R: DeviceRuntime> PoseWindowUploads<'cache, R> {
                     );
                     match result {
                         Ok(outputs) if outputs.is_empty() => {
-                            let _ = reply.send(Ok((request, credit)));
+                            let completed = Instant::now();
+                            let _ = reply.send(Ok(ReadyUpload {
+                                request,
+                                _credit: credit,
+                                started,
+                                completed,
+                            }));
                         }
                         other => {
                             let reason = match &other {
@@ -207,6 +245,7 @@ impl<'cache, R: DeviceRuntime> PoseWindowUploads<'cache, R> {
             PoseCacheDtype::Bf16 => vec![self.hit.take(layer)?],
             PoseCacheDtype::Int8ConvRot => self.plan.encoded_inputs(self.hit.encoded(layer)?)?,
         };
+        let payload_bytes = inputs.iter().map(|tensor| tensor.bytes().len()).sum();
         let (reply, ready) = channel();
         self.queue
             .as_ref()
@@ -222,7 +261,10 @@ impl<'cache, R: DeviceRuntime> PoseWindowUploads<'cache, R> {
             })
             .map_err(|_| invalid("pose transfer worker exited"))?;
         self.next = 1 - slot;
-        Ok(PosePrefetchTicket { ready: Some(ready) })
+        Ok(PosePrefetchTicket {
+            ready: Some(ready),
+            payload_bytes,
+        })
     }
     fn drain(&mut self) -> Result<(), PoseTransferFailure> {
         self.queue.take();

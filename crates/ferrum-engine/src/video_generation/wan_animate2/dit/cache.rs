@@ -23,6 +23,7 @@ use ferrum_models::wan::{
 use ferrum_runtime::*;
 use half::bf16;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 type Failure = ConditioningFailure;
 type Result<T> = std::result::Result<T, Failure>;
 type Session = TensorComponentSession<CudaDeviceRuntime>;
@@ -34,7 +35,20 @@ fn retain<E: std::fmt::Display + Send + 'static, O: Send + 'static>(e: E, o: O) 
     Failure::retain("Wan pose cache", e, o)
 }
 
+/// Cumulative host wall times for completed CPU cache uploads. The worker
+/// interval covers H2D, decode and D2D publication; the consumer wait can
+/// overlap that interval.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct WanPoseTransferTimings {
+    pub uploads: usize,
+    pub payload_bytes: u64,
+    pub worker: Duration,
+    pub consumer_wait: Duration,
+    pub work_before_wait: Duration,
+}
+
 pub struct WanDitCache {
+    transfers: WanPoseTransferTimings,
     storage: Storage,
     pending_retirement: Vec<Retirement>,
 }
@@ -49,10 +63,14 @@ enum Storage {
     Gpu(PoseCacheDtype, PoseBranchCache<GpuStorage>),
 }
 impl WanDitCache {
+    pub fn transfer_timings(&self) -> WanPoseTransferTimings {
+        self.transfers
+    }
     pub fn off() -> Self {
         Self {
             storage: Storage::Off,
             pending_retirement: vec![],
+            transfers: WanPoseTransferTimings::default(),
         }
     }
     pub fn host(
@@ -69,6 +87,7 @@ impl WanDitCache {
         .map_err(prep)?;
         Ok(Self {
             pending_retirement: vec![],
+            transfers: WanPoseTransferTimings::default(),
             storage: Storage::Host(
                 dtype,
                 PoseBranchCache::new(store, BLOCKS, capacity_bytes).map_err(prep)?,
@@ -78,6 +97,7 @@ impl WanDitCache {
     pub fn device(dtype: PoseCacheDtype, capacity_bytes: usize) -> Result<Self> {
         Ok(Self {
             pending_retirement: vec![],
+            transfers: WanPoseTransferTimings::default(),
             storage: Storage::Gpu(
                 dtype,
                 PoseBranchCache::new(GpuStorage(dtype), BLOCKS, capacity_bytes).map_err(prep)?,
@@ -170,6 +190,7 @@ impl WanDitCache {
             key,
             route,
             abandoned: &mut self.pending_retirement,
+            transfers: &mut self.transfers,
         })
     }
 }
@@ -177,6 +198,7 @@ pub(super) struct PoseStep<'a> {
     key: PoseWindowKey,
     route: Route<'a>,
     abandoned: &'a mut Vec<Retirement>,
+    transfers: &'a mut WanPoseTransferTimings,
 }
 enum Route<'a> {
     Off,
@@ -301,7 +323,7 @@ impl PoseStep<'_> {
             Route::HostHit { pending, .. } => pending
                 .take()
                 .ok_or_else(|| prep("missing CPU prefetch"))?
-                .run(lane)?,
+                .run(lane, self.transfers)?,
             Route::GpuHit { dtype, h } => {
                 let entry = h.take(lane.index).map_err(prep)?;
                 let p =
@@ -581,11 +603,25 @@ impl Pending {
         }
         close_session(self.session)
     }
-    fn run(self, lane: &mut WanDitLayer<'_>) -> Result<Vec<TensorExecutionOutput>> {
-        let mut request = match self.transfer.wait() {
+    fn run(
+        self,
+        lane: &mut WanDitLayer<'_>,
+        totals: &mut WanPoseTransferTimings,
+    ) -> Result<Vec<TensorExecutionOutput>> {
+        let (mut request, timing) = match self.transfer.wait_with_timing() {
             Ok(r) => r,
             Err(e) => return Err(retain(e, self.session)),
         };
+        totals.uploads += 1;
+        totals.payload_bytes += timing.payload_bytes as u64;
+        totals.worker += timing.worker;
+        totals.consumer_wait += timing.consumer_wait;
+        totals.work_before_wait += timing.work_before_wait;
+        tracing::debug!(target: "ferrum_engine::wan_pose_cache", layer=self.index,
+            payload_bytes=timing.payload_bytes, worker_us=timing.worker.as_micros(),
+            consumer_wait_us=timing.consumer_wait.as_micros(),
+            work_before_wait_us=timing.work_before_wait.as_micros(),
+            "pose cache transfer completed");
         let out = match request.execute_on_actor(lane.actor, self.inputs) {
             Ok(o) => o,
             Err(e) => return Err(retain(e, (request, self.session))),

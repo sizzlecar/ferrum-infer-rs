@@ -11,7 +11,7 @@ mod upload_plan;
 pub use device_plan::{device_pose_input_mapping, device_pose_mappings, DevicePosePhase};
 pub(crate) use device_plan::{CODES, SCALES};
 pub use host::{EncodedHostPose, HostPoseStorage, PoseCacheDtype};
-pub use prefetch::{PosePrefetchTicket, PoseTransferFailure, PoseWindowUploads};
+pub use prefetch::{PosePrefetchTicket, PoseTransferFailure, PoseUploadTiming, PoseWindowUploads};
 pub use resident::{DevicePoseStorage, ResidentPoseBlock, ResidentPoseHandoff};
 pub use upload_plan::PoseUploadPlan;
 

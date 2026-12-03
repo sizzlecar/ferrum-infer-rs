@@ -28,7 +28,7 @@ pub(crate) use plans::BlockPlans;
 mod projections;
 pub(super) use projections::ProjectionPlans;
 
-pub use cache::WanDitCache;
+pub use cache::{WanDitCache, WanPoseTransferTimings};
 use execution::{close_session, output, WanDitLayer};
 
 type Result<T, E = ConditioningFailure> = std::result::Result<T, E>;
