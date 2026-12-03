@@ -1,5 +1,5 @@
 use super::*;
-use crate::video_generation::VideoReferenceLimits;
+use crate::video_generation::{VideoFrameRate, VideoGenerationParameters, VideoReferenceLimits};
 use ferrum_kernels::backend::reference::{ReferenceDeviceRuntime, ReferenceVNextComposition};
 use ferrum_runtime::{
     DeviceId, HostMemoryClass, HostMemoryClassLimits, HostMemoryLimits, ManagedHostBytes,
@@ -79,7 +79,8 @@ fn resident_single_request_stage_recovers_after_consecutive_cancellations() {
         )
         .unwrap(),
     );
-    let stages: VideoWorkerStages<_, (), (), SingleRequestStage> = VideoWorkerStages {
+    let condition_host = host.clone();
+    let stages: VideoWorkerStages<_, (), RequestIdentity, SingleRequestStage> = VideoWorkerStages {
         maximum_batch_size: 1.try_into().unwrap(),
         references: VideoReferenceLimits {
             minimum_visual: 0,
@@ -89,10 +90,30 @@ fn resident_single_request_stage_recovers_after_consecutive_cancellations() {
             maximum_total: 0,
         },
         compatible: |_, _| true,
-        prepare: Box::new(|_| unreachable!()),
-        admit: Box::new(|_, _| unreachable!()),
+        prepare: Box::new(|_| Ok(())),
+        admit: Box::new(|_, _| Ok(true)),
         needs_auxiliary_model: Box::new(|_| false),
-        condition: Box::new(|_, _, _, _| unreachable!()),
+        condition: Box::new(move |_, request, cancelled, _| {
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(ConditioningOutcome::Cancelled);
+            }
+            let id =
+                RequestIdentity::new(format!("request.video.{}", request.parameters.seed)).unwrap();
+            Ok(ConditioningOutcome::Ready(ReadyVideoRequest {
+                host: condition_host.clone(),
+                context: id.clone(),
+                continuation: Cursor {
+                    id,
+                    remaining: 2,
+                    backing: Some(
+                        condition_host
+                            .allocate_zeroed(HostMemoryClass::InputPreprocess, 32)
+                            .unwrap()
+                            .freeze(),
+                    ),
+                },
+            }))
+        }),
         create_stage: Box::new(|_| Ok(SingleRequestStage { resident: false })),
         batch_capacity: Box::new(|_, n, _| Ok(n == 1)),
         extend_stage: Box::new(|_, _, _| Err(rejected("no larger batch plan"))),
@@ -109,7 +130,9 @@ fn resident_single_request_stage_recovers_after_consecutive_cancellations() {
             );
             Ok(true)
         }),
-        preflight: Box::new(|_, _, _, _| Ok(true)),
+        preflight: Box::new(
+            |_, _, _, members| Ok(members[0].context == members[0].continuation.id),
+        ),
         advance: Box::new(|_, _, _, members| {
             members[0].continuation.remaining -= 1;
             Ok(vec![members[0].continuation.is_complete()])
@@ -118,24 +141,55 @@ fn resident_single_request_stage_recovers_after_consecutive_cancellations() {
         decode: Box::new(|_, _, _| unreachable!()),
     };
     let mut worker = IterativeVideoWorker::new(actor, stages);
-    for (index, cancel) in [true, true, false].into_iter().enumerate() {
+    for (index, cancel_at_step) in [None, Some(true), Some(true), Some(false)]
+        .into_iter()
+        .enumerate()
+    {
         let cancelled = Arc::new(AtomicBool::new(false));
-        let mut ready = DenoisingRequest::new(Ready {
-            value: ReadyVideoRequest {
-                host: host.clone(),
-                context: (),
-                continuation: Cursor {
-                    id: RequestIdentity::new(format!("request.video.{index}")).unwrap(),
-                    remaining: 2,
-                    backing: Some(
-                        host.allocate_zeroed(HostMemoryClass::InputPreprocess, 32)
-                            .unwrap()
-                            .freeze(),
-                    ),
+        let request = VideoGenerationRequest {
+            parameters: VideoGenerationParameters {
+                prompt: "motion".into(),
+                width: 2,
+                height: 2,
+                num_frames: 1,
+                frame_rate: VideoFrameRate {
+                    numerator: 24,
+                    denominator: 1,
                 },
+                seed: index as u64,
             },
-            cancelled: cancelled.clone(),
-        });
+            motion_control: None,
+            references: vec![],
+        };
+        let mut prepared = worker.prepare_request(&request).unwrap();
+        worker.bind_request_cancellation(&mut prepared, cancelled.clone());
+        assert!(worker
+            .try_admit_request_at_boundary(
+                &mut prepared,
+                PreparationResources {
+                    output_credit_bytes: 0
+                },
+                None,
+                &mut []
+            )
+            .unwrap());
+        let Some(cancel) = cancel_at_step else {
+            cancelled.store(true, Ordering::Release);
+            let InitializationOutcome::Pending(mut init) =
+                worker.begin_initialization(prepared, &request).unwrap()
+            else {
+                panic!("cancelled conditioning produced a denoising request");
+            };
+            assert!(matches!(
+                worker
+                    .advance_initialization(&mut init, &request, true, std::task::Waker::noop())
+                    .unwrap(),
+                InitializationProgress::Cancelled
+            ));
+            assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+            continue;
+        };
+        let mut ready = worker.start_request(prepared, &request).unwrap();
         let mut batch = worker
             .try_prepare_batch(&mut [&mut ready], None)
             .unwrap()
