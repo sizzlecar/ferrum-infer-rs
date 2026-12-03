@@ -1,20 +1,20 @@
 use super::{
     capacity, internal, invalid, Ingress, ManagedHostBuffer, ManagedHostBytes, MediaInput,
-    ServerError, VideoGenerationRequest, VideoReferenceKind,
+    ParsedVideo, ServerError, VideoReferenceKind,
 };
 use axum::body::Bytes;
 use ferrum_engine::video_generation::VideoGeometryOverrides;
 use ferrum_runtime::HostMemoryClass;
 use futures::stream;
 use std::{collections::HashSet, convert::Infallible};
-use tokio::time::Instant;
+
+mod motion;
 
 pub(super) async fn parse(
     body: ManagedHostBytes,
     boundary: String,
     ingress: &Ingress,
-    deadline: Instant,
-) -> Result<VideoGenerationRequest, ServerError> {
+) -> Result<ParsedVideo, ServerError> {
     let body = Bytes::from_owner(body);
     // Feed the MIME parser bounded fragments of the already admitted request.
     let chunks = stream::iter((0..body.len()).step_by(16384).map(move |offset| {
@@ -23,6 +23,7 @@ pub(super) async fn parse(
     let mut form = multer::Multipart::new(chunks, boundary);
     let mut seen = HashSet::new();
     let mut prompt = None;
+    let mut motion: Option<motion::Fields> = None;
     let mut size = None;
     let mut frames = None;
     let mut seconds = None;
@@ -30,6 +31,13 @@ pub(super) async fn parse(
     let mut image = None;
     let mut driving = None;
     while let Some(field) = form.next_field().await.map_err(invalid)? {
+        if let Some(key) = field.name().and_then(motion::Key::from_field_name) {
+            motion
+                .get_or_insert_with(Default::default)
+                .read(key, field, ingress)
+                .await?;
+            continue;
+        }
         let name = match field.name() {
             Some("input_reference[image_url]") | Some("input_reference") => "input_reference",
             Some("driving_video") => "driving_video",
@@ -123,18 +131,18 @@ pub(super) async fn parse(
         prompt.ok_or_else(|| invalid("video prompt is required"))?,
         seed.unwrap_or_else(|| uuid::Uuid::new_v4().as_u64_pair().0),
     );
-    let inputs: Vec<_> = image.into_iter().chain(driving).collect();
+    let mut media: Vec<_> = image.into_iter().chain(driving).collect();
     config
         .references
-        .validate_kinds(inputs.iter().map(MediaInput::kind))
+        .validate_kinds(media.iter().map(MediaInput::kind))
         .map_err(invalid)?;
-    let references = ingress
-        .resolve_references(inputs, &parameters, deadline)
-        .await?;
-    Ok(VideoGenerationRequest {
+    let motion = motion
+        .map(|fields| fields.finish(ingress, &mut media))
+        .transpose()?;
+    Ok(ParsedVideo {
         parameters,
-        references,
-        motion_control: None,
+        motion,
+        media,
     })
 }
 

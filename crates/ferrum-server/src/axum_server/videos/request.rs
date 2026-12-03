@@ -114,14 +114,14 @@ impl Ingress {
             self.closing.clone(),
         )
         .await?;
-        if let Some(boundary) = boundary {
-            let input = multipart::parse(body, boundary, &self, deadline).await?;
-            return Ok((input, self.slot));
-        }
-        let validation = self.clone();
-        let input = tokio::task::spawn_blocking(move || prepare_json(body, &validation))
-            .await
-            .map_err(internal)??;
+        let input = if let Some(boundary) = boundary {
+            multipart::parse(body, boundary, &self).await?
+        } else {
+            let validation = self.clone();
+            tokio::task::spawn_blocking(move || prepare_json(body, &validation))
+                .await
+                .map_err(internal)??
+        };
         let mut references = self
             .resolve_references(input.media, &input.parameters, deadline)
             .await?;

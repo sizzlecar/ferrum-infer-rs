@@ -101,7 +101,7 @@ Each geometry inherits `inference.vae_spatial_attention` (default `online_f32`) 
 
 For fused VAE attention, build the CLI with `cuda-cutlass-spatial-bf16-attention` and an SM120 lock containing `ferrum.cuda.cutlass_spatial_bf16_attention`. Set `inference.vae_spatial_attention` to `cutlass_bf16` for every geometry, or set `vae_spatial_attention` on the selected geometry. This profile uses the Wan VAE’s single 384-channel head, BF16 probability fragments and FP32 accumulation. It supports up to 65,535 latent spatial positions per frame and admits 12 bytes of workspace per channel and spatial position, reused across samples. Both `ferrum run` and `ferrum serve` honor the same setting.
 
-Use `--motion-control` to set a separate pose prompt and its active interval, or to continue a segment. For example, `--motion-control '{"pose_prompt":"Raise both hands","pose_start_percent":0.0,"pose_end_percent":1.0,"audio_policy":"none"}'` produces a silent clip. The default audio policy, `passthrough_driving`, encodes the matching driving soundtrack as AAC when one is present. `video_frame_offset` selects a position on the driving video's frame clock. `continue_motion` takes a PNG of the previous segment's last generated frame. Supply the original character PNG as the image reference for both segments. A continuation with `num_frames=9` delivers eight new frames. For a 24 fps source, `video_frame_offset=81` uses source frame 80 for the overlap and retains frames 81 through 88 with the corresponding audio.
+The CLI accepts the same [motion controls](#wan-motion-controls) through `--motion-control`. For example, `--motion-control '{"pose_prompt":"Raise both hands","audio_policy":"none"}'` uses a separate action description and produces a video without an audio track.
 
 ## Submit the same request over HTTP
 
@@ -147,12 +147,13 @@ with OpenAI(
 ) as client:
     job = client.videos.create(
         model="wan-animate-2",
-        prompt="The character follows the dancer's movements.",
+        prompt="A full-body view of the character from the reference image.",
         size="1024x576",
         seconds="5",
         extra_body={
             "input_reference": {"image_url": os.environ["REFERENCE_IMAGE_URL"]},
             "driving_video": os.environ["DRIVING_VIDEO_URL"],
+            "motion_control": {"pose_prompt": "A dancer extends both arms and turns."},
             "seed": 1102,
         },
     )
@@ -175,6 +176,44 @@ with OpenAI(
         content.stream_to_file("result.mp4")
 ```
 
-SDK 2.41.1 processes the named `input_reference` argument as a file upload. Putting the image URL object in `extra_body` sends its `input_reference[image_url]` multipart field. `driving_video` and `seed` are Ferrum extensions. The served model ID, landscape size and five-second duration belong to this Wan preset. The SDK also exposes separate Sora model, size and duration literals for OpenAI's hosted service.
+SDK 2.41.1 processes the named `input_reference` argument as a file upload. Putting the image URL object in `extra_body` sends the `input_reference[image_url]` multipart field. Use the served Wan model ID and one of its supported geometries. The SDK's Sora model, size and duration literals describe OpenAI's hosted service.
 
 With S3 delivery enabled, the completed job includes the extra top-level `url`. The SDK content download uses the authenticated `GET /v1/videos/{id}/content` route and also works with local artifact storage.
+
+## Wan motion controls
+
+Pass any of these fields in a Python dictionary at `extra_body["motion_control"]`. The native JSON API accepts the same names in its top-level `motion_control` object. Omit the object to use all defaults.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `pose_prompt` | Main `prompt` | Describe the movement performed in the driving video. The main prompt can describe the character and scene. |
+| `pose_strength` | `1.0` | Strength of the driving pose during its active interval. Wan accepts finite values from 0 through 10. |
+| `reference_image_strength` | `1.0` | Strength of the character image's conditioning. Wan accepts finite values from 0 through 10. |
+| `pose_start_percent` | `0.0` | Start of pose guidance as a fraction of the denoising schedule, in [0, 1]. |
+| `pose_end_percent` | `1.0` | End of pose guidance on the same schedule. It must be at least the start and at most 1. |
+| `video_frame_offset` | `0` | Zero-based position on the driving video's **source** frame clock. Set an offset on its own to start a segment there. |
+| `continue_motion` | Omitted | PNG of the previous segment's last generated frame. Send an HTTP(S) URL or PNG data URL as a string. Keep supplying the original character image in `input_reference`. |
+| `audio_policy` | `"passthrough_driving"` | Include the matching driving soundtrack as AAC when the source contains audio. Use `"none"` to omit the audio track. A silent source without an audio stream also yields a video-only MP4. |
+
+For a continuation, the planner starts one **source** frame before the offset, clamped at source frame zero. It uses the anchor as the first motion-reference frame, then discards the first **output** frame and trims the audio to match. Request a valid `4n+1` frame count greater than one. On a 24 fps source, a segment after the 121-frame example above can use `video_frame_offset=121` and `num_frames=9`. Source frame 120 provides the overlap and the output contains eight new frames, 121 through 128.
+
+Set `LAST_FRAME_URL` to the PNG you extracted from the end of the previous result. Run this call inside the earlier `with OpenAI(...) as client` block, using the original reference image and driving video URLs.
+
+```python
+next_job = client.videos.create(
+    model="wan-animate-2",
+    prompt="A full-body view of the character from the reference image.",
+    size="1024x576",
+    extra_body={
+        "input_reference": {"image_url": os.environ["REFERENCE_IMAGE_URL"]},
+        "driving_video": os.environ["DRIVING_VIDEO_URL"],
+        "num_frames": 9,
+        "seed": 1102,
+        "motion_control": {
+            "pose_prompt": "A dancer extends both arms and turns.",
+            "video_frame_offset": 121,
+            "continue_motion": os.environ["LAST_FRAME_URL"],
+        },
+    },
+)
+```

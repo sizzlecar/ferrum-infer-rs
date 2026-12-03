@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 /// Optional controls for a video family with a separate motion branch. The
 /// anchor is a path or data URL at ingress and a managed PNG at execution.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VideoMotionControl<T> {
     pub pose_prompt: Option<String>,

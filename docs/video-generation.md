@@ -128,18 +128,28 @@ with `data:audio/wav;base64,...` for the other reference kinds.
 
 ### OpenAI Videos SDK
 
-Point the OpenAI SDK at the server's `/v1` base URL and pass the served model ID.
-The standard multipart fields are `model`, `prompt`, `size` (`WIDTHxHEIGHT`),
-`seconds` and `input_reference`. An omitted model selects the loaded model.
-Size and duration default to its configured geometry. A positive integer
-duration uses the model's frame rate. For Wan at 24 fps, a five-second
-interval includes both endpoints and produces 121 frames. The `num_frames`
-extension selects an exact frame count instead of `seconds`.
+Point the OpenAI SDK at the server's `/v1` base URL. The standard multipart
+fields are `prompt`, `model`, `size` (`WIDTHxHEIGHT`), `seconds` and
+`input_reference`. Supply a prompt. An omitted model selects the loaded model.
+Omitting size or duration uses the corresponding geometry default. For Wan at
+24 fps, `seconds="5"` selects 121 frames, including both endpoints.
 
-Wan requires a driving video alongside the reference image. Supply
-`driving_video` as a multipart upload or as a URL through the SDK's
-`extra_body`. URL fetch policy and media byte limits also apply to multipart
-requests. Each model's planner checks its reference and geometry constraints.
+Pass Ferrum's extensions in the SDK's `extra_body` dictionary.
+
+| Field | Value | When to supply it |
+| --- | --- | --- |
+| `seed` | Unsigned 64-bit integer | Set it to reproduce a request, including seed `0`. The server picks a seed when omitted. |
+| `num_frames` | Positive integer | Select an exact frame count accepted by the model. Omit `seconds` when supplying it. |
+| `driving_video` | HTTP(S) URL or video data URL | Wan requires a driving video and one character image. For FastH3, a video counts toward its configured reference limits. A raw multipart client can also upload the video as a file part. |
+| `motion_control` | Dictionary of optional Wan controls | Set a pose prompt, strength, denoising interval, soundtrack policy or continuation anchor. FastH3 rejects this field. See the [Wan motion controls](wan-animate-2.md#wan-motion-controls). |
+
+For local image files, use the SDK's named `input_reference` argument. For an
+image URL, SDK 2.41.1 accepts
+`extra_body={"input_reference": {"image_url": "https://media.example.com/reference.png"}}`.
+The server's media fetch policy and byte limits apply to input URLs. For
+multipart requests use `size` for dimensions and the model's configured frame
+rate. The native JSON form additionally supports `width`, `height`, `fps` and
+ordered `references` or the legacy `image_reference` array.
 
 ```python
 from pathlib import Path
