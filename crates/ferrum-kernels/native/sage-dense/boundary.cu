@@ -186,15 +186,27 @@ __device__ __forceinline__ void dot_pv(unsigned (&c)[2], const unsigned (&a)[4],
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+template <bool GROUPED>
+__device__ __forceinline__ float probability_exp2(float x) {
+  if constexpr (GROUPED) {
+    // SageAttention 1.0.6 uses this instruction in its online softmax.
+    float result;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(result) : "f"(x));
+    return result;
+  }
+  return exp2f(x);
+}
+
 // Each warp owns 16 query rows. The PTX accumulator layout places adjacent
 // columns in pairs and the same row across four lanes. The QK accumulators
 // are already in the order needed for the next FP16 MMA's A operand.
 template <bool GROUPED = false>
-__global__ void attention(const signed char *q, const signed char *k, const __half *v,
-                          const float *qs, const float *ks, __nv_bfloat16 *out,
-                          unsigned queries, unsigned heads, unsigned qblocks,
-                          unsigned kblocks, unsigned full_prefix_blocks = 0,
-                          unsigned tail_blocks = 0) {
+__global__ __launch_bounds__(THREADS, GROUPED ? 2 : 1)
+void attention(const signed char *q, const signed char *k, const __half *v,
+               const float *qs, const float *ks, __nv_bfloat16 *out,
+               unsigned queries, unsigned heads, unsigned qblocks,
+               unsigned kblocks, unsigned full_prefix_blocks = 0,
+               unsigned tail_blocks = 0) {
   const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   const unsigned quad = lane >> 2, lane_in_quad = lane & 3;
   const unsigned group = blockIdx.z, head = blockIdx.y;
@@ -269,12 +281,12 @@ __global__ void attention(const signed char *q, const signed char *k, const __ha
         m = fmaxf(m, fmaxf(logits[r][n][0], logits[r][n][1]));
       m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
       m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
-      alpha[r] = exp2f(maxima[r] - m);
+      alpha[r] = probability_exp2<GROUPED>(maxima[r] - m);
       maxima[r] = m;
 #pragma unroll
       for (unsigned n = 0; n < KB / 8; ++n) {
-        logits[r][n][0] = exp2f(logits[r][n][0] - m);
-        logits[r][n][1] = exp2f(logits[r][n][1] - m);
+        logits[r][n][0] = probability_exp2<GROUPED>(logits[r][n][0] - m);
+        logits[r][n][1] = probability_exp2<GROUPED>(logits[r][n][1] - m);
         probability[n / 2][(n & 1) * 2 + r] =
             half_pair(logits[r][n][0], logits[r][n][1]);
       }
