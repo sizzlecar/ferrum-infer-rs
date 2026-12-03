@@ -946,6 +946,11 @@ where
         CapabilityCatalog::new(device, operations, providers, engine_providers)
     }
 
+    /// Test a cached executable against the provider owners that actually compiled it.
+    pub fn owns_executable(&self, resolved: &dyn ExecutablePlanView) -> bool {
+        resolved.execution_plan().operation_registry_authority() == &self.authority
+    }
+
     pub fn planning(&self) -> OperationPlanningHandle<'_> {
         OperationPlanningHandle {
             registry: self,
@@ -1021,7 +1026,7 @@ where
         node_id: &NodeId,
     ) -> Result<&Arc<dyn OperationProvider<R>>, VNextError> {
         let plan = resolved.execution_plan();
-        if plan.operation_registry_authority() != &self.authority {
+        if !self.owns_executable(resolved) {
             return Err(invalid_operation(
                 "resolved plan belongs to a different operation runtime registry",
             ));

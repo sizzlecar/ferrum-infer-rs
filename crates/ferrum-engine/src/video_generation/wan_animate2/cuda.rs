@@ -5,7 +5,7 @@ use crate::video_generation::{
 };
 use anyhow::Result;
 use ferrum_kernels::backend::cuda::{vnext_ops::*, vnext_runtime::*};
-use ferrum_models::wan::vae::WanVaeExecution;
+use ferrum_models::wan::vae::{WanVaeExecution, WanVaePlanCache};
 use ferrum_runtime::*;
 use ferrum_types::WanAttentionProfile;
 mod operations;
@@ -14,6 +14,7 @@ pub struct WanCudaComposition {
     pub device: VideoCudaRuntime,
     pub(super) feed_forward_chunk_rows: Option<std::num::NonZeroU32>,
     pub registry: OperationRuntimeRegistry<CudaDeviceRuntime>,
+    vae_plans: WanVaePlanCache<CudaDeviceRuntime>,
     pub(super) encoder_plans: super::conditioning::EncoderPlans,
     pub(super) projection_plans: super::dit::ProjectionPlans,
     pub(super) block_plans: super::dit::BlockPlans,
@@ -110,7 +111,9 @@ impl WanCudaComposition {
         let catalog = device
             .materializers
             .augment_catalog(registry.capability_catalog(descriptor.clone(), vec![engine])?)?;
+        let vae_plans = WanVaePlanCache::new(&device.runtime, &catalog, &device.policy);
         Ok(Self {
+            vae_plans,
             device,
             registry,
             feed_forward_chunk_rows: None,
@@ -145,6 +148,7 @@ impl WanCudaComposition {
             policy: &device.policy,
             materializers: &device.materializers,
             host: &device.host,
+            plans: &self.vae_plans,
         }
     }
 }

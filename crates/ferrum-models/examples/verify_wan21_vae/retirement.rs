@@ -76,6 +76,12 @@ pub(super) fn check(checkpoint: &WanVaeCheckpoint<'_>, device: &DeviceOptions) -
         ensure!(
             receipts
                 .iter()
+                .all(|r| r.plan_cache_hit == !cases.is_empty()),
+            "cold and warm VAE compilation evidence differs from actual requests"
+        );
+        ensure!(
+            receipts
+                .iter()
                 .all(|r| r.core.evidence().plan_hash() == &r.plan_hash
                     && r.core.released_static_resources() > 0),
             "incomplete Core retirement evidence"

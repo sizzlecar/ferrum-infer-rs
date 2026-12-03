@@ -94,7 +94,7 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
                             init.request_id.clone(),
                             input,
                             receiver,
-                            &head.history,
+                            &head.plan.history,
                         )
                     } else {
                         session.execute_on_actor(
@@ -110,7 +110,7 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
                         setup,
                         elapsed(forward),
                         session.take_execution_profile(),
-                        head.history_bytes,
+                        head.plan.history_bytes,
                     )
                 } else {
                     let tail = tail.as_ref().context("missing Wan continuation")?;
@@ -119,14 +119,14 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
                     let setup = elapsed(start);
                     let forward = Instant::now();
                     let out = fixed
-                        .execute_recurrent_on_actor(&mut actor, input, &tail.history)
+                        .execute_recurrent_on_actor(&mut actor, input, &tail.plan.history)
                         .map_err(WanVaeNativeError::new)?;
                     (
                         out,
                         setup,
                         elapsed(forward),
                         fixed.take_execution_profile(),
-                        tail.history_bytes,
+                        tail.plan.history_bytes,
                     )
                 };
                 let publication = Instant::now();

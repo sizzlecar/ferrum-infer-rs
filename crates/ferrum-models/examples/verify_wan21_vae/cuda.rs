@@ -10,6 +10,7 @@ use ferrum_kernels::backend::cuda::{
     },
     vnext_runtime::{CudaCudnnConfig, CudaDeviceRuntime, CudaTensorRuntimeConfig},
 };
+use ferrum_models::wan::vae::WanVaePlanCache;
 use ferrum_models::wan::vae::{
     WanVaeConfig, WanVaeDirection, WanVaeExecution, WanVaeFamily, WanVaePhase,
 };
@@ -24,6 +25,7 @@ pub(super) struct DeviceOptions {
 }
 pub(super) struct Composition {
     runtime: Arc<CudaDeviceRuntime>,
+    plans: WanVaePlanCache<CudaDeviceRuntime>,
     registry: OperationRuntimeRegistry<CudaDeviceRuntime>,
     catalog: CapabilityCatalog,
     policy: TensorComponentPolicy,
@@ -136,7 +138,9 @@ impl Composition {
             device.bytes,
             d.dynamic_storage_profiles.iter().copied().collect(),
         )?;
+        let plans = WanVaePlanCache::new(&runtime, &catalog, &policy);
         Ok(Self {
+            plans,
             runtime,
             registry,
             catalog,
@@ -155,6 +159,7 @@ impl Composition {
             policy: &self.policy,
             materializers: &self.materializers,
             host,
+            plans: &self.plans,
         }
     }
 }

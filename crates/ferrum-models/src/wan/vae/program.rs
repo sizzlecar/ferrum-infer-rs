@@ -7,7 +7,8 @@ use super::{
 };
 use ferrum_runtime::*;
 use std::collections::BTreeMap;
-use temporal::{PlaneMap, Window};
+pub(super) use temporal::PlaneMap;
+use temporal::Window;
 
 type Attributes = BTreeMap<AttributeId, SemanticValue>;
 type Specs = BTreeMap<ProgramValueId, ProgramTensorSpec>;

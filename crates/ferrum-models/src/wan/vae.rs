@@ -41,7 +41,7 @@ pub use stream::{WanVaeChunk, WanVaeStream};
 mod execution;
 mod frames;
 pub use execution::{
-    WanVaeChunkTiming, WanVaeExecution, WanVaeNativeError, WanVaePlanReceipt,
+    WanVaeChunkTiming, WanVaeExecution, WanVaeNativeError, WanVaePlanCache, WanVaePlanReceipt,
     WanVaeRetirementErrors, WanVaeRunFailure, WanVaeRunReport,
 };
 pub use frames::WanDecodedFrame;
