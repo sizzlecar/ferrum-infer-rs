@@ -78,7 +78,7 @@
 
 2. **两条独立注意力数值路线（必须分开建档，禁止混比）**：
    - **精确参考档（`bf16_sdpa`）**：非因果稠密 `BF16` QKV、`F32` softmax 累加、`BF16` 输出（cuDNN SDPA / FlashAttention），用于 Gate 1 数值对齐与默认安全基线。
-   - **量化加速档（`sage_dense_v1`，显式 opt-in）**：稠密 SageAttention（INT8 QK / FP8-or-BF16 PV），通过 pinned native operator-set lock 集成；仅允许与开启 `--use-sage-attention` 的 ComfyUI 同档比较。
+   - **量化加速档（`sage_dense_v1`，显式 opt-in）**：冻结 SageAttention 1.0.6 的稠密路径（`smooth_k=False`）。BF16 Q/K 以 128/64 行分块量化为 INT8，半值向远离零方向舍入，Q 的 scale 包含 `log2(e)/sqrt(128)`。P/V 转 FP16，每个 K64 分块做 FP16 点积，分块间以 FP32 累加并回写 BF16，通过 pinned native operator-set lock 集成；仅允许与开启 `--use-sage-attention` 的 ComfyUI 同档比较。
 
 3. **UMT5-XXL FP8 精确合同（`umt5_config_xxl.json` + `comfy/text_encoders/wan.py`）**：
    - `d_model=4096`, `d_ff=10240`, `d_kv=64`, `num_heads=64`, `num_layers=24`, `vocab_size=256384`, `relative_attention_num_buckets=32`, `is_gated_act=true`, `dense_act_fn="gelu_pytorch_tanh"`, `layer_norm_epsilon=1e-6`。

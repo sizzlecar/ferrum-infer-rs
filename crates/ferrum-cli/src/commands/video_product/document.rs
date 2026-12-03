@@ -6,11 +6,7 @@ use anyhow::{ensure, Context, Result};
 use ferrum_engine::video_generation::{VideoGeometryDefaults, VideoPipeline, VideoServiceConfig};
 use ferrum_models::video_input::VideoInputCodec;
 use serde::Deserialize;
-use std::{
-    fs::File,
-    io::Read,
-    path::Path,
-};
+use std::{fs::File, io::Read, path::Path};
 
 #[derive(Deserialize, Default)]
 pub(super) enum FastH3Architecture {

@@ -2,6 +2,50 @@ use super::*;
 use crate::video_generation::conditioning::forward;
 use ferrum_execution::{component::CompiledTensorComponent, TensorExecutionOutput};
 
+/// A plan entry owns immutable metadata. Loading and retiring original model
+/// weights still goes through each call's checkpoint, host account and actor.
+#[derive(Default)]
+pub(crate) struct ProjectionPlans(
+    std::sync::Mutex<
+        std::collections::VecDeque<(
+            WanProjection,
+            Arc<CompiledTensorComponent<CudaDeviceRuntime>>,
+        )>,
+    >,
+);
+impl ProjectionPlans {
+    fn get(
+        &self,
+        cuda: &WanCudaComposition,
+        p: WanProjection,
+    ) -> Result<Arc<CompiledTensorComponent<CudaDeviceRuntime>>> {
+        let mut plans = self.0.lock().map_err(invalid)?;
+        if let Some(index) = plans.iter().position(|entry| entry.0 == p) {
+            let entry = plans.remove(index).expect("matched projection position");
+            let compiled = entry.1.clone();
+            plans.push_front(entry);
+            return Ok(compiled);
+        }
+        let (family, options) = p.prepare().map_err(invalid)?;
+        let compiled = Arc::new(
+            CompiledTensorComponent::compile(
+                family,
+                &cuda.registry,
+                &cuda.catalog,
+                &cuda.device.policy,
+                &cuda.device.materializers,
+                &options,
+            )
+            .map_err(invalid)?,
+        );
+        // A static-window request has up to three patch shapes, two velocity
+        // heads, two text row counts (generation/pose) and a timestep plan.
+        plans.truncate(7);
+        plans.push_front((p, compiled.clone()));
+        Ok(compiled)
+    }
+}
+
 impl WanDit {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_context(
@@ -80,23 +124,14 @@ impl WanDit {
         label: &str,
     ) -> Result<Vec<TensorExecutionOutput>> {
         let device = &cuda.device;
-        let (family, options) = p.prepare().map_err(invalid)?;
+        let compiled = cuda.projection_plans.get(cuda, p)?;
         let source = p
-            .weight_source(&self.checkpoint, &device.host)
+            .weight_source_from_family(&self.checkpoint, &device.host, compiled.family())
             .map_err(invalid)?;
-        let compiled = CompiledTensorComponent::compile(
-            family,
-            &cuda.registry,
-            &cuda.catalog,
-            &device.policy,
-            &device.materializers,
-            &options,
-        )
-        .map_err(invalid)?;
         let config = execution::scoped_init(init, label)?;
         let run = RunId::new(format!("{}.forward", config.run_id.as_str())).map_err(invalid)?;
         forward(
-            Arc::new(compiled),
+            compiled,
             device.runtime.clone(),
             &device.host,
             actor,

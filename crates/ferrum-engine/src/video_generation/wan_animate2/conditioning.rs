@@ -22,20 +22,25 @@ fn prep(stage: &'static str, error: impl std::fmt::Display) -> ConditioningFailu
     ConditioningFailure::preparation(stage, error)
 }
 
+type CompiledEncoder = Arc<CompiledTensorComponent<CudaDeviceRuntime>>;
+
+#[derive(Default)]
+pub(super) struct EncoderPlans {
+    // The fixed CLIP profile and one latest row count per original UMT5 layer
+    // bound compiled metadata across requests. Weights retire after each use.
+    clip: std::sync::Mutex<Option<CompiledEncoder>>,
+    text: std::sync::Mutex<
+        [Option<(u64, CompiledEncoder)>; ferrum_models::umt5_text::Umt5LayerPlan::LAYERS],
+    >,
+}
+
 impl WanCudaComposition {
-    #[allow(clippy::too_many_arguments)]
-    fn encoder_forward<P: Send + 'static>(
+    fn compile_encoder(
         &self,
         family: PreparedModelFamily,
         options: &ProgramPlanCompileOptions,
-        source: &dyn WeightComponentSource,
-        phase: P,
-        input: ManagedHostTensor,
-        init: &ComponentInitializationConfig,
-        lane: &mut TensorSerialActor<CudaDeviceRuntime>,
-        label: &str,
-    ) -> Result<TensorExecutionOutput, ConditioningFailure> {
-        let compiled = CompiledTensorComponent::compile(
+    ) -> Result<CompiledEncoder, ConditioningFailure> {
+        CompiledTensorComponent::compile(
             family,
             &self.registry,
             &self.catalog,
@@ -43,7 +48,42 @@ impl WanCudaComposition {
             &self.device.materializers,
             options,
         )
-        .map_err(|e| prep("Wan encoder compilation", e))?;
+        .map(Arc::new)
+        .map_err(|e| prep("Wan encoder compilation", e))
+    }
+    fn clip_plan(&self) -> Result<CompiledEncoder, ConditioningFailure> {
+        let mut cached = self
+            .encoder_plans
+            .clip
+            .lock()
+            .map_err(|e| prep("CLIP plan lock", e))?;
+        if let Some(plan) = cached.as_ref() {
+            return Ok(plan.clone());
+        }
+        let config = ClipVisionConfig::VitH14;
+        let profile = NumericalProfileId::new(ClipVisionFamily::PROFILE_ID)
+            .map_err(|e| prep("CLIP profile", e))?;
+        let model = ClipVisionFamily::new().map_err(|e| prep("CLIP family", e))?;
+        let config_json = serde_json::to_value(config).map_err(|e| prep("CLIP config", e))?;
+        let family = TypedFamilyRegistration::new(model)
+            .prepare_with_profile(&config_json, &profile)
+            .map_err(|e| prep("CLIP family", e))?;
+        let options = config.compile_options().map_err(|e| prep("CLIP plan", e))?;
+        let compiled = self.compile_encoder(family, &options)?;
+        *cached = Some(compiled.clone());
+        Ok(compiled)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn encoder_forward<P: Send + 'static>(
+        &self,
+        compiled: CompiledEncoder,
+        source: &dyn WeightComponentSource,
+        phase: P,
+        input: ManagedHostTensor,
+        init: &ComponentInitializationConfig,
+        lane: &mut TensorSerialActor<CudaDeviceRuntime>,
+        label: &str,
+    ) -> Result<TensorExecutionOutput, ConditioningFailure> {
         let initialization = ComponentInitializationConfig {
             request_id: init.request_id.clone(),
             run_id: RunId::new(format!("{}.{}", init.run_id.as_str(), label))
@@ -60,7 +100,7 @@ impl WanCudaComposition {
         let run = RunId::new(format!("{}.forward", initialization.run_id.as_str()))
             .map_err(|e| prep("Wan encoder forward", e))?;
         let outputs = forward(
-            Arc::new(compiled),
+            compiled,
             self.device.runtime.clone(),
             &self.device.host,
             lane,
@@ -97,9 +137,25 @@ impl WanCudaComposition {
             let source = plan
                 .weight_source(checkpoint, host)
                 .map_err(|e| prep("UMT5 weight source", e))?;
+            let rows = input.tensor().dimensions()[0];
+            let compiled = {
+                let mut slots = self
+                    .encoder_plans
+                    .text
+                    .lock()
+                    .map_err(|e| prep("UMT5 plan lock", e))?;
+                match &slots[i] {
+                    Some((cached_rows, compiled)) if *cached_rows == rows => compiled.clone(),
+                    _ => {
+                        let compiled =
+                            self.compile_encoder(plan.family().clone(), plan.compile_options())?;
+                        slots[i] = Some((rows, compiled.clone()));
+                        compiled
+                    }
+                }
+            };
             self.encoder_forward(
-                plan.family().clone(),
-                plan.compile_options(),
+                compiled,
                 &source,
                 checkpoint.clone(),
                 input,
@@ -120,23 +176,14 @@ impl WanCudaComposition {
     ) -> Result<ManagedHostTensor, ConditioningFailure> {
         let checkpoint =
             ClipVisionCheckpoint::new(archive).map_err(|e| prep("CLIP checkpoint", e))?;
-        let config = ClipVisionConfig::VitH14;
-        let profile = NumericalProfileId::new(ClipVisionFamily::PROFILE_ID)
-            .map_err(|e| prep("CLIP profile", e))?;
-        let model = ClipVisionFamily::new().map_err(|e| prep("CLIP family", e))?;
-        let config_json = serde_json::to_value(config).map_err(|e| prep("CLIP config", e))?;
-        let family = TypedFamilyRegistration::new(model)
-            .prepare_with_profile(&config_json, &profile)
-            .map_err(|e| prep("CLIP family", e))?;
-        let options = config.compile_options().map_err(|e| prep("CLIP plan", e))?;
+        let compiled = self.clip_plan()?;
         let source = checkpoint
             .weight_source(&self.device.host)
             .map_err(|e| prep("CLIP weights", e))?;
         let input = ClipVisionFamily::image_input(&self.device.host, image)
             .map_err(|e| prep("CLIP input", e))?;
         let output = self.encoder_forward(
-            family,
-            &options,
+            compiled,
             &source,
             archive.clone(),
             input,

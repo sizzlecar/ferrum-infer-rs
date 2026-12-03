@@ -7,6 +7,32 @@ pub struct WanProjectionWeights<'a> {
     components: BTreeMap<WeightId, WeightComponentSpec>,
 }
 impl WanProjection {
+    /// Attach the original source to a compiled projection without rebuilding its graph.
+    pub fn weight_source_from_family<'a>(
+        self,
+        checkpoint: &'a WanAnimate2Checkpoint,
+        host: &'a HostMemoryAccount,
+        family: &PreparedModelFamily,
+    ) -> Result<WanProjectionWeights<'a>, VNextError> {
+        if family.family_id().as_str() != FAMILY
+            || family.canonical_config() != &serde_json::to_value(self).map_err(invalid)?
+        {
+            return Err(invalid(
+                "prepared projection does not match its source configuration",
+            ));
+        }
+        let components = family
+            .stored_weight_schema()?
+            .components
+            .iter()
+            .map(|w| (w.id.clone(), w.clone()))
+            .collect();
+        Ok(WanProjectionWeights {
+            checkpoint,
+            host,
+            components,
+        })
+    }
     pub fn weight_source<'a>(
         self,
         checkpoint: &'a WanAnimate2Checkpoint,

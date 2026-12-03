@@ -12,6 +12,8 @@ mod operations;
 pub struct WanCudaComposition {
     pub device: VideoCudaRuntime,
     pub registry: OperationRuntimeRegistry<CudaDeviceRuntime>,
+    pub(super) encoder_plans: super::conditioning::EncoderPlans,
+    pub(super) projection_plans: super::dit::ProjectionPlans,
     pub catalog: CapabilityCatalog,
 }
 impl VideoCudaFamily for WanCudaComposition {
@@ -66,6 +68,8 @@ impl VideoCudaFamily for WanCudaComposition {
         Ok(Self {
             device,
             registry,
+            encoder_plans: Default::default(),
+            projection_plans: Default::default(),
             catalog,
         })
     }

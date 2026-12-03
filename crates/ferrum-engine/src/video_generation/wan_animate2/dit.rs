@@ -23,6 +23,7 @@ use std::sync::{
 mod cache;
 mod execution;
 mod projections;
+pub(super) use projections::ProjectionPlans;
 
 pub use cache::WanDitCache;
 use execution::{close_session, output, WanDitLayer};
