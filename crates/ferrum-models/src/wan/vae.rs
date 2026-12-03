@@ -40,7 +40,9 @@ pub use stream::{WanVaeChunk, WanVaeStream};
 
 mod execution;
 mod frames;
-pub use execution::{WanVaeExecution, WanVaePlanReceipt, WanVaeRunReport};
+pub use execution::{
+    WanVaeExecution, WanVaeNativeError, WanVaePlanReceipt, WanVaeRunFailure, WanVaeRunReport,
+};
 pub use frames::WanDecodedFrame;
 
 mod latent;
