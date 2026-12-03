@@ -124,6 +124,48 @@ impl<S: PoseBlockStorage> PoseBranchCache<S> {
         self.used
     }
 
+    /// Transfer every payload to the caller for explicit, fallible retirement.
+    pub fn into_blocks(self) -> impl Iterator<Item = S::Block> {
+        self.windows.into_iter().flat_map(|window| window.blocks)
+    }
+    fn window_bytes(&self, key: &PoseWindowKey) -> Result<usize, VNextError> {
+        let bytes = self
+            .storage
+            .block_bytes(key)?
+            .checked_mul(self.blocks)
+            .ok_or_else(|| invalid("window size overflow"))?;
+        if bytes == 0 || bytes > self.capacity {
+            return Err(invalid("window exceeds cache budget"));
+        }
+        Ok(bytes)
+    }
+    /// Extract just the LRU owners an ensuing miss would replace, before
+    /// admitting a new window. Their native close errors belong to the caller.
+    pub fn take_evictions(&mut self, key: &PoseWindowKey) -> Result<Vec<S::Block>, VNextError> {
+        if self.windows.iter().any(|w| &w.key == key) {
+            return Ok(vec![]);
+        }
+        let target = self.capacity - self.window_bytes(key)?;
+        let mut remaining = self.used;
+        let mut count = 0usize;
+        for w in &self.windows {
+            if remaining <= target {
+                break;
+            }
+            remaining -= w.bytes;
+            count = count
+                .checked_add(w.blocks.len())
+                .ok_or_else(|| invalid("eviction count overflow"))?;
+        }
+        let mut owners = Vec::new();
+        owners.try_reserve_exact(count).map_err(invalid)?;
+        while self.used > target {
+            let w = self.windows.pop_front().expect("accounted resident window");
+            self.used -= w.bytes;
+            owners.extend(w.blocks);
+        }
+        Ok(owners)
+    }
     /// Select once at the start of a forward. The first unwindowed step uses
     /// the live K/V it just produced. A later selection of a committed window
     /// yields a hit, from which every block input can be read repeatedly.
@@ -136,14 +178,7 @@ impl<S: PoseBlockStorage> PoseBranchCache<S> {
                 window: self.windows.back().expect("selected window"),
             }));
         }
-        let bytes = self
-            .storage
-            .block_bytes(&key)?
-            .checked_mul(self.blocks)
-            .ok_or_else(|| invalid("window size overflow"))?;
-        if bytes == 0 || bytes > self.capacity {
-            return Err(invalid("window exceeds cache budget"));
-        }
+        let bytes = self.window_bytes(&key)?;
         let mut blocks = Vec::new();
         blocks.try_reserve_exact(self.blocks).map_err(invalid)?;
         while self.used > self.capacity - bytes {
@@ -202,10 +237,18 @@ impl<S: PoseBlockStorage> PoseCacheFill<'_, S> {
         self.window.blocks.push(block);
         Ok(())
     }
+    /// Withdraw an unfinished transaction for explicit native retirement.
+    /// Its blocks have never been visible as a cache hit.
+    pub fn is_complete(&self) -> bool {
+        self.window.blocks.len() == self.cache.blocks
+    }
+    pub fn into_uncommitted_blocks(self) -> Vec<S::Block> {
+        self.window.blocks
+    }
     /// Dropping an incomplete fill releases its owners. No partial window
     /// becomes visible to the next generation step.
     pub fn commit(self) -> Result<(), VNextError> {
-        if self.window.blocks.len() != self.cache.blocks {
+        if !self.is_complete() {
             return Err(invalid("incomplete pose window"));
         }
         self.cache.used += self.window.bytes;

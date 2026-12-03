@@ -32,9 +32,15 @@ fn retain<E: std::fmt::Display + Send + 'static, O: Send + 'static>(e: E, o: O) 
 
 pub struct WanDitCache {
     storage: Storage,
+    pending_retirement: Vec<Retirement>,
 }
 enum Storage {
     Off,
+    Failed(
+        usize,
+        String,
+        Arc<Mutex<(Failure, Vec<Retirement>, Storage)>>,
+    ),
     Host(PoseCacheDtype, PoseBranchCache<HostPoseStorage>),
     Gpu(PoseCacheDtype, PoseBranchCache<GpuStorage>),
 }
@@ -42,6 +48,7 @@ impl WanDitCache {
     pub fn off() -> Self {
         Self {
             storage: Storage::Off,
+            pending_retirement: vec![],
         }
     }
     pub fn host(
@@ -57,6 +64,7 @@ impl WanDitCache {
         .with_cuda_pinning(cuda.device.runtime.clone())
         .map_err(prep)?;
         Ok(Self {
+            pending_retirement: vec![],
             storage: Storage::Host(
                 dtype,
                 PoseBranchCache::new(store, BLOCKS, capacity_bytes).map_err(prep)?,
@@ -65,6 +73,7 @@ impl WanDitCache {
     }
     pub fn device(dtype: PoseCacheDtype, capacity_bytes: usize) -> Result<Self> {
         Ok(Self {
+            pending_retirement: vec![],
             storage: Storage::Gpu(
                 dtype,
                 PoseBranchCache::new(GpuStorage(dtype), BLOCKS, capacity_bytes).map_err(prep)?,
@@ -74,12 +83,67 @@ impl WanDitCache {
     pub fn resident_bytes(&self) -> usize {
         match &self.storage {
             Storage::Off => 0,
+            Storage::Failed(bytes, ..) => *bytes,
             Storage::Host(_, c) => c.resident_bytes(),
             Storage::Gpu(_, c) => c.resident_bytes(),
         }
     }
+    fn drain_retirements(&mut self, before: usize) -> Result<()> {
+        if let Storage::Failed(_, msg, owner) = &self.storage {
+            return Err(retain(msg.clone(), owner.clone()));
+        }
+        while let Some(group) = self.pending_retirement.pop() {
+            if let Err(e) = group.close() {
+                let msg = e.to_string();
+                let rest = std::mem::take(&mut self.pending_retirement);
+                let active = std::mem::replace(&mut self.storage, Storage::Off);
+                let owner = Arc::new(Mutex::new((e, rest, active)));
+                self.storage = Storage::Failed(before, msg.clone(), owner.clone());
+                return Err(retain(msg, owner));
+            }
+        }
+        Ok(())
+    }
+    /// Retire every cached request before its component and before suspension.
+    /// On failure the caller receives custody of the native error, unfinished
+    /// entries and any contexts or pinned Host allocations they still own.
+    pub fn retire(&mut self) -> Result<()> {
+        let bytes = self.resident_bytes();
+        if let Storage::Failed(_, msg, owner) = &self.storage {
+            return Err(retain(msg.clone(), owner.clone()));
+        }
+        match std::mem::replace(&mut self.storage, Storage::Off) {
+            Storage::Off => {}
+            Storage::Host(_, c) => self
+                .pending_retirement
+                .push(Retirement::Host(c.into_blocks().collect())),
+            Storage::Gpu(_, c) => self
+                .pending_retirement
+                .push(Retirement::Gpu(c.into_blocks().collect())),
+            Storage::Failed(..) => unreachable!(),
+        }
+        self.drain_retirements(bytes)
+    }
     pub(super) fn select(&mut self, key: PoseWindowKey) -> Result<PoseStep<'_>> {
+        let before = self.resident_bytes();
+        match &mut self.storage {
+            Storage::Host(_, c) => {
+                let blocks = c.take_evictions(&key).map_err(prep)?;
+                if !blocks.is_empty() {
+                    self.pending_retirement.push(Retirement::Host(blocks));
+                }
+            }
+            Storage::Gpu(_, c) => {
+                let blocks = c.take_evictions(&key).map_err(prep)?;
+                if !blocks.is_empty() {
+                    self.pending_retirement.push(Retirement::Gpu(blocks));
+                }
+            }
+            _ => {}
+        }
+        self.drain_retirements(before)?;
         let route = match &mut self.storage {
+            Storage::Failed(..) => unreachable!("failed retirement blocks selection"),
             Storage::Off => Route::Off,
             Storage::Host(dtype, c) => match c.select(key.clone()).map_err(prep)? {
                 PoseCacheSelection::Hit(h) => Route::HostHit {
@@ -98,12 +162,17 @@ impl WanDitCache {
                 },
             },
         };
-        Ok(PoseStep { key, route })
+        Ok(PoseStep {
+            key,
+            route,
+            abandoned: &mut self.pending_retirement,
+        })
     }
 }
 pub(super) struct PoseStep<'a> {
     key: PoseWindowKey,
     route: Route<'a>,
+    abandoned: &'a mut Vec<Retirement>,
 }
 enum Route<'a> {
     Off,
@@ -351,8 +420,16 @@ impl PoseStep<'_> {
         };
         Ok((output(&outputs, block::K)?, output(&outputs, block::V)?))
     }
-    pub(super) fn commit(self) -> Result<()> {
-        match self.route {
+    pub(super) fn commit(mut self) -> Result<()> {
+        let complete = match &self.route {
+            Route::GpuFill { fill, .. } => fill.is_complete(),
+            Route::HostFill(_, fill) => fill.is_complete(),
+            _ => true,
+        };
+        if !complete {
+            return Err(prep("incomplete Wan pose window"));
+        }
+        match std::mem::replace(&mut self.route, Route::Off) {
             Route::HostFill(_, fill) => fill.commit().map_err(prep),
             Route::GpuFill { fill, .. } => fill.commit().map_err(prep),
             Route::HostHit {
@@ -360,10 +437,88 @@ impl PoseStep<'_> {
                 pending,
                 ..
             } => {
-                drop(pending);
+                if let Some(p) = pending {
+                    p.cancel()?;
+                }
                 u.finish().map_err(|e| retain(e, ()))
             }
             _ => Ok(()),
+        }
+    }
+}
+impl Drop for PoseStep<'_> {
+    fn drop(&mut self) {
+        match std::mem::replace(&mut self.route, Route::Off) {
+            Route::HostFill(_, f) => self
+                .abandoned
+                .push(Retirement::Host(f.into_uncommitted_blocks())),
+            Route::GpuFill { fill, .. } => self
+                .abandoned
+                .push(Retirement::Gpu(fill.into_uncommitted_blocks())),
+            Route::HostHit {
+                pending, uploads, ..
+            } => {
+                if let Some(p) = pending {
+                    if let Err(e) = p.cancel() {
+                        self.abandoned.push(Retirement::Failed(e));
+                    }
+                }
+                if let Some(u) = uploads {
+                    if let Err(e) = u.finish() {
+                        self.abandoned.push(Retirement::Failed(retain(e, ())));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+enum Retirement {
+    Host(Vec<ManagedHostBytes>),
+    Gpu(Vec<GpuEntry>),
+    Failed(Failure),
+}
+impl Retirement {
+    fn close(self) -> Result<()> {
+        match self {
+            Self::Failed(e) => Err(e),
+            Self::Host(mut blocks) => {
+                while let Some(b) = blocks.pop() {
+                    if let Err(owner) = b.try_retire_native() {
+                        return Err(retain(
+                            "CUDA Host input still referenced or unregister unconfirmed",
+                            (owner, blocks),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Self::Gpu(mut blocks) => {
+                while let Some(b) = blocks.pop() {
+                    let mut owner = match Arc::try_unwrap(b.owner) {
+                        Ok(o) => o,
+                        Err(o) => {
+                            return Err(retain("GPU pose request is still referenced", (o, blocks)))
+                        }
+                    };
+                    if owner.get_mut().is_err() {
+                        return Err(retain("GPU pose state lock poisoned", (owner, blocks)));
+                    }
+                    let GpuOwner {
+                        request,
+                        _session: session,
+                    } = owner
+                        .into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Err(e) = request.close() {
+                        return Err(retain(e, (session, blocks)));
+                    }
+                    if let Err(e) = close_session(session) {
+                        return Err(retain(e, blocks));
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -386,6 +541,12 @@ struct Pending {
     inputs: Vec<ManagedHostTensor>,
 }
 impl Pending {
+    fn cancel(self) -> Result<()> {
+        if let Err(e) = self.transfer.cancel() {
+            return Err(retain(e, self.session));
+        }
+        close_session(self.session)
+    }
     fn run(self, lane: &mut WanDitLayer<'_>) -> Result<Vec<TensorExecutionOutput>> {
         let mut request = match self.transfer.wait() {
             Ok(r) => r,

@@ -25,6 +25,22 @@ pub(super) struct Registration {
 }
 
 impl ManagedHostBytes {
+    /// Explicitly retire a complete, exclusively owned allocation. A view
+    /// retained by a device command and an unconfirmed native unregister both
+    /// return the original charged owner for recovery. Release is idempotent.
+    pub fn try_retire_native(self) -> Result<(), Self> {
+        let mut backing = self.try_thaw()?;
+        let regs = backing
+            .registrations
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !regs.iter_mut().all(|r| r.native.release()) {
+            return Err(backing.freeze());
+        }
+        regs.clear();
+        Ok(())
+    }
+
     /// Register this original allocation once for a backend-specific key.
     /// Slices share the registration; the factory receives the complete physical
     /// backing and original logical range, never only the caller's slice.

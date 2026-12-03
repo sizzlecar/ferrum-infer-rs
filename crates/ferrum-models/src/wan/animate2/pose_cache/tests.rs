@@ -167,3 +167,48 @@ fn upload_slots_only_transfer_the_retained_cache_dtype_and_publish_bf16() {
         }
     }
 }
+
+#[test]
+fn incomplete_and_evicted_windows_transfer_their_actual_owners_for_retirement() {
+    let host = account(128);
+    let key = |frame| PoseWindowKey::new([42; 32], vec![frame], 2, 4).unwrap();
+    let mut cache = PoseBranchCache::new(
+        HostPoseStorage::bf16(host.clone(), ProgramValueId::new("pose.project").unwrap()),
+        2,
+        32,
+    )
+    .unwrap();
+    let x = input(&host, &key(1), 0x3f80);
+    let PoseCacheSelection::Miss(mut partial) = cache.select(key(1)).unwrap() else {
+        panic!()
+    };
+    partial.put(0, &x).unwrap();
+    assert!(!partial.is_complete());
+    let abandoned = partial.into_uncommitted_blocks();
+    assert_eq!(abandoned.len(), 1);
+    abandoned
+        .into_iter()
+        .next()
+        .unwrap()
+        .try_retire_native()
+        .unwrap();
+    assert_eq!(cache.resident_bytes(), 0);
+    let PoseCacheSelection::Miss(mut fill) = cache.select(key(1)).unwrap() else {
+        panic!()
+    };
+    fill.put(0, &x).unwrap();
+    fill.put(1, &x).unwrap();
+    fill.commit().unwrap();
+    assert!(cache.take_evictions(&key(1)).unwrap().is_empty());
+    let evicted = cache.take_evictions(&key(2)).unwrap();
+    assert_eq!(evicted.len(), 2);
+    assert_eq!(cache.resident_bytes(), 0);
+    assert!(host.usage().unwrap().allocated_bytes() > x.bytes().backing_bytes());
+    for b in evicted {
+        b.try_retire_native().unwrap();
+    }
+    assert_eq!(
+        host.usage().unwrap().allocated_bytes(),
+        x.bytes().backing_bytes()
+    );
+}
