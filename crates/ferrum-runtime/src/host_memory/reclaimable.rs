@@ -1,0 +1,296 @@
+//! Optional backing that ordinary Host admission may withdraw until the producer claims it.
+use super::*;
+use std::sync::Weak;
+
+#[derive(Debug, Default)]
+enum Status {
+    #[default]
+    Empty,
+    Ready(ManagedHostBuffer),
+    Unconfirmed(ManagedHostBytes),
+}
+
+#[derive(Debug)]
+pub(super) struct Entry {
+    class: HostMemoryClass,
+    origin: Option<u64>,
+    slot: Weak<Slot>,
+}
+
+#[derive(Debug, Default)]
+struct Slot {
+    status: Mutex<Status>,
+}
+
+impl Entry {
+    fn can_refund(
+        &self,
+        state: &State,
+        caller: &HostMemoryAccount,
+        error: &HostMemoryError,
+    ) -> bool {
+        let target_scope = self.origin.and_then(|id| {
+            if state.scopes.contains_key(&id) {
+                Some(id)
+            } else {
+                state.scope_refunds.get(&id).map(|refund| refund.target)
+            }
+        });
+        match error {
+            HostMemoryError::Capacity { scope, .. } => {
+                target_scope.is_none()
+                    && (*scope == HostMemoryPressureScope::Total
+                        || *scope == HostMemoryPressureScope::Class(self.class))
+            }
+            HostMemoryError::ScopeCapacity {
+                class, requested, ..
+            } => {
+                *class == self.class
+                    && target_scope.is_some_and(|id| {
+                        caller.1.as_ref().is_some_and(|scope| scope.id == id)
+                            && state.scopes.get(&id).is_some_and(|scope| {
+                                *requested <= scope.capacity.classes[self.class.index()]
+                            })
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Slot {
+    fn withdraw(&self) {
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *status = match std::mem::take(&mut *status) {
+            Status::Ready(buffer) => match buffer.freeze().try_retire_native() {
+                Ok(()) => Status::Empty,
+                Err(owner) => Status::Unconfirmed(owner),
+            },
+            other => other,
+        };
+    }
+}
+
+/// Owns an unpublished allocation. No view can be used for native work until claim succeeds.
+pub struct ReclaimableHostBuffer {
+    slot: Arc<Slot>,
+}
+
+impl ReclaimableHostBuffer {
+    pub fn retained_bytes(&self) -> usize {
+        match &*self
+            .slot
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            Status::Empty => 0,
+            Status::Ready(b) => b.charge.bytes,
+            Status::Unconfirmed(b) => b.backing_bytes(),
+        }
+    }
+
+    /// Report the first unconfirmed withdrawal without promoting a still-reclaimable target.
+    pub fn unconfirmed_retirement(&self) -> Option<ManagedHostBytes> {
+        match &*self
+            .slot
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            Status::Unconfirmed(owner) => Some(owner.clone()),
+            _ => None,
+        }
+    }
+
+    /// Transfer the exclusive allocation, or None when higher-priority admission retired it.
+    /// A failed unregister always returns the original charged native owner.
+    pub fn claim(self) -> Result<Option<ManagedHostBuffer>, ManagedHostBytes> {
+        let mut status = self
+            .slot
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match std::mem::take(&mut *status) {
+            Status::Empty => Ok(None),
+            Status::Ready(b) => Ok(Some(b)),
+            Status::Unconfirmed(b) => Err(b),
+        }
+    }
+}
+
+impl HostMemoryAccount {
+    /// Allocate and initialize unpublished, revocable storage. The initializer may register the
+    /// buffer with a driver, but must not use ordinary Host admission or submit device work.
+    /// Ordinary allocation can wait for this registration's own retirement under pressure.
+    pub fn prepare_reclaimable_buffer<E: From<HostMemoryError>>(
+        &self,
+        class: HostMemoryClass,
+        bytes: usize,
+        initialize: impl FnOnce(&ManagedHostBytes) -> Result<(), E>,
+        shared_error: impl FnOnce(ManagedHostBytes) -> E,
+    ) -> Result<ReclaimableHostBuffer, E> {
+        let slot = Arc::new(Slot::default());
+        let mut guard = slot
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let mut state = self.0.state.lock().map_err(|_| HostMemoryError::Poisoned)?;
+            state
+                .reclaimable
+                .retain(|entry| entry.slot.strong_count() != 0);
+            state.reclaimable.push(Entry {
+                class,
+                origin: self
+                    .1
+                    .as_ref()
+                    .filter(|s| s.classes[class.index()])
+                    .map(|s| s.id),
+                slot: Arc::downgrade(&slot),
+            });
+        }
+        // A speculative caller never withdraws an existing allocation or its own pending slot.
+        let mut reservation = self.reserve_many_once(&[(class, bytes)])?;
+        let frozen = reservation.remove(0).allocate_zeroed()?.freeze();
+        initialize(&frozen)?;
+        *guard = Status::Ready(frozen.try_thaw().map_err(shared_error)?);
+        drop(guard);
+        Ok(ReclaimableHostBuffer { slot })
+    }
+
+    pub(super) fn with_reclaim<T>(
+        &self,
+        mut admit: impl FnMut() -> Result<T, HostMemoryError>,
+    ) -> Result<T, HostMemoryError> {
+        let mut tried = Vec::<Weak<Slot>>::new();
+        loop {
+            let error = match admit() {
+                Ok(value) => return Ok(value),
+                Err(error)
+                    if error.is_temporary_capacity()
+                        || matches!(error, HostMemoryError::ScopeCapacity { .. }) =>
+                {
+                    error
+                }
+                Err(error) => return Err(error),
+            };
+            // The failed attempt saw every speculative owner that could have caused its pressure:
+            // each owner entered this list before its charge. Include arrivals on subsequent attempts.
+            let slot = {
+                let state = self.0.state.lock().map_err(|_| HostMemoryError::Poisoned)?;
+                state
+                    .reclaimable
+                    .iter()
+                    .filter(|entry| !tried.iter().any(|other| other.ptr_eq(&entry.slot)))
+                    .filter(|entry| entry.can_refund(&state, self, &error))
+                    .find_map(|entry| entry.slot.upgrade())
+            };
+            let Some(slot) = slot else {
+                return Err(error);
+            };
+            tried.push(Arc::downgrade(&slot));
+            // A native unregister may block and refunds its charge through this very ledger.
+            slot.withdraw();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prepare(
+        host: &HostMemoryAccount,
+        class: HostMemoryClass,
+        bytes: usize,
+    ) -> ReclaimableHostBuffer {
+        host.prepare_reclaimable_buffer::<HostMemoryError>(
+            class,
+            bytes,
+            |_| Ok(()),
+            |_| HostMemoryError::InvalidReservation,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_sibling_scope_cannot_withdraw_a_window_and_exchanged_credit_is_reclaimable() {
+        let class = HostMemoryClass::InputPreprocess;
+        let host = HostMemoryAccount::new(
+            HostMemoryLimits::new(
+                128,
+                HostMemoryClassLimits {
+                    input_preprocess_bytes: 128,
+                    transfer_staging_bytes: 128,
+                    output_bytes: 64,
+                    weight_backing_bytes: 0,
+                },
+            )
+            .unwrap(),
+        );
+        let first = host.reserve_scope(&[(class, 64)]).unwrap();
+        let second = host.reserve_scope(&[(class, 16)]).unwrap();
+        let held = prepare(&first.account(), class, 32);
+        assert!(second.account().reserve(class, 32).is_err());
+        assert_eq!(held.retained_bytes(), 32);
+        let output = host.reserve(HostMemoryClass::Output, 16).unwrap();
+        assert!(host.reserve(HostMemoryClass::Output, 64).is_err());
+        assert_eq!(held.retained_bytes(), 32);
+        let replacement = host.exchange_scope(first, &[(class, 32)]).unwrap();
+        let spent = replacement.account().reserve(class, 64).unwrap();
+        assert!(held.claim().unwrap().is_none());
+        drop((output, spent, second, replacement));
+        assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    }
+    #[test]
+    fn registration_and_foreground_admission_share_the_ledger_until_the_buffer_is_claimed() {
+        let class = HostMemoryClass::InputPreprocess;
+        let host = HostMemoryAccount::new(
+            HostMemoryLimits::new(
+                64,
+                HostMemoryClassLimits {
+                    input_preprocess_bytes: 64,
+                    transfer_staging_bytes: 0,
+                    output_bytes: 0,
+                    weight_backing_bytes: 0,
+                },
+            )
+            .unwrap(),
+        );
+        std::thread::scope(|scope| {
+            let (ready, registered) = std::sync::mpsc::channel();
+            let (release, finish) = std::sync::mpsc::channel();
+            let registering = scope.spawn(|| {
+                host.prepare_reclaimable_buffer::<HostMemoryError>(
+                    class,
+                    48,
+                    move |_| {
+                        ready.send(()).unwrap();
+                        finish.recv().unwrap();
+                        Ok(())
+                    },
+                    |_| HostMemoryError::InvalidReservation,
+                )
+                .unwrap()
+            });
+            registered.recv().unwrap();
+            let current = scope.spawn(|| host.reserve(class, 32).unwrap());
+            assert_eq!(host.usage().unwrap().allocated_bytes(), 48);
+            release.send(()).unwrap();
+            let charged = current.join().unwrap();
+            let window = registering.join().unwrap();
+            assert!(window.claim().unwrap().is_none());
+            assert_eq!(host.usage().unwrap().committed_bytes(), 32);
+            drop(charged);
+        });
+        let taken = prepare(&host, class, 48).claim().unwrap().unwrap();
+        assert!(host.reserve(class, 32).is_err());
+        assert_eq!(host.usage().unwrap().committed_bytes(), 48);
+        drop(taken);
+        assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    }
+}

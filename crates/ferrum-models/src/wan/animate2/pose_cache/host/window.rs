@@ -1,5 +1,5 @@
 use super::*;
-use ferrum_runtime::{HostMemoryError, ManagedHostBuffer};
+use ferrum_runtime::{HostMemoryError, ManagedHostBuffer, ReclaimableHostBuffer};
 
 /// The cold writer owns the entire admitted allocation until every directed
 /// readback completes. A partially filled window is never visible as a hit.
@@ -22,29 +22,63 @@ pub struct HostWindowPreparation {
     tokens_per_frame: usize,
     hidden: usize,
     layers: usize,
-    rows: usize,
     length: usize,
     physical: usize,
 }
 
 pub struct PreparedHostWindow {
     plan: HostWindowPreparation,
+    buffer: ReclaimableHostBuffer,
+}
+
+/// The actual selected miss claimed this target. Other callers can no longer withdraw it.
+pub struct AdmittedHostWindow {
+    plan: HostWindowPreparation,
     buffer: ManagedHostBuffer,
+}
+
+impl AdmittedHostWindow {
+    pub fn into_retirement(self) -> HostPoseBlock {
+        HostPoseBlock(HostPoseAllocation::Block(self.buffer.freeze()))
+    }
 }
 
 impl PreparedHostWindow {
     pub fn physical_bytes(&self) -> usize {
-        self.plan.physical
+        self.buffer.retained_bytes()
     }
 
     pub fn matches(&self, key: &PoseWindowKey) -> bool {
-        self.plan.tokens_per_frame == key.tokens_per_frame
-            && self.plan.hidden == key.hidden
-            && key.frames.iter().copied().eq(self.plan.frames.clone())
+        self.plan.matches(key)
     }
 
-    pub fn into_retirement(self) -> HostPoseBlock {
-        HostPoseBlock(HostPoseAllocation::Block(self.buffer.freeze()))
+    /// At commit or cancellation deliver an already-observed unregister failure immediately.
+    /// A successful target stays reclaimable until the following actual miss claims it.
+    pub fn finish_registration(self) -> Result<Self, HostWindowPreparationError> {
+        if let Some(owner) = self.buffer.unconfirmed_retirement() {
+            return Err(HostWindowPreparationError {
+                source: WindowAllocationError::Unregister(owner),
+                _plan: self.plan,
+            });
+        }
+        Ok(self)
+    }
+
+    pub fn claim(self) -> Result<Option<AdmittedHostWindow>, HostWindowPreparationError> {
+        match self.buffer.claim() {
+            Ok(buffer) => Ok(buffer.map(|buffer| AdmittedHostWindow {
+                plan: self.plan,
+                buffer,
+            })),
+            Err(owner) => Err(HostWindowPreparationError {
+                source: WindowAllocationError::Unregister(owner),
+                _plan: self.plan,
+            }),
+        }
+    }
+
+    pub fn into_retirement(self) -> Result<Option<HostPoseBlock>, HostWindowPreparationError> {
+        Ok(self.claim()?.map(AdmittedHostWindow::into_retirement))
     }
 }
 
@@ -57,6 +91,8 @@ pub(super) enum WindowAllocationError {
     Cuda(#[from] ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntimeError),
     #[error("prepared pose window still has shared native storage: {0:?}")]
     Shared(ManagedHostBytes),
+    #[error("unconfirmed speculative Host native retirement: {0:?}")]
+    Unregister(ManagedHostBytes),
 }
 
 /// Keeps the registration context and any still-referenced backing with the original error.
@@ -85,23 +121,26 @@ impl HostWindowPreparationError {
 }
 
 impl HostWindowPreparation {
+    fn matches(&self, key: &PoseWindowKey) -> bool {
+        self.tokens_per_frame == key.tokens_per_frame
+            && self.hidden == key.hidden
+            && key.frames.iter().copied().eq(self.frames.clone())
+    }
+
     pub fn prepare(self) -> Result<PreparedHostWindow, HostWindowPreparationError> {
         self.prepare_with(HostPoseStorage::pin_input)
     }
 
     fn prepare_with(
         self,
-        register: impl FnOnce(
-            &HostPoseStorage,
-            ManagedHostBytes,
-        ) -> Result<ManagedHostBytes, WindowAllocationError>,
+        register: impl FnOnce(&HostPoseStorage, &ManagedHostBytes) -> Result<(), WindowAllocationError>,
     ) -> Result<PreparedHostWindow, HostWindowPreparationError> {
-        let result = self
-            .storage
-            .allocate_empty_window(self.rows, self.layers, self.length)
-            .map_err(WindowAllocationError::from)
-            .and_then(|bytes| register(&self.storage, bytes))
-            .and_then(|bytes| bytes.try_thaw().map_err(WindowAllocationError::Shared));
+        let result = self.storage.host.prepare_reclaimable_buffer(
+            HostMemoryClass::InputPreprocess,
+            self.length,
+            |bytes| register(&self.storage, bytes),
+            WindowAllocationError::Shared,
+        );
         match result {
             Ok(buffer) => Ok(PreparedHostWindow { plan: self, buffer }),
             Err(source) => Err(HostWindowPreparationError {
@@ -151,14 +190,14 @@ impl<'a> PoseCacheFill<'a, HostPoseStorage> {
 
     pub fn begin_prepared_window(
         self,
-        prepared: &mut Option<PreparedHostWindow>,
+        prepared: &mut Option<AdmittedHostWindow>,
     ) -> Result<HostPoseWindowFill<'a>, VNextError> {
         self.begin_window_with_preparation(prepared, HostPoseStorage::finish)
     }
 
     fn begin_window_with_preparation(
         self,
-        prepared: &mut Option<PreparedHostWindow>,
+        prepared: &mut Option<AdmittedHostWindow>,
         register: impl FnOnce(
             &HostPoseStorage,
             ManagedHostBytes,
@@ -175,7 +214,7 @@ impl<'a> PoseCacheFill<'a, HostPoseStorage> {
             .ok_or_else(|| invalid("window size overflow"))?;
         let codes = self.window.key.elements();
         let target = if let Some(ready) = prepared.as_ref() {
-            if !ready.matches(&self.window.key)
+            if !ready.plan.matches(&self.window.key)
                 || ready.plan.layers != layers
                 || ready.buffer.len() != length
                 || !Arc::ptr_eq(&storage.host, &ready.plan.storage.host)
@@ -194,7 +233,7 @@ impl<'a> PoseCacheFill<'a, HostPoseStorage> {
             }
             tracing::debug!(target: "ferrum_models::wan::pose_archive",
                 first_frame = ready.plan.frames.start, end_frame = ready.plan.frames.end,
-                physical_bytes = ready.physical_bytes(), "adopted prepared Wan pose window");
+                physical_bytes = ready.plan.physical, "adopted prepared Wan pose window");
             prepared.take().expect("selected preparation").buffer
         } else {
             let bytes = storage
@@ -258,7 +297,6 @@ impl HostPoseWindowFill<'_> {
             tokens_per_frame: key.tokens_per_frame,
             hidden: key.hidden,
             layers: self.layers,
-            rows,
             length,
             physical,
         })

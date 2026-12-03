@@ -37,6 +37,9 @@ impl WindowRegistration {
             )
         })? {
             Ok(window) => {
+                let window = window
+                    .finish_registration()
+                    .map_err(|error| ConditioningFailure::retain("Wan pose cache", error, ()))?;
                 tracing::debug!(target: "ferrum_engine::wan_pose_cache",
                     physical_bytes = window.physical_bytes(), wait_us = start.elapsed().as_micros(),
                     "next pose window registration completed");

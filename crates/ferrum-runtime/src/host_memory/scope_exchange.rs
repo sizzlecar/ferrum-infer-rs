@@ -64,7 +64,7 @@ impl HostMemoryAccount {
         scope: HostMemoryScope,
         minimum_free_credit: &[(HostMemoryClass, usize)],
     ) -> Result<HostMemoryScope, HostMemoryScopeExchangeFailure> {
-        let exchanged = (|| -> Result<HostMemoryScope, HostMemoryError> {
+        let exchanged = self.with_reclaim(|| -> Result<HostMemoryScope, HostMemoryError> {
             if self.1.is_some() {
                 return Err(HostMemoryError::NestedScope);
             }
@@ -149,7 +149,7 @@ impl HostMemoryAccount {
             Ok(HostMemoryScope {
                 account: HostMemoryAccount(self.0.clone(), Some(authority)),
             })
-        })();
+        });
         match exchanged {
             Ok(new) => {
                 drop(scope);

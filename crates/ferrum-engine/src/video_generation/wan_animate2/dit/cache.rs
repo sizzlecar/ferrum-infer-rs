@@ -166,7 +166,7 @@ impl WanDitCache {
                     .push(Retirement::Uploads(std::mem::take(&mut self.uploads)));
                 if let Some(prepared) = self.prepared_window.take() {
                     self.pending_retirement
-                        .push(Retirement::Host(vec![prepared.into_retirement()]));
+                        .push(Retirement::Preparation(prepared));
                 }
                 let rest = std::mem::take(&mut self.pending_retirement);
                 let active = std::mem::replace(&mut self.storage, Storage::Off);
@@ -184,7 +184,7 @@ impl WanDitCache {
         let bytes = self.resident_bytes();
         if let Some(window) = self.prepared_window.take() {
             self.pending_retirement
-                .push(Retirement::Host(vec![window.into_retirement()]));
+                .push(Retirement::Preparation(window));
         }
         if let Storage::Failed(_, msg, owner) = &self.storage {
             return Err(retain(msg.clone(), owner.clone()));
@@ -217,7 +217,7 @@ impl WanDitCache {
         {
             let window = self.prepared_window.take().expect("mismatched preparation");
             self.pending_retirement
-                .push(Retirement::Host(vec![window.into_retirement()]));
+                .push(Retirement::Preparation(window));
         }
         match &mut self.storage {
             Storage::Host(.., c) => {
@@ -248,9 +248,14 @@ impl WanDitCache {
                 PoseCacheSelection::Miss(fill)
                     if *layout == WanPoseReadbackLayout::WindowLookahead =>
                 {
-                    let mut writer = fill
-                        .begin_prepared_window(&mut self.prepared_window)
-                        .map_err(prep)?;
+                    let mut admitted = self
+                        .prepared_window
+                        .take()
+                        .map(PreparedHostWindow::claim)
+                        .transpose()
+                        .map_err(|e| retain(e, ()))?
+                        .flatten();
+                    let mut writer = fill.begin_prepared_window(&mut admitted).map_err(prep)?;
                     registration = next_frames
                         .and_then(|frames| writer.next_window_preparation(frames))
                         .and_then(WindowRegistration::start);
@@ -270,7 +275,7 @@ impl WanDitCache {
             },
         };
         if let Some(unused) = self.prepared_window.take() {
-            Retirement::Host(vec![unused.into_retirement()]).close()?;
+            Retirement::Preparation(unused).close()?;
         }
         let fill_phase = match &route {
             Route::HostWindow(_) => {
@@ -666,9 +671,7 @@ impl Drop for PoseStep<'_> {
     fn drop(&mut self) {
         if let Some(registration) = self.registration.take() {
             match registration.finish() {
-                Ok(Some(window)) => self
-                    .abandoned
-                    .push(Retirement::Host(vec![window.into_retirement()])),
+                Ok(Some(window)) => self.abandoned.push(Retirement::Preparation(window)),
                 Ok(None) => {}
                 Err(error) => self.abandoned.push(Retirement::Failed(error)),
             }
@@ -701,6 +704,7 @@ impl Drop for PoseStep<'_> {
     }
 }
 enum Retirement {
+    Preparation(PreparedHostWindow),
     Uploads(HostUploads),
     Host(Vec<HostPoseBlock>),
     Gpu(Vec<GpuEntry>),
@@ -709,6 +713,12 @@ enum Retirement {
 impl Retirement {
     fn close(self) -> Result<()> {
         match self {
+            Self::Preparation(window) => {
+                match window.into_retirement().map_err(|e| retain(e, ()))? {
+                    Some(block) => Self::Host(vec![block]).close(),
+                    None => Ok(()),
+                }
+            }
             Self::Failed(e) => Err(e),
             Self::Uploads(uploads) => uploads.close(),
             Self::Host(mut blocks) => {

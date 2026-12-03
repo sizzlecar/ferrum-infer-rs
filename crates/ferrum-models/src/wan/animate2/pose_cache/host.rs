@@ -7,7 +7,8 @@ use std::{ops::Range, sync::Arc};
 mod readbacks;
 mod window;
 pub use window::{
-    HostPoseWindowFill, HostWindowPreparation, HostWindowPreparationError, PreparedHostWindow,
+    AdmittedHostWindow, HostPoseWindowFill, HostWindowPreparation, HostWindowPreparationError,
+    PreparedHostWindow,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,18 +103,16 @@ impl HostPoseStorage {
         Ok(self)
     }
     fn finish(&self, owned: ManagedHostBytes) -> Result<ManagedHostBytes, VNextError> {
-        self.pin_input(owned).map_err(invalid)
+        self.pin_input(&owned).map_err(invalid)?;
+        Ok(owned)
     }
 
-    fn pin_input(
-        &self,
-        owned: ManagedHostBytes,
-    ) -> Result<ManagedHostBytes, window::WindowAllocationError> {
+    fn pin_input(&self, _owned: &ManagedHostBytes) -> Result<(), window::WindowAllocationError> {
         #[cfg(feature = "cuda")]
         if let Some(runtime) = &self.pin {
-            runtime.pin_tensor_input(&owned)?;
+            runtime.pin_tensor_input(_owned)?;
         }
-        Ok(owned)
+        Ok(())
     }
     pub fn bf16(host: HostMemoryAccount, projection_input: ProgramValueId) -> Self {
         Self::new(host, projection_input, PoseCacheDtype::Bf16)

@@ -12,8 +12,8 @@ pub use device_plan::{device_pose_input_mapping, device_pose_mappings, DevicePos
 pub(crate) use device_plan::{pose_codec_node, CODES, SCALES};
 pub use device_plan::{CODES as PACKED_CODES, SCALES as PACKED_SCALES};
 pub use host::{
-    EncodedHostPose, HostPoseBlock, HostPoseStorage, HostPoseWindowFill, HostWindowPreparation,
-    HostWindowPreparationError, PoseCacheDtype, PreparedHostWindow,
+    AdmittedHostWindow, EncodedHostPose, HostPoseBlock, HostPoseStorage, HostPoseWindowFill,
+    HostWindowPreparation, HostWindowPreparationError, PoseCacheDtype, PreparedHostWindow,
 };
 pub use prefetch::{
     PosePrefetchTicket, PoseTransferFailure, PoseUploadLane, PoseUploadTiming, PoseWindowUploads,

@@ -25,6 +25,8 @@ use scope::{ScopeAuthority, ScopeCredit};
 mod scope_exchange;
 pub use scope_exchange::HostMemoryScopeExchangeFailure;
 use scope_exchange::ScopeRefund;
+mod reclaimable;
+pub use reclaimable::ReclaimableHostBuffer;
 mod registration;
 mod scope_shrink;
 pub use registration::NativeHostMemoryRegistration;
@@ -185,6 +187,7 @@ struct State {
     allocated: Counters,
     fail_closed: bool,
     next_scope: u64,
+    reclaimable: Vec<reclaimable::Entry>,
     scopes: BTreeMap<u64, ScopeCredit>,
     scope_refunds: BTreeMap<u64, ScopeRefund>,
 }
@@ -325,9 +328,16 @@ impl HostMemoryAccount {
 
     /// Atomically reserve a whole set of independent backing allocations.
     /// Failure changes neither the parent nor any class counter. This is a
-    /// non-waiting API: orchestration can reserve output before acquiring DMA
-    /// slots instead of holding one scarce resource while waiting for another.
+    /// non-waiting API for ordinary owners. Previously authorized speculative
+    /// backing can be synchronously withdrawn before returning temporary pressure.
     pub fn reserve_many(
+        &self,
+        requests: &[(HostMemoryClass, usize)],
+    ) -> Result<Vec<HostMemoryReservation>, HostMemoryError> {
+        self.with_reclaim(|| self.reserve_many_once(requests))
+    }
+
+    fn reserve_many_once(
         &self,
         requests: &[(HostMemoryClass, usize)],
     ) -> Result<Vec<HostMemoryReservation>, HostMemoryError> {

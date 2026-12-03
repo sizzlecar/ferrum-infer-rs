@@ -179,6 +179,13 @@ impl HostMemoryAccount {
         &self,
         budgets: &[(HostMemoryClass, usize)],
     ) -> Result<HostMemoryScope, HostMemoryError> {
+        self.with_reclaim(|| self.reserve_scope_once(budgets))
+    }
+
+    fn reserve_scope_once(
+        &self,
+        budgets: &[(HostMemoryClass, usize)],
+    ) -> Result<HostMemoryScope, HostMemoryError> {
         let (demand, classes) = self.scope_demand(budgets)?;
         let mut state = self.0.state.lock().map_err(|_| HostMemoryError::Poisoned)?;
         if state.fail_closed {

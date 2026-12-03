@@ -197,7 +197,7 @@ fn upcoming_window_is_accounted_once_and_committed_under_its_actual_key() {
                     computing.recv().unwrap();
                     Ok(Releases(releases))
                 })?;
-                Ok(bytes)
+                Ok(())
             })
         })
     };
@@ -209,9 +209,10 @@ fn upcoming_window_is_accounted_once_and_committed_under_its_actual_key() {
     writer.commit().unwrap();
     drop(writer);
     resume.send(()).unwrap();
-    let mut prepared = Some(task.join().unwrap().unwrap());
+    let prepared = task.join().unwrap().unwrap();
     assert_eq!(cache.resident_bytes(), physical(&a));
-    assert!(prepared.as_ref().unwrap().matches(&b));
+    assert!(prepared.matches(&b));
+    let mut prepared = prepared.claim().unwrap();
     let PoseCacheSelection::Miss(fill) = cache.select(b.clone()).unwrap() else {
         panic!()
     };
@@ -276,7 +277,7 @@ fn failed_or_unused_preparation_preserves_selection_and_refunds_native_owner() {
             bytes.try_register_native(1, |_, _| {
                 Ok::<_, WindowAllocationError>(Releases(releases.clone()))
             })?;
-            Ok(bytes)
+            Ok(())
         })
         .unwrap();
     assert!(!future.matches(&key));
@@ -284,7 +285,7 @@ fn failed_or_unused_preparation_preserves_selection_and_refunds_native_owner() {
         owner.try_retire_native().unwrap();
     }
     assert_eq!(cache.resident_bytes(), 0);
-    let mut pending = Some(future);
+    let mut pending = future.claim().unwrap();
     let mut other = self::cache(&host, 2, 32 << 10);
     let matching_frames = PoseWindowKey::new([8; 32], vec![2, 3], 1, 256).unwrap();
     let PoseCacheSelection::Miss(foreign) = other.select(matching_frames).unwrap() else {
@@ -364,7 +365,7 @@ fn preparation_error_owns_registered_backing_until_all_other_views_retire() {
             Ok::<_, WindowAllocationError>(Releases(releases.clone()))
         })?;
         readback_view = Some(bytes.clone());
-        Ok(bytes)
+        Ok(())
     }) else {
         panic!("shared registered storage was published as writable")
     };
@@ -377,5 +378,110 @@ fn preparation_error_owns_registered_backing_until_all_other_views_retire() {
     assert_eq!(releases.load(Ordering::SeqCst), 0);
     drop(failure);
     assert_eq!(releases.load(Ordering::SeqCst), 1);
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
+fn foreground_rotary_can_reclaim_an_unpublished_window_and_both_misses_still_commit() {
+    use crate::wan::{animate2::block::WanWindowRotary, rope::WanPatchGrid};
+    let host = host();
+    let mut cache = cache(&host, 2, 32 << 10);
+    let key = PoseWindowKey::new([1; 32], vec![0], 1, 256).unwrap();
+    let PoseCacheSelection::Miss(fill) = cache.select(key).unwrap() else {
+        panic!()
+    };
+    let mut writer = fill.begin_window().unwrap();
+    let other = host
+        .reserve(HostMemoryClass::InputPreprocess, 36 << 10)
+        .unwrap();
+    let pose = WanPatchGrid {
+        frames: 1,
+        height: 1,
+        width: 1,
+    };
+    let generation = WanPatchGrid { frames: 2, ..pose };
+    let rotary = || WanWindowRotary::new(&host, generation, Some(pose));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let future = writer
+        .next_window_preparation(1..3)
+        .unwrap()
+        .prepare_with(|_, bytes| {
+            bytes.try_register_native(1, |_, _| {
+                Ok::<_, WindowAllocationError>(Releases(releases.clone()))
+            })
+        })
+        .unwrap();
+    assert!(future.physical_bytes() > 0);
+    let foreground = rotary().unwrap();
+    assert_eq!(future.physical_bytes(), 0);
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    drop(foreground);
+    for i in 0..2 {
+        write_layer(&mut writer, i, 1);
+    }
+    writer.commit().unwrap();
+    drop(writer);
+    drop(other);
+    let next = PoseWindowKey::new([2; 32], vec![1, 2], 1, 256).unwrap();
+    let PoseCacheSelection::Miss(fill) = cache.select(next).unwrap() else {
+        panic!()
+    };
+    let mut admitted = future.claim().unwrap();
+    assert!(admitted.is_none());
+    let mut writer = fill.begin_prepared_window(&mut admitted).unwrap();
+    let _foreground = rotary().unwrap();
+    for i in 0..2 {
+        write_layer(&mut writer, i, 2);
+    }
+    writer.commit().unwrap();
+    drop(writer);
+    drop(_foreground);
+    for block in cache.into_blocks() {
+        block.try_retire_native().unwrap();
+    }
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
+fn unconfirmed_pressure_retirement_keeps_charge_and_original_native_owner() {
+    struct RefuseOnce(bool);
+    // SAFETY: no device work or access. The first release models an unconfirmed unregister.
+    unsafe impl NativeHostMemoryRegistration for RefuseOnce {
+        fn release(&mut self) -> bool {
+            std::mem::replace(&mut self.0, true)
+        }
+    }
+    let host = host();
+    let mut cache = cache(&host, 2, 32 << 10);
+    let key = PoseWindowKey::new([1; 32], vec![0], 1, 256).unwrap();
+    let PoseCacheSelection::Miss(fill) = cache.select(key).unwrap() else {
+        panic!()
+    };
+    let mut writer = fill.begin_window().unwrap();
+    let future = writer
+        .next_window_preparation(1..3)
+        .unwrap()
+        .prepare_with(|_, bytes| {
+            bytes.try_register_native(1, |_, _| Ok::<_, WindowAllocationError>(RefuseOnce(false)))
+        })
+        .unwrap();
+    assert!(host
+        .reserve(HostMemoryClass::InputPreprocess, 48 << 10)
+        .is_err());
+    let retained = future.physical_bytes();
+    assert!(retained > 0);
+    let Err(failure) = future.finish_registration() else {
+        panic!("unregister failure was discarded")
+    };
+    assert!(!failure.is_temporary_capacity());
+    let WindowAllocationError::Unregister(owner) = failure.source else {
+        panic!()
+    };
+    assert_eq!(owner.backing_bytes(), retained);
+    // Retained until explicit recovery confirms unregister.
+    owner.try_retire_native().unwrap();
+    for block in writer.into_uncommitted_blocks() {
+        block.try_retire_native().unwrap();
+    }
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }
