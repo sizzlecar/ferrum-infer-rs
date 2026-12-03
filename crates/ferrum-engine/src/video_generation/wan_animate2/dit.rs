@@ -20,6 +20,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use std::time::{Duration, Instant};
 
 mod cache;
 mod execution;
@@ -224,6 +225,9 @@ impl WanDit {
             .checked_add(1)
             .ok_or_else(|| invalid("window execution count overflow"))?;
         let init = &scoped;
+        let mut pose_wall = Duration::ZERO;
+        let mut gen_wall = Duration::ZERO;
+        let mut segment = Instant::now();
         let mut pose = None;
         let mut pose_grid = g;
         let mut selection = None;
@@ -267,13 +271,17 @@ impl WanDit {
             pose_time = Some(self.project_time(cuda, init, actor, 1.0, "pose.time")?.1);
             selection = Some(selected);
         }
+        pose_wall += segment.elapsed();
+        segment = Instant::now();
         let cache_hit = selection.as_ref().is_some_and(|c| c.hit());
         let mut generation = self.patch(cuda, init, actor, g, window.generation, "gen.patch")?;
         let (head_time, gen_time) =
             self.project_time(cuda, init, actor, window.timestep, "gen.time")?;
         let gen_time = io::bf16_values(&gen_time).map_err(invalid)?;
+        gen_wall += segment.elapsed();
         for index in 0..BLOCKS {
             check_cancelled()?;
+            segment = Instant::now();
             let mut layer = WanDitLayer::new(
                 cuda,
                 &self.checkpoint,
@@ -312,6 +320,8 @@ impl WanDit {
                     io::bf16_values(time).map_err(invalid)?,
                 )?;
             }
+            pose_wall += segment.elapsed();
+            segment = Instant::now();
             let spec = WanBlockSpec::generation(
                 index,
                 g,
@@ -339,7 +349,9 @@ impl WanDit {
                 self.attention,
             );
             generation = output(&layer.run(plan, ports, "gen")?, block::OUTPUT)?;
+            gen_wall += segment.elapsed();
         }
+        segment = Instant::now();
         check_cancelled()?;
         let head_inputs = io::head_inputs(
             g,
@@ -359,6 +371,8 @@ impl WanDit {
         )?;
         let bytes = output(&head, projection::HEAD_OUTPUT)?;
         io::unpack_velocity(g, io::bf16_values(&bytes).map_err(invalid)?, dst).map_err(invalid)?;
+        gen_wall += segment.elapsed();
+        segment = Instant::now();
         if selection.map(|pass| pass.commit()).transpose()?.is_some() {
             tracing::debug!(
                 target: "ferrum_engine::wan_pose_cache",
@@ -370,6 +384,11 @@ impl WanDit {
                 "pose window completed"
             );
         }
+        pose_wall += segment.elapsed();
+        tracing::debug!(target: "ferrum_engine::wan_stages", request = %init.request_id.as_str(),
+            run = %init.run_id.as_str(), timestep = window.timestep, frames = g.frames, cache_hit,
+            pose_us = pose_wall.as_micros() as u64, gen_us = gen_wall.as_micros() as u64,
+            "Wan diffusion window completed");
         Ok(WanDitStep { cache_hit })
     }
 }

@@ -1,6 +1,15 @@
 use super::*;
 use ferrum_models::wan::vae::WanVaeRunFailure;
 
+use std::time::Instant;
+
+fn record_stage(request: &RequestIdentity, stage: &'static str, start: &mut Instant) {
+    let end = Instant::now();
+    tracing::debug!(target: "ferrum_engine::wan_stages", request = %request.as_str(), stage,
+        elapsed_us = (end - *start).as_micros() as u64, "Wan stage completed");
+    *start = end;
+}
+
 fn scope_error(host: &HostMemoryAccount, e: HostMemoryError) -> BatchError {
     if e.is_temporary_capacity() {
         BatchError::AwaitHostCapacity {
@@ -53,6 +62,7 @@ fn condition(
     if cancelled.load(Ordering::Acquire) {
         return Ok(Outcome::Cancelled);
     }
+    let mut stage_start = Instant::now();
     let text = match cuda.encode_text(
         &assets.text,
         &request.parameters.prompt,
@@ -87,6 +97,7 @@ fn condition(
     if cancelled.load(Ordering::Acquire) {
         return Ok(Outcome::Cancelled);
     }
+    record_stage(&init.request_id, "umt5", &mut stage_start);
     let geometry = (media.output_spec().width, media.output_spec().height);
     let image = ferrum_models::video_input::VideoColorFrame::Rgba8(
         media.reference_image(host, limits).map_err(invalid)?,
@@ -112,6 +123,7 @@ fn condition(
         .encode_image(&assets.vision, &driving_frame, geometry, &pose_init, lane)
         .map_err(fatal)?;
     drop(driving_frame);
+    record_stage(&init.request_id, "clip_with_input_decode", &mut stage_start);
     let project = WanDit::new(assets.dit.clone()).with_attention(options.attention);
     let context = project
         .prepare_context(
@@ -131,6 +143,7 @@ fn condition(
         )
         .map_err(fatal)?;
     drop((text, pose, vision, pose_vision));
+    record_stage(&init.request_id, "context_projection", &mut stage_start);
     if cancelled.load(Ordering::Acquire) {
         return Ok(Outcome::Cancelled);
     }
@@ -142,6 +155,11 @@ fn condition(
         }
         Err(e) => return Err(BatchError::Fatal(e.into_boxed_dyn_error())),
     };
+    record_stage(
+        &init.request_id,
+        "vae_encode_with_input_decode",
+        &mut stage_start,
+    );
     let layout = media.latent_layout();
     let noise = WanStepNoise::prepare(cuda, layout.denoise()).map_err(invalid)?;
     let sampling = WanSamplingState::new(
@@ -282,6 +300,7 @@ fn decode(
     if cancelled.load(Ordering::Acquire) {
         return Ok(None);
     }
+    let mut stage_start = Instant::now();
     let media = &ready.context.media;
     let spec = media.output_spec();
     let mut rgb = ready
@@ -311,6 +330,11 @@ fn decode(
         Err(e) => return Err(BatchError::Fatal(e.into_boxed_dyn_error())),
         Ok(_) => {}
     }
+    record_stage(
+        &ready.context.init.request_id,
+        "vae_decode_to_rgb",
+        &mut stage_start,
+    );
     let audio = match media.driving_audio(&ready.host, cancelled) {
         Err(_) if cancelled.load(Ordering::Acquire) => return Ok(None),
         result => result.map_err(invalid)?,
@@ -328,6 +352,11 @@ fn decode(
             Ok(out.freeze())
         })
         .transpose()?;
+    record_stage(
+        &ready.context.init.request_id,
+        "driving_audio",
+        &mut stage_start,
+    );
     RawVideoOutput::new(spec, rgb.freeze(), audio, &ready.host)
         .map(Some)
         .map_err(invalid)
