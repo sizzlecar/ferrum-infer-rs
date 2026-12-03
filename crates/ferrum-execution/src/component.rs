@@ -694,6 +694,15 @@ impl<R: DeviceRuntime> TensorComponentSession<R> {
             .execute_on_actor(actor, run_id, request_id, inputs)
     }
 
+    /// Observe the component's actual native pool grants and their profiled
+    /// minima without installing, maintaining or releasing any backing.
+    pub fn dynamic_pool_status(&self) -> Result<DynamicPoolMaintenanceStatus, VNextError> {
+        self.resources
+            .as_ref()
+            .expect("live session owns resource root")
+            .dynamic_pool_status()
+    }
+
     /// Return idle activation/workspace backing while retaining initialized
     /// static weights and the exact compiled plan. Busy preserves all owners;
     /// successful release does not close the session. Subsequent execution
