@@ -598,3 +598,6 @@ fn rejected(message: &str) -> BatchError {
 fn protocol_failure(message: &'static str) -> BatchError {
     BatchError::Fatal(Box::new(std::io::Error::other(message)))
 }
+
+#[cfg(test)]
+mod tests;
