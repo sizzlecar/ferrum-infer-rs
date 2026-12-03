@@ -187,6 +187,7 @@ impl Default for WanPipelineOptions {
         }
     }
 }
+#[cfg(any(feature = "cuda", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct WanVaePolicy {
     pub workspace_bytes: u64,
@@ -194,6 +195,7 @@ pub(super) struct WanVaePolicy {
 }
 
 impl WanPipelineOptions {
+    #[cfg(any(feature = "cuda", test))]
     pub(super) fn vae_policy(self, default_workspace: u64) -> WanVaePolicy {
         WanVaePolicy {
             workspace_bytes: self
@@ -308,6 +310,7 @@ impl WanGeometryProfiles {
             .map_or(base, |profile| profile.apply(base))
     }
 
+    #[cfg(any(feature = "cuda", test))]
     pub(super) fn vae_policies(
         &self,
         base: WanPipelineOptions,

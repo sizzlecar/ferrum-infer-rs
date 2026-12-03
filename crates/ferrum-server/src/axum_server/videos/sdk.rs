@@ -44,7 +44,7 @@ impl Presentation {
 pub(in crate::axum_server) struct ListQuery {
     pub after: Option<Uuid>,
     pub limit: Option<usize>,
-    pub order: Option<Order>,
+    pub(super) order: Option<Order>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
