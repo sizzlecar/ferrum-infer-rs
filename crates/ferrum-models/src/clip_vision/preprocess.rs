@@ -13,7 +13,7 @@ const PLANE: usize = IMAGE_SIZE * IMAGE_SIZE;
 struct Filter {
     start: usize,
     end: usize,
-    center: f32,
+    start_from_center: f32,
     inverse_scale: f32,
     total: f32,
 }
@@ -23,10 +23,11 @@ impl Filter {
         let scale = source as f32 / IMAGE_SIZE as f32;
         let center = (index as f32 + 0.5) * scale;
         let radius = 2.0 * scale.max(1.0);
+        let start = ((center - radius + 0.5) as usize).min(source);
         let mut filter = Self {
-            start: ((center - radius + 0.5) as usize).min(source),
+            start,
             end: ((center + radius + 0.5) as usize).min(source),
-            center,
+            start_from_center: (-scale).mul_add(index as f32 + 0.5, start as f32),
             inverse_scale: 1.0 / scale.max(1.0),
             total: 0.0,
         };
@@ -36,11 +37,14 @@ impl Filter {
 
     // Keys cubic with a=-0.5, the antialias variant used by interpolate.
     fn weight(&self, i: usize) -> f32 {
-        let x = ((i as f32 + 0.5 - self.center) * self.inverse_scale).abs();
+        // ATen evaluates distance relative to the first tap. Preserve its
+        // CUDA F32 multiply-adds on both lobes before the final RGB byte round.
+        let offset = (i - self.start) as f32 + self.start_from_center;
+        let x = ((offset + 0.5) * self.inverse_scale).abs();
         if x < 1.0 {
-            ((1.5 * x - 2.5) * x) * x + 1.0
+            (1.5_f32.mul_add(x, -2.5) * x).mul_add(x, 1.0)
         } else if x < 2.0 {
-            ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0
+            (x - 5.0).mul_add(x, 8.0).mul_add(x, -4.0) * -0.5
         } else {
             0.0
         }
@@ -128,7 +132,8 @@ fn preprocess_rgb(
     let mut store = |x: usize, y: usize, values: [f32; 3]| {
         for c in 0..3 {
             let byte = (255.0 * values[c]).clamp(0.0, 255.0).round_ties_even();
-            let value = (byte / 255.0 - MEAN[c]) / STD[c];
+            // Torch's CUDA scalar division multiplies by the F32 reciprocal.
+            let value = (byte * (1.0 / 255.0) - MEAN[c]) / STD[c];
             let i = (c * PLANE + y * IMAGE_SIZE + x) * 4;
             output.as_mut()[i..i + 4].copy_from_slice(&value.to_le_bytes());
         }
@@ -221,6 +226,32 @@ mod tests {
             assert_eq!(read(2, y, 0), (1.0 - MEAN[2]) / STD[2]);
             assert_eq!(read(2, y, 223), -MEAN[2] / STD[2]);
             assert_eq!(read(1, y, 112), (128.0 / 255.0 - MEAN[1]) / STD[1]);
+        }
+    }
+
+    #[test]
+    fn bicubic_rounds_a_near_half_byte_after_both_axes() {
+        let account = host(2 << 20);
+        let gray = [102_u8, 213, 68, 179];
+        let output = preprocess_rgb(&account, gray.len(), 1, |x, _| {
+            [f32::from(gray[x]) / 255.0; 3]
+        })
+        .unwrap();
+        // The frozen CUDA bicubic filter gives 210.50003 at this location.
+        let i = (112 * IMAGE_SIZE + 87) * 4;
+        let red = f32::from_le_bytes(output.bytes()[i..i + 4].try_into().unwrap());
+        assert_eq!(red, (211.0 * (1.0 / 255.0) - MEAN[0]) / STD[0]);
+    }
+
+    #[test]
+    fn rounded_gray_bytes_use_the_cuda_scalar_reciprocal() {
+        let account = host(2 << 20);
+        let pixels =
+            preprocess_rgb(&account, 1, 1, |_, _| [0.0, 117.0 / 255.0, 106.0 / 255.0]).unwrap();
+        for (channel, byte) in [(1, 117.0_f32), (2, 106.0)] {
+            let start = channel * PLANE * 4;
+            let value = f32::from_le_bytes(pixels.bytes()[start..start + 4].try_into().unwrap());
+            assert_eq!(value, (byte * (1.0 / 255.0) - MEAN[channel]) / STD[channel]);
         }
     }
 }

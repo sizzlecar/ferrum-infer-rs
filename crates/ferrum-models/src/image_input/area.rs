@@ -51,8 +51,11 @@ pub(crate) fn centered_area_rgb(
                     }
                 }
             }
-            let area = ((y1 - y0) * (x1 - x0)) as f32;
-            store(y * width + x, sum.map(|v| v / area))?;
+            // RGB uses the scalar channel tail of ATen's adaptive average pool.
+            // Its per-axis divisions each round in F32.
+            let kh = (y1 - y0) as f32;
+            let kw = (x1 - x0) as f32;
+            store(y * width + x, sum.map(|v| v / kh / kw))?;
         }
     }
     Ok(())
@@ -64,4 +67,27 @@ fn bin_start(i: usize, src: usize, dst: usize) -> usize {
 }
 fn bin_end(i: usize, src: usize, dst: usize) -> usize {
     (((i as u128 + 1) * src as u128).div_ceil(dst as u128)) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgb_area_pool_rounds_each_axis_division() {
+        let mut result = [0.; 3];
+        centered_area_rgb(
+            3,
+            3,
+            1,
+            1,
+            |p| if p == 0 { [5.0 / 255.0; 3] } else { [0.; 3] },
+            |_, rgb| {
+                result = rgb;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(result, [((5.0_f32 / 255.0) / 3.0) / 3.0; 3]);
+    }
 }
