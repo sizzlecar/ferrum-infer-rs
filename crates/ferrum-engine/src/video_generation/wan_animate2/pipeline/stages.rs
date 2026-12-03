@@ -41,6 +41,7 @@ fn condition(
     cuda: &WanCudaComposition,
     assets: &WanAssets,
     options: WanPipelineOptions,
+    limits: ImageInputLimits,
     prepared: Prepared,
     request: &VideoGenerationRequest,
     cancelled: &Arc<AtomicBool>,
@@ -49,7 +50,6 @@ fn condition(
     let Prepared { media, init } = prepared;
     let host = &cuda.device.host;
     let motion = request.motion_control.as_ref();
-    let limits = ImageInputLimits::default();
     if cancelled.load(Ordering::Acquire) {
         return Ok(Outcome::Cancelled);
     }
@@ -69,7 +69,13 @@ fn condition(
         .and_then(|m| m.pose_prompt.as_deref())
         .filter(|p| *p != request.parameters.prompt)
     {
-        match cuda.encode_text(&assets.text, prompt, &init, lane, cancelled) {
+        let pose_init = ComponentInitializationConfig {
+            run_id: RunId::new(format!("{}.pose", init.run_id)).map_err(invalid)?,
+            transaction_id: TransactionId::new(format!("{}.pose", init.transaction_id))
+                .map_err(invalid)?,
+            ..init.clone()
+        };
+        match cuda.encode_text(&assets.text, prompt, &pose_init, lane, cancelled) {
             Err(e) if cancelled.load(Ordering::Acquire) && !e.has_retirement_owner() => {
                 return Ok(Outcome::Cancelled)
             }
@@ -225,6 +231,9 @@ fn advance(
         }
         result => result.map_err(fatal)?,
     };
+    if context.cancelled.load(Ordering::Acquire) {
+        return Ok(false);
+    }
     let noise = step
         .noise_state()
         .map(|state| cont.noise.draw(cuda, &context.init, lane, state))
@@ -240,7 +249,7 @@ fn advance(
         .map_err(invalid)?;
     let done = cont.is_complete();
     if done {
-        cont.cache = WanDitCache::off();
+        cont.cache.retire().map_err(fatal)?;
     }
     Ok(done)
 }
@@ -310,6 +319,7 @@ pub(super) fn build(
     options: WanPipelineOptions,
 ) -> VideoWorkerStages<Device, Prepared, ContextData, Stage> {
     let mut sequence = 0u64;
+    let image_limits = codec.config().image;
     let cond_cuda = cuda.clone();
     let cond_assets = assets.clone();
     let dit = assets.dit.clone();
@@ -352,7 +362,7 @@ pub(super) fn build(
         }),
         needs_auxiliary_model: Box::new(move |_| !options.retain_dit_between_requests),
         condition: Box::new(move |p, r, c, l| {
-            condition(&cond_cuda, &cond_assets, options, p, r, c, l)
+            condition(&cond_cuda, &cond_assets, options, image_limits, p, r, c, l)
         }),
         create_stage: Box::new(move |_| Ok(Stage(WanDit::new(dit.clone())))),
         batch_capacity: Box::new(|_, n, _| Ok(n == 1)),

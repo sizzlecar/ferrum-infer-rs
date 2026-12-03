@@ -96,7 +96,17 @@ impl WanDit {
         };
         for (index, slot) in self.weights.iter_mut().enumerate() {
             if slot.is_none() {
-                let plan = block::kv_from_input(index, grid).map_err(invalid)?;
+                // Static installation needs a placement for every required component.
+                // The pose forward references all twelve original projections.
+                let plan = block::forward_pose(
+                    index,
+                    grid,
+                    ContextLengths {
+                        image: 257,
+                        text: 512,
+                    },
+                )
+                .map_err(invalid)?;
                 let session = execution::open_layer(
                     cuda,
                     &self.checkpoint,
