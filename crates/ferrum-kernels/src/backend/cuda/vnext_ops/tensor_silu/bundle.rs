@@ -23,7 +23,7 @@ pub(super) struct RetainedFunctions {
     gqa_attention_function: CudaFunction,
     gqa_attention_f32_function: CudaFunction,
     spatial_functions: [CudaFunction; 3],
-    extended_spatial_functions: [CudaFunction; 3],
+    extended_spatial_functions: [CudaFunction; 4],
     spatial_matmul_functions: [CudaFunction; 3],
     philox_function: CudaFunction,
     philox_f32_function: CudaFunction,
@@ -200,8 +200,9 @@ impl RetainedFunctions {
                 module.load_function(spatial_extended::Kind::Attention.function()),
                 module.load_function(spatial_extended::Kind::Gather.function()),
                 module.load_function(spatial_extended::Kind::GroupMean.function()),
+                module.load_function(spatial_extended::TILED_ATTENTION_FN),
             ];
-            let [attention, gather, group_mean] = extended_spatial_functions;
+            let [attention, gather, group_mean, tiled_attention] = extended_spatial_functions;
             let extended_spatial_functions = [
                 attention.map_err(|e| {
                     CudaDeviceRuntimeError::driver("BF16 spatial attention function load", e)
@@ -211,6 +212,9 @@ impl RetainedFunctions {
                 })?,
                 group_mean.map_err(|e| {
                     CudaDeviceRuntimeError::driver("BF16 spatial group mean function load", e)
+                })?,
+                tiled_attention.map_err(|e| {
+                    CudaDeviceRuntimeError::driver("BF16 tiled spatial attention function load", e)
                 })?,
             ];
             let load_spatial_matmul = |name| {
@@ -629,8 +633,8 @@ impl RetainedFunctions {
         &self.philox_function
     }
 
-    pub(super) fn extended_spatial_function(&self, kind: spatial_extended::Kind) -> &CudaFunction {
-        &self.extended_spatial_functions[kind.index()]
+    pub(super) fn extended_spatial_function(&self, index: usize) -> &CudaFunction {
+        &self.extended_spatial_functions[index]
     }
 
     pub(super) fn spatial_function(&self, index: usize) -> &CudaFunction {

@@ -967,6 +967,114 @@ extern "C" __global__ void ferrum_vnext_channel_l2_norm_bf16(
 // spatial profile; it does not change structured attention's reduction.
 #define FERRUM_SPATIAL_SLOTS(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
 
+// For a 512-leaf dot tree, each warp handles 64 adjacent channels and
+// each lane handles one key. A warp reads consecutive BF16 keys instead of
+// striding across channel planes. The eight warp results are still adjacent
+// subtrees of precisely the same zero-padded FP32 dot product.
+static __device__ __forceinline__ float ferrum_spatial_tree8(const float (&x)[8]) {
+    return __fadd_rn(
+        __fadd_rn(__fadd_rn(x[0], x[1]), __fadd_rn(x[2], x[3])),
+        __fadd_rn(__fadd_rn(x[4], x[5]), __fadd_rn(x[6], x[7])));
+}
+
+extern "C" __global__ void ferrum_vnext_spatial_attention_tree512_bf16(
+    const uint16_t* qkv, uint16_t* output, uint64_t positions, uint32_t channels,
+    uint64_t spatial, uint32_t /*tree_width*/, float scale) {
+    extern __shared__ float scratch[];
+    const uint32_t lane = threadIdx.x % 32;
+    const uint32_t warp = threadIdx.x / 32;
+    const uint32_t first_channel = warp * 64;
+    // The launch already admits 512 floats. Partial dots occupy [0,256),
+    // followed by the two sets of weights and a per-query poison flag.
+    float* alpha = scratch + 256;
+    float* probability = alpha + 32;
+    float* invalid = probability + 32;
+    for (uint64_t pos = blockIdx.x; pos < positions; pos += gridDim.x) {
+        const uint64_t batch = pos / spatial;
+        const uint64_t query = pos % spatial;
+        const uint16_t* q = qkv + batch * 3 * channels * spatial;
+        const uint16_t* k = q + channels * spatial;
+        const uint16_t* v = k + channels * spatial;
+        float query_values[64];
+        #pragma unroll
+        for (uint32_t c = 0; c < 64; ++c) {
+            query_values[c] = first_channel + c < channels
+                ? ferrum_bf16_decode(q[(first_channel + c) * spatial + query]) : 0.0f;
+        }
+        float maximum = 0.0f, denominator = 0.0f;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        if (threadIdx.x == 0) *invalid = 0.0f;
+        for (uint64_t first_key = 0; first_key < spatial; first_key += 32) {
+            const uint64_t key = first_key + lane;
+            float dot = 0.0f;
+            if (key < spatial && first_channel < channels) {
+                float groups[8];
+                #pragma unroll
+                for (uint32_t group = 0; group < 8; ++group) {
+                    float product[8];
+                    #pragma unroll
+                    for (uint32_t i = 0; i < 8; ++i) {
+                        const uint32_t c = group * 8 + i;
+                        product[i] = first_channel + c < channels
+                            ? __fmul_rn(query_values[c], ferrum_bf16_decode(k[(first_channel + c) * spatial + key]))
+                            : 0.0f;
+                    }
+                    groups[group] = ferrum_spatial_tree8(product);
+                }
+                dot = ferrum_spatial_tree8(groups);
+            }
+            scratch[warp * 32 + lane] = dot;
+            __syncthreads();
+            if (warp == 0) {
+                float groups[8];
+                #pragma unroll
+                for (uint32_t i = 0; i < 8; ++i) groups[i] = scratch[i * 32 + lane];
+                scratch[lane] = __fmul_rn(ferrum_spatial_tree8(groups), scale);
+            }
+            __syncthreads();
+            const uint32_t count = static_cast<uint32_t>(min(static_cast<uint64_t>(32), spatial - first_key));
+            if (threadIdx.x == 0) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    const float score = scratch[i];
+                    if (!isfinite(score)) { *invalid = 1.0f; break; }
+                    if (first_key == 0 && i == 0) {
+                        maximum = score;
+                        denominator = 1.0f;
+                    } else {
+                        const float next = fmaxf(maximum, score);
+                        alpha[i] = expf(__fsub_rn(maximum, next));
+                        probability[i] = expf(__fsub_rn(score, next));
+                        denominator = __fadd_rn(__fmul_rn(denominator, alpha[i]), probability[i]);
+                        maximum = next;
+                    }
+                }
+            }
+            __syncthreads();
+            if (*invalid != 0.0f) break;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint64_t offset = threadIdx.x * spatial + first_key + i;
+                const float v0 = ferrum_bf16_decode(v[offset]);
+                const bool second = threadIdx.x + 256 < channels;
+                const float v1 = second ? ferrum_bf16_decode(v[offset + 256 * spatial]) : 0.0f;
+                if (first_key == 0 && i == 0) { acc0 = v0; acc1 = v1; }
+                else {
+                    acc0 = __fadd_rn(__fmul_rn(acc0, alpha[i]), __fmul_rn(probability[i], v0));
+                    acc1 = __fadd_rn(__fmul_rn(acc1, alpha[i]), __fmul_rn(probability[i], v1));
+                }
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) scratch[0] = *invalid != 0.0f ? 0.0f : __fdiv_rn(1.0f, denominator);
+        __syncthreads();
+        const uint64_t offset = (batch * channels + threadIdx.x) * spatial + query;
+        output[offset] = *invalid != 0.0f ? 0x7fc0U : ferrum_bf16_rne(__fmul_rn(acc0, scratch[0]));
+        if (threadIdx.x + 256 < channels) {
+            output[offset + 256 * spatial] = *invalid != 0.0f ? 0x7fc0U : ferrum_bf16_rne(__fmul_rn(acc1, scratch[0]));
+        }
+        __syncthreads();
+    }
+}
+
 extern "C" __global__ void ferrum_vnext_spatial_attention_bf16(
     const uint16_t* qkv, uint16_t* output, uint64_t positions,
     uint32_t channels, uint64_t spatial, uint32_t tree_width, float scale) {

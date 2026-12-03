@@ -13,19 +13,20 @@ use ferrum_runtime::{
 };
 use group_mean::NativeGroupMean;
 
+pub(super) const TILED_ATTENTION_FN: &str = "ferrum_vnext_spatial_attention_tree512_bf16";
 pub const ATTENTION_PROFILE_ID: &str = "cuda.ieee.spatial_attention.bf16.online_padded_pairwise.v1";
 pub const GATHER_PROFILE_ID: &str = "cuda.bitcopy.spatial_upsample_gather.bf16.v1";
 pub const GROUP_MEAN_PROFILE_ID: &str = "cuda.ieee.spatial_group_mean.bf16.ascending_f32.v1";
 pub const NUMERICAL_IDENTITY: &str = concat!(
     "attention=single-head-full-spatial;QKV[N,3C,H,W];Y[N,C,H,W];C=1..2048;",
-    "256-threads;8-Q-and-accumulator-scalar-slots-per-thread;",
+    "256-threads;tree512-spatial>=32:32-key-tiles-with-8-channel-subtrees;otherwise-8-scalar-slots;",
     "FP32-dot-zero-padded-nextpow2-adjacent-tree;scale-mul-rn;ascending-key-online;",
     "first:m=score,l=1,acc=V;later:m=max(m,score);a=expf(sub_rn(old,m));",
     "p=expf(sub_rn(score,m));l=add_rn(mul_rn(l,a),p);",
     "acc=add_rn(mul_rn(acc,a),mul_rn(p,V));Y=B(mul_rn(acc,div_rn(1,l)));",
     "nonfinite-score=whole-query-NaN;V=IEEE-per-channel;NaN-class-only;",
     "no-global-scratch-or-S-squared-storage;dynamic-shared=4*nextpow2(C);",
-    "static-shared=6-floats+one-u32-with-target-padding;",
+    "static-shared=none-for-key-tiles;otherwise-6-floats+one-u32-with-target-padding;",
     "finite-path-nominal-logical-work-from-geometry;not-hardware-FLOPs;",
     "general-expf-not-qualified-by-BF16-SiLU-evidence;no-Torch-bitwise-or-throughput-claim;",
     "gather=opaque-u16-copy;tile<=64;by-value-initialized-metadata;NoAlias"
@@ -244,13 +245,24 @@ impl SpatialProvider {
         )?;
         let kernels = Arc::clone(&self.kernels);
         let kind = self.kind;
+        // A distinct CUDA entry keeps the original register count and occupancy
+        // for other channel trees and short rows.
+        let (function_name, function_index) = match shape.native {
+            NativeShape::Attention {
+                tree_width: 512,
+                spatial: 32..,
+                ..
+            } => (TILED_ATTENTION_FN, 3),
+            _ => (kind.function(), kind.index()),
+        };
         CudaDeviceCommand::operation(
-            kind.function(),
+            function_name,
             vec![input, output],
             move |stream, regions| {
                 let input = regions[0].device_ptr();
                 let output = regions[1].device_ptr();
-                let mut launch = stream.launch_builder(kernels.extended_spatial_function(kind));
+                let mut launch =
+                    stream.launch_builder(kernels.extended_spatial_function(function_index));
                 launch.arg(&input).arg(&output);
                 let config = match &shape.native {
                     NativeShape::Attention {

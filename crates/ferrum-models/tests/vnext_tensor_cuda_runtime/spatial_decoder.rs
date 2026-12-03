@@ -37,6 +37,10 @@ const SELECTED: [CudaTensorOperation; 3] = [
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "probe", rename_all = "snake_case")]
 enum Probe {
+    TiledAttention {
+        channels: u64,
+        keys: u64,
+    },
     OddChannels,
     AlternatingRows,
     Padding,
@@ -55,6 +59,9 @@ fn spec(d: &[u64]) -> ProgramTensorSpec {
 }
 impl Probe {
     fn inputs(self) -> BTreeMap<ProgramValueId, ProgramTensorSpec> {
+        if let Self::TiledAttention { channels, keys } = self {
+            return BTreeMap::from([(id(WIDE), spec(&[2, 3 * channels, 1, keys]))]);
+        }
         if let Self::ChannelNorm {
             channels,
             batch,
@@ -83,6 +90,9 @@ impl Probe {
             .collect()
     }
     fn outputs(self) -> Vec<(&'static str, ProgramTensorSpec)> {
+        if let Self::TiledAttention { channels, keys } = self {
+            return vec![(WIDE_OUT, spec(&[2, channels, 1, keys]))];
+        }
         if let Self::ChannelNorm {
             channels,
             batch,
@@ -106,6 +116,9 @@ impl Probe {
         }
     }
     fn operations(self) -> Vec<&'static str> {
+        if matches!(self, Self::TiledAttention { .. }) {
+            return vec![SPATIAL_ATTENTION_BF16_OPERATION_ID];
+        }
         if matches!(self, Self::ChannelNorm { .. }) {
             return vec![CHANNEL_L2_NORM_IMAGE_BF16_OPERATION_ID];
         }
@@ -136,6 +149,15 @@ impl Probe {
                 SemanticValue::Rational(CanonicalRational::new(1, 1).unwrap()),
             )])
         };
+        if matches!(self, Self::TiledAttention { .. }) {
+            return vec![node(
+                "attention",
+                SPATIAL_ATTENTION_BF16_OPERATION_ID,
+                &[WIDE],
+                WIDE_OUT,
+                scale(),
+            )];
+        }
         if matches!(self, Self::ChannelNorm { .. }) {
             return vec![node(
                 "norm",
@@ -352,6 +374,13 @@ fn prepared(
     BTreeMap<&'static str, Vec<u16>>,
     BTreeMap<&'static str, Vec<u16>>,
 ) {
+    if let Probe::TiledAttention { channels, keys } = c {
+        let (qkv, output) = tiled_attention(channels as usize, keys as usize);
+        return (
+            BTreeMap::from([(WIDE, qkv)]),
+            BTreeMap::from([(WIDE_OUT, output)]),
+        );
+    }
     if let Probe::ChannelNorm {
         channels,
         batch,
@@ -435,22 +464,62 @@ fn prepared(
         ]),
     )
 }
-fn check(bytes: &[u8], expected: &[u16]) {
-    assert_eq!(bytes.len(), 2 * expected.len());
-    for (i, (pair, expected)) in bytes.chunks_exact(2).zip(expected).enumerate() {
-        assert_eq!(
-            u16::from_le_bytes([pair[0], pair[1]]),
-            *expected,
-            "element {i}"
-        );
+fn tiled_attention(channels: usize, keys: usize) -> (Vec<u16>, Vec<u16>) {
+    use half::bf16;
+
+    let mut qkv = vec![0; 3 * channels * keys];
+    let mut expected = vec![0; channels * keys];
+    let last = keys - 1;
+    // The last key's first four dot leaves are [2^24, 1, 1, -2^24].
+    // The adjacent tree gives one; an ascending linear sum gives zero.
+    // The final real channel contributes one more, including in a partial warp.
+    for (channel, q, k) in [
+        (0, 4096., 4096.),
+        (1, 1., 1.),
+        (2, 1., 1.),
+        (3, 4096., -4096.),
+        (channels - 1, 1., 1.),
+    ] {
+        qkv[channel * keys..(channel + 1) * keys].fill(bf16::from_f32(q).to_bits());
+        qkv[channel * keys + 1] = 0;
+        qkv[(channels + channel) * keys + last] = bf16::from_f32(k).to_bits();
     }
+    qkv[0] = bf16::NAN.to_bits();
+    for c in 0..channels {
+        let value = if c % 2 == 0 { 1. } else { -1. };
+        qkv[(2 * channels + c) * keys + last] = bf16::from_f32(value).to_bits();
+        for q in 0..keys {
+            let score: f32 = if q == 1 { 0. } else { 2. };
+            expected[c * keys + q] = if q == 0 || c == 0 {
+                0x7fc0
+            } else {
+                bf16::from_f32(value / (1. + last as f32 * (-score).exp())).to_bits()
+            };
+        }
+    }
+    // One nonfinite value affects only its channel, a nonfinite score affects its whole query.
+    qkv[2 * channels * keys] = 0x7fc0;
+    // The second batch poisons its last key, after earlier tiles have accumulated.
+    let batch_stride = qkv.len();
+    qkv.extend_from_within(..);
+    qkv[batch_stride + channels * keys + last] = 0x7fc0;
+    expected.resize(2 * expected.len(), 0x7fc0);
+    (qkv, expected)
 }
 
 fn check_probe(c: Probe, bytes: &[u8], expected: &[u16]) {
-    if matches!(c, Probe::ChannelNorm { .. }) {
-        channel_norm::check(bytes, expected);
-    } else {
-        check(bytes, expected);
+    let numeric = matches!(c, Probe::ChannelNorm { .. } | Probe::TiledAttention { .. });
+    assert_eq!(bytes.len(), 2 * expected.len());
+    for (i, (pair, &expected)) in bytes.chunks_exact(2).zip(expected).enumerate() {
+        let actual = u16::from_le_bytes([pair[0], pair[1]]);
+        if numeric && expected & 0x7fff > 0x7f80 {
+            assert!(
+                actual & 0x7fff > 0x7f80,
+                "element {i} expected NaN, got {actual:04x}"
+            );
+        } else {
+            assert_eq!(actual, expected, "element {i}");
+        }
     }
 }
 
@@ -599,6 +668,8 @@ fn execute_probe(c: Probe, cudnn: Option<&CudaCudnnConfig>) {
     assert_eq!(host.usage().unwrap().committed_bytes(), output_bytes);
     let name = if matches!(c, Probe::Padding) {
         IMPLICIT
+    } else if matches!(c, Probe::TiledAttention { .. }) {
+        WIDE_OUT
     } else if matches!(c, Probe::ChannelNorm { .. }) {
         NORM_OUT
     } else {
@@ -628,6 +699,14 @@ fn execute_probe(c: Probe, cudnn: Option<&CudaCudnnConfig>) {
     drop(retained);
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
     assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
+}
+
+#[test]
+#[ignore = "requires exclusive CUDA; exercises the managed spatial attention provider"]
+fn managed_cuda_spatial_attention_tree_and_partial_key_tile() {
+    for (channels, keys) in [(257, 33), (384, 64), (511, 65), (512, 35)] {
+        execute_probe(Probe::TiledAttention { channels, keys }, None);
+    }
 }
 
 #[test]
