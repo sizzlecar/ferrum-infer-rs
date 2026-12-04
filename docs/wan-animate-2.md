@@ -99,7 +99,7 @@ The default geometry is 480 × 832 at 24 fps for 81 frames. Width and height mus
 
 With BF16 SDPA on the RTX 5090, CLI and HTTP produced byte-identical H.264/AAC files for each of the three geometries and for an eight-frame continuation. All frames decoded. After the stereo sample-ordering fix, every AAC packet matched an independent encoding of the same driving-audio interval, including all 17 packets in the continuation. Peak CLI RSS was 8.48 GiB for 480 × 832 × 81 frames and 25.53 GiB for 1024 × 576 × 121 frames.
 
-On one RTX 5090, two public requests each used a character image, a prompt and a 10-second driving video to generate 121 frames at 1024 × 576. With the pinned CPU pose cache and 32 MiB neutral motion cache, Ferrum took **191.27 s and 198.84 s** from SDK submission to the last MP4 byte. ComfyUI took **190.02 s and 189.00 s**, including downloading the same HTTPS inputs and uploading them to its local API. Both used the same weights, Sage attention, ten sampling steps and a separate warmup. In a further run with the same cache and two concurrent reference downloads per job, Ferrum took 193.46 s and 189.82 s. The MP4 bytes matched the earlier Ferrum outputs for both inputs. Each input was measured once per configuration. [Qualification log](goal-wan-animate-2-5090.zh.md)
+On one RTX 5090, two public requests each used a character image, a prompt and a 10-second driving video to generate 121 frames at 1024 × 576. With compact UMT5 transfers, a 32 MiB neutral motion cache and two concurrent reference downloads, Ferrum took **184.84 s and 187.24 s** from SDK submission to the last byte of the retained MP4. The same Ferrum executable with expanded transfers took 193.80 s and 189.77 s and produced identical MP4 files. ComfyUI took **190.02 s and 189.00 s**, including fetching the same HTTPS inputs and uploading them to its local API. Both engines used the same weights, Sage attention, ten sampling steps and a separate warmup. In the compact runs the object store confirmed publication 185.49 s and 187.57 s after SDK submission. Each input was measured once per configuration. [Qualification log](goal-wan-animate-2-5090.zh.md)
 
 To declare another geometry, add a `geometry_profiles` entry. Other geometries use `inference`. The server sizes its shared host registration budget for the largest declared CPU pose cache. Each request allocates its own cache as it runs. DiT attention, LCM steps and shift apply to every geometry.
 
@@ -143,7 +143,7 @@ Install `openai==2.41.1`. Set `FERRUM_BASE_URL` to the Ferrum service URL includ
 
 For SDK submissions and JSON submissions with remote references, Ferrum reads the request body, checks the model parameters and capacity, and persists a `queued` job before retrieving the media. Use the returned ID to poll or cancel immediately. The job enters `in_progress` after media validation and admission to the inference queue. A reference download or probe failure appears on that same job. The HTTP status for an accepted SDK request is 200. The JSON endpoint returns 202.
 
-Set `REFERENCE_IMAGE_URL` to an HTTPS URL for a character image and `DRIVING_VIDEO_URL` to an HTTPS URL for a driving video, for example `https://media.example.com/character.png` and `https://media.example.com/driving.mp4` on your own media host. Ferrum downloads both inputs. The example uses a 10-second driving clip from the beginning and the 1024 × 576 landscape profile at 24 fps on the 5090. Wan includes both endpoints of a five-second interval, giving 121 output frames.
+Set `REFERENCE_IMAGE_URL` to an HTTPS URL for a character image and `DRIVING_VIDEO_URL` to an HTTPS URL for a driving video, for example `https://media.example.com/character.png` and `https://media.example.com/driving.mp4` on your own media host. Ferrum downloads both inputs. The example uses a 10-second driving clip from the beginning and the 1024 × 576 landscape profile at 24 fps on the 5090. Wan includes both endpoints of a five-second interval, giving 121 output frames. The example assumes S3 delivery is configured and prints the download link as soon as it appears.
 
 ```python
 import os
@@ -179,16 +179,27 @@ with OpenAI(
     if job.status != "completed":
         raise RuntimeError(f"Job {job.id} ended with {job.status}: {job.error}")
 
-    delivery_url = job.to_dict().get("url")
-    if delivery_url:
-        print("Video URL", delivery_url)
-    with client.videos.with_streaming_response.download_content(job.id) as content:
-        content.stream_to_file("result.mp4")
+    publication_deadline = time.monotonic() + 60
+    while not (delivery_url := job.to_dict().get("url")):
+        if time.monotonic() >= publication_deadline:
+            raise TimeoutError(f"Video {job.id} is ready locally. Its S3 link is still pending.")
+        time.sleep(1)
+        job = client.videos.retrieve(job.id)
+    print("Video URL", delivery_url)
 ```
 
 SDK 2.41.1 processes the named `input_reference` argument as a file upload. Putting the image URL object in `extra_body` sends the `input_reference[image_url]` multipart field. Use the served Wan model ID and one of its supported geometries. The SDK's Sora model, size and duration literals describe OpenAI's hosted service.
 
 Ferrum retains the encoded MP4 locally before publishing it to S3. After publication, the completed job includes the S3 download link in its top-level `url`. If object storage is temporarily unavailable, the job can still complete and the SDK can download the retained bytes using the authenticated `GET /v1/videos/{id}/content` route. The server retries publication in the background while the artifact is retained. Retrieve the same job after publication to obtain its download link.
+
+For a local MP4, use the following block inside the client context once the job reaches `completed`. It also works on servers without S3.
+
+```python
+with client.videos.with_streaming_response.download_content(job.id) as content:
+    content.stream_to_file("result.mp4")
+```
+
+To time the S3 path in `video_job_bench`, pass `--published-video-origin https://media.example.com`. The report records when the client first observed completion, when it first received the link, and when it finished downloading the object. The default benchmark downloads the retained MP4 through the authenticated API.
 
 To trace a submission in production, include `ferrum_video_jobs=info` in the service's `RUST_LOG` filter. Set `JOB_ID` to the ID returned by `videos.create` and query the service journal.
 

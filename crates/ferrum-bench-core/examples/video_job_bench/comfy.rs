@@ -197,7 +197,9 @@ impl Workflow {
                         .append_pair("type", "output")
                         .append_pair("filename", filename)
                         .append_pair("subfolder", subfolder);
-                    return client.download_from(url, output, start, observation).await;
+                    return client
+                        .download_from(client.http.get(url), output, start, observation)
+                        .await;
                 }
             }
             tokio::time::sleep(client.poll_interval).await;

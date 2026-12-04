@@ -27,6 +27,10 @@ struct Arguments {
     /// Server origin, without /v1/videos.
     #[arg(long)]
     base_url: String,
+    /// Time Ferrum delivery through the job's published URL at this HTTP(S) origin.
+    #[arg(long, conflicts_with_all = ["comfy_workflow", "lifecycle_plan"])]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    published_video_origin: Option<String>,
     /// Ordered request JSON files. The same sequence is replayed in every cell.
     #[arg(long, required = true)]
     request_json: Vec<PathBuf>,

@@ -3,8 +3,12 @@ use clap::Parser;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) async fn mock(
-    replies: Vec<(&'static str, &'static str, Duration)>,
+    replies: Vec<(&'static str, impl Into<String>, Duration)>,
 ) -> (Client, tokio::task::JoinHandle<Vec<String>>) {
+    let replies: Vec<_> = replies
+        .into_iter()
+        .map(|(status, body, delay)| (status, body.into(), delay))
+        .collect();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = Url::parse(&format!(
         "http://{}/v1/videos",
@@ -54,6 +58,7 @@ pub(super) async fn mock(
         http: reqwest::Client::new(),
         media_http: reqwest::Client::new(),
         endpoint,
+        published_video_origin: None,
         poll_interval: Duration::from_millis(1),
         timeout: Duration::from_secs(2),
         json_limit: 4096,
@@ -177,6 +182,132 @@ async fn follows_one_job_and_times_complete_download_separately() {
             "GET /v1/videos/job_1/content HTTP/1.1"
         ]
     );
+}
+
+#[tokio::test]
+async fn published_delivery_polls_the_completed_job_and_downloads_without_api_credentials() {
+    use tokio::io::AsyncBufReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let signed_path = "/out.mp4?signature=test-only";
+    let cdn = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut lines = tokio::io::BufReader::new(&mut socket).lines();
+        assert_eq!(
+            lines.next_line().await.unwrap().unwrap(),
+            format!("GET {signed_path} HTTP/1.1")
+        );
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.is_empty() {
+                break;
+            }
+            assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
+        }
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nvideo")
+            .await
+            .unwrap();
+    });
+    let completed = serde_json::json!({"id": "job_1", "status": "completed"});
+    let mut published = completed.clone();
+    published["url"] = Value::String(format!("{origin}{signed_path}"));
+    let (api, server) = mock(vec![
+        ("200 OK", completed.to_string(), Duration::ZERO),
+        ("200 OK", published.to_string(), Duration::ZERO),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token");
+    std::fs::write(&token, "inference-api-only").unwrap();
+    let arguments = Arguments::parse_from([
+        "video-job-bench",
+        "--base-url",
+        &api.endpoint.origin().ascii_serialization(),
+        "--published-video-origin",
+        &origin,
+        "--request-json",
+        "request",
+        "--server-config",
+        "config",
+        "--provenance",
+        "provenance",
+        "--output",
+        "results",
+        "--poll-interval-ms",
+        "1",
+        "--bearer-token-file",
+        token.to_str().unwrap(),
+    ]);
+    let client = Client::new(&arguments).await.unwrap();
+    let out = dir.path().join("video.mp4");
+    let observed = client
+        .request(&request(), out.clone(), 0, 0, Instant::now())
+        .await;
+    assert!(observed.error.is_none(), "{:?}", observed.error);
+    assert_eq!(std::fs::read(out).unwrap(), b"video");
+    let url_ready = observed.published_url_observed_seconds.unwrap();
+    assert!(observed.terminal_observed_seconds.unwrap() < url_ready);
+    assert!(url_ready <= observed.artifact_received_seconds.unwrap());
+    assert!(!observed.last_job.unwrap().to_string().contains("test-only"));
+    assert_eq!(
+        server.await.unwrap(),
+        ["POST /v1/videos HTTP/1.1", "GET /v1/videos/job_1 HTTP/1.1"]
+    );
+    cdn.await.unwrap();
+}
+
+#[tokio::test]
+async fn published_delivery_rejects_an_unexpected_origin_without_fetching_it() {
+    let (mut client, server) = mock(vec![(
+        "200 OK", r#"{"id":"job_1","status":"completed","url":"https://other.example/out?signature=test-only"}"#,
+        Duration::ZERO,
+    )]).await;
+    client.published_video_origin = Some(http_origin("https://delivery.example").unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("video.mp4");
+    let observed = client
+        .request(&request(), out.clone(), 0, 0, Instant::now())
+        .await;
+    assert!(observed
+        .error
+        .unwrap()
+        .contains("configured delivery origin"));
+    assert!(!observed.remote_terminal_unknown);
+    assert!(
+        !std::fs::read_to_string(out.with_extension("submission.json"))
+            .unwrap()
+            .contains("signature")
+    );
+    assert_eq!(server.await.unwrap(), ["POST /v1/videos HTTP/1.1"]);
+}
+
+#[tokio::test]
+async fn publication_timeout_preserves_the_completed_job() {
+    let (mut client, server) = mock(vec![(
+        "200 OK",
+        r#"{"id":"job_1","status":"completed","url":null}"#,
+        Duration::ZERO,
+    )])
+    .await;
+    client.published_video_origin = Some(http_origin("https://delivery.example").unwrap());
+    client.cancel_on_timeout = true;
+    client.timeout = Duration::from_millis(100);
+    client.poll_interval = Duration::from_secs(10);
+    let dir = tempfile::tempdir().unwrap();
+    let observed = client
+        .request(
+            &request(),
+            dir.path().join("video.mp4"),
+            0,
+            0,
+            Instant::now(),
+        )
+        .await;
+    assert!(observed.error.unwrap().contains("published URL"));
+    assert!(observed.terminal_observed_seconds.is_some());
+    assert!(observed.cancellation.is_none());
+    assert!(!observed.remote_terminal_unknown);
+    assert_eq!(server.await.unwrap(), ["POST /v1/videos HTTP/1.1"]);
 }
 
 #[tokio::test]
