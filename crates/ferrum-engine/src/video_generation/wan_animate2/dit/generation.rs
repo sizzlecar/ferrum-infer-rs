@@ -12,7 +12,7 @@ pub(super) struct GenerationWindow<'a> {
     pub(super) cuda: &'a WanCudaComposition,
     pub(super) rotary: &'a WanWindowRotary,
     pub(super) init: &'a ComponentInitializationConfig,
-    pub(super) context: &'a WanProjectedContext,
+    pub(super) context: &'a WanDitContext,
     pub(super) grid: WanPatchGrid,
     pub(super) time: &'a [bf16],
     pub(super) head_time: &'a [bf16],
@@ -46,13 +46,13 @@ impl Layer {
         let spec = WanBlockSpec::generation(
             index,
             window.grid,
-            window.context.lengths,
+            window.context.generation.lengths,
             pose,
             window.reference_strength,
         )
         .resident(dit.attention)
         .with_generation_state();
-        let spec = if window.cuda.retain_projected_context {
+        let spec = if window.context.retain_projected_context {
             spec.with_retained_generation_context()
         } else {
             spec
@@ -198,8 +198,8 @@ impl GenerationResidual {
                 window.rotary,
                 None,
                 window.time,
-                (!window.cuda.retain_projected_context || index == 0)
-                    .then(|| window.context.bytes.clone()),
+                (!window.context.retain_projected_context || index == 0)
+                    .then(|| window.context.generation.bytes.clone()),
                 kv,
                 window.pose_strength,
             )
@@ -210,7 +210,7 @@ impl GenerationResidual {
             Destination::Head(head::VelocityHead::open(dit, window)?)
         };
         let forward_context =
-            window.cuda.retain_projected_context && matches!(&next, Destination::Block(_));
+            window.context.retain_projected_context && matches!(&next, Destination::Block(_));
         let (request, state) = next.port();
         let mapping = |source, destination| -> Result<TensorRequestStateMapping> {
             Ok(TensorRequestStateMapping {

@@ -268,6 +268,7 @@ mod tests {
             );
             assert_eq!(options.retain_dit_between_requests, resident);
             let landscape = (w, h, f) == (1024, 576, 121);
+            assert_eq!(options.retain_projected_context, landscape);
             assert_eq!(
                 options.neutral_motion_cache_bytes,
                 if landscape { 32 << 20 } else { 0 }

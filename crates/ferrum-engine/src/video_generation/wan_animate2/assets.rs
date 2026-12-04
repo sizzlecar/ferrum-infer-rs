@@ -300,6 +300,7 @@ struct WanGeometryProfile {
     vae_decode_spatial_attention: Option<ferrum_types::SpatialAttentionProfile>,
     reuse_worker_for_vae_encode: Option<bool>,
     neutral_motion_cache_bytes: Option<usize>,
+    retain_projected_context: Option<bool>,
     overlap_driving_audio_with_denoising: Option<bool>,
     reuse_worker_for_vae_decode: Option<bool>,
     context_window: Option<ferrum_models::wan::animate2::sampling::WanContextWindow>,
@@ -330,6 +331,9 @@ impl WanGeometryProfile {
         options.reuse_worker_for_vae_encode = self
             .reuse_worker_for_vae_encode
             .unwrap_or(options.reuse_worker_for_vae_encode);
+        options.retain_projected_context = self
+            .retain_projected_context
+            .unwrap_or(options.retain_projected_context);
         options.neutral_motion_cache_bytes = self
             .neutral_motion_cache_bytes
             .unwrap_or(options.neutral_motion_cache_bytes);
@@ -518,6 +522,23 @@ mod pin_tests {
             serde_json::from_str(r#"{"retain_projected_context":true}"#).unwrap();
         assert!(retained.retain_projected_context);
         retained.validate().unwrap();
+        let profiles: WanGeometryProfiles = serde_json::from_value(serde_json::json!([
+            {"width":32,"height":48,"num_frames":5,"pose_cache":{"store":"off"},"retain_dit_between_requests":false,"retain_projected_context":true},
+            {"width":48,"height":32,"num_frames":5,"pose_cache":{"store":"off"},"retain_dit_between_requests":false,"retain_projected_context":false},
+            {"width":48,"height":48,"num_frames":5,"pose_cache":{"store":"off"},"retain_dit_between_requests":false}
+        ])).unwrap();
+        for base in [original, retained] {
+            assert!(profiles.select(base, 32, 48, 5).retain_projected_context);
+            assert!(!profiles.select(base, 48, 32, 5).retain_projected_context);
+            assert_eq!(
+                profiles.select(base, 48, 48, 5).retain_projected_context,
+                base.retain_projected_context
+            );
+            assert_eq!(
+                profiles.select(base, 64, 64, 5).retain_projected_context,
+                base.retain_projected_context
+            );
+        }
     }
 
     #[test]

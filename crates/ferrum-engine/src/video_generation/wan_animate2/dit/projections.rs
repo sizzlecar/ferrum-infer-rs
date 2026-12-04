@@ -204,6 +204,7 @@ impl WanDit {
             generation,
             pose,
             pose_identity,
+            retain_projected_context: false,
         })
     }
 

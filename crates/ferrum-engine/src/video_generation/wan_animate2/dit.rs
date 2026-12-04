@@ -55,7 +55,16 @@ pub struct WanDitContext {
     generation: WanProjectedContext,
     pose: WanProjectedContext,
     pose_identity: [u8; 32],
+    retain_projected_context: bool,
 }
+
+impl WanDitContext {
+    pub(super) fn with_retained_generation_context(mut self, retain: bool) -> Self {
+        self.retain_projected_context = retain;
+        self
+    }
+}
+
 pub struct WanDitPoseWindow<'a> {
     pub windowed: bool,
     /// Actual pose indices after static-window and causal-anchor selection.
@@ -353,7 +362,7 @@ impl WanDit {
             cuda,
             rotary: &rotary,
             init,
-            context: &context.generation,
+            context,
             grid: g,
             time: gen_time,
             head_time: io::bf16_values(&head_time).map_err(invalid)?,
