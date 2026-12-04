@@ -36,6 +36,8 @@ cargo run --locked -p ferrum-native-ops-builder --example release_cuda_native --
   --expected-catalog /absolute/path/to/new-sage-catalog.json
 ```
 
+Set `inference.umt5_weight_storage` to `compact_fp8` to upload each UMT5 projection's original FP8 codes and its 256 scaled F32 values. CUDA expands one matrix into an admitted F32 tensor for the existing F32 projection. The default `expanded_f32` expands the matrix on the host. Both modes apply to positive and pose prompts in `ferrum run` and `ferrum serve`.
+
 Set `inference.attention` to `sage_dense_v1` for the Sage build. Self-attention and text cross-attention use Sage. Image cross-attention uses BF16 SDPA in both profiles. The default keeps each feed-forward projection in one graph node. The CUDA W8 provider reuses a workspace across at most 4096 rows per launch. Setting `inference.feed_forward_chunk_rows` also partitions the graph and can increase step memory on long clips.
 
 For fused INT8 projection output, build with `cuda-cutlass-int8-fused-output` and set `inference.convrot_output_policy` to `cutlass_fused` in the shared run/serve configuration. The SM120 package must bind the biased W8 and GELU-biased W8 operations to the current implementation. This mode writes the scaled BF16 result directly from GEMM and reuses scratch across 4096-row tiles and their remainder. The default `separate` uses the original epilogue. The `auto` policy selects fusion when the build contains both matching bindings.

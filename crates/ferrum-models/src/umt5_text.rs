@@ -10,7 +10,7 @@ pub use tokenizer::{Umt5TextInput, Umt5Tokenizer};
 mod forward_source;
 pub use forward_source::Umt5EncoderInput;
 mod forward;
-pub use forward::Umt5LayerPlan;
+pub use forward::{Umt5LayerPlan, Umt5WeightStorage};
 
 const XXL: EncoderShape = EncoderShape {
     layers: 24,

@@ -155,9 +155,10 @@ fn condition_inputs(
         return Ok(Outcome::Cancelled);
     }
     let mut stage_start = Instant::now();
-    let text = match cuda.encode_text(
+    let text = match cuda.encode_text_with_storage(
         assets.text_encoder(),
         &request.parameters.prompt,
+        options.umt5_weight_storage,
         &init,
         lane,
         cancelled,
@@ -177,7 +178,14 @@ fn condition_inputs(
         .and_then(|m| m.pose_prompt.as_deref())
         .filter(|p| *p != request.parameters.prompt)
     {
-        match cuda.encode_text(assets.text_encoder(), prompt, &pose_init, lane, cancelled) {
+        match cuda.encode_text_with_storage(
+            assets.text_encoder(),
+            prompt,
+            options.umt5_weight_storage,
+            &pose_init,
+            lane,
+            cancelled,
+        ) {
             Err(e) if cancelled.load(Ordering::Acquire) && !e.has_retirement_owner() => {
                 return Ok(Outcome::Cancelled)
             }

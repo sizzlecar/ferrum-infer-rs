@@ -43,6 +43,7 @@ pub(super) struct RetainedFunctions {
     packed_swiglu_bf16_function: CudaFunction,
     row_selected_rms_modulation_bf16_function: CudaFunction,
     gelu_f32_function: CudaFunction,
+    byte_lookup_f32_function: CudaFunction,
     reshape_copy_f32_function: CudaFunction,
     row_scatter_f32_function: CudaFunction,
     channelwise_f32_function: CudaFunction,
@@ -361,6 +362,9 @@ impl RetainedFunctions {
             let gelu_f32_function = module
                 .load_function(gelu_f32::FUNCTION)
                 .map_err(|e| CudaDeviceRuntimeError::driver("F32 GELU function load", e))?;
+            let byte_lookup_f32_function = module
+                .load_function(byte_lookup_f32::FUNCTION)
+                .map_err(|e| CudaDeviceRuntimeError::driver("byte lookup function load", e))?;
             let reshape_copy_f32_function = module
                 .load_function(reshape_copy_f32::FUNCTION)
                 .map_err(|e| CudaDeviceRuntimeError::driver("F32 reshape function load", e))?;
@@ -428,6 +432,7 @@ impl RetainedFunctions {
                 packed_swiglu_bf16_function,
                 row_selected_rms_modulation_bf16_function,
                 gelu_f32_function,
+                byte_lookup_f32_function,
                 reshape_copy_f32_function,
                 row_scatter_f32_function,
                 channelwise_f32_function,
@@ -472,6 +477,7 @@ impl RetainedFunctions {
             packed_swiglu_bf16_function,
             row_selected_rms_modulation_bf16_function,
             gelu_f32_function,
+            byte_lookup_f32_function,
             reshape_copy_f32_function,
             row_scatter_f32_function,
             channelwise_f32_function,
@@ -526,6 +532,7 @@ impl RetainedFunctions {
             packed_swiglu_bf16_function,
             row_selected_rms_modulation_bf16_function,
             gelu_f32_function,
+            byte_lookup_f32_function,
             reshape_copy_f32_function,
             row_scatter_f32_function,
             channelwise_f32_function,
@@ -596,6 +603,9 @@ impl RetainedFunctions {
     }
     pub(super) fn gelu_f32_function(&self) -> &CudaFunction {
         &self.gelu_f32_function
+    }
+    pub(super) fn byte_lookup_f32_function(&self) -> &CudaFunction {
+        &self.byte_lookup_f32_function
     }
     pub(super) fn reshape_copy_f32_function(&self) -> &CudaFunction {
         &self.reshape_copy_f32_function

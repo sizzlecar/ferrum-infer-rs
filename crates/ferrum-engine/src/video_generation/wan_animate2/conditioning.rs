@@ -8,7 +8,7 @@ use ferrum_execution::{
 use ferrum_kernels::backend::cuda::vnext_runtime::CudaDeviceRuntime;
 use ferrum_models::{
     clip_vision::{ClipVisionCheckpoint, ClipVisionConfig, ClipVisionFamily},
-    umt5_text::Umt5XxlCheckpoint,
+    umt5_text::{Umt5WeightStorage, Umt5XxlCheckpoint},
     video_input::VideoColorFrame,
 };
 use ferrum_quantization::SafetensorsArchive;
@@ -55,7 +55,8 @@ pub(super) struct EncoderPlans {
     // bound compiled metadata across requests. Weights retire after each use.
     clip: std::sync::Mutex<Option<CompiledEncoder>>,
     text: std::sync::Mutex<
-        [Option<(u64, CompiledEncoder)>; ferrum_models::umt5_text::Umt5LayerPlan::LAYERS],
+        [Option<((u64, Umt5WeightStorage), CompiledEncoder)>;
+            ferrum_models::umt5_text::Umt5LayerPlan::LAYERS],
     >,
 }
 
@@ -138,6 +139,25 @@ impl WanCudaComposition {
         lane: &mut TensorSerialActor<CudaDeviceRuntime>,
         cancelled: &AtomicBool,
     ) -> Result<(usize, ManagedHostBytes), ConditioningFailure> {
+        self.encode_text_with_storage(
+            checkpoint,
+            prompt,
+            Umt5WeightStorage::default(),
+            init,
+            lane,
+            cancelled,
+        )
+    }
+
+    pub(super) fn encode_text_with_storage(
+        &self,
+        checkpoint: &Arc<Umt5XxlCheckpoint>,
+        prompt: &str,
+        storage: Umt5WeightStorage,
+        init: &ComponentInitializationConfig,
+        lane: &mut TensorSerialActor<CudaDeviceRuntime>,
+        cancelled: &AtomicBool,
+    ) -> Result<(usize, ManagedHostBytes), ConditioningFailure> {
         let host = &self.device.host;
         let checkpoint = checkpoint
             .materialization_view()
@@ -146,40 +166,45 @@ impl WanCudaComposition {
             .tokenizer()
             .encode_text(prompt)
             .map_err(|e| prep("UMT5 tokenizer", e))?;
-        let hidden = checkpoint.forward_layers(&tokens, host, |i, plan, input| {
-            if cancelled.load(Ordering::Acquire) {
-                return Err(prep("UMT5", "request cancelled"));
-            }
-            let source = plan
-                .weight_source(&checkpoint, host)
-                .map_err(|e| prep("UMT5 weight source", e))?;
-            let rows = input.tensor().dimensions()[0];
-            let compiled = {
-                let mut slots = self
-                    .encoder_plans
-                    .text
-                    .lock()
-                    .map_err(|e| prep("UMT5 plan lock", e))?;
-                match &slots[i] {
-                    Some((cached_rows, compiled)) if *cached_rows == rows => compiled.clone(),
-                    _ => {
-                        let compiled =
-                            self.compile_encoder(plan.family().clone(), plan.compile_options())?;
-                        slots[i] = Some((rows, compiled.clone()));
-                        compiled
-                    }
+        let hidden = checkpoint.forward_layers_with_weight_storage(
+            &tokens,
+            host,
+            storage,
+            |i, plan, input| {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(prep("UMT5", "request cancelled"));
                 }
-            };
-            self.encoder_forward(
-                compiled,
-                &source,
-                checkpoint.clone(),
-                input,
-                init,
-                lane,
-                &format!("umt5.{i}"),
-            )
-        })?;
+                let source = plan
+                    .weight_source(&checkpoint, host)
+                    .map_err(|e| prep("UMT5 weight source", e))?;
+                let key = (input.tensor().dimensions()[0], storage);
+                let compiled = {
+                    let mut slots = self
+                        .encoder_plans
+                        .text
+                        .lock()
+                        .map_err(|e| prep("UMT5 plan lock", e))?;
+                    match &slots[i] {
+                        Some((cached_key, compiled)) if *cached_key == key => compiled.clone(),
+                        _ => {
+                            let compiled = self
+                                .compile_encoder(plan.family().clone(), plan.compile_options())?;
+                            slots[i] = Some((key, compiled.clone()));
+                            compiled
+                        }
+                    }
+                };
+                self.encoder_forward(
+                    compiled,
+                    &source,
+                    checkpoint.clone(),
+                    input,
+                    init,
+                    lane,
+                    &format!("umt5.{i}"),
+                )
+            },
+        )?;
         Ok((tokens.token_ids.len(), hidden))
     }
 

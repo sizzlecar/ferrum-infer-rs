@@ -62,6 +62,8 @@ mod pointwise_f32;
 pub use pointwise_f32::*;
 mod packed_swiglu_bf16;
 pub use packed_swiglu_bf16::*;
+mod byte_lookup_f32;
+pub use byte_lookup_f32::*;
 mod gelu_f32;
 pub use gelu_f32::*;
 mod row_scatter_f32;

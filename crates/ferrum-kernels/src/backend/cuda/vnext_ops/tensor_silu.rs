@@ -144,6 +144,7 @@ pub use row_selected_bf16::ADDCMUL_FMA_PROFILE as ROW_SELECTED_ADDCMUL_FMA_BF16_
 pub use row_selected_bf16::ADDCMUL_PROFILE as ROW_SELECTED_ADDCMUL_BF16_PROFILE_ID;
 pub use row_selected_bf16::MODULATION_PROFILE as ROW_SELECTED_MODULATION_BF16_PROFILE_ID;
 pub use row_selected_modulation::NUMERICAL_PROFILE as ROW_SELECTED_MODULATION_BF16_F32_PROFILE_ID;
+mod byte_lookup_f32;
 mod gelu_f32;
 mod reshape_copy_f32;
 pub use reshape_copy_f32::NUMERICAL_PROFILE as RESHAPE_COPY_F32_PROFILE_ID;
@@ -504,6 +505,7 @@ pub(super) fn numerical_fingerprint() -> String {
         )),
         include_bytes!("tensor_silu/pointwise_f32.rs"),
         include_bytes!("tensor_silu/gelu_f32.rs"),
+        include_bytes!("tensor_silu/byte_lookup_f32.rs"),
         include_bytes!("tensor_silu/reshape_copy_f32.rs"),
         include_bytes!("tensor_silu/row_scatter_f32.rs"),
         include_bytes!(concat!(

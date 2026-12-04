@@ -224,3 +224,141 @@ fn scaled_archive_requires_every_relative_bias_scalar_and_empty_marker() {
     .to_string()
     .contains("scaled_fp8"));
 }
+
+#[test]
+fn compact_projections_feed_each_existing_dense_operator_in_source_order() {
+    use ferrum_runtime::{
+        ElementType, BYTE_LOOKUP_F32_OPERATION_ID, DENSE_LINEAR_F32_OPERATION_ID,
+    };
+    for layer in [0, 23] {
+        let plan = Umt5LayerPlan::new_with_weight_storage(layer, 97, Umt5WeightStorage::CompactFp8)
+            .unwrap();
+        let family = plan.family();
+        let schema = family.stored_weight_schema().unwrap();
+        let block = &family.program().blocks()[0];
+        let mut matched = 0;
+        for pair in block.nodes.windows(2) {
+            let [lookup, dense] = pair else {
+                unreachable!()
+            };
+            if lookup.operation_id.as_str() != BYTE_LOOKUP_F32_OPERATION_ID {
+                continue;
+            }
+            assert_eq!(dense.operation_id.as_str(), DENSE_LINEAR_F32_OPERATION_ID);
+            assert_eq!(dense.inputs[1], lookup.outputs[0]);
+            matched += 1;
+        }
+        let entries: Vec<_> = schema
+            .components
+            .iter()
+            .filter(|c| c.physical_element_type() == ElementType::U8)
+            .collect();
+        assert_eq!(matched, 7);
+        assert_eq!(entries.len(), matched);
+        for codes in entries {
+            let matrix = &codes.external_names[0];
+            let scale = matrix.strip_suffix(".weight").unwrap().to_owned() + ".scale_weight";
+            let table = schema
+                .components
+                .iter()
+                .find(|c| c.external_names == [scale.as_str()])
+                .unwrap();
+            assert_eq!(table.physical_element_type(), ElementType::F32);
+            assert_eq!(table.dimensions, [256]);
+        }
+    }
+}
+
+#[test]
+fn compact_source_retains_original_codes_and_supplies_exact_accounted_lookup_words() -> Result<()> {
+    use ferrum_runtime::*;
+    let dir = tempfile::tempdir()?;
+    let codes = (0u8..=255).collect::<Vec<_>>();
+    let matrix = "m.weight";
+    let scalar = "m.scale_weight";
+    let scale = 1.37_f32.to_le_bytes();
+    let file = dir.path().join("text.safetensors");
+    serialize_to_file(
+        [
+            (
+                matrix,
+                TensorView::new(Dtype::F8_E4M3, vec![16, 16], &codes)?,
+            ),
+            (scalar, TensorView::new(Dtype::F32, vec![], &scale)?),
+        ],
+        &None,
+        &file,
+    )?;
+    let checkpoint = Umt5XxlCheckpoint {
+        archive: SafetensorsArchive::open_single_file(dir.path(), "text.safetensors")?,
+        tokenizer: Arc::new(Umt5Tokenizer::from_model(&unigram())?),
+    };
+    let component =
+        |id: &str, names: &[&str], dims: &[u64], element_type| -> Result<WeightComponentSpec> {
+            Ok(WeightComponentSpec {
+                id: WeightId::new(id)?,
+                role: WeightComponentRole::Values,
+                external_names: names.iter().map(|s| s.to_string()).collect(),
+                dimensions: dims.to_vec(),
+                encoding: WeightEncoding::Dense { element_type },
+                required: true,
+            })
+        };
+    let components = [
+        component(
+            "component.test.codes",
+            &[matrix],
+            &[16, 16],
+            ElementType::U8,
+        )?,
+        component("component.test.table", &[scalar], &[256], ElementType::F32)?,
+        component(
+            "component.test.expanded",
+            &[matrix, scalar],
+            &[16, 16],
+            ElementType::F32,
+        )?,
+    ];
+    let total = 8192;
+    let host = HostMemoryAccount::new(HostMemoryLimits::new(
+        total,
+        HostMemoryClassLimits {
+            input_preprocess_bytes: total,
+            transfer_staging_bytes: total,
+            output_bytes: total,
+            weight_backing_bytes: total,
+        },
+    )?);
+    let source = forward_source::LayerSource {
+        components: &components,
+        checkpoint: &checkpoint,
+        host: &host,
+        rows: 1,
+    };
+    {
+        let packed = source.component(&components[0])?;
+        assert_eq!(
+            packed.bytes().as_ptr(),
+            checkpoint.archive.tensor(matrix)?.bytes().as_ptr()
+        );
+        assert!(packed
+            .retained_host_memory()
+            .unwrap()
+            .readonly_file_mapping()
+            .is_some());
+        assert_eq!(host.usage()?.committed_bytes(), 0);
+        let lookup = source.component(&components[1])?;
+        assert!(
+            host.usage()?
+                .class_allocated_bytes(HostMemoryClass::WeightBacking)
+                >= 1024
+        );
+        let expanded = source.component(&components[2])?;
+        for (&code, word) in packed.bytes().iter().zip(expanded.bytes().chunks_exact(4)) {
+            let offset = usize::from(code) * 4;
+            assert_eq!(&lookup.bytes()[offset..offset + 4], word);
+        }
+    }
+    assert_eq!(host.usage()?.committed_bytes(), 0);
+    Ok(())
+}

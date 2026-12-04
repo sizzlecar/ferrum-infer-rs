@@ -21,11 +21,28 @@ fn invalid(msg: impl std::fmt::Display) -> VNextError {
     }
 }
 
+/// Placement of scaled FP8 projection expansion. Both modes use the original F32 dense arithmetic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Umt5WeightStorage {
+    #[default]
+    ExpandedF32,
+    CompactFp8,
+}
+
+impl Umt5WeightStorage {
+    fn is_expanded(&self) -> bool {
+        *self == Self::ExpandedF32
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LayerConfig {
     layer: usize,
     rows: u32,
+    #[serde(default, skip_serializing_if = "Umt5WeightStorage::is_expanded")]
+    storage: Umt5WeightStorage,
 }
 
 /// Input and output are contiguous F32[valid_rows,4096]. The last of the 24
@@ -41,7 +58,16 @@ impl Umt5LayerPlan {
     pub const OUTPUT: &'static str = OUTPUT;
 
     pub fn new(layer: usize, valid_rows: usize) -> Result<Self, VNextError> {
+        Self::new_with_weight_storage(layer, valid_rows, Umt5WeightStorage::default())
+    }
+
+    pub fn new_with_weight_storage(
+        layer: usize,
+        valid_rows: usize,
+        storage: Umt5WeightStorage,
+    ) -> Result<Self, VNextError> {
         let config = LayerConfig {
+            storage,
             layer,
             rows: valid_rows.try_into().map_err(invalid)?,
         };
@@ -87,6 +113,23 @@ impl Umt5XxlCheckpoint {
         &self,
         tokens: &super::Umt5TextInput,
         host: &HostMemoryAccount,
+        execute: impl FnMut(
+            usize,
+            &Umt5LayerPlan,
+            ManagedHostTensor,
+        ) -> Result<TensorExecutionOutput, E>,
+    ) -> Result<ManagedHostBytes, E>
+    where
+        E: From<anyhow::Error>,
+    {
+        self.forward_layers_with_weight_storage(tokens, host, Umt5WeightStorage::default(), execute)
+    }
+
+    pub fn forward_layers_with_weight_storage<E>(
+        &self,
+        tokens: &super::Umt5TextInput,
+        host: &HostMemoryAccount,
+        storage: Umt5WeightStorage,
         mut execute: impl FnMut(
             usize,
             &Umt5LayerPlan,
@@ -113,7 +156,8 @@ impl Umt5XxlCheckpoint {
             }
             .map_err(anyhow::Error::from)?;
             let plan =
-                Umt5LayerPlan::new(layer, prepared.valid_rows()).map_err(anyhow::Error::from)?;
+                Umt5LayerPlan::new_with_weight_storage(layer, prepared.valid_rows(), storage)
+                    .map_err(anyhow::Error::from)?;
             let output = execute(layer, &plan, input)?;
             if output.value_id().as_str() != OUTPUT || output.tensor() != &shape {
                 return Err(anyhow::anyhow!(
@@ -174,9 +218,13 @@ impl ModelFamilyProvider for Family {
                 .or_insert_with(|| NumericalOperationContract {
                     operation_id: id.clone(),
                     version: VERSION,
-                    multiplication_type: (id.as_str() != PLAIN_RESIDUAL_ADD_F32_OPERATION_ID)
+                    multiplication_type: (!matches!(
+                        id.as_str(),
+                        PLAIN_RESIDUAL_ADD_F32_OPERATION_ID | BYTE_LOOKUP_F32_OPERATION_ID
+                    ))
+                    .then_some(ElementType::F32),
+                    accumulation_type: (id.as_str() != BYTE_LOOKUP_F32_OPERATION_ID)
                         .then_some(ElementType::F32),
-                    accumulation_type: Some(ElementType::F32),
                     staged_arithmetic: None,
                     composite_arithmetic: None,
                 });

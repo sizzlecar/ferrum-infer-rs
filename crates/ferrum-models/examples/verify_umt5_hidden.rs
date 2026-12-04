@@ -6,13 +6,14 @@ mod retained_failure;
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
-use ferrum_models::umt5_text::Umt5XxlCheckpoint;
+use ferrum_models::umt5_text::{Umt5WeightStorage, Umt5XxlCheckpoint};
 use ferrum_quantization::SafetensorsArchive;
 use ferrum_runtime::{HostMemoryAccount, HostMemoryClassLimits, HostMemoryLimits};
 use retained_failure::Failure;
 use safetensors::Dtype;
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 impl From<anyhow::Error> for Failure {
     fn from(error: anyhow::Error) -> Self {
@@ -46,12 +47,31 @@ fn main() {
 }
 fn verify() -> Result<(), Failure> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [checkpoint, metadata, hidden] = &args[..] else {
-        return Err(anyhow::anyhow!(
-            "usage: verify_umt5_hidden CHECKPOINT.safetensors REFERENCE.json HIDDEN.safetensors"
-        )
-        .into());
+    let [checkpoint, metadata, hidden, options @ ..] = args.as_slice() else {
+        return Err(anyhow::anyhow!("usage: verify_umt5_hidden CHECKPOINT REFERENCE.json HIDDEN.safetensors [--upload-window-mib MIB] [--weight-storage expanded-f32|compact-fp8]").into());
     };
+    let mut upload_mib = 8u64;
+    let mut storage = Umt5WeightStorage::default();
+    for option in options.chunks(2) {
+        match option {
+            [flag, value] if flag == "--upload-window-mib" => {
+                upload_mib = value.parse().context("invalid upload window MiB")?
+            }
+            [flag, value] if flag == "--weight-storage" => {
+                storage = match value.as_str() {
+                    "expanded-f32" => Umt5WeightStorage::ExpandedF32,
+                    "compact-fp8" => Umt5WeightStorage::CompactFp8,
+                    _ => return Err(anyhow::anyhow!("unknown UMT5 storage {value}").into()),
+                }
+            }
+            _ => return Err(anyhow::anyhow!("invalid option {option:?}").into()),
+        }
+    }
+    let upload_bytes = upload_mib
+        .checked_mul(1 << 20)
+        .context("upload window overflows bytes")?;
+    let static_policy = ferrum_runtime::StaticInitializationPolicy::new(upload_bytes, 64)
+        .context("upload policy")?;
     let reference: Reference =
         serde_json::from_reader(std::fs::File::open(metadata).context("open reference metadata")?)
             .context("decode reference metadata")?;
@@ -84,21 +104,27 @@ fn verify() -> Result<(), Failure> {
         )
         .context("host capacity")?,
     );
-    let runner = execution::Runner::new()?;
-    let actual = source.forward_layers(&tokens, &host, |layer, plan, input| {
-        runner.run_layer(layer, plan, &source, &host, input)
-    })?;
+    let runner = execution::Runner::new(static_policy)?;
+    let started = std::time::Instant::now();
+    let actual = source.forward_layers_with_weight_storage(
+        &tokens,
+        &host,
+        storage,
+        |layer, plan, input| runner.run_layer(layer, plan, &source, &host, input),
+    )?;
+    let forward_ms = started.elapsed().as_secs_f64() * 1e3;
     let metrics = compare(
         actual.bytes(),
         expected.bytes(),
         &tokens.attention_mask,
         4096,
     )?;
+    let hidden_sha256 = format!("{:x}", Sha256::digest(actual.bytes()));
     drop(actual);
     let remaining = host.usage().context("host retirement")?.committed_bytes();
     println!(
         "{}",
-        json!({"prompt":reference.prompt,"layers":24,"rows":rows,"valid_tokens":reference.valid_text_tokens,
+        json!({"prompt":reference.prompt,"forward_ms": forward_ms, "weight_storage":storage, "hidden_sha256":hidden_sha256, "upload_window_bytes": upload_bytes, "layers":24,"rows":rows,"valid_tokens":reference.valid_text_tokens,
         "token_differences":0,"mask_differences":0,"cosine":metrics.cosine,"relative_l2":metrics.relative_l2,"max_abs":metrics.max_abs,
         "nonzero_masked":metrics.nonzero_masked,"host_bytes_after_close":remaining,"device_budget":execution::DEVICE_BYTES})
     );

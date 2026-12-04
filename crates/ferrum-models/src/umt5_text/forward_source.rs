@@ -108,6 +108,14 @@ fn relative_bucket(key_minus_query: i64) -> usize {
     sign + bucket
 }
 
+/// Freeze the original CPU scaling expression into 256 entries. Both storage
+/// policies use these exact words, including signed zeros and subnormals.
+fn scaled_table(factor: f32) -> [[u8; 4]; 256] {
+    std::array::from_fn(|code| {
+        (float8::F8E4M3::from_bits(code as u8).to_f32() * factor).to_le_bytes()
+    })
+}
+
 /// Installation asks for one weight at a time. Only that weight's decoded
 /// representation is retained by its accounted host owner during transfer.
 pub(super) struct LayerSource<'a> {
@@ -139,6 +147,25 @@ impl LayerSource<'_> {
             .checkpoint
             .archive
             .tensor(names.first().context("missing source name")?)?;
+        if spec.physical_element_type() == ElementType::U8 {
+            ensure!(
+                names.len() == 1
+                    && names[0].ends_with(".weight")
+                    && source.dtype() == Dtype::F8_E4M3
+                    && source.shape().len() == 2
+                    && spec.dimensions == source.shape(),
+                "invalid compact UMT5 matrix"
+            );
+            return Ok(WeightComponentPayload::new(
+                spec,
+                &names[0],
+                source.source_file(),
+                source.shape().to_vec(),
+                ElementType::U8,
+                source.bytes(),
+            )?
+            .with_retained_host_memory(source.retained_host_memory().clone())?);
+        }
         ensure!(
             spec.physical_element_type() == ElementType::F32,
             "UMT5 execution requires F32 components"
@@ -164,9 +191,7 @@ impl LayerSource<'_> {
                 );
                 let factor = f32::from_le_bytes(scalar.bytes().try_into()?);
                 sources.push(scalar.source_file().to_owned());
-                let table: [[u8; 4]; 256] = std::array::from_fn(|code| {
-                    (float8::F8E4M3::from_bits(code as u8).to_f32() * factor).to_le_bytes()
-                });
+                let table = scaled_table(factor);
                 // Assign disjoint contiguous regions of the accounted output
                 // to workers. Each source byte still uses its exact scaled F32.
                 const CODES_PER_CHUNK: usize = 64 * 1024;
@@ -179,6 +204,16 @@ impl LayerSource<'_> {
                             dst.copy_from_slice(&table[code as usize]);
                         }
                     });
+            }
+            [scale] if scale.ends_with(".scale_weight") => {
+                ensure!(
+                    source.dtype() == Dtype::F32
+                        && source.shape().is_empty()
+                        && spec.dimensions == [256],
+                    "invalid compact UMT5 scale"
+                );
+                let table = scaled_table(f32::from_le_bytes(source.bytes().try_into()?));
+                bytes.as_mut().copy_from_slice(table.as_flattened());
             }
             [table] if table.ends_with(".relative_attention_bias.weight") => {
                 let heads = XXL.heads as usize;

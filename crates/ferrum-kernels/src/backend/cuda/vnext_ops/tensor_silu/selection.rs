@@ -124,6 +124,7 @@ pub enum CudaTensorOperation {
     PhiloxNormalF32,
     GeluTanhF32,
     GeluErfF32,
+    ByteLookupF32,
     ReshapeCopyF32,
     RowScatterReplaceF32,
     RowScatterAddF32,
@@ -160,7 +161,7 @@ impl CudaTensorOperation {
 
     // Legacy factories select the original leading operation subsets.
     // Append new capabilities so those callers never acquire a new dependency.
-    pub const ALL: [Self; 113] = [
+    pub const ALL: [Self; 114] = [
         Self::Silu,
         Self::SiluMul,
         Self::Tanh,
@@ -234,6 +235,7 @@ impl CudaTensorOperation {
         Self::PhiloxNormalF32,
         Self::GeluTanhF32,
         Self::GeluErfF32,
+        Self::ByteLookupF32,
         Self::ReshapeCopyF32,
         Self::RowScatterReplaceF32,
         Self::RowScatterAddF32,
@@ -337,6 +339,7 @@ impl CudaTensorOperation {
             }
             Self::GeluTanhF32 => gelu_f32::descriptor(device, ferrum_runtime::GeluF32Variant::Tanh),
             Self::GeluErfF32 => gelu_f32::descriptor(device, ferrum_runtime::GeluF32Variant::Erf),
+            Self::ByteLookupF32 => byte_lookup_f32::descriptor(device),
             Self::ReshapeCopyF32 => reshape_copy_f32::descriptor(device),
             Self::AffineLinearF32ToBf16 => dense::rounded_descriptor(device),
             Self::AffineLinearF32 => dense::row_bias_descriptor(device, RowBiasProjection::Affine),
@@ -588,6 +591,7 @@ impl CudaTensorOperation {
             Self::GeluErfF32 => {
                 gelu_f32::provider(descriptor, kernels, ferrum_runtime::GeluF32Variant::Erf)
             }
+            Self::ByteLookupF32 => byte_lookup_f32::provider(descriptor, kernels),
             Self::ReshapeCopyF32 => reshape_copy_f32::provider(descriptor, kernels),
             Self::AffineLinearF32ToBf16 => {
                 dense::rounded_provider(descriptor, RetainedF32RowBias::new(kernels))

@@ -513,6 +513,7 @@ pub fn cuda_tensor_runtime_config(
         CapabilityId::new(ferrum_runtime::GELU_TANH_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::GELU_ERF_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::PATCH_PROJECTION_F32_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::BYTE_LOOKUP_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::RESHAPE_COPY_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::ROW_SCATTER_REPLACE_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::ROW_SCATTER_ADD_F32_CAPABILITY_ID)?,

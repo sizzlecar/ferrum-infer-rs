@@ -17,6 +17,7 @@ fn tensor(dims: Vec<u64>) -> ProgramTensorSpec {
 struct Builder {
     rows: u64,
     block: String,
+    storage: Umt5WeightStorage,
     nodes: Vec<ProgramNode>,
     components: Vec<WeightComponentSpec>,
     tensors: Vec<WeightTensorSpec>,
@@ -30,6 +31,16 @@ impl Builder {
         dims: Vec<u64>,
         sources: Vec<String>,
     ) -> Result<ProgramValueId, VNextError> {
+        self.typed_weight(label, dims, sources, ElementType::F32)
+    }
+
+    fn typed_weight(
+        &mut self,
+        label: &str,
+        dims: Vec<u64>,
+        sources: Vec<String>,
+        element_type: ElementType,
+    ) -> Result<ProgramValueId, VNextError> {
         let component = WeightId::new(format!("component.umt5.{label}"))?;
         let weight = WeightId::new(format!("weight.umt5.{label}"))?;
         let value = ProgramValueId::new(format!("value.umt5.weight.{label}"))?;
@@ -38,14 +49,12 @@ impl Builder {
             role: WeightComponentRole::Values,
             external_names: sources,
             dimensions: dims.clone(),
-            encoding: WeightEncoding::Dense {
-                element_type: ElementType::F32,
-            },
+            encoding: WeightEncoding::Dense { element_type },
             required: true,
         });
         self.tensors.push(WeightTensorSpec {
             id: weight.clone(),
-            logical_element_type: ElementType::F32,
+            logical_element_type: element_type,
             dimensions: dims.clone(),
             physical_layout: PhysicalWeightLayout::Dense {
                 component_id: component,
@@ -55,7 +64,10 @@ impl Builder {
         self.weights.push(WeightReference {
             weight_id: weight,
             value_id: value.clone(),
-            tensor: tensor(dims),
+            tensor: ProgramTensorSpec {
+                element_type,
+                ..tensor(dims)
+            },
         });
         Ok(value)
     }
@@ -67,9 +79,19 @@ impl Builder {
         width: u64,
         attrs: Vec<(&str, SemanticValue)>,
     ) -> Result<ProgramValueId, VNextError> {
+        self.emit_matrix(label, op, inputs, [self.rows, width], attrs)
+    }
+
+    fn emit_matrix(
+        &mut self,
+        label: &str,
+        op: &str,
+        inputs: Vec<ProgramValueId>,
+        shape: [u64; 2],
+        attrs: Vec<(&str, SemanticValue)>,
+    ) -> Result<ProgramValueId, VNextError> {
         let output = ProgramValueId::new(format!("value.umt5.{label}"))?;
-        self.specs
-            .insert(output.clone(), tensor(vec![self.rows, width]));
+        self.specs.insert(output.clone(), tensor(shape.to_vec()));
         self.nodes.push(ProgramNode {
             id: NodeId::new(format!("node.umt5.{label}"))?,
             operation_id: OperationId::new(op)?,
@@ -114,11 +136,29 @@ impl Builder {
         n: u64,
     ) -> Result<ProgramValueId, VNextError> {
         let name = format!("{}.{module}.{label}", self.block);
-        let weight = self.weight(
-            label,
-            vec![n, k],
-            vec![format!("{name}.weight"), format!("{name}.scale_weight")],
-        )?;
+        let matrix = format!("{name}.weight");
+        let scale = format!("{name}.scale_weight");
+        let weight = match self.storage {
+            Umt5WeightStorage::ExpandedF32 => {
+                self.weight(label, vec![n, k], vec![matrix, scale])?
+            }
+            Umt5WeightStorage::CompactFp8 => {
+                let codes = self.typed_weight(
+                    &format!("{label}.codes"),
+                    vec![n, k],
+                    vec![matrix],
+                    ElementType::U8,
+                )?;
+                let table = self.weight(&format!("{label}.table"), vec![256], vec![scale])?;
+                self.emit_matrix(
+                    &format!("{label}.decoded"),
+                    BYTE_LOOKUP_F32_OPERATION_ID,
+                    vec![codes, table],
+                    [n, k],
+                    vec![],
+                )?
+            }
+        };
         self.emit(
             label,
             DENSE_LINEAR_F32_OPERATION_ID,
@@ -137,6 +177,7 @@ pub(super) fn build(c: &LayerConfig) -> Result<LayerGraph, VNextError> {
     let input = ProgramValueId::new(INPUT)?;
     let input_spec = BTreeMap::from([(input.clone(), tensor(vec![rows, XXL.hidden]))]);
     let mut g = Builder {
+        storage: c.storage,
         rows,
         block: format!("encoder.block.{}", c.layer),
         nodes: vec![],
@@ -234,7 +275,10 @@ pub(super) fn build(c: &LayerConfig) -> Result<LayerGraph, VNextError> {
     let family = ModelFamilyId::new("family.umt5.xxl.encoder_layer")?;
     let schema = WeightSchema {
         format_id: WeightFormatId::new("weight-format.safetensors.dense")?,
-        layout_id: WeightLayoutId::new("weight-layout.umt5.scaled_fp8.f32.v1")?,
+        layout_id: WeightLayoutId::new(match c.storage {
+            Umt5WeightStorage::ExpandedF32 => "weight-layout.umt5.scaled_fp8.f32.v1",
+            Umt5WeightStorage::CompactFp8 => "weight-layout.umt5.scaled_fp8.byte_lookup.v1",
+        })?,
         version: VERSION,
         components: g.components,
         tensors: g.tensors,

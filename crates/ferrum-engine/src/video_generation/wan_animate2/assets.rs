@@ -155,6 +155,8 @@ impl Default for WanPoseCacheConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct WanPipelineOptions {
     pub sampling: WanSamplingConfig,
+    /// Upload decoded F32 matrices or expand original FP8 codes on CUDA before each F32 projection.
+    pub umt5_weight_storage: ferrum_models::umt5_text::Umt5WeightStorage,
     pub attention: ferrum_types::WanAttentionProfile,
     pub vae_spatial_attention: ferrum_types::SpatialAttentionProfile,
     pub convrot_output_policy: crate::ConvRotOutputPolicy,
@@ -179,6 +181,7 @@ impl Default for WanPipelineOptions {
     fn default() -> Self {
         Self {
             sampling: Default::default(),
+            umt5_weight_storage: Default::default(),
             attention: Default::default(),
             vae_spatial_attention: Default::default(),
             convrot_output_policy: crate::ConvRotOutputPolicy::Separate,
@@ -441,6 +444,25 @@ mod pin_tests {
             .first_pose_window(layout, 0.0, 1.0)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn umt5_storage_preserves_default_and_rejects_unknown_modes() {
+        use ferrum_models::umt5_text::Umt5WeightStorage;
+        for (json, storage) in [
+            (r#"{}"#, Umt5WeightStorage::ExpandedF32),
+            (
+                r#"{"umt5_weight_storage":"compact_fp8"}"#,
+                Umt5WeightStorage::CompactFp8,
+            ),
+        ] {
+            let config: WanPipelineOptions = serde_json::from_str(json).unwrap();
+            assert_eq!(config.umt5_weight_storage, storage);
+        }
+        assert!(
+            serde_json::from_str::<WanPipelineOptions>(r#"{"umt5_weight_storage":"fp16"}"#)
+                .is_err()
+        );
     }
 
     #[test]

@@ -23,6 +23,7 @@ fn fail(e: impl std::fmt::Display + 'static) -> Failure {
 }
 
 pub(super) struct Runner {
+    static_policy: StaticInitializationPolicy,
     runtime: Arc<CudaDeviceRuntime>,
     registry: OperationRuntimeRegistry<CudaDeviceRuntime>,
     catalog: CapabilityCatalog,
@@ -30,7 +31,7 @@ pub(super) struct Runner {
     materializers: WeightMaterializerRegistry,
 }
 impl Runner {
-    pub fn new() -> Result<Self, Failure> {
+    pub fn new(static_policy: StaticInitializationPolicy) -> Result<Self, Failure> {
         let runtime = Arc::new(
             CudaDeviceRuntime::new_tensor_eager(CudaTensorRuntimeConfig {
                 device: cuda_tensor_runtime_config(
@@ -52,6 +53,7 @@ impl Runner {
             &runtime,
             &[
                 Op::RelativeBiasGqaF32,
+                Op::ByteLookupF32,
                 Op::HeadRmsNormF32,
                 Op::GeluTanhF32,
                 Op::MultiplyF32,
@@ -62,6 +64,7 @@ impl Runner {
         providers.push(cuda_vnext_dense_f32_provider(&runtime).map_err(fail)?);
         let registry = OperationRuntimeRegistry::new(
             vec![
+                Box::new(byte_lookup_f32_contract().map_err(fail)?),
                 Box::new(dense_linear_f32_contract().map_err(fail)?),
                 Box::new(relative_bias_gqa_f32_contract().map_err(fail)?),
                 Box::new(head_rms_norm_f32_contract().map_err(fail)?),
@@ -99,6 +102,7 @@ impl Runner {
         )
         .map_err(fail)?;
         Ok(Self {
+            static_policy,
             runtime,
             registry,
             catalog,
@@ -138,12 +142,19 @@ impl Runner {
                         .map_err(fail)?,
                     transaction_id: TransactionId::new(format!("transaction.umt5.{layer}"))
                         .map_err(fail)?,
-                    static_policy: StaticInitializationPolicy::new(8 << 20, 64).map_err(fail)?,
+                    static_policy: self.static_policy,
                     executor: TensorExecutorConfig::default(),
                 },
                 phase,
             )
             .map_err(|e| Failure::retain("initialize", e, compiled.clone()))?;
+        eprintln!(
+            "umt5_static_receipt {}",
+            serde_json::json!({
+                "layer": layer,
+                "initialization": state.session_mut().initialization_receipt(),
+            })
+        );
         let outputs = state.session_mut().execute(
             RunId::new(format!("run.umt5.forward.{layer}")).map_err(fail)?,
             RequestIdentity::new(format!("request.umt5.forward.{layer}")).map_err(fail)?,

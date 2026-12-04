@@ -64,6 +64,7 @@ pub(crate) fn validate(capabilities: &BTreeSet<CapabilityId>) -> Result<(), Stri
                 | ferrum_runtime::GELU_TANH_F32_CAPABILITY_ID
                 | ferrum_runtime::GELU_ERF_F32_CAPABILITY_ID
                 | ferrum_runtime::PATCH_PROJECTION_F32_CAPABILITY_ID
+                | ferrum_runtime::BYTE_LOOKUP_F32_CAPABILITY_ID
                 | ferrum_runtime::RESHAPE_COPY_F32_CAPABILITY_ID
                 | ferrum_runtime::ROW_SCATTER_REPLACE_F32_CAPABILITY_ID
                 | ferrum_runtime::ROW_SCATTER_ADD_F32_CAPABILITY_ID
