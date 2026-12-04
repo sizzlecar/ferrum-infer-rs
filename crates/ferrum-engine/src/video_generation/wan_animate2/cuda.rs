@@ -6,7 +6,7 @@ use crate::video_generation::{
 };
 use anyhow::Result;
 use ferrum_kernels::backend::cuda::{vnext_ops::*, vnext_runtime::*};
-use ferrum_models::wan::vae::{WanVaeExecution, WanVaePlanCache};
+use ferrum_models::wan::vae::{WanVaeDirection, WanVaeExecution, WanVaePlanCache};
 use ferrum_runtime::*;
 use ferrum_types::{SpatialAttentionProfile, WanAttentionProfile};
 use std::{
@@ -331,8 +331,9 @@ impl WanCudaComposition {
     pub(super) fn vae_for(
         &self,
         options: WanPipelineOptions,
+        direction: WanVaeDirection,
     ) -> Result<WanVaeExecution<'_, CudaDeviceRuntime>> {
-        let policy = options.vae_policy(self.default_vae_policy.workspace_bytes);
+        let policy = options.vae_policy(direction, self.default_vae_policy.workspace_bytes);
         let selected = if policy == self.default_vae_policy {
             None
         } else {

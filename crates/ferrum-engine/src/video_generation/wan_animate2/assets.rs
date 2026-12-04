@@ -1,5 +1,7 @@
 //! Typed safetensors inputs and request policy for the Wan video family.
 use anyhow::{ensure, Context, Result};
+#[cfg(any(feature = "cuda", test))]
+use ferrum_models::wan::vae::WanVaeDirection;
 use ferrum_models::{
     clip_vision::ClipVisionCheckpoint,
     umt5_text::Umt5XxlCheckpoint,
@@ -176,6 +178,9 @@ pub struct WanPipelineOptions {
     pub feed_forward_chunk_rows: Option<std::num::NonZeroU32>,
     /// cuDNN BF16 VAE convolution search limit. Omission inherits CUDA workspace_bytes.
     pub vae_convolution_workspace_bytes: Option<u64>,
+    /// Optional output-decoder overrides. The conditioning encoder uses the shared VAE settings.
+    pub vae_decode_convolution_workspace_bytes: Option<u64>,
+    pub vae_decode_spatial_attention: Option<ferrum_types::SpatialAttentionProfile>,
 }
 impl Default for WanPipelineOptions {
     fn default() -> Self {
@@ -194,6 +199,8 @@ impl Default for WanPipelineOptions {
             retain_dit_between_requests: true,
             feed_forward_chunk_rows: None,
             vae_convolution_workspace_bytes: None,
+            vae_decode_convolution_workspace_bytes: None,
+            vae_decode_spatial_attention: None,
         }
     }
 }
@@ -223,12 +230,27 @@ impl WanPipelineOptions {
     }
 
     #[cfg(any(feature = "cuda", test))]
-    pub(super) fn vae_policy(self, default_workspace: u64) -> WanVaePolicy {
-        WanVaePolicy {
+    pub(super) fn vae_policy(
+        self,
+        direction: WanVaeDirection,
+        default_workspace: u64,
+    ) -> WanVaePolicy {
+        let shared = WanVaePolicy {
             workspace_bytes: self
                 .vae_convolution_workspace_bytes
                 .unwrap_or(default_workspace),
             spatial_attention: self.vae_spatial_attention,
+        };
+        match direction {
+            WanVaeDirection::Encode => shared,
+            WanVaeDirection::Decode => WanVaePolicy {
+                workspace_bytes: self
+                    .vae_decode_convolution_workspace_bytes
+                    .unwrap_or(shared.workspace_bytes),
+                spatial_attention: self
+                    .vae_decode_spatial_attention
+                    .unwrap_or(shared.spatial_attention),
+            },
         }
     }
 
@@ -271,6 +293,8 @@ struct WanGeometryProfile {
     num_frames: u32,
     vae_spatial_attention: Option<ferrum_types::SpatialAttentionProfile>,
     vae_convolution_workspace_bytes: Option<u64>,
+    vae_decode_convolution_workspace_bytes: Option<u64>,
+    vae_decode_spatial_attention: Option<ferrum_types::SpatialAttentionProfile>,
     reuse_worker_for_vae_encode: Option<bool>,
     neutral_motion_cache_bytes: Option<usize>,
     overlap_driving_audio_with_denoising: Option<bool>,
@@ -286,6 +310,14 @@ impl WanGeometryProfile {
     }
 
     fn apply(self, mut options: WanPipelineOptions) -> WanPipelineOptions {
+        options.vae_decode_convolution_workspace_bytes = self
+            .vae_decode_convolution_workspace_bytes
+            .or(self.vae_convolution_workspace_bytes)
+            .or(options.vae_decode_convolution_workspace_bytes);
+        options.vae_decode_spatial_attention = self
+            .vae_decode_spatial_attention
+            .or(self.vae_spatial_attention)
+            .or(options.vae_decode_spatial_attention);
         options.vae_convolution_workspace_bytes = self
             .vae_convolution_workspace_bytes
             .or(options.vae_convolution_workspace_bytes);
@@ -345,28 +377,38 @@ impl WanGeometryProfiles {
             .map_or(base, |profile| profile.apply(base))
     }
 
+    fn pipeline_options(
+        &self,
+        base: WanPipelineOptions,
+    ) -> impl Iterator<Item = WanPipelineOptions> + '_ {
+        std::iter::once(base).chain(self.0.iter().map(move |profile| profile.apply(base)))
+    }
+
     #[cfg(any(feature = "cuda", test))]
     pub(super) fn vae_policies(
         &self,
         base: WanPipelineOptions,
         default_workspace: u64,
     ) -> std::collections::BTreeSet<WanVaePolicy> {
-        std::iter::once(base)
-            .chain(self.0.iter().map(|profile| profile.apply(base)))
-            .map(|options| options.vae_policy(default_workspace))
+        self.pipeline_options(base)
+            .flat_map(|options| {
+                [WanVaeDirection::Encode, WanVaeDirection::Decode]
+                    .map(|direction| options.vae_policy(direction, default_workspace))
+            })
             .collect()
     }
 
     pub(super) fn convolution_workspace_limits(&self, base: WanPipelineOptions) -> Vec<u64> {
-        let limits: std::collections::BTreeSet<_> =
-            std::iter::once(base.vae_convolution_workspace_bytes)
-                .chain(
-                    self.0
-                        .iter()
-                        .map(|profile| profile.vae_convolution_workspace_bytes),
-                )
-                .flatten()
-                .collect();
+        let limits: std::collections::BTreeSet<_> = self
+            .pipeline_options(base)
+            .flat_map(|options| {
+                [
+                    options.vae_convolution_workspace_bytes,
+                    options.vae_decode_convolution_workspace_bytes,
+                ]
+            })
+            .flatten()
+            .collect();
         limits.into_iter().collect()
     }
 
@@ -714,7 +756,9 @@ mod pin_tests {
             (48, 0, CublasF32),
             (64, 128, CublasF32),
         ] {
-            let selected = profiles.select(base, 32, height, 5).vae_policy(64);
+            let selected = profiles
+                .select(base, 32, height, 5)
+                .vae_policy(WanVaeDirection::Encode, 64);
             assert_eq!(
                 selected,
                 WanVaePolicy {
@@ -724,6 +768,62 @@ mod pin_tests {
             );
             assert!(policies.contains(&selected));
         }
+    }
+
+    #[test]
+    fn decoder_overrides_preserve_encoder_and_register_both_policies() {
+        use ferrum_types::SpatialAttentionProfile::{CublasF32, OnlineF32};
+        use WanVaeDirection::{Decode, Encode};
+        let base: WanPipelineOptions = serde_json::from_value(serde_json::json!({
+            "vae_decode_spatial_attention": "cublas_f32",
+            "vae_decode_convolution_workspace_bytes": 256
+        }))
+        .unwrap();
+        let profiles: WanGeometryProfiles = serde_json::from_value(serde_json::json!([{
+            "width": 32, "height": 48, "num_frames": 5,
+            "pose_cache": {"store":"off"}, "retain_dit_between_requests": false,
+            "vae_spatial_attention": "online_f32", "vae_convolution_workspace_bytes": 128,
+            "vae_decode_convolution_workspace_bytes": 0
+        }]))
+        .unwrap();
+        let local = profiles.select(base, 32, 48, 5);
+        let inherited = profiles.select(base, 48, 32, 5);
+        let registered = profiles.vae_policies(base, 64);
+        for (options, direction, workspace_bytes, spatial_attention) in [
+            (local, Encode, 128, OnlineF32),
+            (local, Decode, 0, OnlineF32),
+            (inherited, Encode, 64, OnlineF32),
+            (inherited, Decode, 256, CublasF32),
+        ] {
+            let policy = options.vae_policy(direction, 64);
+            assert_eq!(
+                policy,
+                WanVaePolicy {
+                    workspace_bytes,
+                    spatial_attention
+                }
+            );
+            assert!(registered.contains(&policy));
+        }
+        let legacy = WanPipelineOptions::default();
+        assert_eq!(legacy.vae_policy(Encode, 64), legacy.vae_policy(Decode, 64));
+    }
+
+    #[test]
+    fn decoder_workspace_is_validated_before_cuda_initialization() {
+        let cuda = crate::video_generation::VideoCudaRuntimeConfig::rtx5090(
+            "/fixture/cudnn".into(),
+            vec![],
+        );
+        let geometry: WanGeometryProfiles = serde_json::from_value(serde_json::json!([{
+            "width": 32, "height": 48, "num_frames": 5,
+            "pose_cache": {"store":"off"}, "retain_dit_between_requests": false,
+            "vae_decode_convolution_workspace_bytes": cuda.device_bytes
+        }]))
+        .unwrap();
+        assert!(geometry
+            .cuda_config(WanPipelineOptions::default(), &cuda)
+            .is_err());
     }
 
     #[test]
@@ -739,8 +839,12 @@ mod pin_tests {
         let global: WanPipelineOptions =
             serde_json::from_str(r#"{"vae_spatial_attention":"cutlass_bf16"}"#).unwrap();
         for (base, other) in [(strict, OnlineF32), (global, CutlassBf16)] {
-            let matching = local.select(base, 1024, 576, 121).vae_policy(512);
-            let unmatched = local.select(base, 832, 480, 81).vae_policy(512);
+            let matching = local
+                .select(base, 1024, 576, 121)
+                .vae_policy(WanVaeDirection::Encode, 512);
+            let unmatched = local
+                .select(base, 832, 480, 81)
+                .vae_policy(WanVaeDirection::Encode, 512);
             assert_eq!(matching.spatial_attention, CutlassBf16);
             assert_eq!(unmatched.spatial_attention, other);
             let policies = local.vae_policies(base, 512);
