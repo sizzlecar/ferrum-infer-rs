@@ -21,6 +21,42 @@ impl WanPatchGrid {
             .and_then(|n| n.checked_mul(u64::from(self.width)))
             .ok_or_else(|| anyhow::anyhow!("Wan patch grid rows overflow"))
     }
+    pub fn axis_table_rows(self) -> u32 {
+        self.frames.max(self.height).max(self.width)
+    }
+
+    /// Stores each axis at its local coordinate. A token (t, y, x) selects
+    /// pairs 0..22 from row t, 22..43 from row y, and 43..64 from row x.
+    pub fn axis_frequencies(
+        self,
+        host: &HostMemoryAccount,
+        time_offset: u32,
+        width_offset: u32,
+    ) -> Result<ManagedHostBytes> {
+        self.rows()?;
+        let bytes = usize::try_from(self.axis_table_rows())?
+            .checked_mul(512)
+            .ok_or_else(|| anyhow::anyhow!("Wan axial rotary table size overflow"))?;
+        let mut out = host.allocate_zeroed(HostMemoryClass::InputPreprocess, bytes)?;
+        let temporal = angular_frequencies::<22>();
+        let spatial = angular_frequencies::<21>();
+        for (i, row) in out.as_mut().chunks_exact_mut(512).enumerate() {
+            let coordinate = i as u64;
+            let (time, rest) = row.split_at_mut(22 * 8);
+            let (height, width) = rest.split_at_mut(21 * 8);
+            if i < self.frames as usize {
+                encode_axis(time, coordinate + u64::from(time_offset), &temporal);
+            }
+            if i < self.height as usize {
+                encode_axis(height, coordinate, &spatial);
+            }
+            if i < self.width as usize {
+                encode_axis(width, coordinate + u64::from(width_offset), &spatial);
+            }
+        }
+        Ok(out.freeze())
+    }
+
     /// Compact cosine/sine pairs for Comfy's [44,42,42] head dimensions,
     /// theta=10000. The upstream coordinate tensor uses the model's BF16 dtype.
     pub fn frequencies(
@@ -102,6 +138,51 @@ fn encode_axis(out: &mut [u8], coordinate: u64, omega: &[f64]) {
 mod tests {
     use super::*;
     use ferrum_runtime::{HostMemoryClassLimits, HostMemoryLimits};
+
+    #[test]
+    fn axis_table_addresses_match_the_entire_dense_table() {
+        for (t, y, x, t_offset, x_offset) in [
+            (10, 36, 64, 0, 0),
+            (9, 36, 64, 1, 64),
+            (22, 52, 30, 1, 30),
+            (5, 3, 2, 255, u32::MAX),
+            (1, 1, 1, 0, 0),
+        ] {
+            let grid = WanPatchGrid {
+                frames: t,
+                height: y,
+                width: x,
+            };
+            let bytes = (grid.rows().unwrap() as usize + grid.axis_table_rows() as usize) * 512;
+            let host = HostMemoryAccount::new(
+                HostMemoryLimits::new(
+                    bytes,
+                    HostMemoryClassLimits {
+                        input_preprocess_bytes: bytes,
+                        transfer_staging_bytes: 0,
+                        output_bytes: 0,
+                        weight_backing_bytes: 0,
+                    },
+                )
+                .unwrap(),
+            );
+            let dense = grid.frequencies(&host, t_offset, x_offset).unwrap();
+            let packed = grid.axis_frequencies(&host, t_offset, x_offset).unwrap();
+            for (token, row) in dense.bytes().chunks_exact(512).enumerate() {
+                let plane = y as usize * x as usize;
+                for (coordinate, start, end) in [
+                    (token / plane, 0, 22 * 8),
+                    (token / x as usize % y as usize, 22 * 8, 43 * 8),
+                    (token % x as usize, 43 * 8, 512),
+                ] {
+                    let base = coordinate * 512;
+                    assert_eq!(&row[start..end], &packed.bytes()[base + start..base + end]);
+                }
+            }
+            drop((dense, packed));
+            assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+        }
+    }
 
     #[test]
     fn repeated_axes_preserve_scalar_pairs_and_rounded_offsets() {

@@ -12,7 +12,7 @@ mod inputs;
 #[cfg(test)]
 mod retained_context_tests;
 mod rotary;
-pub use rotary::{WanBlockInputHost, WanWindowRotary};
+pub use rotary::{WanBlockInputHost, WanRotaryFrequencyLayout, WanWindowRotary};
 const VERSION: ContractVersion = ContractVersion::new(1, 0);
 const FAMILY: &str = "family.wan.animate2.block";
 const PROFILE: &str = "wan.animate2.block.convrot_bf16.v1";
@@ -89,6 +89,8 @@ struct Configuration {
     shared_prefix_attention: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     feed_forward_chunk_rows: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "WanRotaryFrequencyLayout::per_token")]
+    rotary_frequency_layout: WanRotaryFrequencyLayout,
     #[serde(default, skip_serializing_if = "exact_attention")]
     attention: WanAttentionProfile,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -254,6 +256,7 @@ impl WanBlockSpec {
             bf16_io_layer_norm: false,
             shared_prefix_attention: false,
             feed_forward_chunk_rows: None,
+            rotary_frequency_layout: WanRotaryFrequencyLayout::default(),
             attention: WanAttentionProfile::Bf16Sdpa,
             generation_state: false,
             retain_generation_context: false,
@@ -308,6 +311,11 @@ impl WanBlockSpec {
     /// original rotation, activation scale, accumulator and bias.
     pub fn with_feed_forward_chunk_rows(mut self, rows: Option<std::num::NonZeroU32>) -> Self {
         self.0.feed_forward_chunk_rows = rows;
+        self
+    }
+
+    pub fn with_rotary_frequency_layout(mut self, layout: WanRotaryFrequencyLayout) -> Self {
+        self.0.rotary_frequency_layout = layout;
         self
     }
 

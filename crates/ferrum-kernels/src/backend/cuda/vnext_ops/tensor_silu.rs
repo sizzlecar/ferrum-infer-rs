@@ -268,6 +268,8 @@ pub use norm::{
     NUMERICAL_IDENTITY as NORM_NUMERICAL_IDENTITY,
 };
 pub use rope::{
+    AXIAL_IDENTITY as AXIAL_ROPE_NUMERICAL_IDENTITY,
+    AXIAL_PROFILE_ID as AXIAL_ROPE_NUMERICAL_PROFILE_ID,
     NUMERICAL_IDENTITY as ROPE_NUMERICAL_IDENTITY,
     NUMERICAL_PROFILE_ID as ROPE_NUMERICAL_PROFILE_ID,
 };
@@ -602,6 +604,7 @@ pub(super) fn numerical_fingerprint() -> String {
         include_bytes!("tensor_silu/philox_f32.rs"),
         philox::BUILD_IDENTITY_SHA256.as_bytes(),
         include_bytes!("tensor_silu/rope.rs"),
+        rope::AXIAL_IDENTITY.as_bytes(),
         include_bytes!("tensor_silu/attention.rs"),
         include_bytes!("tensor_silu/selection.rs"),
         include_bytes!("tensor_silu/text_projection.rs"),

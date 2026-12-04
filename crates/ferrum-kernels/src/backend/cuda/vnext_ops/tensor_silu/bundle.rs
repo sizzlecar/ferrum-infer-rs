@@ -13,7 +13,7 @@ pub(super) struct RetainedFunctions {
     // releases these owners before returning the one module capacity permit.
     functions: [CudaFunction; 7],
     norm_functions: [CudaFunction; 4],
-    rope_function: CudaFunction,
+    rope_functions: [CudaFunction; 3],
     attention_function: CudaFunction,
     fused_attention_functions: [CudaFunction; 3],
     transport_functions: [CudaFunction; 5],
@@ -96,9 +96,17 @@ impl RetainedFunctions {
                         CudaDeviceRuntimeError::driver("BF16 HeadRMS carry function load", error)
                     })?,
             ];
-            let rope_function = module.load_function(rope::FUNCTION).map_err(|error| {
-                CudaDeviceRuntimeError::driver("BF16 adjacent RoPE function load", error)
-            })?;
+            let [token, axial, axial_128] = [
+                rope::FUNCTION,
+                rope::AXIAL_FUNCTION,
+                rope::AXIAL_128_FUNCTION,
+            ]
+            .map(|name| {
+                module.load_function(name).map_err(|e| {
+                    CudaDeviceRuntimeError::driver("BF16 adjacent RoPE function load", e)
+                })
+            });
+            let rope_functions = [token?, axial?, axial_128?];
             let attention_function =
                 module.load_function(attention::FUNCTION).map_err(|error| {
                     CudaDeviceRuntimeError::driver("BF16 structured attention function load", error)
@@ -402,7 +410,7 @@ impl RetainedFunctions {
             Ok::<_, CudaDeviceRuntimeError>((
                 pointwise,
                 normalization,
-                rope_function,
+                rope_functions,
                 attention_function,
                 fused_attention_functions,
                 transport,
@@ -447,7 +455,7 @@ impl RetainedFunctions {
         let (
             functions,
             norm_functions,
-            rope_function,
+            rope_functions,
             attention_function,
             fused_attention_functions,
             transport_functions,
@@ -502,7 +510,7 @@ impl RetainedFunctions {
         Ok(Arc::new(Self {
             functions,
             norm_functions,
-            rope_function,
+            rope_functions,
             attention_function,
             fused_attention_functions,
             transport_functions,
@@ -669,7 +677,13 @@ impl RetainedFunctions {
     }
 
     pub(super) fn rope_function(&self) -> &CudaFunction {
-        &self.rope_function
+        &self.rope_functions[0]
+    }
+    pub(super) fn axial_rope_function(&self) -> &CudaFunction {
+        &self.rope_functions[1]
+    }
+    pub(super) fn axial_rope_128_function(&self) -> &CudaFunction {
+        &self.rope_functions[2]
     }
 
     pub(super) fn attention_function(&self) -> &CudaFunction {

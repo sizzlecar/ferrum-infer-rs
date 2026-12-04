@@ -241,6 +241,7 @@ mod tests {
     #[test]
     fn wan_profiles_follow_request_geometry_on_a_shared_registration_budget() {
         use ferrum_engine::video_generation::wan_animate2::assets::WanPoseCacheConfig;
+        use ferrum_models::wan::animate2::block::WanRotaryFrequencyLayout;
         let mut document: serde_json::Value = serde_json::from_slice(include_bytes!(
             "../../../examples/config/wan-animate-2-rtx5090.json"
         ))
@@ -268,6 +269,14 @@ mod tests {
             );
             assert_eq!(options.retain_dit_between_requests, resident);
             let landscape = (w, h, f) == (1024, 576, 121);
+            assert_eq!(
+                options.rotary_frequency_layout,
+                if landscape {
+                    WanRotaryFrequencyLayout::PerAxis
+                } else {
+                    WanRotaryFrequencyLayout::PerToken
+                }
+            );
             assert_eq!(options.retain_projected_context, landscape);
             let cache_motion = landscape || (w, h, f) == (480, 832, 81);
             assert_eq!(

@@ -7,7 +7,8 @@ use ferrum_models::{
     umt5_text::Umt5XxlCheckpoint,
     wan::{
         animate2::{
-            pose_cache::PoseCacheDtype, sampling::WanSamplingConfig, WanAnimate2Checkpoint,
+            block::WanRotaryFrequencyLayout, pose_cache::PoseCacheDtype,
+            sampling::WanSamplingConfig, WanAnimate2Checkpoint,
         },
         vae::WanVaeCheckpoint,
     },
@@ -176,6 +177,8 @@ pub struct WanPipelineOptions {
     pub reuse_worker_for_vae_decode: bool,
     pub pose_cache: WanPoseCacheConfig,
     pub retain_dit_between_requests: bool,
+    /// Store Wan rotary frequencies by token row or by each axis coordinate.
+    pub rotary_frequency_layout: WanRotaryFrequencyLayout,
     /// Maximum token rows processed by each feed-forward projection tile.
     pub feed_forward_chunk_rows: Option<std::num::NonZeroU32>,
     /// cuDNN BF16 VAE convolution search limit. Omission inherits CUDA workspace_bytes.
@@ -201,6 +204,7 @@ impl Default for WanPipelineOptions {
             pose_cache: Default::default(),
             retain_dit_between_requests: true,
             feed_forward_chunk_rows: None,
+            rotary_frequency_layout: WanRotaryFrequencyLayout::default(),
             vae_convolution_workspace_bytes: None,
             vae_decode_convolution_workspace_bytes: None,
             vae_decode_spatial_attention: None,
@@ -301,6 +305,7 @@ struct WanGeometryProfile {
     reuse_worker_for_vae_encode: Option<bool>,
     neutral_motion_cache_bytes: Option<usize>,
     retain_projected_context: Option<bool>,
+    rotary_frequency_layout: Option<WanRotaryFrequencyLayout>,
     overlap_driving_audio_with_denoising: Option<bool>,
     reuse_worker_for_vae_decode: Option<bool>,
     context_window: Option<ferrum_models::wan::animate2::sampling::WanContextWindow>,
@@ -331,6 +336,9 @@ impl WanGeometryProfile {
         options.reuse_worker_for_vae_encode = self
             .reuse_worker_for_vae_encode
             .unwrap_or(options.reuse_worker_for_vae_encode);
+        options.rotary_frequency_layout = self
+            .rotary_frequency_layout
+            .unwrap_or(options.rotary_frequency_layout);
         options.retain_projected_context = self
             .retain_projected_context
             .unwrap_or(options.retain_projected_context);
@@ -539,6 +547,54 @@ mod pin_tests {
                 base.retain_projected_context
             );
         }
+    }
+
+    #[test]
+    fn rotary_frequency_layout_defaults_to_per_token_and_accepts_per_axis() {
+        let default: WanPipelineOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            default.rotary_frequency_layout,
+            WanRotaryFrequencyLayout::PerToken
+        );
+        let profiles: WanGeometryProfiles = serde_json::from_value(serde_json::json!([
+            {"width": 1024, "height": 576, "num_frames": 121, "pose_cache": {"store": "off"},
+             "retain_dit_between_requests": false, "rotary_frequency_layout": "per_axis"},
+            {"width": 480, "height": 832, "num_frames": 81, "pose_cache": {"store": "off"},
+             "retain_dit_between_requests": false, "rotary_frequency_layout": "per_token"}
+        ]))
+        .unwrap();
+        for (value, layout) in [
+            ("per_token", WanRotaryFrequencyLayout::PerToken),
+            ("per_axis", WanRotaryFrequencyLayout::PerAxis),
+        ] {
+            let options: WanPipelineOptions = serde_json::from_value(serde_json::json!({
+                "rotary_frequency_layout": value
+            }))
+            .unwrap();
+            assert_eq!(options.rotary_frequency_layout, layout);
+            assert_eq!(
+                profiles
+                    .select(options, 1024, 576, 121)
+                    .rotary_frequency_layout,
+                WanRotaryFrequencyLayout::PerAxis
+            );
+            assert_eq!(
+                profiles
+                    .select(options, 480, 832, 81)
+                    .rotary_frequency_layout,
+                WanRotaryFrequencyLayout::PerToken
+            );
+            assert_eq!(
+                profiles
+                    .select(options, 480, 832, 121)
+                    .rotary_frequency_layout,
+                layout
+            );
+        }
+        assert!(serde_json::from_str::<WanPipelineOptions>(
+            r#"{"rotary_frequency_layout":"auto"}"#
+        )
+        .is_err());
     }
 
     #[test]

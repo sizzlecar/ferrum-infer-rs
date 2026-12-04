@@ -205,6 +205,7 @@ impl WanDit {
             pose,
             pose_identity,
             retain_projected_context: false,
+            rotary_frequency_layout: Default::default(),
         })
     }
 

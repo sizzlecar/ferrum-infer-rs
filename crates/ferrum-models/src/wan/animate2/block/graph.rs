@@ -34,6 +34,8 @@ fn epsilon() -> Result<(&'static str, SemanticValue), VNextError> {
     ))
 }
 struct Builder {
+    grid: WanPatchGrid,
+    rotary_frequency_layout: WanRotaryFrequencyLayout,
     layer: usize,
     bf16_io_layer_norm: bool,
     shared_prefix_attention: bool,
@@ -194,6 +196,29 @@ impl Builder {
             vec![epsilon()?],
         )
     }
+    fn rotate(&mut self, label: &str, input: Id, freqs: &Id, rows: u64) -> Result<Id, VNextError> {
+        let mut attributes = vec![("head_dim", uint(HEAD_DIM))];
+        let operation = match self.rotary_frequency_layout {
+            WanRotaryFrequencyLayout::PerToken => ADJACENT_ROPE_BF16_OPERATION_ID,
+            WanRotaryFrequencyLayout::PerAxis => {
+                attributes.extend([
+                    ("frames", uint(u64::from(self.grid.frames))),
+                    ("height", uint(u64::from(self.grid.height))),
+                    ("width", uint(u64::from(self.grid.width))),
+                    ("temporal_pairs", uint(22)),
+                    ("vertical_pairs", uint(21)),
+                ]);
+                AXIAL_ADJACENT_ROPE_BF16_OPERATION_ID
+            }
+        };
+        self.emit(
+            label,
+            operation,
+            vec![input, freqs.clone()],
+            &[rows, WIDTH],
+            attributes,
+        )
+    }
     fn project_kv(
         &mut self,
         prefix: &str,
@@ -215,13 +240,7 @@ impl Builder {
             raw,
             rows,
         )?;
-        let k = self.emit(
-            &format!("{prefix}k"),
-            ADJACENT_ROPE_BF16_OPERATION_ID,
-            vec![normalized, freqs.clone()],
-            &[rows, WIDTH],
-            vec![("head_dim", uint(HEAD_DIM))],
-        )?;
+        let k = self.rotate(&format!("{prefix}k"), normalized, freqs, rows)?;
         let v = self.w8(&format!("{prefix}v"), "self_attn.v", z, rows, WIDTH, WIDTH)?;
         Ok((k, v))
     }
@@ -368,6 +387,8 @@ impl Builder {
 pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
     let rows = c.grid.rows().map_err(invalid)?;
     let mut g = Builder {
+        grid: c.grid,
+        rotary_frequency_layout: c.rotary_frequency_layout,
         layer: c.layer,
         bf16_io_layer_norm: c.bf16_io_layer_norm,
         shared_prefix_attention: c.shared_prefix_attention,
@@ -385,7 +406,15 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
     } else {
         g.input(PARAMS, &[6, WIDTH], ElementType::Bf16)?
     };
-    let f = g.input(ROPE, &[rows, HEAD_DIM / 2, 2], ElementType::F32)?;
+    let f = g.input(
+        ROPE,
+        &[
+            c.rotary_frequency_layout.table_rows(c.grid, rows),
+            HEAD_DIM / 2,
+            2,
+        ],
+        ElementType::F32,
+    )?;
     let window_fill = c.cache_phase == DevicePosePhase::PopulateWindowInt8;
     if window_fill && matches!(c.branch, Branch::Reproject) {
         let outputs = g.publish_window_pose(x, &p, &f, rows)?;
@@ -400,13 +429,7 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
         branch => {
             let q = g.w8("raw_q", "self_attn.q", &z, rows, WIDTH, WIDTH)?;
             let q = g.norm_rms("normalized_q", "self_attn.norm_q", q, rows)?;
-            let q = g.emit(
-                "q",
-                ADJACENT_ROPE_BF16_OPERATION_ID,
-                vec![q, f.clone()],
-                &[rows, WIDTH],
-                vec![("head_dim", uint(HEAD_DIM))],
-            )?;
+            let q = g.rotate("q", q, &f, rows)?;
             let (context, self_attn) = match branch {
                 Branch::Pose { context } => (
                     context,

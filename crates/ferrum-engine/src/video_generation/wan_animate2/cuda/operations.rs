@@ -5,6 +5,7 @@ use ferrum_runtime::*;
 pub(super) const ORDINARY: &[Op] = &[
     Op::AddcmulFma,
     Op::AdjacentRope,
+    Op::AxialAdjacentRope,
     Op::AffineLayerNorm,
     Op::AffineLinear,
     Op::AffineLinearF32,
@@ -54,6 +55,7 @@ pub(super) fn contracts() -> Result<Vec<Box<dyn OperationContract>>, VNextError>
         Box::new(ComfyConvRotRowOperation::Unpack.contract()?),
         Box::new(addcmul_fma_bf16_contract()?),
         Box::new(adjacent_rope_bf16_contract()?),
+        Box::new(axial_adjacent_rope_bf16_contract()?),
         Box::new(affine_layer_norm_bf16_contract()?),
         Box::new(affine_linear_bf16_contract()?),
         Box::new(affine_linear_f32_contract()?),

@@ -255,7 +255,7 @@ fn condition_inputs(
             Some(&pose_vision),
         )
         .map_err(fatal)?
-        .with_retained_generation_context(options.retain_projected_context);
+        .with_execution_options(&options);
     drop((text, pose, vision, pose_vision));
     record_stage(&init.request_id, "context_projection", &mut stage_start);
     if cancelled.load(Ordering::Acquire) {

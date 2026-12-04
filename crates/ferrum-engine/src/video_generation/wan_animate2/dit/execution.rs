@@ -90,9 +90,11 @@ impl<'a> WanDitLayer<'a> {
     }
 
     pub(super) fn prepare(&self, spec: WanBlockSpec) -> Result<Arc<CachedBlock>> {
-        self.cuda
-            .block_plans
-            .get(self.cuda, spec.resident(self.attention))
+        self.cuda.block_plans.get(
+            self.cuda,
+            spec.resident(self.attention)
+                .with_rotary_frequency_layout(self.rotary.layout()),
+        )
     }
 
     pub(super) fn open(

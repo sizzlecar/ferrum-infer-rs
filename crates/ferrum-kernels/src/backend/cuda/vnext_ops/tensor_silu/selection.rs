@@ -24,6 +24,7 @@ pub enum CudaTensorOperation {
     LayerNorm,
     HeadRmsNorm,
     AdjacentRope,
+    AxialAdjacentRope,
     StructuredAttention,
     ZeroCenteredRmsNorm,
     GeluTanh,
@@ -161,7 +162,7 @@ impl CudaTensorOperation {
 
     // Legacy factories select the original leading operation subsets.
     // Append new capabilities so those callers never acquire a new dependency.
-    pub const ALL: [Self; 114] = [
+    pub const ALL: [Self; 115] = [
         Self::Silu,
         Self::SiluMul,
         Self::Tanh,
@@ -276,6 +277,7 @@ impl CudaTensorOperation {
         Self::ComfyPackRows,
         Self::ComfyUnpackRows,
         Self::ComfyConvRotGeluTanhW8A8Bias,
+        Self::AxialAdjacentRope,
     ];
 
     fn primitive(self) -> Option<TensorPrimitiveBf16> {
@@ -452,7 +454,8 @@ impl CudaTensorOperation {
             Self::PlainResidualAddNchw => {
                 spatial::descriptor(device, spatial::SpatialKind::ResidualAdd)
             }
-            Self::AdjacentRope => rope::descriptor(device),
+            Self::AdjacentRope => rope::descriptor(device, rope::Layout::PerToken),
+            Self::AxialAdjacentRope => rope::descriptor(device, rope::Layout::PerAxis),
             Self::StructuredAttention => attention::descriptor(device),
             Self::HalfSplitRope => half_split_rope::descriptor(device),
             Self::PartialHalfSplitRope => half_split_rope::partial_descriptor(device),
@@ -735,7 +738,8 @@ impl CudaTensorOperation {
             Self::PlainResidualAddNchw => {
                 spatial::provider(spatial::SpatialKind::ResidualAdd, descriptor, kernels)
             }
-            Self::AdjacentRope => rope::provider(descriptor, kernels),
+            Self::AdjacentRope => rope::provider(descriptor, kernels, rope::Layout::PerToken),
+            Self::AxialAdjacentRope => rope::provider(descriptor, kernels, rope::Layout::PerAxis),
             Self::StructuredAttention => attention::provider(descriptor, kernels),
             Self::HalfSplitRope => half_split_rope::provider(descriptor, kernels),
             Self::PartialHalfSplitRope => half_split_rope::provider(descriptor, kernels),

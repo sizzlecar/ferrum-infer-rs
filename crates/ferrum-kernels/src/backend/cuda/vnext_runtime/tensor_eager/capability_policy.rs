@@ -124,6 +124,7 @@ pub(crate) fn validate(capabilities: &BTreeSet<CapabilityId>) -> Result<(), Stri
                 | ferrum_runtime::LAYER_NORM_BF16_CAPABILITY_ID
                 | ferrum_runtime::HEAD_RMS_NORM_BF16_CAPABILITY_ID
                 | ferrum_runtime::ADJACENT_ROPE_BF16_CAPABILITY_ID
+                | ferrum_runtime::AXIAL_ADJACENT_ROPE_BF16_CAPABILITY_ID
                 | ferrum_runtime::STRUCTURED_ATTENTION_BF16_CAPABILITY_ID
                 | ferrum_runtime::STRUCTURED_ATTENTION_FUSED_BF16_CAPABILITY_ID
                 | ferrum_runtime::SPATIAL_ATTENTION_FUSED_BF16_CAPABILITY_ID

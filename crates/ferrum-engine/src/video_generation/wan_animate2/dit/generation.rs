@@ -62,7 +62,10 @@ impl Layer {
         } else {
             spec
         };
-        let plan = window.cuda.block_plans.get(window.cuda, spec)?;
+        let plan = window.cuda.block_plans.get(
+            window.cuda,
+            spec.with_rotary_frequency_layout(window.rotary.layout()),
+        )?;
         let run = window.run(index)?;
         let session = execution::open_layer(
             window.cuda,

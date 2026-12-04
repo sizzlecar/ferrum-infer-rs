@@ -146,6 +146,8 @@ mod head_rms_norm_bf16;
 pub use head_rms_norm_bf16::*;
 mod adjacent_rope_bf16;
 pub use adjacent_rope_bf16::*;
+mod axial_adjacent_rope_bf16;
+pub use axial_adjacent_rope_bf16::*;
 mod plain_residual_add_bf16;
 pub use plain_residual_add_bf16::*;
 mod half_split_rope_bf16;

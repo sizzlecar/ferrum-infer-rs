@@ -24,6 +24,7 @@
   "geometry_profiles": [
     {
       "width": 1024,
+      "rotary_frequency_layout": "per_axis",
       "retain_projected_context": true,
       "vae_convolution_workspace_bytes": 2147483648,
       "vae_spatial_attention": "cublas_f32",

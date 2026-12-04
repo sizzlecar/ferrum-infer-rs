@@ -13,14 +13,28 @@ pub const ADJACENT_ROPE_BF16_CAPABILITY_ID: &str = "capability.operation.adjacen
 /// No frequency synthesis, unit-magnitude constraint, or position convention
 /// is inferred by this operation.
 pub fn adjacent_rope_bf16_contract() -> Result<StandardOperationContract, VNextError> {
+    rotary_contract(
+        ADJACENT_ROPE_BF16_OPERATION_ID,
+        ADJACENT_ROPE_BF16_CAPABILITY_ID,
+        "sequence",
+        &["head_dim"],
+    )
+}
+
+pub(super) fn rotary_contract(
+    operation: &str,
+    capability: &str,
+    frequency_rows: &str,
+    attributes: &[&str],
+) -> Result<StandardOperationContract, VNextError> {
     let dimensions = vec![symbol("rows"), symbol("columns")];
     let descriptor = OperationDescriptor {
-        id: OperationId::new(ADJACENT_ROPE_BF16_OPERATION_ID)?,
+        id: OperationId::new(operation)?,
         version: ContractVersion::new(1, 0),
         inputs: vec![
             contiguous_tensor(dimensions.clone(), [ElementType::Bf16], TensorAccess::Read)?,
             contiguous_tensor(
-                vec![symbol("sequence"), symbol("pairs"), exact(2)],
+                vec![symbol(frequency_rows), symbol("pairs"), exact(2)],
                 [ElementType::F32],
                 TensorAccess::Read,
             )?,
@@ -30,13 +44,15 @@ pub fn adjacent_rope_bf16_contract() -> Result<StandardOperationContract, VNextE
             [ElementType::Bf16],
             TensorAccess::Write,
         )?],
-        attributes: AttributeSchema::new(BTreeMap::from([unsigned_attribute("head_dim")?]))?,
+        attributes: AttributeSchema::new(
+            attributes
+                .iter()
+                .map(|name| unsigned_attribute(name))
+                .collect::<Result<_, _>>()?,
+        )?,
         resources: no_auxiliary_resources(),
         oracle: OracleSpec::OperationDefined,
-        provider: provider_requirement(
-            ADJACENT_ROPE_BF16_CAPABILITY_ID,
-            ContractVersion::new(1, 0),
-        )?,
+        provider: provider_requirement(capability, ContractVersion::new(1, 0))?,
         profile_phase: ProfilePhase::Forward,
     };
     descriptor.validate()?;

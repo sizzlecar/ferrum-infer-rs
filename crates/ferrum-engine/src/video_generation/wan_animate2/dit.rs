@@ -56,11 +56,16 @@ pub struct WanDitContext {
     pose: WanProjectedContext,
     pose_identity: [u8; 32],
     retain_projected_context: bool,
+    rotary_frequency_layout: block::WanRotaryFrequencyLayout,
 }
 
 impl WanDitContext {
-    pub(super) fn with_retained_generation_context(mut self, retain: bool) -> Self {
-        self.retain_projected_context = retain;
+    pub(super) fn with_execution_options(
+        mut self,
+        options: &super::assets::WanPipelineOptions,
+    ) -> Self {
+        self.retain_projected_context = options.retain_projected_context;
+        self.rotary_frequency_layout = options.rotary_frequency_layout;
         self
     }
 }
@@ -356,9 +361,13 @@ impl WanDit {
             self.project_time(cuda, init, actor, window.timestep, "gen.time")
         })?;
         let gen_time = io::bf16_values(&gen_time).map_err(invalid)?;
-        let rotary =
-            WanWindowRotary::new(&cuda.device.host, g, selection.as_ref().map(|_| pose_grid))
-                .map_err(invalid)?;
+        let rotary = WanWindowRotary::with_layout(
+            &cuda.device.host,
+            g,
+            selection.as_ref().map(|_| pose_grid),
+            context.rotary_frequency_layout,
+        )
+        .map_err(invalid)?;
         let gen_window = generation::GenerationWindow {
             cuda,
             rotary: &rotary,

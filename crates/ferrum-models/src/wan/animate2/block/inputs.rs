@@ -247,7 +247,8 @@ impl WanBlockPlan {
             target.copy_from_slice(&value.to_le_bytes());
         }
         let pose = !matches!(self.config.branch, Branch::Generation { .. });
-        let f = input_host.frequencies(grid, pose)?;
+        let layout = self.config.rotary_frequency_layout;
+        let f = input_host.frequencies(grid, pose, layout)?;
         let table = table.freeze();
         let mut ports = Vec::new();
         if let Some(x) = x {
@@ -256,7 +257,7 @@ impl WanBlockPlan {
         ports.push(port(
             host,
             ROPE,
-            vec![rows, HEAD_DIM / 2, 2],
+            vec![layout.table_rows(grid, rows), HEAD_DIM / 2, 2],
             ElementType::F32,
             f,
         )?);
