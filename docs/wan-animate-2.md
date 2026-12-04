@@ -194,6 +194,18 @@ SDK 2.41.1 processes the named `input_reference` argument as a file upload. Putt
 
 Ferrum retains the encoded MP4 locally before publishing it to S3. After publication, the completed job includes the S3 download link in its top-level `url`. If object storage is temporarily unavailable, the job can still complete and the SDK can download the retained bytes using the authenticated `GET /v1/videos/{id}/content` route. The server retries publication in the background while the artifact is retained. Retrieve the same job after publication to obtain its download link.
 
+To download the published object, use the HTTP client bundled with the Python SDK. A separate request to the delivery URL keeps the inference API key on the Ferrum host.
+
+```python
+import httpx
+
+with httpx.stream("GET", delivery_url, timeout=30.0) as response:
+    response.raise_for_status()
+    with open("result.mp4", "wb") as output:
+        for chunk in response.iter_bytes():
+            output.write(chunk)
+```
+
 For a local MP4, use the following block inside the client context once the job reaches `completed`. It also works on servers without S3.
 
 ```python
