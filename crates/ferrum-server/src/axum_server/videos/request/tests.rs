@@ -18,6 +18,31 @@ fn png() -> Vec<u8> {
 fn wire(image: &[u8]) -> serde_json::Value {
     serde_json::json!({"model":"video","prompt":"A quiet lake","seed":42,"width":832,"height":480,"num_frames":124,"fps":24,"image_reference":[{"image_url":format!("data:image/png;base64,{}",STANDARD.encode(image))}]})
 }
+
+fn still_image(format: image::ImageFormat) -> Vec<u8> {
+    let pixels = image::RgbImage::from_pixel(3, 2, image::Rgb([42, 106, 187]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    pixels.write_to(&mut bytes, format).unwrap();
+    bytes.into_inner()
+}
+
+#[test]
+fn jpeg_and_webp_data_urls_reach_video_preparation_with_original_bytes() {
+    let config = super::super::tests::config();
+    let host = super::super::tests::host();
+    for (format, mime) in [
+        (image::ImageFormat::Jpeg, "image/jpeg"),
+        (image::ImageFormat::WebP, "image/webp"),
+    ] {
+        let bytes = still_image(format);
+        let mut value = wire(&[]);
+        value["image_reference"][0]["image_url"] =
+            serde_json::Value::String(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)));
+        let request = parse_value(value, &host, &config).unwrap();
+        assert_eq!(request.references[0].bytes().bytes(), bytes);
+    }
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
 fn parse_value(
     value: serde_json::Value,
     host: &HostMemoryAccount,
@@ -618,10 +643,10 @@ async fn multipart_reference_recovers_after_service_unavailable_and_preserves_in
 
     let attempts = Arc::new(AtomicUsize::new(0));
     let origin_attempts = attempts.clone();
-    let png = png();
-    let bytes = png.clone();
+    let jpeg = still_image(image::ImageFormat::Jpeg);
+    let bytes = jpeg.clone();
     let endpoint = media_url::tests::serve(Router::new().route(
-        "/ref.png",
+        "/reference",
         get(move || {
             let bytes = bytes.clone();
             let attempt = origin_attempts.fetch_add(1, Ordering::Relaxed);
@@ -642,11 +667,11 @@ async fn multipart_reference_recovers_after_service_unavailable_and_preserves_in
     ingress.media_urls = media_url::MediaUrlPolicy::default()
         .with_trusted_endpoint(&endpoint)
         .unwrap();
-    let request = sdk_image_form(&endpoint.join("ref.png").unwrap());
+    let request = sdk_image_form(&endpoint.join("reference").unwrap());
     let (job, slot) = ingress.read(request).await.unwrap();
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
     assert_eq!(job.parameters.seed, 17);
-    assert_eq!(job.references[0].bytes().bytes(), png);
+    assert_eq!(job.references[0].bytes().bytes(), jpeg);
     assert!(host.owns(job.references[0].bytes()));
     drop((job, slot, signal));
     assert_eq!(slots.available_permits(), 1);

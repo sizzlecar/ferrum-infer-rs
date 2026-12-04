@@ -88,27 +88,12 @@ pub(super) fn decode(
 }
 
 fn inspect(bytes: &[u8], limits: ImageInputLimits) -> ImageInputResult<(u32, u32, ColorType)> {
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err(ImageInputError::Unsupported("expected PNG signature"));
-    }
-    let mut offset = 8usize;
     let mut dimensions = None;
-    loop {
-        let header = bytes
-            .get(offset..offset.saturating_add(8))
-            .ok_or(ImageInputError::Invalid("truncated PNG chunk"))?;
-        let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
-        let kind = &header[4..8];
-        let end = offset
-            .checked_add(12)
-            .and_then(|n| n.checked_add(length))
-            .filter(|&n| n <= bytes.len())
-            .ok_or(ImageInputError::Invalid("truncated PNG payload"))?;
+    visit_chunks(bytes, |kind, data| {
         if dimensions.is_none() {
-            if kind != b"IHDR" || length != 13 {
+            if kind != b"IHDR" || data.len() != 13 {
                 return Err(ImageInputError::Invalid("PNG must begin with one IHDR"));
             }
-            let data = &bytes[offset + 8..offset + 21];
             let width = u32::from_be_bytes(data[..4].try_into().unwrap());
             let height = u32::from_be_bytes(data[4..8].try_into().unwrap());
             limits.rgba_bytes(width, height)?;
@@ -133,14 +118,39 @@ fn inspect(bytes: &[u8], limits: ImageInputLimits) -> ImageInputResult<(u32, u32
                 "PNG tRNS/EXIF requires an explicit conversion policy",
             ));
         }
+        Ok(())
+    })?;
+    dimensions.ok_or(ImageInputError::Invalid("missing PNG dimensions"))
+}
+
+/// Visit borrowed chunks, establishing exact framing through the sole terminal IEND.
+pub(super) fn visit_chunks(
+    bytes: &[u8],
+    mut visit: impl FnMut(&[u8; 4], &[u8]) -> ImageInputResult<()>,
+) -> ImageInputResult<()> {
+    let mut rest = bytes
+        .strip_prefix(b"\x89PNG\r\n\x1a\n")
+        .ok_or(ImageInputError::Unsupported("expected PNG signature"))?;
+    loop {
+        let header = rest
+            .get(..8)
+            .ok_or(ImageInputError::Invalid("truncated PNG chunk"))?;
+        let count = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        let kind: &[u8; 4] = header[4..].try_into().unwrap();
+        let (data, tail) = rest[8..]
+            .split_at_checked(count)
+            .ok_or(ImageInputError::Invalid("truncated PNG payload"))?;
+        rest = tail
+            .get(4..)
+            .ok_or(ImageInputError::Invalid("truncated PNG checksum"))?;
+        visit(kind, data)?;
         if kind == b"IEND" {
-            if length != 0 || end != bytes.len() {
+            if !data.is_empty() || !rest.is_empty() {
                 return Err(ImageInputError::Invalid(
                     "invalid PNG IEND or trailing bytes",
                 ));
             }
-            return dimensions.ok_or(ImageInputError::Invalid("missing PNG dimensions"));
+            return Ok(());
         }
-        offset = end;
     }
 }

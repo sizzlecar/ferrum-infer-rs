@@ -41,7 +41,7 @@ H.264/AAC encoders and fragmented MP4 output. An absolute `output.ffmpeg`
 selects a different encoder. Reference video decoding uses the same FFmpeg by
 default; set `input.ffmpeg` to select a separate build. Ferrum looks for
 ffprobe beside the input FFmpeg first, then on PATH. Set `input.ffprobe` to
-override that choice. PNG and WAVE references work without ffprobe.
+override that choice. Still-image and WAVE references work without ffprobe.
 
 For frame-indexed driving video, `input.maximum_source_duration_seconds`
 bounds the latest segment endpoint on the source clock (default 300 seconds).
@@ -89,7 +89,10 @@ the requested frame count must already satisfy `5 + 17*n`. Common tested
 counts are 124, 243 and 362, approximately 5, 10 and 15 seconds respectively.
 The actual encoded duration follows those frame counts.
 
-Images are static RGB/RGBA8 PNGs. Standalone audio references are 32 kHz mono
+Video jobs accept static JPEG, PNG and WebP reference images. The decoder identifies
+the format from the file contents and applies the configured byte, dimension and pixel limits.
+For inline data URLs, use `image/jpeg`, `image/png` or `image/webp`.
+Standalone audio references are 32 kHz mono
 or stereo PCM8/16/24/32 or IEEE-F32 WAVE. Video references are decoded by the
 configured FFmpeg/ffprobe; MP4, WebM, QuickTime and Matroska MIME types are
 accepted by HTTP. The model selects up to the first 15 seconds and limits the

@@ -64,7 +64,7 @@ fn read_reference(
     let bytes = bytes.freeze();
     match kind {
         VideoReferenceKind::Image => {
-            ferrum_models::image_input::ManagedRgba8Image::decode_png(
+            ferrum_models::image_input::ManagedRgba8Image::decode_video_reference(
                 host,
                 &bytes,
                 ImageInputLimits::default(),
@@ -392,4 +392,40 @@ fn ensure_aliases(aliases: &[String]) -> Result<()> {
         "video serve accepts at most one nonempty --served-model-name"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_runtime::{HostMemoryClassLimits, HostMemoryLimits};
+    use std::io::Seek;
+
+    #[test]
+    fn cli_accepts_webp_reference_and_preserves_its_encoded_backing() {
+        // A lossless WebP of a solid red 2×2 image.
+        let encoded =
+            b"RIFF\x1c\0\0\0WEBPVP8L\x0f\0\0\0/\x01@\0\0\x07\x10\xfd\x8f\xfe\x07\"\xa2\xff\x01\0";
+        let limit = 128 << 20;
+        let host = HostMemoryAccount::new(
+            HostMemoryLimits::new(
+                limit,
+                HostMemoryClassLimits {
+                    input_preprocess_bytes: limit,
+                    transfer_staging_bytes: 0,
+                    output_bytes: 0,
+                    weight_backing_bytes: 0,
+                },
+            )
+            .unwrap(),
+        );
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(encoded).unwrap();
+        file.rewind().unwrap();
+        let reference =
+            read_reference(&host, VideoReferenceKind::Image, file, encoded.len()).unwrap();
+        assert_eq!(reference.bytes().bytes(), encoded);
+        assert_eq!(host.usage().unwrap().allocated_bytes(), encoded.len());
+        drop(reference);
+        assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    }
 }

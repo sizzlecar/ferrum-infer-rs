@@ -179,7 +179,8 @@ impl Ingress {
                     "reference exceeds configured media limit",
                 )));
             }
-            remaining -= bytes.len();
+            let encoded_bytes = bytes.len();
+            remaining -= encoded_bytes;
             let validation = self.clone();
             let parameters = parameters.clone();
             let reference = tokio::task::spawn_blocking(move || {
@@ -193,7 +194,11 @@ impl Ingress {
             })
             .await
             .map_err(|e| validation_error(internal(e)))?
-            .map_err(validation_error)?;
+            .inspect_err(|error| {
+                tracing::warn!(target: "ferrum_video_jobs", event = "reference_validation_failed",
+                    media_index = index, media_kind = ?kind, encoded_bytes, reason = error.reason,
+                    "video reference validation failed");
+            })?;
             references.push(reference);
         }
         Ok(references)
@@ -499,7 +504,13 @@ fn decode_data_url(
     data_url: &str,
 ) -> Result<ManagedHostBytes, ServerError> {
     let encoded = match kind {
-        VideoReferenceKind::Image => data_url.strip_prefix("data:image/png;base64,"),
+        VideoReferenceKind::Image => [
+            "data:image/png;base64,",
+            "data:image/jpeg;base64,",
+            "data:image/webp;base64,",
+        ]
+        .into_iter()
+        .find_map(|prefix| data_url.strip_prefix(prefix)),
         VideoReferenceKind::Audio => data_url
             .strip_prefix("data:audio/wav;base64,")
             .or_else(|| data_url.strip_prefix("data:audio/x-wav;base64,")),
@@ -513,7 +524,7 @@ fn decode_data_url(
         .into_iter()
         .find_map(|prefix| data_url.strip_prefix(prefix)),
     };
-    let encoded = encoded.ok_or_else(|| invalid("reference requires a matching PNG, video container or WAVE base64 data URL; unexpected inline media type"))?;
+    let encoded = encoded.ok_or_else(|| invalid("reference requires a matching JPEG, PNG, WebP, video container or WAVE base64 data URL; unexpected inline media type"))?;
     let byte_limit = encoded_limit(kind, config);
     let maximum = base64::decoded_len_estimate(encoded.len());
     // This estimate includes at most two padding bytes. The decoded extent
@@ -538,28 +549,31 @@ fn validate_reference(
     parameters: &VideoGenerationParameters,
     kind: VideoReferenceKind,
     encoded: ManagedHostBytes,
-) -> Result<VideoReference, ServerError> {
-    // No image-shaped bytes are accepted on signature alone. The managed
-    // decoder checks framing/CRC/static RGB(A)8 and admitted pixel bounds.
-    // Pixels are discarded here; the worker later owns its actual model
-    // preprocessing. No extra decoded image is retained in the queue.
+) -> Result<VideoReference, PreparationError> {
+    let stage = PreparationStage::ReferenceValidation;
     match kind {
         VideoReferenceKind::Image => {
-            ManagedRgba8Image::decode_png(host, &encoded, config.image_limits).map_err(
-                |e| match e {
-                    ImageInputError::Host(e) => capacity(e),
-                    other => invalid(other),
-                },
-            )?;
+            // Validate the pixels before inference; only the original compressed
+            // bytes remain in the queue. Error details returned here must be public.
+            ManagedRgba8Image::decode_video_reference(host, &encoded, config.image_limits)
+                .map_err(|error| match error {
+                    ImageInputError::Invalid(reason)
+                    | ImageInputError::Unsupported(reason)
+                    | ImageInputError::Limit(reason) => PreparationError::invalid_image(reason),
+                    ImageInputError::Host(error) => stage.wrap(capacity(error)),
+                    _ => PreparationError::invalid_image("reference image could not be decoded"),
+                })?;
         }
         VideoReferenceKind::Audio => {
-            let plan =
-                WaveAudioPlan::parse(encoded.clone(), config.audio_limits).map_err(invalid)?;
+            let plan = WaveAudioPlan::parse(encoded.clone(), config.audio_limits)
+                .map_err(|error| stage.wrap(invalid(error)))?;
             let maximum_samples = u64::from(parameters.num_frames)
                 * u64::from(plan.sampling_rate())
                 / u64::from(parameters.frame_rate.numerator);
-            plan.validate_samples(usize::try_from(maximum_samples).map_err(invalid)?)
-                .map_err(invalid)?;
+            let maximum_samples =
+                usize::try_from(maximum_samples).map_err(|error| stage.wrap(invalid(error)))?;
+            plan.validate_samples(maximum_samples)
+                .map_err(|error| stage.wrap(invalid(error)))?;
         }
         // The shared worker validates container geometry before admission;
         // the HTTP task does not launch a second codec or retain raw frames.

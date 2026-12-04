@@ -74,6 +74,7 @@ uuid = { workspace = true }
 config = { workspace = true }
 
 [dev-dependencies]
+image = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 ferrum-kernels = { workspace = true }
 png = "=0.18.1"

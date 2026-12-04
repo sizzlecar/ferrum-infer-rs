@@ -15,7 +15,11 @@ pub(in crate::axum_server::videos) enum PreparationStage {
 
 impl PreparationStage {
     pub(in crate::axum_server::videos) fn wrap(self, error: ServerError) -> PreparationError {
-        PreparationError { stage: self, error }
+        PreparationError {
+            stage: self,
+            reason: public_error(&error),
+            error,
+        }
     }
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -31,23 +35,31 @@ impl PreparationStage {
 pub(in crate::axum_server::videos) struct PreparationError {
     stage: PreparationStage,
     error: ServerError,
+    pub(in crate::axum_server::videos) reason: &'static str,
 }
 
 impl std::fmt::Debug for PreparationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparationError")
             .field("stage", &self.stage)
-            .field("reason", &public_error(&self.error))
+            .field("reason", &self.reason)
             .finish()
     }
 }
 
 impl PreparationError {
+    pub(in crate::axum_server::videos) fn invalid_image(reason: &'static str) -> Self {
+        Self {
+            stage: PreparationStage::ReferenceValidation,
+            error: super::super::invalid(reason),
+            reason,
+        }
+    }
     pub(in crate::axum_server::videos) fn into_server_error(self) -> ServerError {
         self.error
     }
     fn into_outcome(self) -> Outcome {
-        Outcome::PreparationFailed(self.stage, public_error(&self.error))
+        Outcome::PreparationFailed(self.stage, self.reason)
     }
 }
 

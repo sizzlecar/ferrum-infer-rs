@@ -219,7 +219,7 @@ impl WanMediaPlan {
         host: &HostMemoryAccount,
         limits: ImageInputLimits,
     ) -> Result<ManagedRgba8Image> {
-        Ok(ManagedRgba8Image::decode_png(
+        Ok(ManagedRgba8Image::decode_video_reference(
             host,
             &self.reference,
             limits,
@@ -232,7 +232,7 @@ impl WanMediaPlan {
     ) -> Result<Option<ManagedRgba8Image>> {
         self.continuation
             .as_ref()
-            .map(|b| ManagedRgba8Image::decode_png(host, b, limits))
+            .map(|b| ManagedRgba8Image::decode_video_reference(host, b, limits))
             .transpose()
             .map_err(Into::into)
     }

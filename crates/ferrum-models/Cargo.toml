@@ -59,6 +59,10 @@ rayon = { workspace = true }
 libm = "=0.2.15"
 # Bounded managed input-image decoding shared by CLI and HTTP editing.
 png = "=0.18.1"
+image = { workspace = true }
+image-webp = "0.2.4"
+zune-core = "0.5.3"
+zune-jpeg = "0.5.15"
 # CUDA ownership tests inspect the same device allocations as ferrum-kernels.
 cudarc = { version = "0.19", default-features = false, features = ["driver"], optional = true }
 

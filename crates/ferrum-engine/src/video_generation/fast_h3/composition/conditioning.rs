@@ -354,7 +354,7 @@ impl PreparedConditioner {
                     ))
                 }
             };
-            let decoded = ferrum_models::image_input::ManagedRgba8Image::decode_png(
+            let decoded = ferrum_models::image_input::ManagedRgba8Image::decode_video_reference(
                 host,
                 encoded,
                 self.limits.image,

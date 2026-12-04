@@ -10,7 +10,11 @@ use uuid::Uuid;
 #[tokio::test]
 async fn sdk_job_remains_queryable_while_its_remote_reference_waits_then_fails() {
     verify_queued_reference_failure(StatusCode::NOT_FOUND, "reference_download").await;
-    verify_queued_reference_failure(StatusCode::OK, "reference_validation").await;
+    verify_queued_reference_failure(
+        StatusCode::OK,
+        "reference_validation: expected a JPEG, PNG or WebP reference image",
+    )
+    .await;
 }
 
 async fn verify_queued_reference_failure(source_status: StatusCode, failure_stage: &str) {

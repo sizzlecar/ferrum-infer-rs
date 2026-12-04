@@ -52,6 +52,7 @@ repository = "https://github.com/sizzlecar/ferrum-infer-rs"
 homepage = "https://github.com/sizzlecar/ferrum-infer-rs"
 
 [workspace.dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 # Async runtime
 tokio = { version = "1.35", features = ["full"] }
 tokio-stream = "0.1"

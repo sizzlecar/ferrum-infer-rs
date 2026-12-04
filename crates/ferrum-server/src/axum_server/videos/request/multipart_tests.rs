@@ -39,7 +39,7 @@ async fn sdk_files_geometry_and_nested_motion_controls_use_the_admitted_ingress(
     config.references.maximum_total = 2;
     let pose_prompt = "街舞\nRaise both arms.";
     config.maximum_prompt_bytes = pose_prompt.len();
-    let image = png();
+    let image = still_image(image::ImageFormat::WebP);
     let mut anchor = Vec::new();
     let mut encoder = png::Encoder::new(&mut anchor, 1, 1);
     encoder.set_color(png::ColorType::Rgb);
@@ -67,7 +67,7 @@ async fn sdk_files_geometry_and_nested_motion_controls_use_the_admitted_ingress(
         ("motion_control[reference_image_strength]", None, b"1.25"),
         ("size", None, b"1024x576"),
         ("seed", None, b"1102"),
-        ("input_reference", Some("reference.png"), &image),
+        ("input_reference", Some("reference.webp"), &image),
         ("motion_control[audio_policy]", None, b"none"),
         ("motion_control[pose_start_percent]", None, b"0.25"),
     ]);

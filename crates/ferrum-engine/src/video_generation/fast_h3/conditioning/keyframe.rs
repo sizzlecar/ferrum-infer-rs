@@ -10,11 +10,11 @@ use ferrum_models::{
 };
 
 pub fn prepare_reference_image(
-    encoded_png: &ManagedHostBytes,
+    encoded: &ManagedHostBytes,
     host: &HostMemoryAccount,
     limits: ImageInputLimits,
 ) -> anyhow::Result<PreparedFastH3ReferenceImage> {
-    let image = ManagedRgba8Image::decode_png(host, encoded_png, limits)?;
+    let image = ManagedRgba8Image::decode_video_reference(host, encoded, limits)?;
     FastH3ReferenceImagePlan::new(
         image.width(),
         image.height(),

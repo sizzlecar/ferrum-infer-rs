@@ -3,7 +3,7 @@ use crate::iterative_service::ServiceError;
 use serde::Deserialize;
 
 /// Optional controls for a video family with a separate motion branch. The
-/// anchor is a path or data URL at ingress and a managed PNG at execution.
+/// anchor is a path or URL at ingress and a managed encoded image at execution.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VideoMotionControl<T> {

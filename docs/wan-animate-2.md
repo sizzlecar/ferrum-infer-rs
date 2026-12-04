@@ -1,6 +1,6 @@
 # Wan Animate-2 on an RTX 5090
 
-Animate a character from a reference PNG, a driving video and a text prompt. Ferrum runs the distilled Animate-2 DiT, UMT5, CLIP Vision and Wan2.1 VAE on a single CUDA device. Both CLI and HTTP use the same model configuration and accept one character image and one driving video per request.
+Animate a character from a JPEG, PNG or WebP reference image, a driving video and a text prompt. Ferrum runs the distilled Animate-2 DiT, UMT5, CLIP Vision and Wan2.1 VAE on a single CUDA device. Both CLI and HTTP use the same model configuration and accept one character image and one driving video per request.
 
 ## Set up the model
 
@@ -74,7 +74,7 @@ With storage configured, image generations and edits return `data[0].url` by def
 
 ## Generate a clip
 
-Choose a reference PNG that keeps the character in frame at the requested aspect ratio. The input VAE center-crops the reference before resizing it to the output dimensions. For a 1024 × 576 clip, a 128 × 128 portrait contributes only its central 128 × 72 pixels, enlarged eightfold. A sharp 16:9 reference at or above the output resolution preserves more detail. Choose a driving clip that shows the intended character movement during the requested interval.
+Choose a reference image that keeps the character in frame at the requested aspect ratio. The input VAE center-crops the reference before resizing it to the output dimensions. For a 1024 × 576 clip, a 128 × 128 portrait contributes only its central 128 × 72 pixels, enlarged eightfold. A sharp 16:9 reference at or above the output resolution preserves more detail. Choose a driving clip that shows the intended character movement during the requested interval.
 
 With the `cuda-layer-norm-f32-affine-bf16-io` feature and its SM120 package, wide DiT blocks read and write BF16 activations in one F32 affine LayerNorm kernel. Set `inference.fuse_modulation_layer_norm` to `false` to use separate casts with the same executable. Builds without this feature default to separate casts.
 
@@ -113,7 +113,7 @@ The CLI accepts the same [motion controls](#wan-motion-controls) through `--moti
 ferrum serve --video-config wan-animate-2-rtx5090.json --host 127.0.0.1 --port 8092
 ```
 
-The JSON form of `POST /v1/videos` accepts ordered media references. Supply the complete base64-encoded files in `data_url`, or supply HTTP(S) addresses in `url`. The continuation image in `motion_control.continue_motion` can also be a PNG data URL or HTTP(S) URL.
+The JSON form of `POST /v1/videos` accepts ordered media references. Supply the complete base64-encoded files in `data_url`, or supply HTTP(S) addresses in `url`. The continuation image in `motion_control.continue_motion` accepts the same JPEG, PNG and WebP formats by data URL or HTTP(S) URL.
 
 ```json
 {
@@ -139,7 +139,7 @@ Install `openai==2.41.1`. Set `FERRUM_BASE_URL` to the Ferrum service URL includ
 
 For SDK submissions and JSON submissions with remote references, Ferrum reads the request body, checks the model parameters and capacity, and persists a `queued` job before retrieving the media. Use the returned ID to poll or cancel immediately. The job enters `in_progress` after media validation and admission to the inference queue. A reference download or probe failure appears on that same job. The HTTP status for an accepted SDK request is 200. The JSON endpoint returns 202.
 
-Set `REFERENCE_IMAGE_URL` to an HTTPS URL for a character PNG and `DRIVING_VIDEO_URL` to an HTTPS URL for a driving video, for example `https://media.example.com/character.png` and `https://media.example.com/driving.mp4` on your own media host. Ferrum downloads both inputs. The example uses a 10-second driving clip from the beginning and the 1024 × 576 landscape profile at 24 fps on the 5090. Wan includes both endpoints of a five-second interval, giving 121 output frames.
+Set `REFERENCE_IMAGE_URL` to an HTTPS URL for a character image and `DRIVING_VIDEO_URL` to an HTTPS URL for a driving video, for example `https://media.example.com/character.png` and `https://media.example.com/driving.mp4` on your own media host. Ferrum downloads both inputs. The example uses a 10-second driving clip from the beginning and the 1024 × 576 landscape profile at 24 fps on the 5090. Wan includes both endpoints of a five-second interval, giving 121 output frames.
 
 ```python
 import os
@@ -210,7 +210,7 @@ Pass any of these fields in a Python dictionary at `extra_body["motion_control"]
 | `pose_start_percent` | `0.0` | Start of pose guidance as a fraction of the denoising schedule, in [0, 1]. |
 | `pose_end_percent` | `1.0` | End of pose guidance on the same schedule. It must be at least the start and at most 1. |
 | `video_frame_offset` | `0` | Zero-based position on the driving video's **source** frame clock. Set an offset on its own to start a segment there. |
-| `continue_motion` | Omitted | PNG of the previous segment's last generated frame. Send an HTTP(S) URL or PNG data URL as a string. Keep supplying the original character image in `input_reference`. |
+| `continue_motion` | Omitted | Still image of the previous segment's last generated frame. Send an HTTP(S) URL or an image data URL as a string. Keep supplying the original character image in `input_reference`. |
 | `audio_policy` | `"passthrough_driving"` | Include the matching driving soundtrack as AAC when the source contains audio. Use `"none"` to omit the audio track. A silent source without an audio stream also yields a video-only MP4. |
 
 For a continuation, the planner starts one **source** frame before the offset, clamped at source frame zero. It uses the anchor as the first motion-reference frame, then discards the first **output** frame and trims the audio to match. Request a valid `4n+1` frame count greater than one. On a 24 fps source, a segment after the 121-frame example above can use `video_frame_offset=121` and `num_frames=9`. Source frame 120 provides the overlap and the output contains eight new frames, 121 through 128.

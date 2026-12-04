@@ -27,8 +27,8 @@ pub struct VideoRunArgs {
     /// Integer video frame rate. The selected video family supplies its default.
     #[arg(long, requires = "video_config")]
     pub fps: Option<u32>,
-    /// Ordered reference: image=FILE.png, video=FILE.mp4 or audio=FILE.wav (32 kHz).
-    /// Repeat to mix media; use --image for the image-only shorthand.
+    /// Ordered reference, such as image=FILE.jpg, video=FILE.mp4 or audio=FILE.wav (32 kHz).
+    /// Repeat to mix media or use --image for image inputs.
     #[arg(
         long = "reference",
         value_name = "KIND=FILE",
@@ -36,7 +36,7 @@ pub struct VideoRunArgs {
         conflicts_with = "image"
     )]
     pub references: Vec<VideoReferencePath>,
-    /// Motion-branch controls as JSON. continue_motion is a PNG file path.
+    /// Motion-branch controls as JSON. continue_motion accepts a PNG, JPEG or WebP file path.
     #[arg(long, requires="video_config", value_name="JSON", value_parser=parse_motion)]
     pub motion_control: Option<ferrum_engine::video_generation::VideoMotionControl<PathBuf>>,
 }

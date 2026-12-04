@@ -1,19 +1,21 @@
-//! Bounded PNG decoding and resizing for model input.
+//! Bounded still-image decoding and resizing for model input.
 //!
-//! The first codec is static 8-bit RGB/RGBA PNG. Encoded input and every pixel
-//! or model-input backing belong to the caller's single Host account. This
-//! module creates no files, runtimes or network requests. PNG decoder-internal
-//! storage has its own explicit codec limit; that limit is not a measurement
-//! of total RSS or part of the managed backing-byte counter.
+//! Image editing uses a strict RGB/RGBA8 PNG decoder. Video references also
+//! accept static JPEG, WebP and additional PNG color layouts. Encoded input,
+//! decoded RGBA and any transposed raster share the caller's Host account.
+//! Codec-private scratch is bounded separately by ingress dimensions, encoded
+//! size and codec workspace checks. Those checks do not measure process RSS.
 
 mod area;
 pub(crate) use area::centered_area_rgb;
 mod png;
 mod resize;
+mod video_reference;
 
 pub use png::png_dimensions_hint;
 pub(crate) use resize::lanczos;
 pub use resize::ImageLanczosResizePlan;
+pub use video_reference::{video_reference_layout_hint, VideoReferenceImageLayout};
 
 use ferrum_runtime::{HostMemoryAccount, HostMemoryClass, HostMemoryError, ManagedHostBytes};
 use thiserror::Error;
@@ -50,9 +52,8 @@ pub struct ImageInputLimits {
 }
 
 impl Default for ImageInputLimits {
-    /// Single-image ingress preset: 33 MiB encoded PNG, 24 million
-    /// decoded pixels, at most 8192 pixels per axis, and a 64 MiB best-effort
-    /// PNG codec workspace limit. These are caps, not reserved Host payload.
+    /// Single-image ingress preset: 33 MiB encoded, 24 million decoded pixels,
+    /// at most 8192 pixels per axis, and a 64 MiB codec workspace budget.
     fn default() -> Self {
         Self {
             maximum_encoded_bytes: Self::DEFAULT_MAXIMUM_ENCODED_BYTES,
@@ -146,6 +147,15 @@ pub struct ManagedRgba8Image {
 }
 
 impl ManagedRgba8Image {
+    /// Decode a static video reference with display orientation applied.
+    pub fn decode_video_reference(
+        host: &HostMemoryAccount,
+        encoded: &ManagedHostBytes,
+        limits: ImageInputLimits,
+    ) -> ImageInputResult<Self> {
+        video_reference::decode(host, encoded, limits)
+    }
+
     pub fn decode_png(
         host: &HostMemoryAccount,
         encoded: &ManagedHostBytes,
