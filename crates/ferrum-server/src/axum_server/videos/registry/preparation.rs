@@ -90,9 +90,14 @@ impl Registry {
             object: storage.as_ref().map(|_| ObjectPublication::Pending),
         };
         let (signal, cancelled) = watch::channel(false);
+        let start = Instant::now();
         let mut state = self.state();
-        self.accepting(&state)?;
-        if let Err(error) = self.store.write(&snapshot) {
+        store::trace_acceptance_stage(id, "registry_lock", start.elapsed(), true);
+        let start = Instant::now();
+        let accepting = self.accepting(&state);
+        store::trace_acceptance_stage(id, "check_accepting", start.elapsed(), accepting.is_ok());
+        accepting?;
+        if let Err(error) = self.store.write_initial(&snapshot) {
             state.drain_error = Some(format!("video acceptance persistence failed: {error}"));
             return Err(internal("video acceptance could not be persisted"));
         }

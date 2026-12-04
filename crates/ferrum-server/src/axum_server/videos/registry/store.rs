@@ -12,6 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -272,6 +273,26 @@ impl Store {
     }
 
     pub fn write(&self, snapshot: &Snapshot) -> Result<()> {
+        self.write_record(snapshot, |_| {})
+    }
+
+    pub(super) fn write_initial(&self, snapshot: &Snapshot) -> Result<()> {
+        let mut stage = "prepare_record";
+        let mut started = Instant::now();
+        let result = self.write_record(snapshot, |next| {
+            trace_acceptance_stage(snapshot.id, stage, started.elapsed(), true);
+            stage = next;
+            started = Instant::now();
+        });
+        trace_acceptance_stage(snapshot.id, stage, started.elapsed(), result.is_ok());
+        result
+    }
+
+    fn write_record(
+        &self,
+        snapshot: &Snapshot,
+        mut begin_stage: impl FnMut(&'static str),
+    ) -> Result<()> {
         #[cfg(test)]
         if self.0.fail_record_write.swap(false, Ordering::AcqRel) {
             bail!("injected video record write failure");
@@ -315,16 +336,21 @@ impl Store {
             );
             remove_if_exists(&temporary)?;
         }
+        begin_stage("file_write");
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temporary)?;
         file.write_all(&bytes)?;
+        begin_stage("file_sync");
         file.sync_all()?;
+        begin_stage("rename");
         fs::rename(temporary, self.path(snapshot.id, "json"))?;
         if new_record {
+            begin_stage("record_accounting");
             self.0.usage.lock().unwrap().records += 1;
         }
+        begin_stage("directory_sync");
         sync_directory(&self.0.root)?;
         Ok(())
     }
@@ -571,6 +597,16 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn trace_acceptance_stage(
+    id: Uuid,
+    stage: &'static str,
+    elapsed: Duration,
+    success: bool,
+) {
+    tracing::info!(target: "ferrum_video_jobs", job_id = %id, event = "acceptance_stage",
+        stage, elapsed_ms = elapsed.as_millis() as u64, success, "video job acceptance stage completed");
+}
+
 fn sync_directory(_path: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(_path)?.sync_all()?;
