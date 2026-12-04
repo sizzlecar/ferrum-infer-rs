@@ -115,6 +115,8 @@ Each geometry inherits `inference.vae_spatial_attention` (default `online_f32`) 
 
 Both `ferrum run` and `ferrum serve` accept `vae_decode_convolution_workspace_bytes` and `vae_decode_spatial_attention` in `inference` or a geometry profile. These options select the output decoder independently, so the input VAE can keep its measured conditioning policy. For each decoder setting, the matching geometry takes precedence over `inference`, and a decoder-specific value takes precedence over the shared value at the same level. With no decoder overrides, both stages use the same policy.
 
+For 480 × 832 at 81 frames, the RTX 5090 example uses a 2 GiB convolution workspace and `cublas_f32` for output decoding. Input encoding uses the 512 MiB workspace and `online_f32`.
+
 For fused VAE attention, build the CLI with `cuda-cutlass-spatial-bf16-attention` and an SM120 lock containing `ferrum.cuda.cutlass_spatial_bf16_attention`. Set `inference.vae_spatial_attention` to `cutlass_bf16` for every geometry, or set `vae_spatial_attention` on the selected geometry. This profile uses the Wan VAE’s single 384-channel head, BF16 probability fragments and FP32 accumulation. It supports up to 65,535 latent spatial positions per frame and admits 12 bytes of workspace per channel and spatial position, reused across samples. Both `ferrum run` and `ferrum serve` honor the same setting.
 
 The CLI accepts the same [motion controls](#wan-motion-controls) through `--motion-control`. For example, `--motion-control '{"pose_prompt":"Raise both hands","audio_policy":"none"}'` uses a separate action description and produces a video without an audio track.

@@ -65,6 +65,8 @@
       "height": 832,
       "num_frames": 81,
       "neutral_motion_cache_bytes": 33554432,
+      "vae_decode_convolution_workspace_bytes": 2147483648,
+      "vae_decode_spatial_attention": "cublas_f32",
       "pose_cache": {
         "store": "gpu",
         "dtype": "int8_convrot",

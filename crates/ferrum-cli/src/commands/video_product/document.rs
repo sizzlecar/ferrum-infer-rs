@@ -287,6 +287,15 @@ mod tests {
                 options.vae_convolution_workspace_bytes,
                 landscape.then_some(2 << 30)
             );
+            let tuned_decoder = matches!((w, h, f), (1024, 576, 121) | (480, 832, 81));
+            assert_eq!(
+                options.vae_decode_convolution_workspace_bytes,
+                tuned_decoder.then_some(2 << 30)
+            );
+            assert_eq!(
+                options.vae_decode_spatial_attention,
+                tuned_decoder.then_some(ferrum_types::SpatialAttentionProfile::CublasF32)
+            );
             assert_eq!(
                 options.vae_spatial_attention,
                 if landscape {
