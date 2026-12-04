@@ -225,6 +225,8 @@ journalctl --user -u ferrum-wan-video.service --since today --no-pager -o cat --
 
 In `/health`, `videos.preparing_jobs` counts accepted jobs whose references or output plans are being prepared. `videos.scheduler.pending_requests` counts jobs in the engine queue. Both contribute to the overall admission and resource accounting.
 
+During a graceful service restart, new video submissions receive HTTP 503. Jobs that already have an ID continue through reference preparation, inference and output publication. Clients can poll jobs and explicitly cancel them while the service drains. Existing MP4 downloads may finish and use the configured upload idle timeout to retire stalled readers. A failed object transfer leaves the MP4 and its pending publication record available for retry after restart. Shutdown waits for each newly completed video’s first delivery attempt. Previously failed uploads resume in the next process.
+
 Each video PUT can make up to three attempts on a connection failure, timeout, or retryable HTTP response. Ferrum reopens the same retained file from byte zero for each attempt. Set `server.s3.request_timeout_seconds` to adjust the time available for one S3 HTTP request (default 300 seconds).
 
 ## Wan motion controls

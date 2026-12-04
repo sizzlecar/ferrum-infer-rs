@@ -105,7 +105,7 @@ async fn delete_and_shutdown_keep_pending_waiter_and_slot_until_real_terminal() 
 }
 
 #[test]
-fn ingress_reservations_and_readers_share_atomic_shutdown_boundary() {
+fn draining_closes_submissions_before_retiring_download_readers() {
     let directory = Directory::new();
     let registry = directory.registry(1);
     let first = registry.reserve().unwrap();
@@ -116,7 +116,13 @@ fn ingress_reservations_and_readers_share_atomic_shutdown_boundary() {
     let reader = registry.admit_reader(&readers).unwrap();
     assert!(registry.admit_reader(&readers).is_err());
     assert!(registry.close().is_empty());
+    assert!(matches!(
+        registry.reserve(),
+        Err(ServerError::ServiceUnavailable(_))
+    ));
     drop(reader);
+    assert!(registry.admit_reader(&readers).is_ok());
+    registry.close_readers();
     assert_eq!(readers.available_permits(), 1);
     assert!(registry.admit_reader(&readers).is_err());
 }

@@ -119,8 +119,15 @@ impl AxumServer {
         info!("Server listening on {}", listener.local_addr());
         on_listening(listener.local_addr());
         let lifecycle = Arc::clone(&self.lifecycle);
+        let videos = self.state.videos.clone();
         axum::serve(listener.listener, app)
-            .with_graceful_shutdown(async move { lifecycle.wait_for_shutdown().await })
+            .with_graceful_shutdown(async move {
+                lifecycle.wait_for_shutdown().await;
+                // Keep status, cancellation and artifact routes reachable while accepted jobs finish.
+                if let Some(videos) = videos {
+                    videos.drain_jobs().await;
+                }
+            })
             .await
             .map_err(|error| Error::network(format!("HTTP server failed: {error}")))?;
         Ok(())

@@ -43,7 +43,7 @@ pub struct VideoHttpConfig {
     pub maximum_body_bytes: usize,
     /// Maximum reference downloads that may be in flight for one job.
     pub reference_download_concurrency: std::num::NonZeroUsize,
-    /// Maximum time without receiving nonempty request body data.
+    /// Idle interval for request uploads and for existing MP4 downloads during shutdown.
     pub upload_idle_timeout: std::time::Duration,
     /// Maximum total time spent receiving the request body, not generating video.
     pub upload_timeout: std::time::Duration,
@@ -160,11 +160,14 @@ pub struct VideoHttpService {
     jobs: Arc<registry::Registry>,
     storage: Option<crate::storage::S3ObjectStore>,
     readers: Arc<tokio::sync::Semaphore>,
+    reader_shutdown: tokio::sync::watch::Sender<bool>,
     shutdown_signal: tokio::sync::watch::Sender<bool>,
     shutdown: Arc<tokio::sync::Mutex<Shutdown>>,
 }
 #[derive(Default)]
 struct Shutdown {
+    jobs: Option<tokio::task::JoinHandle<()>>,
+    jobs_drained: bool,
     task: Option<tokio::task::JoinHandle<Result<VideoServiceShutdown, String>>>,
     completed: bool,
     owner: Option<VideoServiceShutdown>,
@@ -214,6 +217,7 @@ impl VideoHttpService {
             )?),
             storage: None,
             readers: Arc::new(tokio::sync::Semaphore::new(config.maximum_readers as usize)),
+            reader_shutdown: tokio::sync::watch::channel(false).0,
             shutdown_signal,
             shutdown: Default::default(),
             config,
@@ -232,7 +236,8 @@ impl VideoHttpService {
         self.registry.clone()
     }
     pub(super) fn health(&self) -> serde_json::Value {
-        let scheduler = self.service.snapshot();
+        let mut scheduler = self.service.snapshot();
+        scheduler.accepting &= !self.jobs.is_closing();
         let active_jobs = self
             .config
             .maximum_jobs
@@ -260,24 +265,44 @@ impl VideoHttpService {
             "scheduler": scheduler,
         })
     }
-    /// Cancellation of an observer leaves this sole shutdown task installed.
-    /// It drains original job waiters (including kill/reap), reader operations
-    /// and then the one iterative worker. Failure owners stay in shared state.
+    /// Keep the original drain alive even when an observer times out or disconnects.
+    pub(super) async fn drain_jobs(&self) {
+        let mut state = self.shutdown.lock().await;
+        if state.jobs_drained {
+            return;
+        }
+        let task = state.jobs.get_or_insert_with(|| {
+            let tasks = self.jobs.close();
+            // Body uploads have no accepted ID yet. Accepted reference downloads
+            // observe their own explicit cancellation handle instead.
+            self.shutdown_signal.send_replace(true);
+            let jobs = self.jobs.clone();
+            tokio::spawn(async move {
+                for task in tasks {
+                    if let Err(error) = task.await {
+                        jobs.record_drain_error(format!("video waiter failed: {error}"));
+                    }
+                }
+            })
+        });
+        if let Err(error) = task.await {
+            self.jobs
+                .record_drain_error(format!("video drain failed: {error}"));
+        }
+        state.jobs.take();
+        state.jobs_drained = true;
+        self.jobs.close_readers();
+        self.reader_shutdown.send_replace(true);
+    }
+
+    /// Retire readers and the iterative worker after the accepted jobs and their uploads.
     pub async fn shutdown(&self) -> ferrum_types::Result<()> {
+        self.drain_jobs().await;
         let mut state = self.shutdown.lock().await;
         if !state.completed {
             if state.task.is_none() {
                 let service = self.clone();
-                // Stop admission synchronously before spawning the drain.
-                let tasks = service.jobs.close();
-                service.shutdown_signal.send_replace(true);
                 state.task = Some(tokio::spawn(async move {
-                    let mut error = None;
-                    for task in tasks {
-                        if let Err(e) = task.await {
-                            error.get_or_insert_with(|| format!("video waiter failed: {e}"));
-                        }
-                    }
                     // A cancelled Body may leave one blocking file read. Its
                     // original reader permit remains inside that operation.
                     let _readers = service
@@ -292,11 +317,6 @@ impl VideoHttpService {
                         .await
                         .map_err(|e| e.to_string())?;
                     service.jobs.clear_retired();
-                    // Preserve the actual retirement even if a waiter panicked.
-                    if let Some(error) = error {
-                        tracing::error!(%error, "video shutdown waiter failure");
-                        service.jobs.record_drain_error(error);
-                    }
                     Ok(owner)
                 }));
             }
@@ -395,7 +415,7 @@ async fn create_job(
         )?
     } else {
         let (input, slot) = submission
-            .resolve(videos.shutdown_signal.subscribe())
+            .resolve_unaccepted()
             .await
             .map_err(registry::PreparationError::into_server_error)?;
         let (input, output, slot) = prepare_output(input, slot, videos.output_plan.clone()).await?;

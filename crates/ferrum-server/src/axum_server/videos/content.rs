@@ -5,14 +5,25 @@ use axum::{
 };
 use ferrum_runtime::{HostMemoryAccount, HostMemoryClass, ManagedHostBuffer};
 use futures::StreamExt;
-use std::io::{self, Read};
-use tokio::sync::OwnedSemaphorePermit;
+use std::time::Duration;
+use std::{
+    io::{self, Read},
+    sync::Mutex,
+};
+use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 
 struct Reader {
     reader: Box<dyn Read + Send>,
     // In-flight blocking reads keep this permit after Body cancellation.
     _permit: OwnedSemaphorePermit,
 }
+// The file and admission credit move together into each blocking read.
+struct Download {
+    idle: Option<(Reader, Option<ManagedHostBuffer>)>,
+    last_progress: Instant,
+    expired: bool,
+}
+
 #[derive(serde::Deserialize)]
 pub(in crate::axum_server) struct ContentQuery {
     variant: Option<String>,
@@ -49,7 +60,8 @@ pub(in crate::axum_server) async fn get(
             permit,
             videos.service.host_account().clone(),
             videos.config.read_buffer_bytes,
-            videos.shutdown_signal.subscribe(),
+            videos.reader_shutdown.subscribe(),
+            videos.config.upload_idle_timeout,
         )
     })
     .await
@@ -62,6 +74,7 @@ fn response(
     host: HostMemoryAccount,
     chunk_bytes: usize,
     mut closing: tokio::sync::watch::Receiver<bool>,
+    idle_timeout: Duration,
 ) -> Result<Response, ServerError> {
     let initial = host
         .allocate_zeroed(HostMemoryClass::Output, chunk_bytes)
@@ -70,29 +83,66 @@ fn response(
         reader: source,
         _permit: permit,
     };
+    let download = Arc::new(Mutex::new(Download {
+        idle: Some((reader, Some(initial))),
+        last_progress: Instant::now(),
+        expired: false,
+    }));
+    // A peer may never poll this Body again. The watcher owns no artifact or
+    // permit and exits immediately on normal Body drop.
+    let pending = Arc::downgrade(&download);
+    let (body_lifetime, body_dropped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let retire_stalled = async {
+            if closing.wait_for(|value| *value).await.is_err() {
+                return;
+            }
+            let mut since = Instant::now();
+            loop {
+                tokio::time::sleep_until(since + idle_timeout).await;
+                let Some(pending) = pending.upgrade() else {
+                    return;
+                };
+                let mut reader = pending.lock().unwrap();
+                if reader.last_progress <= since {
+                    reader.expired = true;
+                    reader.idle.take();
+                    return;
+                }
+                since = reader.last_progress;
+            }
+        };
+        tokio::select! { _ = retire_stalled => {}, _ = body_dropped => {} }
+    });
     let stream = async_stream::try_stream! {
-        let mut reader=reader;
-        let mut buffer=Some(initial);
-        loop {
-            if *closing.borrow() { break; }
-            // Each yielded Bytes retains its actual allocation. If downstream
-            // retains chunks, Host capacity remains charged; allocation failure
-            // terminates the download rather than allocating outside admission.
-            let mut bytes:ManagedHostBuffer=match buffer.take() { Some(b)=>b, None=>host.allocate_zeroed(HostMemoryClass::Output,chunk_bytes).map_err(io::Error::other)? };
-            let work=tokio::task::spawn_blocking(move || {
-                let count=reader.reader.read(bytes.as_mut());
-                (reader,bytes,count)
-            });
-            let observed=tokio::select! {
-                result=work=>Some(result),
-                changed=closing.changed()=> { let _=changed; None }
+        let _body_lifetime = body_lifetime;
+        let mut remaining = size;
+        while remaining > 0 {
+            let held = download.lock().unwrap().idle.take();
+            let (mut reader, buffer) = held.ok_or_else(stalled_download)?;
+            let mut bytes = match buffer {
+                Some(buffer) => buffer,
+                None => host.allocate_zeroed(HostMemoryClass::Output, chunk_bytes).map_err(io::Error::other)?,
             };
-            let Some(observed)=observed else { break; };
-            let (next,bytes,count)=observed.map_err(io::Error::other)?;
-            reader=next;
-            let count=count?;
-            if count==0 { break; }
-            let bytes=bytes.freeze().slice(0..count).map_err(io::Error::other)?;
+            let (reader, bytes, count) = tokio::task::spawn_blocking(move || {
+                let count = reader.reader.read(bytes.as_mut());
+                (reader, bytes, count)
+            }).await.map_err(io::Error::other)?;
+            let count = count?;
+            if count == 0 || count as u64 > remaining {
+                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "inconsistent video artifact length"))?;
+            }
+            remaining -= count as u64;
+            let active = {
+                let mut state = download.lock().unwrap();
+                if !state.expired && remaining != 0 {
+                    state.idle = Some((reader, None));
+                }
+                state.last_progress = Instant::now();
+                !state.expired
+            };
+            if !active { Err(stalled_download())?; }
+            let bytes = bytes.freeze().slice(0..count).map_err(io::Error::other)?;
             yield Bytes::from_owner(bytes);
         }
     };
@@ -108,6 +158,13 @@ fn response(
         .into_response())
 }
 
+fn stalled_download() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "video content download stalled during shutdown",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,7 +175,65 @@ mod tests {
         },
         OutputBudget,
     };
-    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_reclaims_an_unpolled_download_without_waiting_on_the_client() {
+        let readers = Arc::new(tokio::sync::Semaphore::new(1));
+        let host = super::super::tests::host();
+        let (close, closing) = tokio::sync::watch::channel(false);
+        let response = response(
+            Box::new(io::Cursor::new(b"mp4")),
+            3,
+            readers.clone().try_acquire_owned().unwrap(),
+            host.clone(),
+            64,
+            closing,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(readers.available_permits(), 0);
+        close.send_replace(true);
+        let permit = tokio::time::timeout(Duration::from_secs(2), readers.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
+        assert!(axum::body::to_bytes(response.into_body(), 3).await.is_err());
+        drop(permit);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn download_that_keeps_reading_finishes_after_admission_closes() {
+        let host = super::super::tests::host();
+        let readers = Arc::new(tokio::sync::Semaphore::new(1));
+        let (close, closing) = tokio::sync::watch::channel(false);
+        let idle_timeout = Duration::from_secs(5);
+        let payload = b"complete video";
+        let mut stream = response(
+            Box::new(io::Cursor::new(payload)),
+            payload.len() as u64,
+            readers.clone().try_acquire_owned().unwrap(),
+            host.clone(),
+            2,
+            closing,
+            idle_timeout,
+        )
+        .unwrap()
+        .into_body()
+        .into_data_stream();
+        let mut received = stream.next().await.unwrap().unwrap().to_vec();
+        close.send_replace(true);
+        tokio::task::yield_now().await;
+        while received.len() < payload.len() {
+            tokio::time::advance(Duration::from_secs(3)).await;
+            let chunk = stream.next().await.unwrap().unwrap();
+            received.extend_from_slice(&chunk);
+        }
+        assert!(stream.next().await.is_none());
+        assert_eq!(received, payload);
+        assert_eq!(readers.available_permits(), 1);
+        assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
+    }
 
     #[tokio::test]
     #[ignore = "requires explicitly installed ffmpeg/libx264/AAC on PATH"]
@@ -203,6 +318,7 @@ mod tests {
             host.clone(),
             17,
             closing,
+            Duration::from_secs(1),
         )
         .unwrap();
         assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp4");

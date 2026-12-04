@@ -77,7 +77,33 @@ impl Publication {
         artifact: registry::Artifact,
     ) -> Option<impl std::future::Future<Output = ()> + Send + 'static + use<>> {
         let target = storage.object_identity(&object_key(id)).ok()?;
-        let mut state = self.claim(&target)?;
+        let state = self.claim(&target)?;
+        Some(Self::upload(jobs, storage, id, artifact, target, state))
+    }
+
+    pub(super) fn initial_attempt(
+        &self,
+        jobs: &Arc<registry::Registry>,
+        storage: &S3ObjectStore,
+        id: Uuid,
+        artifact: registry::Artifact,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static + use<>> {
+        let state = self.0.clone().try_lock_owned().ok()?;
+        if !matches!(*state, State::Unpublished) {
+            return None;
+        }
+        let target = storage.object_identity(&object_key(id)).ok()?;
+        Some(Self::upload(jobs, storage, id, artifact, target, state))
+    }
+
+    fn upload(
+        jobs: &Arc<registry::Registry>,
+        storage: &S3ObjectStore,
+        id: Uuid,
+        artifact: registry::Artifact,
+        target: String,
+        mut state: OwnedMutexGuard<State>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
         let delay = match *state {
             State::RetryAfter { delay, .. } => (delay * 2).min(Duration::from_secs(300)),
             _ => RETRY_DELAY,
@@ -122,7 +148,7 @@ impl Publication {
                 jobs.wake_publication_recovery();
             }
         };
-        Some(upload.instrument(tracing::info_span!("video_object_publication", job_id = %id)))
+        upload.instrument(tracing::info_span!("video_object_publication", job_id = %id))
     }
 
     async fn delete(&self, storage: &S3ObjectStore, id: Uuid) -> Result<(), ServerError> {
@@ -178,9 +204,7 @@ impl registry::Registry {
             .await
             .map_err(internal)?;
         if let Some((publication, artifact)) = local {
-            if let Some(upload) = publication.attempt(self, storage, id, artifact) {
-                self.try_resume_publication(upload);
-            }
+            self.try_resume_publication(|| publication.attempt(self, storage, id, artifact));
             let target = storage.object_identity(&object_key(id)).map_err(internal)?;
             if publication.confirmed(read, &target).await {
                 match storage.download_url(&object_key(id)).await {

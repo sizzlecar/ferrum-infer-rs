@@ -182,10 +182,10 @@ impl Registry {
         let _writer = self.persistence();
         let mut state = self.state();
         let entry = &state.entries[&id];
-        if state.closing || entry.snapshot.cancel_requested || entry.snapshot.delete_requested {
+        if entry.snapshot.cancel_requested || entry.snapshot.delete_requested {
             return Prepared::Terminal(Outcome::Finished(Err(VideoJobError::Cancelled)));
         }
-        if self.accepting(&state).is_err() {
+        if !self.store_available(&state) {
             return Prepared::Terminal(Outcome::PreparationFailed(
                 PreparationStage::EngineAdmission,
                 "video service unavailable",

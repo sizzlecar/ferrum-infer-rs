@@ -293,39 +293,61 @@ fn restart_keeps_the_uuid_of_an_interrupted_preparation_and_refunds_admission() 
 }
 
 #[tokio::test]
-async fn shutdown_joins_a_preparing_job_and_retains_its_queryable_failure() {
+async fn drain_rejects_a_reserved_submission_and_lets_accepted_preparation_reach_the_engine() {
     let directory = Directory::new();
-    let jobs = Arc::new(directory.registry(1));
-    let (began, running) = oneshot::channel();
+    let jobs = Arc::new(directory.registry(2));
+    let late_slot = jobs.reserve().unwrap();
+    let (started, preparing) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    let (submitted, observed_submission) = oneshot::channel();
     let snapshot = jobs
         .accept(
             VideoSubmissionIdentity::new(None),
             jobs.reserve().unwrap(),
-            42,
+            7,
             sdk_metadata(),
             None,
-            move |_, mut cancelled| async move {
-                began.send(()).unwrap();
-                cancelled.wait_for(|value| *value).await.unwrap();
-                Err::<Submit, _>(
-                    PreparationStage::ReferenceValidation
-                        .wrap(ServerError::ServiceUnavailable("service closing".into())),
-                )
+            move |_, cancelled| async move {
+                started.send(()).unwrap();
+                resume.await.unwrap();
+                assert!(!*cancelled.borrow());
+                Ok(move || {
+                    submitted.send(()).unwrap();
+                    let mut limits = crate::axum_server::videos::tests::config().references;
+                    limits.maximum_total = 0;
+                    Err(limits.validate().unwrap_err())
+                })
             },
         )
         .unwrap();
-    running.await.unwrap();
-    for task in jobs.close() {
-        task.await.unwrap();
-    }
-    assert_eq!(jobs.preparing_jobs(), 0);
-    assert_eq!(jobs.available_slots(), 1);
-    let failed = jobs.get(snapshot.id).unwrap();
-    assert_eq!(failed.status, Status::Failed);
-    assert!(failed.error.unwrap().contains("shutdown"));
+    preparing.await.unwrap();
+    let waiters = jobs.close();
+    assert!(matches!(
+        jobs.accept(
+            VideoSubmissionIdentity::new(None),
+            late_slot,
+            8,
+            sdk_metadata(),
+            None,
+            |_, _| async { Ok(must_not_submit as Submit) }
+        ),
+        Err(ServerError::ServiceUnavailable(_))
+    ));
+    assert_eq!(jobs.get(snapshot.id).unwrap().status, Status::Queued);
+    assert!(!jobs.get(snapshot.id).unwrap().cancel_requested);
+    release.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        observed_submission.await.unwrap();
+        for task in waiters {
+            task.await.unwrap();
+        }
+    })
+    .await
+    .expect("accepted preparation and original waiter finished");
+    assert_eq!(jobs.available_slots(), 2);
     drop(jobs);
-    assert_eq!(
-        directory.registry(1).get(snapshot.id).unwrap().status,
-        Status::Failed
-    );
+    let persisted = directory.registry(2).get(snapshot.id).unwrap();
+    assert_eq!(persisted.status, Status::Failed);
+    assert!(persisted.error.unwrap().starts_with("engine_admission:"));
+    assert!(!persisted.cancel_requested);
 }

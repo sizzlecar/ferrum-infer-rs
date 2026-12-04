@@ -42,6 +42,7 @@ impl Drop for Registry {
 #[derive(Default)]
 struct State {
     closing: bool,
+    readers_closed: bool,
     publication_worker_started: bool,
     entries: HashMap<Uuid, Entry>,
     tasks: Vec<JoinHandle<()>>,
@@ -260,10 +261,14 @@ impl Registry {
     }
     pub fn is_closing(&self) -> bool {
         let state = self.state();
-        state.closing || state.drain_error.is_some() || self.store.error().is_some()
+        state.closing || !self.store_available(&state)
     }
+    fn store_available(&self, state: &State) -> bool {
+        state.drain_error.is_none() && self.store.error().is_none()
+    }
+
     fn accepting(&self, state: &State) -> Result<(), ServerError> {
-        if state.closing || state.drain_error.is_some() || self.store.error().is_some() {
+        if state.closing || !self.store_available(state) {
             return Err(ServerError::ServiceUnavailable(
                 "video service is shutting down or its job store is unavailable".into(),
             ));
@@ -370,9 +375,8 @@ impl Registry {
         match completed {
             Ok(Some((publication, artifact))) => {
                 if let Some(storage) = storage {
-                    if let Some(upload) = publication.attempt(self, storage, id, artifact) {
-                        self.try_resume_publication(upload);
-                    }
+                    self.publish_completed(storage, id, publication, artifact)
+                        .await;
                 }
                 self.wake_publication_recovery();
             }
@@ -490,9 +494,8 @@ impl Registry {
             Outcome::PreparationFailed(stage, reason) => Some((*stage, *reason)),
             _ => None,
         };
-        let (mut snapshot, closing, cancelled_preparation) = {
+        let (mut snapshot, cancelled_preparation) = {
             let mut state = self.state();
-            let closing = state.closing;
             let entry = state.entries.get_mut(&id).expect("live video waiter");
             let cancelled = preparation_error.is_some() && entry.snapshot.cancel_requested;
             if cancelled {
@@ -500,7 +503,7 @@ impl Registry {
             }
             // Work has returned. Shutdown still joins this task through its durable completion.
             entry.cancel = None;
-            (entry.snapshot.clone(), closing, cancelled)
+            (entry.snapshot.clone(), cancelled)
         };
         let outcome = if cancelled_preparation {
             Outcome::Finished(Err(VideoJobError::Cancelled))
@@ -519,15 +522,7 @@ impl Registry {
         } else {
             match &outcome {
                 Outcome::Finished(Err(e)) if e.is_cancelled() && !outcome.requires_retention() => {
-                    snapshot.status = if closing {
-                        Status::Failed
-                    } else {
-                        Status::Cancelled
-                    };
-                    if closing {
-                        snapshot.error =
-                            Some("video generation interrupted by server shutdown".into());
-                    }
+                    snapshot.status = Status::Cancelled;
                 }
                 Outcome::PreparationFailed(stage, message) => {
                     snapshot.status = Status::Failed;
@@ -670,22 +665,71 @@ impl Registry {
     }
     /// Metadata polling never queues transfers. The retry owns its file/slot through
     /// completion and joins the same task set as the original waiter during shutdown.
-    pub(super) fn try_resume_publication(
-        &self,
-        upload: impl std::future::Future<Output = ()> + Send + 'static,
-    ) {
-        let Ok(slot) = self.publication_slot.clone().try_acquire_owned() else {
-            return;
-        };
+    pub(super) fn try_resume_publication<F>(&self, start: impl FnOnce() -> Option<F>) -> bool
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
         let mut state = self.state();
         if state.closing {
-            return;
+            return false;
         }
+        let Ok(slot) = self.publication_slot.clone().try_acquire_owned() else {
+            return true;
+        };
+        let Some(upload) = start() else {
+            return true;
+        };
         state.tasks.retain(|task| !task.is_finished());
         state.tasks.push(tokio::spawn(async move {
             let _slot = slot;
             upload.await;
         }));
+        true
+    }
+
+    /// Keep a newly finished job's first delivery in its own waiter if shutdown
+    /// seals the background task list. Historical retries stay durable for restart.
+    async fn publish_completed(
+        self: &Arc<Self>,
+        storage: &crate::storage::S3ObjectStore,
+        id: Uuid,
+        publication: super::publication::Publication,
+        artifact: Artifact,
+    ) {
+        if self.try_resume_publication(|| publication.attempt(self, storage, id, artifact.clone()))
+        {
+            return;
+        }
+        let Ok(_slot) = self.publication_slot.acquire().await else {
+            return;
+        };
+        if let Some(upload) = publication.initial_attempt(self, storage, id, artifact) {
+            upload.await;
+        }
+    }
+
+    fn pending_publications(&self) -> Vec<Uuid> {
+        self.state()
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.snapshot.status == Status::Completed
+                    && !entry.snapshot.delete_requested
+                    && matches!(entry.snapshot.object, Some(ObjectPublication::Pending))
+            })
+            .map(|entry| entry.snapshot.id)
+            .collect()
+    }
+
+    async fn publish_pending(self: &Arc<Self>, storage: &crate::storage::S3ObjectStore, id: Uuid) {
+        let jobs = self.clone();
+        if let Ok(Some((publication, artifact))) =
+            tokio::task::spawn_blocking(move || jobs.publishable(id)).await
+        {
+            if let Some(upload) = publication.attempt(self, storage, id, artifact) {
+                upload.await;
+            }
+        }
     }
 
     pub(super) fn start_publication_recovery(
@@ -707,22 +751,10 @@ impl Registry {
                 let Some(registry) = weak.upgrade() else {
                     return;
                 };
-                let pending = {
-                    let state = registry.state();
-                    if state.closing {
-                        return;
-                    }
-                    state
-                        .entries
-                        .values()
-                        .filter(|e| {
-                            e.snapshot.status == Status::Completed
-                                && !e.snapshot.delete_requested
-                                && matches!(e.snapshot.object, Some(ObjectPublication::Pending))
-                        })
-                        .map(|e| e.snapshot.id)
-                        .collect::<Vec<_>>()
-                };
+                if registry.state().closing {
+                    return;
+                }
+                let pending = registry.pending_publications();
                 let has_pending = !pending.is_empty();
                 for id in pending {
                     if registry.is_closing() {
@@ -731,15 +763,7 @@ impl Registry {
                     let Ok(_slot) = registry.publication_slot.try_acquire() else {
                         break;
                     };
-                    let jobs = registry.clone();
-                    if let Ok(Some((publication, artifact))) =
-                        tokio::task::spawn_blocking(move || jobs.publishable(id)).await
-                    {
-                        if let Some(upload) = publication.attempt(&registry, &storage, id, artifact)
-                        {
-                            upload.await;
-                        }
-                    }
+                    registry.publish_pending(&storage, id).await;
                 }
                 drop(registry);
                 tokio::select! {
@@ -914,14 +938,12 @@ impl Registry {
         let mut state = self.state();
         state.closing = true;
         self.retry_wake.notify_one();
-        for entry in state.entries.values_mut() {
-            if let Some(cancel) = &entry.cancel {
-                entry.snapshot.cancel_requested = true;
-                cancel.cancel();
-            }
-        }
         std::mem::take(&mut state.tasks)
     }
+    pub fn close_readers(&self) {
+        self.state().readers_closed = true;
+    }
+
     pub fn clear_retired(&self) {
         let _writer = self.persistence();
         let mut state = self.state();
@@ -954,7 +976,11 @@ impl Registry {
         readers: &Arc<Semaphore>,
     ) -> Result<OwnedSemaphorePermit, ServerError> {
         let state = self.state();
-        self.accepting(&state)?;
+        if state.readers_closed || !self.store_available(&state) {
+            return Err(ServerError::ServiceUnavailable(
+                "video artifact reader is unavailable".into(),
+            ));
+        }
         readers
             .clone()
             .try_acquire_owned()

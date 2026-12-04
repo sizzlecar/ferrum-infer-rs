@@ -221,3 +221,81 @@ async fn completed_job_replays_without_status_polls_and_restores_its_published_o
     drop(local);
     assert_eq!(registry.retained_bytes(), 0);
 }
+
+#[tokio::test]
+async fn drain_publishes_an_accepted_artifact_and_leaves_failed_delivery_recoverable() {
+    let directory = Directory::new();
+    let bucket = Bucket::new().await;
+    let history = Uuid::new_v4();
+    let install = |registry: &Registry, id| {
+        install_pending(registry, id, registry.reserve().unwrap());
+        let mut state = registry.state();
+        let snapshot = &mut state.entries.get_mut(&id).unwrap().snapshot;
+        snapshot.presentation = Some(sdk_metadata());
+        snapshot.object = Some(ObjectPublication::Pending);
+    };
+    let complete = |registry: &Registry, id| {
+        let artifact = stored(registry, id);
+        registry.record_completion(
+            id,
+            Outcome::Stored(artifact),
+            None,
+            Some((7, STORED_BYTES.len() as u64)),
+        );
+        registry.record_publication(id, None).unwrap();
+    };
+    {
+        let registry = directory.registry(2);
+        install(&registry, history);
+        complete(&registry, history);
+    }
+    let registry = Arc::new(directory.registry(2));
+    let ids = [Uuid::new_v4(), Uuid::new_v4()];
+    for id in ids {
+        install(&registry, id);
+    }
+    assert!(registry.close().is_empty());
+    complete(&registry, ids[0]);
+    // The current waiter's first transfer finishes even with S3 offline. A
+    // subsequent status GET does not start an expired retry for an older job.
+    let publish = |id| {
+        let (publication, artifact) = registry.publishable(id).unwrap();
+        registry.publish_completed(&bucket.storage, id, publication, artifact)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), publish(ids[0]))
+        .await
+        .unwrap();
+    let attempts = bucket.attempts();
+    assert!(attempts > 0);
+    assert_eq!(
+        registry.get(ids[0]).unwrap().object,
+        Some(ObjectPublication::Pending)
+    );
+    let snapshot = registry
+        .with_output_url(
+            Some(&bucket.storage),
+            registry.get(history).unwrap(),
+            crate::axum_server::videos::publication::UrlRead::Retrieve,
+        )
+        .await
+        .unwrap();
+    assert!(snapshot.url.is_none());
+    assert_eq!(bucket.attempts(), attempts);
+    bucket.state.online.store(true, Ordering::SeqCst);
+    complete(&registry, ids[1]);
+    publish(ids[1]).await;
+    assert_eq!(bucket.attempts(), attempts + 1);
+    assert!(matches!(
+        registry.get(ids[1]).unwrap().object,
+        Some(ObjectPublication::Uploaded(_))
+    ));
+    let published = registry.get(ids[1]).unwrap().object;
+    drop(registry);
+    let recovered = directory.registry(2);
+    for id in [history, ids[0]] {
+        let snapshot = recovered.get(id).unwrap();
+        assert_eq!(snapshot.status, Status::Completed);
+        assert_eq!(snapshot.object, Some(ObjectPublication::Pending));
+    }
+    assert_eq!(recovered.get(ids[1]).unwrap().object, published);
+}

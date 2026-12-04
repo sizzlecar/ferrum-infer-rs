@@ -83,16 +83,30 @@ struct Ingress {
     slot: Arc<OwnedSemaphorePermit>,
     closing: tokio::sync::watch::Receiver<bool>,
 }
+#[derive(Clone)]
+struct PreparationSignal {
+    receiver: tokio::sync::watch::Receiver<bool>,
+    error: fn() -> ServerError,
+}
+impl PreparationSignal {
+    fn check(&self) -> Result<(), ServerError> {
+        if *self.receiver.borrow() {
+            Err((self.error)())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl Ingress {
     #[cfg(test)]
     async fn read(
         self,
         request: Request,
     ) -> Result<(VideoGenerationRequest, Arc<OwnedSemaphorePermit>), ServerError> {
-        let closing = self.closing.clone();
         self.parse(request)
             .await?
-            .resolve(closing)
+            .resolve_unaccepted()
             .await
             .map_err(PreparationError::into_server_error)
     }
@@ -146,7 +160,7 @@ impl Ingress {
         inputs: Vec<MediaInput>,
         parameters: &VideoGenerationParameters,
         deadline: tokio::time::Instant,
-        cancelled: tokio::sync::watch::Receiver<bool>,
+        cancelled: PreparationSignal,
     ) -> Result<Vec<VideoReference>, PreparationError> {
         let validation_error = |error| PreparationStage::ReferenceValidation.wrap(error);
         let budget = media_url::PayloadBudget::new(self.config.maximum_body_bytes);
@@ -184,14 +198,7 @@ impl Ingress {
                 let (bytes, validated) = receiver
                     .await
                     .map_err(|_| validation_error(internal("reference download stopped")))?;
-                if *self.closing.borrow() {
-                    return Err(validation_error(ServerError::ServiceUnavailable(
-                        "video service is shutting down".into(),
-                    )));
-                }
-                if *cancelled.borrow() {
-                    return Err(validation_error(invalid("video preparation cancelled")));
-                }
+                cancelled.check().map_err(validation_error)?;
                 let encoded_bytes = bytes.len();
                 let validation = self.clone();
                 let parameters = parameters.clone();
@@ -236,18 +243,11 @@ impl Ingress {
         sender: tokio::sync::oneshot::Sender<(ManagedHostBytes, tokio::sync::oneshot::Sender<()>)>,
         budget: &media_url::PayloadBudget,
         deadline: tokio::time::Instant,
-        mut cancelled: tokio::sync::watch::Receiver<bool>,
+        mut cancelled: PreparationSignal,
     ) -> Result<(), PreparationError> {
-        if *self.closing.borrow() {
-            return Err(PreparationStage::ReferenceValidation.wrap(
-                ServerError::ServiceUnavailable("video service is shutting down".into()),
-            ));
-        }
-        if *cancelled.borrow() {
-            return Err(
-                PreparationStage::ReferenceValidation.wrap(invalid("video preparation cancelled"))
-            );
-        }
+        cancelled
+            .check()
+            .map_err(|error| PreparationStage::ReferenceValidation.wrap(error))?;
         let bytes = match input {
             MediaInput::Encoded(_, bytes) => bytes,
             MediaInput::Url(kind, url) => self
@@ -270,17 +270,15 @@ impl Ingress {
         url: reqwest::Url,
         budget: &media_url::PayloadBudget,
         deadline: tokio::time::Instant,
-        cancelled: &mut tokio::sync::watch::Receiver<bool>,
+        cancelled: &mut PreparationSignal,
     ) -> Result<ManagedHostBytes, ServerError> {
-        let mut closing = self.closing.clone();
         let started = std::time::Instant::now();
         let span = tracing::info_span!(target: "ferrum_video_jobs", "video_reference", media_index = index, media_kind = ?kind);
         async {
             tracing::info!(target: "ferrum_video_jobs", event = "reference_download_started", "video reference download started");
             let result = tokio::select! {
                 biased;
-                _=closing.changed()=>Err(ServerError::ServiceUnavailable("video service is shutting down".into())),
-                _=cancelled.changed()=>Err(invalid("video preparation cancelled")),
+                _=cancelled.receiver.changed()=>Err((cancelled.error)()),
                 result=self.media_urls.download_with_budget(url, &self.host, encoded_limit(kind, &self.config).min(self.config.maximum_body_bytes), budget, deadline, self.config.upload_idle_timeout)=>result,
             };
             tracing::info!(target: "ferrum_video_jobs", event = "reference_download_finished", success = result.is_ok(),
@@ -330,6 +328,28 @@ impl Submission {
     pub(super) async fn resolve(
         self,
         cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(VideoGenerationRequest, Arc<OwnedSemaphorePermit>), PreparationError> {
+        self.resolve_with(PreparationSignal {
+            receiver: cancelled,
+            error: || invalid("video preparation cancelled"),
+        })
+        .await
+    }
+
+    pub(super) async fn resolve_unaccepted(
+        self,
+    ) -> Result<(VideoGenerationRequest, Arc<OwnedSemaphorePermit>), PreparationError> {
+        let receiver = self.ingress.closing.clone();
+        self.resolve_with(PreparationSignal {
+            receiver,
+            error: || ServerError::ServiceUnavailable("video service is shutting down".into()),
+        })
+        .await
+    }
+
+    async fn resolve_with(
+        self,
+        cancelled: PreparationSignal,
     ) -> Result<(VideoGenerationRequest, Arc<OwnedSemaphorePermit>), PreparationError> {
         let Self {
             input,

@@ -9,15 +9,30 @@ use uuid::Uuid;
 
 #[tokio::test]
 async fn sdk_job_remains_queryable_while_its_remote_reference_waits_then_fails() {
-    verify_queued_reference_failure(StatusCode::NOT_FOUND, "reference_download").await;
+    verify_queued_reference_failure(StatusCode::NOT_FOUND, "reference_download", false).await;
     verify_queued_reference_failure(
         StatusCode::OK,
         "reference_validation: expected a JPEG, PNG or WebP reference image",
+        false,
     )
     .await;
 }
 
-async fn verify_queued_reference_failure(source_status: StatusCode, failure_stage: &str) {
+#[tokio::test]
+async fn draining_preserves_an_accepted_reference_http_body_and_its_real_validation_result() {
+    verify_queued_reference_failure(
+        StatusCode::OK,
+        "reference_validation: expected a JPEG, PNG or WebP reference image",
+        true,
+    )
+    .await;
+}
+
+async fn verify_queued_reference_failure(
+    source_status: StatusCode,
+    failure_stage: &str,
+    drain_while_fetching: bool,
+) {
     let config = crate::axum_server::videos::tests::config();
     let directory = config.job_directory.clone();
     let jobs = Arc::new(Registry::new(1, &directory, config.retention, 1).unwrap());
@@ -125,6 +140,17 @@ async fn verify_queued_reference_failure(source_status: StatusCode, failure_stag
     assert_eq!(queued["seconds"], "1");
     assert_eq!(queued["size"], "32x24");
     assert_eq!(jobs.available_slots(), 0);
+    let draining = if drain_while_fetching {
+        let waiters = jobs.close();
+        shutdown.send_replace(true);
+        assert!(matches!(
+            jobs.reserve(),
+            Err(ServerError::ServiceUnavailable(_))
+        ));
+        waiters
+    } else {
+        vec![]
+    };
     release.notify_one();
     let failed = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -145,9 +171,9 @@ async fn verify_queued_reference_failure(source_status: StatusCode, failure_stag
         .contains(failure_stage));
     assert!(!failed.to_string().contains("private-marker"));
     assert_eq!(jobs.preparing_jobs(), 0);
-    assert!(jobs.reserve().is_ok());
+    assert_eq!(jobs.available_slots(), 1);
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
-    for task in jobs.close() {
+    for task in draining.into_iter().chain(jobs.close()) {
         task.await.unwrap();
     }
     drop(shutdown);
