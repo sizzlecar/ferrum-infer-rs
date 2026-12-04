@@ -26,6 +26,7 @@ pub(super) mod lifecycle;
 
 pub struct Client {
     http: reqwest::Client,
+    media_http: reqwest::Client,
     endpoint: Url,
     poll_interval: Duration,
     timeout: Duration,
@@ -78,6 +79,11 @@ impl Client {
             http: reqwest::Client::builder()
                 .default_headers(headers)
                 .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            // Public input origins must never receive the inference API's bearer token.
+            media_http: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::limited(4))
                 .build()?,
             endpoint,
             poll_interval: Duration::from_millis(arguments.poll_interval_ms),

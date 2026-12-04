@@ -52,6 +52,7 @@ pub(super) async fn mock(
     });
     let client = Client {
         http: reqwest::Client::new(),
+        media_http: reqwest::Client::new(),
         endpoint,
         poll_interval: Duration::from_millis(1),
         timeout: Duration::from_secs(2),
@@ -79,6 +80,7 @@ pub(super) fn request() -> Request {
 
 #[tokio::test]
 async fn comfy_timing_includes_shared_media_upload_queue_and_complete_artifact_receipt() {
+    let (origin, origin_server) = mock(vec![("200 OK", "A", Duration::from_millis(40))]).await;
     let (client, server) = mock(vec![
         ("200 OK", r#"{"name":"image.png","type":"input","subfolder":"ferrum-benchmark"}"#, Duration::ZERO),
         ("200 OK", r#"{"name":"drive.mp4","type":"input","subfolder":"ferrum-benchmark"}"#, Duration::ZERO),
@@ -102,7 +104,7 @@ async fn comfy_timing_includes_shared_media_upload_queue_and_complete_artifact_r
                 "v":{"class_type":"LoadVideo","inputs":{"file":"drive.mp4"}},
                 "s":{"class_type":"SaveVideo","inputs":{}}
             },
-            "upload_ports":[{"node":"i","input":"image"},{"node":"v","input":"file"}],
+            "upload_ports":[{"node":"i","input":"image","source_url": origin.endpoint.join("/character.png").unwrap().as_str()},{"node":"v","input":"file"}],
             "output_node":"s"
         }))
         .unwrap(),
@@ -114,6 +116,11 @@ async fn comfy_timing_includes_shared_media_upload_queue_and_complete_artifact_r
         .request(&request, dir.path().join("movie.mp4"), 0, 0, Instant::now())
         .await;
     assert!(observed.error.is_none(), "{:?}", observed.error);
+    assert_eq!(
+        origin_server.await.unwrap(),
+        ["GET /character.png HTTP/1.1"]
+    );
+    assert!(observed.submission_seconds.unwrap() >= 0.040);
     assert_eq!(observed.artifact_bytes, Some(11));
     assert!(!observed.remote_terminal_unknown);
     assert_eq!(

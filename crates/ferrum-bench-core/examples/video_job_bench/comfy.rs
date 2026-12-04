@@ -1,7 +1,10 @@
 use super::{Client, Instant, Observation, Request, Result};
 use crate::input::{read_bounded, sha256, write_json_atomic};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use reqwest::multipart::{Form, Part};
+use reqwest::{
+    multipart::{Form, Part},
+    Url,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::Path};
@@ -20,11 +23,17 @@ pub struct Workflow {
 struct Port {
     node: String,
     input: String,
+    /// When supplied, fetch these bytes inside the timed operation. The request's
+    /// data URL is the frozen reference used to validate length and SHA-256.
+    #[serde(default)]
+    source_url: Option<String>,
+    #[serde(skip)]
+    expected_source: Option<(usize, String)>,
 }
 
 impl Workflow {
     pub fn load(path: &Path, identity: &str, request: &Value, limit: usize) -> Result<Self> {
-        let flow: Self = serde_json::from_slice(&read_bounded(path, limit)?)?;
+        let mut flow: Self = serde_json::from_slice(&read_bounded(path, limit)?)?;
         let references = media_references(request)?;
         if flow.request_sha256 != identity || flow.upload_ports.len() != references.len() {
             return Err("ComfyUI workflow request hash or number of upload ports differs".into());
@@ -37,7 +46,25 @@ impl Workflow {
             return Err("ComfyUI output node missing from prompt".into());
         }
         let mut ports = BTreeSet::new();
-        for port in &flow.upload_ports {
+        for (port, (_, _, encoded)) in flow.upload_ports.iter_mut().zip(references) {
+            if let Some(source) = &port.source_url {
+                let url = Url::parse(source).map_err(|_| "invalid ComfyUI media source URL")?;
+                if !matches!(url.scheme(), "http" | "https")
+                    || url.host_str().is_none()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.fragment().is_some()
+                {
+                    return Err(
+                        "expected HTTP(S) media source without credentials or fragment".into(),
+                    );
+                }
+                let bytes = STANDARD.decode(encoded)?;
+                if bytes.is_empty() {
+                    return Err("empty reference for a remote ComfyUI media source".into());
+                }
+                port.expected_source = Some((bytes.len(), sha256(&bytes)));
+            }
             if !ports.insert((&port.node, &port.input))
                 || !flow.prompt[&port.node]["inputs"][&port.input].is_string()
             {
@@ -60,8 +87,19 @@ impl Workflow {
             .into_iter()
             .zip(&self.upload_ports)
         {
-            let bytes = STANDARD.decode(encoded)?;
-            let name = format!("{}.{}", sha256(&bytes), ext);
+            let (bytes, digest) = match (&port.source_url, &port.expected_source) {
+                (Some(url), Some((len, hash))) => {
+                    let bytes = fetch_reference(&client.media_http, url, *len, hash).await?;
+                    (bytes, hash.clone())
+                }
+                (None, None) => {
+                    let bytes = STANDARD.decode(encoded)?;
+                    let hash = sha256(&bytes);
+                    (bytes, hash)
+                }
+                _ => return Err("unverified ComfyUI media source".into()),
+            };
+            let name = format!("{digest}.{ext}");
             let part = Part::bytes(bytes).file_name(name).mime_str(mime)?;
             let form = Form::new()
                 .part("image", part)
@@ -167,6 +205,35 @@ impl Workflow {
     }
 }
 
+async fn fetch_reference(
+    client: &reqwest::Client,
+    url: &str,
+    expected_len: usize,
+    expected_sha: &str,
+) -> Result<Vec<u8>> {
+    let mut response = client.get(url).send().await.map_err(|e| e.without_url())?;
+    if !response.status().is_success() {
+        return Err(format!("media source returned HTTP {}", response.status()).into());
+    }
+    if response
+        .content_length()
+        .is_some_and(|n| n != expected_len as u64)
+    {
+        return Err("media source Content-Length differs from frozen input".into());
+    }
+    let mut bytes = Vec::with_capacity(expected_len);
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url())? {
+        if chunk.len() > expected_len - bytes.len() {
+            return Err("media source exceeds frozen input length".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() != expected_len || sha256(&bytes) != expected_sha {
+        return Err("media source differs from frozen input".into());
+    }
+    Ok(bytes)
+}
+
 fn media_references(request: &Value) -> Result<Vec<(&str, &str, &str)>> {
     let mut media = Vec::new();
     if let Some(references) = request.get("references") {
@@ -204,4 +271,27 @@ fn media_data<'a>(
         _ => return Err("unsupported or mismatched media type for ComfyUI upload".into()),
     };
     Ok((mime, extension, encoded))
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_changed_public_reference_is_rejected_before_upload() {
+        let (origin, server) = super::super::tests::mock(vec![
+            ("200 OK", "wrong", std::time::Duration::ZERO),
+            ("200 OK", "A", std::time::Duration::ZERO),
+        ])
+        .await;
+        let url = origin.endpoint.as_str();
+        let hash = sha256(b"B");
+        for expected in ["Content-Length", "differs from frozen input"] {
+            let err = fetch_reference(&origin.media_http, url, 1, &hash)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
 }

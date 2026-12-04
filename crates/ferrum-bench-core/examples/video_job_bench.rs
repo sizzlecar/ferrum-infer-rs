@@ -32,6 +32,7 @@ struct Arguments {
     request_json: Vec<PathBuf>,
     /// ComfyUI API workflow documents in request-json order. Each declares request_sha256,
     /// prompt, upload_ports (node/input per media reference) and output_node (SaveVideo).
+    /// An upload port can set source_url to fetch its frozen input from HTTP(S) during timing.
     #[arg(long, conflicts_with_all = ["lifecycle_plan", "cancel_on_timeout"])]
     comfy_workflow: Vec<PathBuf>,
     /// Dedicated input for the unmeasured warmup before each cell.
