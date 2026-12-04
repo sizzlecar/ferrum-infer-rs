@@ -280,6 +280,7 @@ impl WanDit {
             .checked_add(1)
             .ok_or_else(|| invalid("window execution count overflow"))?;
         let init = &scoped;
+        let uploads_before = cache.transfer_timings();
         let mut pose_wall = Duration::ZERO;
         let mut gen_wall = Duration::ZERO;
         let mut segment = Instant::now();
@@ -488,9 +489,15 @@ impl WanDit {
             );
         }
         pose_wall += segment.elapsed();
+        let uploads_after = cache.transfer_timings();
         tracing::debug!(target: "ferrum_engine::wan_stages", request = %init.request_id.as_str(),
             run = %init.run_id.as_str(), timestep = window.timestep, frames = g.frames, cache_hit,
             pose_us = pose_wall.as_micros() as u64, gen_us = gen_wall.as_micros() as u64,
+            pose_uploads = uploads_after.uploads - uploads_before.uploads,
+            pose_upload_bytes = uploads_after.payload_bytes - uploads_before.payload_bytes,
+            pose_upload_worker_us = (uploads_after.worker - uploads_before.worker).as_micros() as u64,
+            pose_upload_wait_us = (uploads_after.consumer_wait - uploads_before.consumer_wait).as_micros() as u64,
+            pose_upload_work_before_wait_us = (uploads_after.work_before_wait - uploads_before.work_before_wait).as_micros() as u64,
             "Wan diffusion window completed");
         Ok(WanDitStep { cache_hit })
     }

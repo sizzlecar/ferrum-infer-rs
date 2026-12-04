@@ -80,6 +80,8 @@ With storage configured, image generations and edits return `data[0].url` by def
 
 Choose a reference image that keeps the character in frame at the requested aspect ratio. The input VAE center-crops the reference before resizing it to the output dimensions. For a 1024 × 576 clip, a 128 × 128 portrait contributes only its central 128 × 72 pixels, enlarged eightfold. A sharp 16:9 reference at or above the output resolution preserves more detail. Choose a driving clip that shows the intended character movement during the requested interval.
 
+With `ferrum_engine::wan_stages=debug`, each completed diffusion window reports the count and byte length of completed CPU pose-cache uploads. `pose_upload_worker_us` totals time on the transfer worker, including H2D, unpacking, and device-state publication. `pose_upload_wait_us` measures time the consuming thread waited. `pose_upload_work_before_wait_us` measures worker time elapsed before that wait began. The worker and consumer clocks overlap.
+
 Set `inference.retain_projected_context` to `true` to upload the projected image and text conditioning once per denoising window. Successive generation blocks then receive both BF16 row ranges through request-owned device memory. A geometry profile may override this setting for its requests. The default is `false`.
 
 With the `cuda-layer-norm-f32-affine-bf16-io` feature and its SM120 package, wide DiT blocks read and write BF16 activations in one F32 affine LayerNorm kernel. Set `inference.fuse_modulation_layer_norm` to `false` to use separate casts with the same executable. Builds without this feature default to separate casts.
