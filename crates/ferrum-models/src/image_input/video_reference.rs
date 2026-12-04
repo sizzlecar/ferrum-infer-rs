@@ -55,9 +55,11 @@ impl<'a> Reference<'a> {
         if bytes.len() > limits.decoder_workspace_bytes {
             return Err(ImageInputError::Limit("JPEG decoder workspace"));
         }
+        // Read the SOF dimensions first. zune reports its own configurable axis
+        // cap as a generic format error. Apply our typed limit before raster decode.
         let options = DecoderOptions::default()
-            .set_max_width(limits.maximum_width as usize)
-            .set_max_height(limits.maximum_height as usize)
+            .set_max_width(usize::from(u16::MAX))
+            .set_max_height(usize::from(u16::MAX))
             .set_strict_mode(true)
             .jpeg_set_out_colorspace(ColorSpace::RGB);
         let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
