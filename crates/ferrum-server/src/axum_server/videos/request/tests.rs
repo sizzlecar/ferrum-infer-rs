@@ -612,15 +612,26 @@ async fn cumulative_remote_media_bytes_share_the_ingress_request_limit() {
 #[path = "multipart_tests.rs"]
 mod multipart;
 #[tokio::test]
-async fn multipart_form_dispatches_reference_urls_to_the_same_host_backing() {
-    use axum::{routing::get, Router};
+async fn multipart_reference_recovers_after_service_unavailable_and_preserves_input_bytes() {
+    use axum::{http::StatusCode, routing::get, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let origin_attempts = attempts.clone();
     let png = png();
     let bytes = png.clone();
     let endpoint = media_url::tests::serve(Router::new().route(
         "/ref.png",
         get(move || {
             let bytes = bytes.clone();
-            async move { bytes }
+            let attempt = origin_attempts.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if attempt == 0 {
+                    (StatusCode::SERVICE_UNAVAILABLE, Vec::new())
+                } else {
+                    (StatusCode::OK, bytes)
+                }
+            }
         }),
     ))
     .await;
@@ -633,6 +644,7 @@ async fn multipart_form_dispatches_reference_urls_to_the_same_host_backing() {
         .unwrap();
     let request = sdk_image_form(&endpoint.join("ref.png").unwrap());
     let (job, slot) = ingress.read(request).await.unwrap();
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
     assert_eq!(job.parameters.seed, 17);
     assert_eq!(job.references[0].bytes().bytes(), png);
     assert!(host.owns(job.references[0].bytes()));
