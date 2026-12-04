@@ -407,8 +407,16 @@ fn advance(
         .map_err(invalid)?;
     let done = cont.is_complete();
     if done {
+        let mut retirement_start = Instant::now();
+        tracing::debug!(target: "ferrum_engine::wan_stages", request = %context.init.request_id,
+            boundary = "final_lcm_complete", "Wan decode boundary");
         cont.timesteps = Default::default();
         cont.cache.retire().map_err(fatal)?;
+        record_stage(
+            &context.init.request_id,
+            "final_timestep_and_pose_cache_retirement",
+            &mut retirement_start,
+        );
     }
     Ok(done)
 }
@@ -423,6 +431,9 @@ fn decode(
         return Ok(None);
     }
     let mut stage_start = Instant::now();
+    let request = &ready.context.init.request_id;
+    tracing::debug!(target: "ferrum_engine::wan_stages", %request,
+        boundary = "vae_decode_started", "Wan decode boundary");
     let media = &ready.context.media;
     let spec = media.output_spec();
     let mut rgb = ready
@@ -449,13 +460,24 @@ fn decode(
                 .get_mut(n..n + frame_bytes)
                 .context("Wan decoder exceeded output extent")?
                 .copy_from_slice(frame);
+            if index == 0 {
+                tracing::debug!(target: "ferrum_engine::wan_stages", %request,
+                    boundary = "first_rgb_frame_copied", "Wan decode boundary");
+            }
             Ok(())
         },
     );
     match decoded {
         Err(e) if cancelled.load(Ordering::Acquire) && clean_cancel(&e) => return Ok(None),
         Err(e) => return Err(BatchError::Fatal(e.into_boxed_dyn_error())),
-        Ok(_) => {}
+        Ok(report) => {
+            if let Some(first) = report.chunk_timings.first() {
+                tracing::debug!(target: "ferrum_engine::wan_stages", %request,
+                    latent_index = first.latent_index, input_bind_us = first.input_bind_us,
+                    setup_us = first.setup_us, forward_us = first.forward_us,
+                    publish_us = first.publish_us, "Wan first decoder chunk timing");
+            }
+        }
     }
     record_stage(
         &ready.context.init.request_id,
@@ -581,7 +603,12 @@ pub(super) fn build(
             };
             Ok(vec![advance(&step_cuda, s, l, h, r)?])
         }),
-        can_retain_for_decode: Box::new(|r| Ok(r.context.options.retain_dit_between_requests)),
+        can_retain_for_decode: Box::new(|r| {
+            let retain = r.context.options.retain_dit_between_requests;
+            tracing::debug!(target: "ferrum_engine::wan_stages", request = %r.context.init.request_id,
+                boundary = "dit_retention_decided", retain, "Wan decode boundary");
+            Ok(retain)
+        }),
         decode: Box::new(move |r, c, worker| decode(&cuda, &assets, r, c, worker)),
     }
 }
