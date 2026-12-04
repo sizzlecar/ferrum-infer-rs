@@ -435,7 +435,37 @@ fn convert_floating_counted<const COUNT: bool>(
     if source == ElementType::Bf16 && target == ElementType::F32 && affine.is_none() {
         return widen_bf16_to_f32(input, output);
     }
+    if source == ElementType::F16 && target == ElementType::F32 && affine.is_none() {
+        return widen_f16_to_f32(input, output);
+    }
     convert_floating_scalar(source, target, input, output, affine)
+}
+
+fn widen_f16_to_f32(input: &[u8], output: &mut [u8]) -> std::result::Result<(), &'static str> {
+    if !input.len().is_multiple_of(2) || input.len().checked_mul(2) != Some(output.len()) {
+        return Err("source and target floating element counts differ");
+    }
+    #[cfg(target_endian = "little")]
+    {
+        use half::slice::HalfFloatSliceExt;
+        // SAFETY: Every bit pattern is valid for f16 and f32. align_to verifies
+        // each typed view's alignment, and the output bytes are exclusively borrowed.
+        let (input_prefix, values, input_tail) = unsafe { input.align_to::<f16>() };
+        let (output_prefix, floats, output_tail) = unsafe { output.align_to_mut::<f32>() };
+        if input_prefix.is_empty()
+            && input_tail.is_empty()
+            && output_prefix.is_empty()
+            && output_tail.is_empty()
+        {
+            values.convert_to_f32_slice(floats);
+            return Ok(());
+        }
+    }
+    for (source, destination) in input.chunks_exact(2).zip(output.chunks_exact_mut(4)) {
+        let value = f16::from_le_bytes([source[0], source[1]]).to_f32();
+        destination.copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(())
 }
 
 // All BF16 values fit F32. Keeping dtype dispatch outside this loop lets LLVM
