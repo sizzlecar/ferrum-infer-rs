@@ -456,8 +456,13 @@ fn advance_denoising(
         let mut retirement_start = Instant::now();
         tracing::debug!(target: "ferrum_engine::wan_stages", request = %context.init.request_id,
             boundary = "final_lcm_complete", "Wan decode boundary");
+        let drop_start = Instant::now();
         cont.timesteps = Default::default();
-        cont.cache.retire().map_err(fatal)?;
+        tracing::debug!(target: "ferrum_engine::wan_stages", request = %context.init.request_id,
+            timestep_drop_us = drop_start.elapsed().as_micros() as u64, "Wan final timestep projections retired");
+        cont.cache
+            .retire_with_timing(Some(&context.init.request_id))
+            .map_err(fatal)?;
         record_stage(
             &context.init.request_id,
             "final_timestep_and_pose_cache_retirement",

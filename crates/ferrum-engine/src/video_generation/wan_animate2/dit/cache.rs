@@ -25,7 +25,7 @@ use ferrum_models::wan::{
 use ferrum_runtime::*;
 use half::bf16;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 mod cold;
 mod uploads;
 use crate::video_generation::wan_animate2::window_registration::{
@@ -169,12 +169,22 @@ impl WanDitCache {
                 Storage::Gpu(_, c) => c.resident_bytes(),
             }
     }
-    fn drain_retirements(&mut self, before: usize) -> Result<()> {
+    fn drain_retirements(
+        &mut self,
+        before: usize,
+        request: Option<&RequestIdentity>,
+    ) -> Result<()> {
         if let Storage::Failed(_, msg, owner) = &self.storage {
             return Err(retain(msg.clone(), owner.clone()));
         }
         while let Some(group) = self.pending_retirement.pop() {
-            if let Err(e) = group.close() {
+            let result = match request {
+                Some(request) if tracing::enabled!(target: "ferrum_engine::wan_stages", tracing::Level::DEBUG) => {
+                    group.close_for_request(request, before)
+                }
+                _ => group.close(),
+            };
+            if let Err(e) = result {
                 let msg = e.to_string();
                 self.pending_retirement
                     .push(Retirement::Uploads(std::mem::take(&mut self.uploads)));
@@ -195,6 +205,13 @@ impl WanDitCache {
     /// On failure the caller receives custody of the native error, unfinished
     /// entries and any contexts or pinned Host allocations they still own.
     pub fn retire(&mut self) -> Result<()> {
+        self.retire_with_timing(None)
+    }
+
+    pub(in crate::video_generation::wan_animate2) fn retire_with_timing(
+        &mut self,
+        request: Option<&RequestIdentity>,
+    ) -> Result<()> {
         let bytes = self.resident_bytes();
         if let Some(window) = self.prepared_window.take() {
             self.pending_retirement
@@ -215,7 +232,7 @@ impl WanDitCache {
         }
         self.pending_retirement
             .push(Retirement::Uploads(std::mem::take(&mut self.uploads)));
-        self.drain_retirements(bytes)
+        self.drain_retirements(bytes, request)
     }
     pub(super) fn select(
         &mut self,
@@ -248,7 +265,7 @@ impl WanDitCache {
             }
             _ => {}
         }
-        self.drain_retirements(before)?;
+        self.drain_retirements(before, None)?;
         let mut registration = None;
         let route = match &mut self.storage {
             Storage::Failed(..) => unreachable!("failed retirement blocks selection"),
@@ -725,6 +742,29 @@ enum Retirement {
     Failed(Failure),
 }
 impl Retirement {
+    fn close_for_request(
+        self,
+        request: &RequestIdentity,
+        cache_resident_bytes: usize,
+    ) -> Result<()> {
+        let group = match &self {
+            Self::Preparation(_) => "prepared_window",
+            Self::Uploads(_) => "upload_lanes",
+            Self::Host(_) => "host_pose_blocks",
+            Self::Gpu(_) => "device_pose_blocks",
+            Self::Failed(_) => "failed_owner",
+        };
+        let span = tracing::debug_span!(target: "ferrum_engine::wan_stages", "Wan final pose retirement",
+            %request, group);
+        let _entered = span.enter();
+        let start = Instant::now();
+        let result = self.close();
+        tracing::debug!(target: "ferrum_engine::wan_stages", %request, group, cache_resident_bytes,
+            elapsed_us = start.elapsed().as_micros() as u64, success = result.is_ok(),
+            "Wan pose retirement group closed");
+        result
+    }
+
     fn close(self) -> Result<()> {
         match self {
             Self::Preparation(window) => retire_prepared_window(window),
