@@ -51,7 +51,8 @@ fn make_cache(
         WanPoseCacheConfig::Gpu {
             dtype,
             capacity_bytes,
-        } => WanDitCache::device(dtype, capacity_bytes),
+            forward_residual,
+        } => WanDitCache::device_with_residual_policy(dtype, capacity_bytes, forward_residual),
     }
 }
 fn init(n: u64) -> Result<ComponentInitializationConfig> {
