@@ -375,8 +375,9 @@ impl Registry {
         match completed {
             Ok(Some((publication, artifact))) => {
                 if let Some(storage) = storage {
-                    self.publish_completed(storage, id, publication, artifact)
-                        .await;
+                    self.try_resume_publication(|| {
+                        publication.attempt(self, storage, id, artifact)
+                    });
                 }
                 self.wake_publication_recovery();
             }
@@ -665,46 +666,39 @@ impl Registry {
     }
     /// Metadata polling never queues transfers. The retry owns its file/slot through
     /// completion and joins the same task set as the original waiter during shutdown.
-    pub(super) fn try_resume_publication<F>(&self, start: impl FnOnce() -> Option<F>) -> bool
+    pub(super) fn try_resume_publication<F>(&self, start: impl FnOnce() -> Option<F>)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let mut state = self.state();
         if state.closing {
-            return false;
+            return;
         }
         let Ok(slot) = self.publication_slot.clone().try_acquire_owned() else {
-            return true;
+            return;
         };
         let Some(upload) = start() else {
-            return true;
+            return;
         };
         state.tasks.retain(|task| !task.is_finished());
         state.tasks.push(tokio::spawn(async move {
             let _slot = slot;
             upload.await;
         }));
-        true
     }
 
-    /// Keep a newly finished job's first delivery in its own waiter if shutdown
-    /// seals the background task list. Historical retries stay durable for restart.
-    async fn publish_completed(
+    /// All admitted job waiters and started background transfers have joined.
+    /// A completion may have deferred its first PUT when another upload owned
+    /// the slot immediately before the cutoff. Only fresh unattempted records
+    /// qualify, and the shared per-job claim also serializes an explicit DELETE.
+    pub(super) async fn drain_first_publications(
         self: &Arc<Self>,
         storage: &crate::storage::S3ObjectStore,
-        id: Uuid,
-        publication: super::publication::Publication,
-        artifact: Artifact,
     ) {
-        if self.try_resume_publication(|| publication.attempt(self, storage, id, artifact.clone()))
-        {
-            return;
-        }
-        let Ok(_slot) = self.publication_slot.acquire().await else {
-            return;
-        };
-        if let Some(upload) = publication.initial_attempt(self, storage, id, artifact) {
-            upload.await;
+        for id in self.pending_publications() {
+            if let Some(publication) = self.publication(id) {
+                publication.drain_first(self, storage, id).await;
+            }
         }
     }
 

@@ -283,11 +283,15 @@ impl VideoHttpService {
             // observe their own explicit cancellation handle instead.
             self.shutdown_signal.send_replace(true);
             let jobs = self.jobs.clone();
+            let storage = self.storage.clone();
             tokio::spawn(async move {
                 for task in tasks {
                     if let Err(error) = task.await {
                         jobs.record_drain_error(format!("video waiter failed: {error}"));
                     }
+                }
+                if let Some(storage) = storage {
+                    jobs.drain_first_publications(&storage).await;
                 }
             })
         });

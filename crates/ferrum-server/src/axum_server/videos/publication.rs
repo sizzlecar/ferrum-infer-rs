@@ -81,19 +81,22 @@ impl Publication {
         Some(Self::upload(jobs, storage, id, artifact, target, state))
     }
 
-    pub(super) fn initial_attempt(
+    pub(super) async fn drain_first(
         &self,
         jobs: &Arc<registry::Registry>,
         storage: &S3ObjectStore,
         id: Uuid,
-        artifact: registry::Artifact,
-    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static + use<>> {
-        let state = self.0.clone().try_lock_owned().ok()?;
+    ) {
+        let state = self.0.clone().lock_owned().await;
         if !matches!(*state, State::Unpublished) {
-            return None;
+            return;
         }
-        let target = storage.object_identity(&object_key(id)).ok()?;
-        Some(Self::upload(jobs, storage, id, artifact, target, state))
+        let Some((_, artifact)) = jobs.publishable(id) else {
+            return;
+        };
+        if let Ok(target) = storage.object_identity(&object_key(id)) {
+            Self::upload(jobs, storage, id, artifact, target, state).await;
+        }
     }
 
     fn upload(

@@ -258,13 +258,12 @@ async fn drain_publishes_an_accepted_artifact_and_leaves_failed_delivery_recover
     complete(&registry, ids[0]);
     // The current waiter's first transfer finishes even with S3 offline. A
     // subsequent status GET does not start an expired retry for an older job.
-    let publish = |id| {
-        let (publication, artifact) = registry.publishable(id).unwrap();
-        registry.publish_completed(&bucket.storage, id, publication, artifact)
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(20), publish(ids[0]))
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        registry.drain_first_publications(&bucket.storage),
+    )
+    .await
+    .unwrap();
     let attempts = bucket.attempts();
     assert!(attempts > 0);
     assert_eq!(
@@ -283,7 +282,7 @@ async fn drain_publishes_an_accepted_artifact_and_leaves_failed_delivery_recover
     assert_eq!(bucket.attempts(), attempts);
     bucket.state.online.store(true, Ordering::SeqCst);
     complete(&registry, ids[1]);
-    publish(ids[1]).await;
+    registry.drain_first_publications(&bucket.storage).await;
     assert_eq!(bucket.attempts(), attempts + 1);
     assert!(matches!(
         registry.get(ids[1]).unwrap().object,
@@ -298,4 +297,60 @@ async fn drain_publishes_an_accepted_artifact_and_leaves_failed_delivery_recover
         assert_eq!(snapshot.object, Some(ObjectPublication::Pending));
     }
     assert_eq!(recovered.get(ids[1]).unwrap().object, published);
+}
+
+#[tokio::test]
+async fn shutdown_finishes_the_first_put_deferred_behind_an_occupied_slot() {
+    let directory = Directory::new();
+    let bucket = Bucket::new().await;
+    bucket.state.online.store(true, Ordering::SeqCst);
+    bucket.hold_put();
+    let registry = Arc::new(directory.registry(2));
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let schedule = |id| {
+        install_pending(&registry, id, registry.reserve().unwrap());
+        let mut state = registry.state();
+        let entry = state.entries.get_mut(&id).unwrap();
+        entry.snapshot.presentation = Some(sdk_metadata());
+        entry.snapshot.object = Some(ObjectPublication::Pending);
+        drop(state);
+        let artifact = stored(&registry, id);
+        registry.record_completion(
+            id,
+            Outcome::Stored(artifact),
+            None,
+            Some((7, STORED_BYTES.len() as u64)),
+        );
+        let (publication, artifact) = registry.publishable(id).unwrap();
+        registry.try_resume_publication(|| {
+            publication.attempt(&registry, &bucket.storage, id, artifact)
+        });
+    };
+    schedule(first);
+    bucket.wait_for_first_put().await;
+    schedule(second);
+    assert_eq!(bucket.attempts(), 1);
+    assert_eq!(
+        registry.available_slots(),
+        2,
+        "deferred delivery must not hold GPU admission"
+    );
+    let waiters = registry.close();
+    bucket.release_put();
+    for task in waiters {
+        task.await.unwrap();
+    }
+    registry.drain_first_publications(&bucket.storage).await;
+    registry.drain_first_publications(&bucket.storage).await;
+    let accepted = bucket.state.accepted.lock().unwrap();
+    assert_eq!(accepted.len(), 2);
+    for ((path, bytes), id) in accepted.iter().zip([first, second]) {
+        assert_eq!(path, &format!("/rendered/videos/{id}.mp4"));
+        assert_eq!(bytes.as_ref(), STORED_BYTES);
+        assert!(matches!(
+            registry.get(id).unwrap().object,
+            Some(ObjectPublication::Uploaded(_))
+        ));
+    }
 }
