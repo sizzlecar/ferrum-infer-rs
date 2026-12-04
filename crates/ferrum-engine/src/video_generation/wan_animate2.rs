@@ -1,5 +1,7 @@
 //! Animate-2 media selection and output geometry for the shared video pipeline.
 pub mod assets;
+#[cfg(any(feature = "cuda", test))]
+mod audio_overlap;
 #[cfg(feature = "cuda")]
 mod conditioning;
 #[cfg(feature = "cuda")]

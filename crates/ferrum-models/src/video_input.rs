@@ -14,6 +14,7 @@ use std::{
 };
 
 mod audio;
+pub use audio::AudioPrefetch;
 mod process;
 mod span;
 pub use span::{VideoSegmentRequest, VideoSourceSpan};

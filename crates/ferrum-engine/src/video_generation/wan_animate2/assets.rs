@@ -162,6 +162,8 @@ pub struct WanPipelineOptions {
     pub fuse_modulation_layer_norm: bool,
     /// Run the three input VAE sequences on the worker lane used for conditioning.
     pub reuse_worker_for_vae_encode: bool,
+    /// Decode a passthrough soundtrack during the first denoising step when Host credit is available.
+    pub overlap_driving_audio_with_denoising: bool,
     /// Run the output VAE on the worker lane that completed denoising.
     pub reuse_worker_for_vae_decode: bool,
     pub pose_cache: WanPoseCacheConfig,
@@ -180,6 +182,7 @@ impl Default for WanPipelineOptions {
             convrot_output_policy: crate::ConvRotOutputPolicy::Separate,
             fuse_modulation_layer_norm: cfg!(feature = "cuda-layer-norm-f32-affine-bf16-io"),
             reuse_worker_for_vae_encode: false,
+            overlap_driving_audio_with_denoising: false,
             reuse_worker_for_vae_decode: false,
             pose_cache: Default::default(),
             retain_dit_between_requests: true,
@@ -263,6 +266,7 @@ struct WanGeometryProfile {
     vae_spatial_attention: Option<ferrum_types::SpatialAttentionProfile>,
     vae_convolution_workspace_bytes: Option<u64>,
     reuse_worker_for_vae_encode: Option<bool>,
+    overlap_driving_audio_with_denoising: Option<bool>,
     reuse_worker_for_vae_decode: Option<bool>,
     context_window: Option<ferrum_models::wan::animate2::sampling::WanContextWindow>,
     pose_cache: WanPoseCacheConfig,
@@ -284,6 +288,9 @@ impl WanGeometryProfile {
         options.reuse_worker_for_vae_encode = self
             .reuse_worker_for_vae_encode
             .unwrap_or(options.reuse_worker_for_vae_encode);
+        options.overlap_driving_audio_with_denoising = self
+            .overlap_driving_audio_with_denoising
+            .unwrap_or(options.overlap_driving_audio_with_denoising);
         options.reuse_worker_for_vae_decode = self
             .reuse_worker_for_vae_decode
             .unwrap_or(options.reuse_worker_for_vae_decode);
@@ -441,6 +448,40 @@ mod pin_tests {
             .unwrap();
             assert_eq!(options.fuse_modulation_layer_norm, fused);
             assert_eq!(options.validate().is_ok(), !fused || available);
+        }
+    }
+
+    #[test]
+    fn driving_audio_overlap_is_opt_in_and_geometry_scoped() {
+        let mut options = WanPipelineOptions::default();
+        assert!(!options.overlap_driving_audio_with_denoising);
+        for (base, value, expected) in [
+            (true, None, true),
+            (false, Some(true), true),
+            (true, Some(false), false),
+        ] {
+            options.overlap_driving_audio_with_denoising = base;
+            let mut profile = serde_json::json!({
+                "width": 128, "height": 96, "num_frames": 5,
+                "pose_cache": {"store":"off"}, "retain_dit_between_requests": false,
+            });
+            if let Some(v) = value {
+                profile["overlap_driving_audio_with_denoising"] = v.into();
+            }
+            let profiles: WanGeometryProfiles =
+                serde_json::from_value(serde_json::json!([profile])).unwrap();
+            assert_eq!(
+                profiles
+                    .select(options, 128, 96, 5)
+                    .overlap_driving_audio_with_denoising,
+                expected
+            );
+            assert_eq!(
+                profiles
+                    .select(options, 64, 64, 5)
+                    .overlap_driving_audio_with_denoising,
+                base
+            );
         }
     }
 

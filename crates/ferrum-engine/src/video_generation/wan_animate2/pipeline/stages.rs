@@ -293,6 +293,7 @@ fn condition_inputs(
         continuation,
         host: host.clone(),
         context: ContextData {
+            prefetched_audio: None,
             options,
             media,
             latents,
@@ -312,6 +313,51 @@ fn clean_cancel(error: &anyhow::Error) -> bool {
 }
 
 fn advance(
+    cuda: &WanCudaComposition,
+    stage: &mut Stage,
+    lane: &mut TensorSerialActor<Device>,
+    scope: &HostMemoryAccount,
+    ready: &mut Ready,
+) -> Result<bool, BatchError> {
+    let first = ready
+        .continuation
+        .sampling
+        .step()
+        .is_some_and(|step| step.index() == 0);
+    let context = &ready.context;
+    if !first
+        || !context.options.overlap_driving_audio_with_denoising
+        || context.cancelled.load(Ordering::Acquire)
+    {
+        return advance_denoising(cuda, stage, lane, scope, ready);
+    }
+    let Some(track) = context.media.output_spec().audio else {
+        tracing::debug!(target: "ferrum_engine::wan_stages", request = %context.init.request_id,
+            event = "unneeded", "Wan driving audio overlap");
+        return advance_denoising(cuda, stage, lane, scope, ready);
+    };
+    let driving = context.media.driving().clone();
+    let host = ready.host.clone();
+    let cancelled = context.cancelled.clone();
+    let request = context.init.request_id.clone();
+    let (done, audio) = super::super::audio_overlap::during_step(
+        request.as_str(),
+        |abandoned| {
+            driving.prefetch_interleaved_audio(
+                track.sample_rate,
+                usize::try_from(track.sample_frames)?,
+                &host,
+                &cancelled,
+                abandoned,
+            )
+        },
+        || advance_denoising(cuda, stage, lane, scope, ready),
+    )?;
+    ready.context.prefetched_audio = audio;
+    Ok(done)
+}
+
+fn advance_denoising(
     cuda: &WanCudaComposition,
     stage: &mut Stage,
     lane: &mut TensorSerialActor<Device>,
@@ -484,25 +530,48 @@ fn decode(
         "vae_decode_to_rgb",
         &mut stage_start,
     );
-    let audio = spec
-        .audio
-        .map(|track| {
-            media.driving().prepare_interleaved_audio(
-                track.sample_rate,
-                usize::try_from(track.sample_frames)?,
-                &ready.host,
-                cancelled,
-            )
-        })
-        .transpose();
-    let audio = match audio {
-        Ok(audio) => audio,
-        Err(_) if cancelled.load(Ordering::Acquire) => return Ok(None),
-        Err(error) => {
-            return Err(match error.downcast::<HostMemoryError>() {
-                Ok(capacity) => scope_error(&ready.host, capacity),
-                Err(error) => invalid(error),
-            })
+    let prefetched = match ready.context.prefetched_audio.take() {
+        Some(slot) => {
+            let bytes = slot.claim().map_err(|owner| {
+                fatal(ConditioningFailure::retain(
+                    "Wan driving audio",
+                    "unconfirmed Host release",
+                    owner,
+                ))
+            })?;
+            let event = if bytes.is_some() { "used" } else { "withdrawn" };
+            tracing::debug!(target: "ferrum_engine::wan_stages", %request, event, "Wan driving audio overlap");
+            bytes.map(ManagedHostBuffer::freeze)
+        }
+        None => None,
+    };
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let audio = match (prefetched, spec.audio) {
+        (Some(pcm), _) => Some(pcm),
+        (None, None) => None,
+        (None, Some(track)) => {
+            let audio = usize::try_from(track.sample_frames)
+                .map_err(anyhow::Error::from)
+                .and_then(|samples| {
+                    media.driving().prepare_interleaved_audio(
+                        track.sample_rate,
+                        samples,
+                        &ready.host,
+                        cancelled,
+                    )
+                });
+            match audio {
+                Ok(pcm) => Some(pcm),
+                Err(_) if cancelled.load(Ordering::Acquire) => return Ok(None),
+                Err(error) => {
+                    return Err(match error.downcast::<HostMemoryError>() {
+                        Ok(capacity) => scope_error(&ready.host, capacity),
+                        Err(error) => invalid(error),
+                    })
+                }
+            }
         }
     };
     record_stage(

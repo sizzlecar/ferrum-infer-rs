@@ -47,6 +47,78 @@ fn account(bytes: usize) -> HostMemoryAccount {
         .unwrap(),
     )
 }
+fn compare_prefetched_soundtrack(plan: &VideoContainerPlan, rate: u32, host: &HostMemoryAccount) {
+    let range = plan.source_span().unwrap().sample_range(rate).unwrap();
+    let samples = usize::try_from(range.end - range.start).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let baseline = host.usage().unwrap().committed_bytes();
+    {
+        let _codec = plan.codec.0.gate.lock();
+        assert!(matches!(
+            plan.prefetch_interleaved_audio(rate, samples, host, &cancelled, &cancelled)
+                .unwrap(),
+            AudioPrefetch::CodecBusy
+        ));
+    }
+    {
+        let pressure = host
+            .reserve(
+                HostMemoryClass::Output,
+                host.limits().total_bytes() - baseline,
+            )
+            .unwrap();
+        assert!(matches!(
+            plan.prefetch_interleaved_audio(rate, samples, host, &cancelled, &cancelled)
+                .unwrap(),
+            AudioPrefetch::HostPressure
+        ));
+        drop(pressure);
+    }
+    assert_eq!(host.usage().unwrap().committed_bytes(), baseline);
+    let serial = plan
+        .prepare_interleaved_audio(rate, samples, host, &cancelled)
+        .unwrap();
+    let AudioPrefetch::Ready(ready) = plan
+        .prefetch_interleaved_audio(rate, samples, host, &cancelled, &cancelled)
+        .unwrap()
+    else {
+        panic!("available Host and codec")
+    };
+    let pcm = ready.claim().unwrap().unwrap();
+    assert_eq!(pcm.class(), HostMemoryClass::Output);
+    assert_eq!(serial.bytes(), pcm.as_ref());
+}
+
+#[test]
+fn opportunistic_audio_yields_the_busy_codec_before_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = std::env::current_exe().unwrap();
+    let codec = VideoInputCodec::new(test_config(dir.path(), tool.clone(), tool.clone())).unwrap();
+    let host = account(16);
+    let encoded = host
+        .allocate_zeroed(HostMemoryClass::InputPreprocess, 1)
+        .unwrap()
+        .freeze();
+    let _held = codec.0.gate.lock();
+    let error = process::run(
+        &codec,
+        &tool,
+        &encoded,
+        Vec::new(),
+        true,
+        process::CodecControl::Opportunistic(&|| false),
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(error.is::<process::CodecBusy>());
+    assert_eq!(
+        std::fs::read_dir(&codec.config().staging_directory)
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
 fn fixture(
     config: &VideoInputCodecConfig,
     directory: &std::path::Path,
@@ -370,9 +442,86 @@ fn real_soundtrack_preserves_pcm_channels_resamples_mono_and_retains_full_backin
             .prepare_audio(32000, 1600, &host, &AtomicBool::new(false))
             .unwrap();
         assert_eq!(trimmed.tensor().dimensions(), [2, 1, 1600]);
-        drop((trimmed, plan));
+        let segment = codec
+            .inspect_segment_with_tail(
+                plan.encoded.clone(),
+                VideoSegmentRequest {
+                    source_frame_offset: 0,
+                    overlap_source_frames: 0,
+                    output_fps: 24,
+                    output_frames: 3,
+                    trim_output_frames: 0,
+                },
+                VideoSegmentTail::HoldLast,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        compare_prefetched_soundtrack(&segment, 32_000, &host);
+        drop((trimmed, segment, plan));
         assert_eq!(host.usage().unwrap().committed_bytes(), 0);
     }
+}
+
+#[test]
+#[ignore = "requires installed ffmpeg/ffprobe with FFV1"]
+fn foreground_reclaim_stops_a_running_opportunistic_codec_and_reaps_before_refund() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = config(directory.path());
+    let host = account(1 << 20);
+    let encoded = fixture(&config, directory.path(), &host);
+    let codec = VideoInputCodec::new(config.clone()).unwrap();
+    let baseline = host.usage().unwrap().committed_bytes();
+    let free = host.limits().total_bytes() - baseline;
+    let slot = host
+        .prepare_reclaimable_buffer::<HostMemoryError>(
+            HostMemoryClass::Output,
+            free,
+            |_| Ok(()),
+            |_| HostMemoryError::IncompatibleBacking,
+        )
+        .unwrap();
+    let (started, child_started) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let producer = scope.spawn(|| {
+            process::run(
+                &codec,
+                &config.ffmpeg,
+                &encoded,
+                ["-vf", "loop=loop=-1:size=6:start=0", "-f", "null", "-"]
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+                true,
+                process::CodecControl::Opportunistic(&|| slot.retained_bytes() == 0),
+                |stdout| {
+                    started.send(()).unwrap();
+                    process::read_capped(stdout, 16)
+                },
+            )
+        });
+        child_started.recv_timeout(Duration::from_secs(3)).unwrap();
+        let required = host
+            .allocate_zeroed(HostMemoryClass::InputPreprocess, free)
+            .unwrap();
+        assert!(matches!(
+            producer
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .downcast_ref::<VideoInputInterruption>(),
+            Some(VideoInputInterruption::Cancelled)
+        ));
+        assert!(codec.0.gate.try_lock().is_some());
+        assert_eq!(
+            std::fs::read_dir(&config.staging_directory)
+                .unwrap()
+                .count(),
+            0
+        );
+        drop(required);
+    });
+    assert!(slot.claim().unwrap().is_none());
+    assert_eq!(host.usage().unwrap().committed_bytes(), baseline);
 }
 
 #[test]
@@ -503,6 +652,7 @@ fn offset_segment_resamples_pixels_and_crops_the_same_pcm_clock() {
     assert_eq!(source_pixels, [40, 40, 60]);
     let samples = span.sample_range(32000).unwrap();
     assert_eq!(samples, 7112..10667);
+    compare_prefetched_soundtrack(&plan, 32000, &host);
     let audio = plan
         .prepare_audio(
             32000,
@@ -664,6 +814,7 @@ fn driving_tail_holds_last_rgb_and_preserves_sound_only_during_source_interval()
         Ok(())
     })
     .unwrap();
+    compare_prefetched_soundtrack(&plan, 48_000, &host);
     let sound = plan
         .prepare_audio(48000, 20000, &host, &AtomicBool::new(false))
         .unwrap();

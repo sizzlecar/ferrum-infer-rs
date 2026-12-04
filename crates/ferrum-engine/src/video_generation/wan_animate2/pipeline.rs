@@ -44,6 +44,7 @@ struct Prepared {
 struct ContextData {
     options: WanPipelineOptions,
     media: WanMediaPlan,
+    prefetched_audio: Option<ReclaimableHostBuffer>,
     latents: WanVaeConditioningLatents,
     context: WanDitContext,
     init: ComponentInitializationConfig,

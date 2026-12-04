@@ -107,6 +107,38 @@ impl ReclaimableHostBuffer {
         }
     }
 
+    /// Copy into an unpublished buffer while it remains available. Required Host
+    /// admission may withdraw it between chunks; `false` discards all prior writes.
+    pub fn write_at(&self, offset: usize, bytes: &[u8]) -> Result<bool, HostMemoryError> {
+        let end = offset
+            .checked_add(bytes.len())
+            .ok_or(HostMemoryError::InvalidSlice)?;
+        let mut position = offset;
+        loop {
+            let mut status = self
+                .slot
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let buffer = match &mut *status {
+                Status::Empty => return Ok(false),
+                Status::Unconfirmed(_) => return Err(HostMemoryError::IncompatibleBacking),
+                Status::Ready(buffer) => buffer,
+            };
+            if end > buffer.len() {
+                return Err(HostMemoryError::InvalidSlice);
+            }
+            // Release the slot regularly even when a caller supplies a large slice.
+            let count = (end - position).min(8 << 10);
+            buffer.as_mut()[position..position + count]
+                .copy_from_slice(&bytes[position - offset..position - offset + count]);
+            position += count;
+            if position == end {
+                return Ok(true);
+            }
+        }
+    }
+
     /// Report the first unconfirmed withdrawal without promoting a still-reclaimable target.
     pub fn unconfirmed_retirement(&self) -> Option<ManagedHostBytes> {
         match &*self
@@ -236,6 +268,52 @@ mod tests {
             |_| HostMemoryError::InvalidReservation,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn copied_cpu_chunks_remain_revocable_until_claimed() {
+        let bytes = 20_000;
+        let class = HostMemoryClass::Output;
+        let host = HostMemoryAccount::new(
+            HostMemoryLimits::new(
+                bytes,
+                HostMemoryClassLimits {
+                    input_preprocess_bytes: bytes,
+                    output_bytes: bytes,
+                    transfer_staging_bytes: 0,
+                    weight_backing_bytes: 0,
+                },
+            )
+            .unwrap(),
+        );
+        let slot = prepare(&host, class, bytes);
+        assert!(slot.write_at(1, &vec![17; bytes - 1]).unwrap());
+        assert!(matches!(
+            slot.write_at(bytes - 1, &[42, 43]),
+            Err(HostMemoryError::InvalidSlice)
+        ));
+        assert!(matches!(
+            slot.write_at(usize::MAX, &[42]),
+            Err(HostMemoryError::InvalidSlice)
+        ));
+        let owned = slot.claim().unwrap().unwrap();
+        assert_eq!(owned.as_ref()[0], 0);
+        assert!(owned.as_ref()[1..].iter().all(|&v| v == 17));
+        drop(owned);
+        let slot = prepare(&host, class, bytes);
+        assert!(slot.write_at(0, &[3, 4]).unwrap());
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    host.allocate_zeroed(HostMemoryClass::InputPreprocess, bytes)
+                        .unwrap()
+                })
+                .join()
+                .unwrap();
+        });
+        assert!(!slot.write_at(2, &[5, 6]).unwrap());
+        assert!(slot.claim().unwrap().is_none());
+        assert_eq!(host.usage().unwrap().committed_bytes(), 0);
     }
 
     #[test]

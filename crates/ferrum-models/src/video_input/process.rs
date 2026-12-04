@@ -67,15 +67,41 @@ fn decoder_pixel_limit(image: ImageInputLimits) -> Result<u64> {
     Ok(padded.min(i32::MAX as u64))
 }
 
-pub(super) fn run<T>(
+#[derive(Clone, Copy)]
+pub(super) enum CodecControl<'a> {
+    Required(&'a AtomicBool),
+    Opportunistic(&'a (dyn Fn() -> bool + Sync)),
+}
+
+impl<'a> From<&'a AtomicBool> for CodecControl<'a> {
+    fn from(cancelled: &'a AtomicBool) -> Self {
+        Self::Required(cancelled)
+    }
+}
+
+impl CodecControl<'_> {
+    fn stopped(&self) -> bool {
+        match self {
+            Self::Required(cancelled) => cancelled.load(Ordering::Acquire),
+            Self::Opportunistic(stop) => stop(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("input codec is busy")]
+pub(super) struct CodecBusy;
+
+pub(super) fn run<'a, T>(
     codec: &VideoInputCodec,
     program: &Path,
     encoded: &ManagedHostBytes,
     arguments: Vec<OsString>,
     decode: bool,
-    cancelled: &AtomicBool,
+    control: impl Into<CodecControl<'a>>,
     consume: impl FnOnce(&mut dyn Read) -> Result<T>,
 ) -> Result<T> {
+    let control = control.into();
     let config = codec.config();
     ensure!(
         !encoded.is_empty() && encoded.len() <= config.maximum_encoded_bytes,
@@ -90,7 +116,7 @@ pub(super) fn run<T>(
             .is_some_and(|metadata| metadata.target() == "ferrum_video_jobs");
     let started = Instant::now();
     let check = || -> Result<()> {
-        if cancelled.load(Ordering::Acquire) {
+        if control.stopped() {
             return Err(VideoInputInterruption::Cancelled.into());
         }
         if started.elapsed() >= config.timeout {
@@ -103,11 +129,15 @@ pub(super) fn run<T>(
     if trace_probe {
         tracing::info!(target: "ferrum_video_jobs", event = "codec_wait_started", "video probe waiting for codec");
     }
-    let _serial = loop {
-        check()?;
-        if let Some(guard) = codec.0.gate.try_lock_for(Duration::from_millis(10)) {
-            break guard;
-        }
+    check()?;
+    let _serial = match control {
+        CodecControl::Opportunistic(_) => codec.0.gate.try_lock().ok_or(CodecBusy)?,
+        CodecControl::Required(_) => loop {
+            check()?;
+            if let Some(guard) = codec.0.gate.try_lock_for(Duration::from_millis(10)) {
+                break guard;
+            }
+        },
     };
     if trace_probe {
         tracing::info!(target: "ferrum_video_jobs", event = "codec_acquired", wait_ms = started.elapsed().as_millis() as u64,
@@ -192,7 +222,7 @@ pub(super) fn run<T>(
                         return Ok(status);
                     }
                     if abort_signal.load(Ordering::Acquire)
-                        || cancelled.load(Ordering::Acquire)
+                        || control.stopped()
                         || started.elapsed() >= config.timeout
                     {
                         return Ok(child.kill_and_reap());
