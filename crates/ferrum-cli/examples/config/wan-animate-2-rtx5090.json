@@ -58,6 +58,18 @@
         "capacity_bytes": 13958643712
       },
       "retain_dit_between_requests": false
+    },
+    {
+      "width": 480,
+      "height": 832,
+      "num_frames": 81,
+      "neutral_motion_cache_bytes": 33554432,
+      "pose_cache": {
+        "store": "gpu",
+        "dtype": "int8_convrot",
+        "capacity_bytes": 7516192768
+      },
+      "retain_dit_between_requests": true
     }
   ],
   "cuda": {
