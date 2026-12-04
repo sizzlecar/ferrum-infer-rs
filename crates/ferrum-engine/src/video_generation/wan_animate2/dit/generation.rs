@@ -52,6 +52,11 @@ impl Layer {
         )
         .resident(dit.attention)
         .with_generation_state();
+        let spec = if window.cuda.retain_projected_context {
+            spec.with_retained_generation_context()
+        } else {
+            spec
+        };
         let spec = if window.device_pose {
             spec.with_generation_pose_state()
         } else {
@@ -193,7 +198,8 @@ impl GenerationResidual {
                 window.rotary,
                 None,
                 window.time,
-                window.context.bytes.clone(),
+                (!window.cuda.retain_projected_context || index == 0)
+                    .then(|| window.context.bytes.clone()),
                 kv,
                 window.pose_strength,
             )
@@ -203,15 +209,31 @@ impl GenerationResidual {
         } else {
             Destination::Head(head::VelocityHead::open(dit, window)?)
         };
+        let forward_context =
+            window.cuda.retain_projected_context && matches!(&next, Destination::Block(_));
         let (request, state) = next.port();
-        let mappings = [TensorRequestStateMapping {
-            source_output: ProgramValueId::new(block::OUTPUT).map_err(invalid)?,
-            destination_state: ProgramValueId::new(state).map_err(invalid)?,
-            selection: TensorOutputSelection::Whole,
-        }];
+        let mapping = |source, destination| -> Result<TensorRequestStateMapping> {
+            Ok(TensorRequestStateMapping {
+                source_output: ProgramValueId::new(source).map_err(invalid)?,
+                destination_state: ProgramValueId::new(destination).map_err(invalid)?,
+                selection: TensorOutputSelection::Whole,
+            })
+        };
+        let residual = mapping(block::OUTPUT, state)?;
+        let with_context;
+        let mappings = if forward_context {
+            with_context = [
+                residual,
+                mapping(block::IMAGE_CONTEXT_OUTPUT, block::IMAGE_CONTEXT_STATE)?,
+                mapping(block::TEXT_CONTEXT_OUTPUT, block::TEXT_CONTEXT_STATE)?,
+            ];
+            with_context.as_slice()
+        } else {
+            std::slice::from_ref(&residual)
+        };
         let outputs = match current
             .request
-            .execute_initializing_request_on_actor(actor, ports, request, &mappings)
+            .execute_initializing_request_on_actor(actor, ports, request, mappings)
         {
             Ok(outputs) => outputs,
             Err(e) => {

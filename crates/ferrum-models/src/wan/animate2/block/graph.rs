@@ -422,14 +422,10 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
                 ),
                 Branch::Reproject => unreachable!(),
             };
-            let ctx = g.input(
-                CONTEXT,
-                &[u64::from(context.image) + u64::from(context.text), WIDTH],
-                ElementType::Bf16,
-            )?;
             let a = g.w8("self_out", "self_attn.o", &self_attn, rows, WIDTH, WIDTH)?;
             let a = g.residual("self_residual", x.clone(), p.clone(), a, 2, rows)?;
-            let cross = g.cross(a, ctx, context, rows)?;
+            let context_rows = g.context_rows(c, context)?;
+            let cross = g.cross(a, context_rows.clone(), context, rows)?;
             let ff = g.modulate("ffn_input", &cross, &p, 3, rows)?;
             let down = g.feed_forward(&ff, rows, c.feed_forward_chunk_rows)?;
             let out = g.residual("output", cross, p.clone(), down, 5, rows)?;
@@ -439,6 +435,9 @@ pub(super) fn build(c: &Configuration) -> Result<Built, VNextError> {
                 outputs
             } else if matches!(branch, Branch::Pose { .. }) {
                 vec![out, k, v]
+            } else if c.forwards_context() {
+                let [image, text] = context_rows;
+                vec![out, image, text]
             } else {
                 vec![out]
             };

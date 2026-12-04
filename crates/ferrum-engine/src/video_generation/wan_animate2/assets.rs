@@ -164,6 +164,8 @@ pub struct WanPipelineOptions {
     pub convrot_output_policy: crate::ConvRotOutputPolicy,
     /// Fuse the two activation casts with F32 affine LayerNorm in wide DiT blocks.
     pub fuse_modulation_layer_norm: bool,
+    /// Forward the projected conditioning through read-only device state in one denoising window.
+    pub retain_projected_context: bool,
     /// Run the three input VAE sequences on the worker lane used for conditioning.
     pub reuse_worker_for_vae_encode: bool,
     /// Maximum reclaimable Host bytes shared by normalized, unanchored motion-reference latents.
@@ -190,6 +192,7 @@ impl Default for WanPipelineOptions {
             attention: Default::default(),
             vae_spatial_attention: Default::default(),
             convrot_output_policy: crate::ConvRotOutputPolicy::Separate,
+            retain_projected_context: false,
             fuse_modulation_layer_norm: cfg!(feature = "cuda-layer-norm-f32-affine-bf16-io"),
             reuse_worker_for_vae_encode: false,
             neutral_motion_cache_bytes: 0,
@@ -505,6 +508,16 @@ mod pin_tests {
             serde_json::from_str::<WanPipelineOptions>(r#"{"umt5_weight_storage":"fp16"}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn retained_projected_context_is_opt_in() {
+        let original = WanPipelineOptions::default();
+        assert!(!original.retain_projected_context);
+        let retained: WanPipelineOptions =
+            serde_json::from_str(r#"{"retain_projected_context":true}"#).unwrap();
+        assert!(retained.retain_projected_context);
+        retained.validate().unwrap();
     }
 
     #[test]

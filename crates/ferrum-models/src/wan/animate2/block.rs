@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod graph;
 mod inputs;
+#[cfg(test)]
+mod retained_context_tests;
 mod rotary;
 pub use rotary::{WanBlockInputHost, WanWindowRotary};
 const VERSION: ContractVersion = ContractVersion::new(1, 0);
@@ -28,6 +30,11 @@ pub const K: &str = "value.wan.block.k";
 pub const V: &str = "value.wan.block.v";
 pub const OUTPUT: &str = "value.wan.block.output";
 pub const CONTEXT: &str = "value.wan.block.context";
+/// Existing cross-attention row selections and their downstream read-only ports.
+pub const IMAGE_CONTEXT_OUTPUT: &str = "value.wan.block.image_context";
+pub const TEXT_CONTEXT_OUTPUT: &str = "value.wan.block.text_context";
+pub const IMAGE_CONTEXT_STATE: &str = "value.wan.block.image_context_state";
+pub const TEXT_CONTEXT_STATE: &str = "value.wan.block.text_context_state";
 pub const POSE_K: &str = "value.wan.block.pose_k";
 pub const POSE_V: &str = "value.wan.block.pose_v";
 // Frozen CUDA modulation switches from torch.addcmul(norm(x), ...) to
@@ -87,11 +94,21 @@ struct Configuration {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     generation_state: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retain_generation_context: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pose_residual_state: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     generation_pose_state: bool,
 }
 impl Configuration {
+    fn reads_context_state(&self) -> bool {
+        self.retain_generation_context && self.layer > 0
+    }
+
+    fn forwards_context(&self) -> bool {
+        self.retain_generation_context && self.layer < BLOCKS - 1
+    }
+
     fn consumes_pose_residual(&self) -> bool {
         matches!(self.branch, Branch::Pose { .. })
             || matches!(self.branch, Branch::Reproject)
@@ -126,6 +143,7 @@ impl Configuration {
                     },
                 },
                 share_layer_weights: false,
+                retain_generation_context: false,
                 cache_phase: DevicePosePhase::Direct,
                 ..self.clone()
             })?;
@@ -141,7 +159,16 @@ impl Configuration {
             g.schema = inventory.schema;
         }
         self.cache_phase.configure(&mut g.program, &mut g.specs)?;
-        if self.generation_state || self.generation_pose_state || self.pose_residual_state {
+        if self.retain_generation_context && !matches!(self.branch, Branch::Generation { .. }) {
+            return Err(invalid(
+                "retained generation context requires a generation block",
+            ));
+        }
+        if self.generation_state
+            || self.generation_pose_state
+            || self.pose_residual_state
+            || self.reads_context_state()
+        {
             if (self.generation_state || self.generation_pose_state)
                 && !matches!(self.branch, Branch::Generation { .. })
             {
@@ -162,6 +189,16 @@ impl Configuration {
             for (enabled, port, state) in [
                 (self.generation_state, X, "state.wan.generation_residual"),
                 (self.pose_residual_state, X, "state.wan.pose_residual"),
+                (
+                    self.reads_context_state(),
+                    IMAGE_CONTEXT_STATE,
+                    "state.wan.projected_image_context",
+                ),
+                (
+                    self.reads_context_state(),
+                    TEXT_CONTEXT_STATE,
+                    "state.wan.projected_text_context",
+                ),
                 (
                     self.generation_pose_state,
                     POSE_K,
@@ -219,6 +256,7 @@ impl WanBlockSpec {
             feed_forward_chunk_rows: None,
             attention: WanAttentionProfile::Bf16Sdpa,
             generation_state: false,
+            retain_generation_context: false,
             pose_residual_state: false,
             generation_pose_state: false,
         })
@@ -279,6 +317,12 @@ impl WanBlockSpec {
         self.0.generation_state = true;
         self
     }
+    /// Forward the fixed projected image/text rows between this window's generation blocks.
+    pub fn with_retained_generation_context(mut self) -> Self {
+        self.0.retain_generation_context = true;
+        self
+    }
+
     /// Consume the previous pose block's hidden rows on device during a cold pass.
     pub fn with_pose_residual_state(mut self) -> Self {
         self.0.pose_residual_state = true;

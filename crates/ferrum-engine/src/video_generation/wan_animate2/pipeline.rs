@@ -178,6 +178,7 @@ pub fn open_with_profiles(
         &vae_policies,
     )?;
     cuda.feed_forward_chunk_rows = options.feed_forward_chunk_rows;
+    cuda.retain_projected_context = options.retain_projected_context;
     cuda.fuse_modulation_layer_norm = options.fuse_modulation_layer_norm;
     let cuda = Arc::new(cuda);
     let actor = TensorSerialActor::new(cuda.device.runtime.clone())

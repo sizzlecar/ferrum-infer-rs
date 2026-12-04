@@ -186,17 +186,43 @@ impl Builder {
         }
         result.ok_or_else(|| invalid("empty generation grid"))
     }
+    /// The first generation block splits contiguous image and text rows. Later blocks
+    /// publish the same existing gathers from two independently owned Request ports.
+    pub(super) fn context_rows(
+        &mut self,
+        config: &Configuration,
+        lengths: ContextLengths,
+    ) -> Result<[Id; 2], VNextError> {
+        let image_rows = u64::from(lengths.image);
+        let text_rows = u64::from(lengths.text);
+        let (image, text, text_start) = if config.reads_context_state() {
+            let image = self.input(IMAGE_CONTEXT_STATE, &[image_rows, WIDTH], ElementType::Bf16)?;
+            let text = self.input(TEXT_CONTEXT_STATE, &[text_rows, WIDTH], ElementType::Bf16)?;
+            // The last block has no downstream context consumer.
+            if !config.forwards_context() {
+                return Ok([image, text]);
+            }
+            (image, text, 0)
+        } else {
+            let context =
+                self.input(CONTEXT, &[image_rows + text_rows, WIDTH], ElementType::Bf16)?;
+            (context.clone(), context, image_rows)
+        };
+        Ok([
+            self.gather("image_context", image, 0, image_rows, 1, WIDTH)?,
+            self.gather("text_context", text, text_start, text_rows, 1, WIDTH)?,
+        ])
+    }
+
     pub(super) fn cross(
         &mut self,
         x: Id,
-        ctx: Id,
+        [img, text]: [Id; 2],
         lengths: ContextLengths,
         rows: u64,
     ) -> Result<Id, VNextError> {
         let ni = u64::from(lengths.image);
         let nt = u64::from(lengths.text);
-        let img = self.gather("image_context", ctx.clone(), 0, ni, 1, WIDTH)?;
-        let text = self.gather("text_context", ctx, ni, nt, 1, WIDTH)?;
         let gamma = self.weight("norm3.weight", &[WIDTH], ElementType::Bf16)?;
         let beta = self.weight("norm3.bias", &[WIDTH], ElementType::Bf16)?;
         let norm = self.emit(

@@ -60,7 +60,7 @@ impl WanBlockPlan {
         input_host: impl Into<WanBlockInputHost<'a>>,
         x: impl Into<Option<ManagedHostBytes>>,
         time_projection: &[bf16],
-        context: ManagedHostBytes,
+        context: impl Into<Option<ManagedHostBytes>>,
         pose_kv: Option<(ManagedHostBytes, ManagedHostBytes)>,
         pose_strength: f32,
     ) -> Result<Vec<ManagedHostTensor>> {
@@ -88,13 +88,20 @@ impl WanBlockPlan {
         let grid = self.config.grid;
         let hw = u64::from(grid.height) * u64::from(grid.width);
         let mut inputs = self.common_inputs(checkpoint, input_host, x, time_projection)?;
-        inputs.push(port(
-            host,
-            CONTEXT,
-            vec![u64::from(lengths.image) + u64::from(lengths.text), WIDTH],
-            ElementType::Bf16,
-            context,
-        )?);
+        let context = context.into();
+        ensure!(
+            context.is_none() == self.config.reads_context_state(),
+            "projected context binding differs from the selected generation plan"
+        );
+        if let Some(context) = context {
+            inputs.push(port(
+                host,
+                CONTEXT,
+                vec![u64::from(lengths.image) + u64::from(lengths.text), WIDTH],
+                ElementType::Bf16,
+                context,
+            )?);
+        }
         if let Some((k, v)) = pose_kv {
             let dims = vec![grid.rows()? - hw, WIDTH];
             inputs.push(port(host, POSE_K, dims.clone(), ElementType::Bf16, k)?);
