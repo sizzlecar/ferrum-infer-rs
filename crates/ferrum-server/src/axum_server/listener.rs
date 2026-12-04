@@ -122,15 +122,21 @@ impl AxumServer {
         on_listening(listener.local_addr());
         let lifecycle = Arc::clone(&self.lifecycle);
         if let Some(videos) = self.state.videos.clone() {
-            let idle_timeout = videos.download_idle_timeout();
+            let (idle_timeout, total_timeout) = videos.shutdown_transfer_limits();
             let mut readers_closed = videos.reader_shutdown();
-            video::serve(listener.listener, app, idle_timeout, async move {
-                tokio::select! {
-                    () = lifecycle.wait_for_shutdown() => {},
-                    _ = readers_closed.wait_for(|closed| *closed) => {},
-                }
-                videos.drain_jobs().await;
-            })
+            video::serve(
+                listener.listener,
+                app,
+                idle_timeout,
+                total_timeout,
+                async move {
+                    tokio::select! {
+                        () = lifecycle.wait_for_shutdown() => {},
+                        _ = readers_closed.wait_for(|closed| *closed) => {},
+                    }
+                    videos.drain_jobs().await;
+                },
+            )
             .await;
         } else {
             axum::serve(listener.listener, app)

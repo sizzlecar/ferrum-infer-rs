@@ -45,7 +45,7 @@ pub struct VideoHttpConfig {
     pub reference_download_concurrency: std::num::NonZeroUsize,
     /// Idle interval for request uploads and for existing MP4 downloads during shutdown.
     pub upload_idle_timeout: std::time::Duration,
-    /// Maximum total time spent receiving the request body, not generating video.
+    /// Total deadline for an incoming body or for HTTP flush after accepted jobs retire.
     pub upload_timeout: std::time::Duration,
     pub maximum_prompt_bytes: usize,
     pub references: VideoReferenceLimits,
@@ -235,8 +235,8 @@ impl VideoHttpService {
     pub(super) fn reader_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
         self.reader_shutdown.subscribe()
     }
-    pub(super) fn download_idle_timeout(&self) -> std::time::Duration {
-        self.config.upload_idle_timeout
+    pub(super) fn shutdown_transfer_limits(&self) -> (std::time::Duration, std::time::Duration) {
+        (self.config.upload_idle_timeout, self.config.upload_timeout)
     }
     pub(super) fn registry(&self) -> ServedModelRegistry {
         self.registry.clone()

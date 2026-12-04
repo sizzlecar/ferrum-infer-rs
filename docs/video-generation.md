@@ -236,9 +236,15 @@ HTTP retention settings apply to `ferrum serve`.
 Uploads have a 30-second idle deadline
 (`serving.upload_idle_timeout_seconds`) and a 300-second total deadline
 (`serving.upload_timeout_seconds`). Exceeding either returns HTTP 408 and
-releases ingress/Host allocations. These deadlines cover receiving the body,
-not generation or encoding time.
+releases ingress/Host allocations. Generation and encoding have their own lifecycle.
 Authentication uses the ordinary `serve --api-key` configuration.
+
+During a graceful video service restart, a submission that has not been accepted
+receives HTTP 503. Jobs with an ID continue through preparation, inference,
+encoding and their first object-store delivery. When those jobs finish, the
+same idle and total limits apply to flushing remaining HTTP responses. A
+successful socket write renews only the idle deadline. Clients may retry an
+interrupted MP4 download after restart using its existing video ID.
 
 Video jobs download reference URLs sequentially by default. Set
 `serving.reference_download_concurrency` to 2 to overlap the character image

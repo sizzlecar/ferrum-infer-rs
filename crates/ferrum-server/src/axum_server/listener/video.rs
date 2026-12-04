@@ -26,6 +26,7 @@ pub(in crate::axum_server) async fn serve(
     listener: TcpListener,
     app: Router,
     idle_timeout: Duration,
+    total_timeout: Duration,
     accepted_jobs_done: impl Future<Output = ()>,
 ) {
     let (close, open) = watch::channel(());
@@ -52,7 +53,16 @@ pub(in crate::axum_server) async fn serve(
     drop(listener);
     draining.store(true, Ordering::Release);
     drop(close);
-    while connections.join_next().await.is_some() {}
+    let flush = async { while connections.join_next().await.is_some() {} };
+    // HTTP/2 control traffic can keep a socket writable while a response's
+    // stream remains flow-controlled. Jobs and first PUTs have already finished.
+    if tokio::time::timeout(total_timeout, flush).await.is_err() {
+        tracing::warn!(
+            connections = connections.len(),
+            "video HTTP shutdown flush deadline reached"
+        );
+        connections.shutdown().await;
+    }
 }
 
 async fn connection(

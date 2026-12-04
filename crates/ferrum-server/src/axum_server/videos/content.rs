@@ -146,6 +146,7 @@ mod tests {
             socket,
             app,
             Duration::from_millis(200),
+            Duration::from_secs(3),
             async move {
                 jobs_done.await.unwrap();
             },
