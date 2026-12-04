@@ -1,5 +1,4 @@
-//! A CPU INT8 cache retains packed bytes on Host. During the initial
-//! forward, the uncompressed BF16 residual goes directly to the next block.
+//! Fill pose caches and forward the uncompressed cold residual between blocks.
 use super::super::plans::CachedBlock;
 use super::*;
 
@@ -97,14 +96,14 @@ impl ColdPoseChain {
         Ok(())
     }
 
-    pub(super) fn execute(
+    pub(super) fn execute<'target>(
         &mut self,
         lane: &mut WanDitLayer<'_>,
         grid: WanPatchGrid,
         context: &WanProjectedContext,
         time: &[bf16],
         patch: &mut Option<ManagedHostBytes>,
-        generation: Option<TensorRequestInitialization<'_, CudaDeviceRuntime>>,
+        external: impl IntoIterator<Item = TensorRequestInitialization<'target, CudaDeviceRuntime>>,
         readback: Option<TensorHostReadbackTarget<'_>>,
     ) -> Result<Vec<TensorExecutionOutput>> {
         if self.next.is_some() != (lane.index + 1 < BLOCKS) {
@@ -138,7 +137,7 @@ impl ColdPoseChain {
             destination_state: ProgramValueId::new(block::X).map_err(prep)?,
             selection: TensorOutputSelection::Whole,
         }];
-        let mut destinations = Vec::with_capacity(2);
+        let mut destinations = Vec::with_capacity(3);
         if let Some(next) = &mut self.next {
             destinations.push(TensorRequestInitialization {
                 request: next
@@ -148,7 +147,9 @@ impl ColdPoseChain {
                 mappings: &residual,
             });
         }
-        destinations.extend(generation);
+        for target in external {
+            destinations.push(target);
+        }
         let result = match (&mut current.request, readback) {
             (Some(producer), Some(target)) => producer.execute_with_readback_target_on_actor(
                 lane.actor,

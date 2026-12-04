@@ -74,7 +74,11 @@ enum Storage {
         WanPoseReadbackLayout,
         PoseBranchCache<HostPoseStorage>,
     ),
-    Gpu(PoseCacheDtype, PoseBranchCache<GpuStorage>),
+    Gpu {
+        dtype: PoseCacheDtype,
+        cache: PoseBranchCache<GpuStorage>,
+        forward_residual: bool,
+    },
 }
 impl WanDitCache {
     pub(in crate::video_generation::wan_animate2) fn first_registration(
@@ -145,15 +149,25 @@ impl WanDitCache {
         })
     }
     pub fn device(dtype: PoseCacheDtype, capacity_bytes: usize) -> Result<Self> {
+        Self::device_with_residual_policy(dtype, capacity_bytes, false)
+    }
+
+    pub(in crate::video_generation::wan_animate2) fn device_with_residual_policy(
+        dtype: PoseCacheDtype,
+        capacity_bytes: usize,
+        forward_residual: bool,
+    ) -> Result<Self> {
         Ok(Self {
             pending_retirement: vec![],
             uploads: HostUploads::default(),
             prepared_window: None,
             transfers: WanPoseTransferTimings::default(),
-            storage: Storage::Gpu(
+            storage: Storage::Gpu {
                 dtype,
-                PoseBranchCache::new(GpuStorage(dtype), BLOCKS, capacity_bytes).map_err(prep)?,
-            ),
+                cache: PoseBranchCache::new(GpuStorage(dtype), BLOCKS, capacity_bytes)
+                    .map_err(prep)?,
+                forward_residual,
+            },
         })
     }
     pub fn resident_bytes(&self) -> usize {
@@ -166,7 +180,7 @@ impl WanDitCache {
                 Storage::Off => 0,
                 Storage::Failed(bytes, ..) => *bytes,
                 Storage::Host(.., c) => c.resident_bytes(),
-                Storage::Gpu(_, c) => c.resident_bytes(),
+                Storage::Gpu { cache: c, .. } => c.resident_bytes(),
             }
     }
     fn drain_retirements(
@@ -225,7 +239,7 @@ impl WanDitCache {
             Storage::Host(.., c) => self
                 .pending_retirement
                 .push(Retirement::Host(c.into_blocks().collect())),
-            Storage::Gpu(_, c) => self
+            Storage::Gpu { cache: c, .. } => self
                 .pending_retirement
                 .push(Retirement::Gpu(c.into_blocks().collect())),
             Storage::Failed(..) => unreachable!(),
@@ -257,7 +271,7 @@ impl WanDitCache {
                     self.pending_retirement.push(Retirement::Host(blocks));
                 }
             }
-            Storage::Gpu(_, c) => {
+            Storage::Gpu { cache: c, .. } => {
                 let blocks = c.take_evictions(&key).map_err(prep)?;
                 if !blocks.is_empty() {
                     self.pending_retirement.push(Retirement::Gpu(blocks));
@@ -297,10 +311,15 @@ impl WanDitCache {
                 }
                 PoseCacheSelection::Miss(fill) => Route::HostFill(*dtype, fill),
             },
-            Storage::Gpu(dtype, c) => match c.select(key.clone()).map_err(prep)? {
+            Storage::Gpu {
+                dtype,
+                cache,
+                forward_residual,
+            } => match cache.select(key.clone()).map_err(prep)? {
                 PoseCacheSelection::Hit(h) => Route::GpuHit { dtype: *dtype, h },
                 PoseCacheSelection::Miss(fill) => Route::GpuFill {
                     dtype: *dtype,
+                    forward_residual: *forward_residual,
                     fill,
                 },
             },
@@ -350,6 +369,7 @@ enum Route<'a> {
     },
     GpuFill {
         dtype: PoseCacheDtype,
+        forward_residual: bool,
         fill: PoseCacheFill<'a, GpuStorage>,
     },
     GpuHit {
@@ -366,7 +386,12 @@ impl PoseStep<'_> {
     ) -> Result<()> {
         if matches!(
             &self.route,
-            Route::HostFill(PoseCacheDtype::Int8ConvRot, _) | Route::HostWindow(_)
+            Route::HostFill(PoseCacheDtype::Int8ConvRot, _)
+                | Route::HostWindow(_)
+                | Route::GpuFill {
+                    forward_residual: true,
+                    ..
+                }
         ) {
             self.cold.prepare_next(lane, grid, context)?;
         }
@@ -555,117 +580,136 @@ impl PoseStep<'_> {
                     }
                 }
             }
+            Route::GpuFill {
+                dtype,
+                forward_residual,
+                fill,
+            } => {
+                let warm =
+                    lane.prepare(WanBlockSpec::reproject(lane.index, grid, reproject(*dtype)))?;
+                let ports = warm
+                    .resident_pose_inputs(lane.checkpoint, lane.rotary, time)
+                    .map_err(prep)?;
+                let run = RunId::new(format!(
+                    "{}.pose.publish.{}",
+                    lane.init.run_id.as_str(),
+                    lane.index
+                ))
+                .map_err(prep)?;
+                let maps = device_pose_mappings(*dtype).map_err(prep)?;
+                let producer = if *forward_residual {
+                    None
+                } else {
+                    let src = x
+                        .take()
+                        .ok_or_else(|| prep("cold pose requires a live residual"))?;
+                    let plan = lane.prepare(WanBlockSpec::pose(
+                        lane.index,
+                        grid,
+                        context.lengths,
+                        self.cold.phase(),
+                    ))?;
+                    let inputs = plan
+                        .pose_forward_inputs(
+                            lane.checkpoint,
+                            lane.rotary,
+                            src,
+                            time,
+                            context.bytes.clone(),
+                        )
+                        .map_err(prep)?;
+                    Some((lane.open(plan, "pose.fill")?, inputs))
+                };
+                let consumer = match lane.open(warm, "pose.cached") {
+                    Ok(session) => session,
+                    Err(e) => return Err(retain(e, producer)),
+                };
+                let mut request = match consumer.begin_request(
+                    run.clone(),
+                    lane.init.request_id.clone(),
+                    ports,
+                ) {
+                    Ok(request) => request,
+                    Err(e) => return Err(retain(e, (producer, consumer))),
+                };
+                let mut targets = vec![TensorRequestInitialization {
+                    request: &mut request,
+                    mappings: &maps,
+                }];
+                targets.extend(destination);
+                let outputs = if let Some((mut producer, inputs)) = producer {
+                    let result = producer.execute_initializing_requests_on_actor(
+                        lane.actor,
+                        run,
+                        lane.init.request_id.clone(),
+                        inputs,
+                        &mut targets,
+                    );
+                    let outputs = match result {
+                        Ok(outputs) => outputs,
+                        Err(e) => return Err(retain(e, (request, consumer, producer))),
+                    };
+                    if let Err(e) = close_session(producer) {
+                        return Err(retain(e, (request, consumer)));
+                    }
+                    match output(&outputs, block::OUTPUT) {
+                        Ok(residual) => *x = Some(residual),
+                        Err(e) => return Err(retain(e, (request, consumer))),
+                    }
+                    outputs
+                } else {
+                    match self
+                        .cold
+                        .execute(lane, grid, context, time, x, targets, None)
+                    {
+                        Ok(outputs) => outputs,
+                        Err(e) => return Err(retain(e, (request, consumer))),
+                    }
+                };
+                let entry = GpuEntry {
+                    index: lane.index,
+                    dtype: *dtype,
+                    key: self.key.clone(),
+                    owner: Arc::new(Mutex::new(GpuOwner {
+                        request,
+                        session: consumer,
+                    })),
+                };
+                fill.put(lane.index, &entry).map_err(|e| retain(e, entry))?;
+                outputs
+            }
             route => {
                 let src = x
                     .take()
                     .ok_or_else(|| prep("cold pose requires a live residual"))?;
-
-                let outputs = match route {
-                    Route::GpuFill { dtype, fill } => {
-                        let cold = lane.prepare(WanBlockSpec::pose(
-                            lane.index,
-                            grid,
-                            context.lengths,
-                            self.cold.phase(),
-                        ))?;
-                        let warm = lane.prepare(WanBlockSpec::reproject(
-                            lane.index,
-                            grid,
-                            reproject(*dtype),
-                        ))?;
-                        let ports = cold
-                            .pose_forward_inputs(
-                                lane.checkpoint,
-                                lane.rotary,
-                                src,
-                                time,
-                                context.bytes.clone(),
-                            )
-                            .map_err(prep)?;
-                        let warm_ports = warm
-                            .resident_pose_inputs(lane.checkpoint, lane.rotary, time)
-                            .map_err(prep)?;
-                        let run = RunId::new(format!(
-                            "{}.pose.publish.{}",
-                            lane.init.run_id.as_str(),
-                            lane.index
-                        ))
-                        .map_err(prep)?;
-                        let id = lane.init.request_id.clone();
-                        let maps = device_pose_mappings(*dtype).map_err(prep)?;
-                        let mut producer = lane.open(cold, "pose.fill")?;
-                        let consumer = match lane.open(warm, "pose.cached") {
-                            Ok(session) => session,
-                            Err(e) => return Err(retain(e, producer)),
-                        };
-                        let mut request =
-                            match consumer.begin_request(run.clone(), id.clone(), warm_ports) {
-                                Ok(r) => r,
-                                Err(e) => return Err(retain(e, (producer, consumer))),
-                            };
-                        let cache_ports = TensorRequestInitialization {
-                            request: &mut request,
-                            mappings: &maps,
-                        };
-                        let mut targets = vec![cache_ports];
-                        targets.extend(destination);
-                        let result = producer.execute_initializing_requests_on_actor(
-                            lane.actor,
-                            run,
-                            id,
-                            ports,
-                            &mut targets,
-                        );
-                        let outputs = match result {
-                            Ok(o) => o,
-                            Err(e) => return Err(retain(e, (request, consumer, producer))),
-                        };
-                        if let Err(e) = close_session(producer) {
-                            return Err(retain(e, (request, consumer)));
+                let p = lane.prepare(WanBlockSpec::pose(
+                    lane.index,
+                    grid,
+                    context.lengths,
+                    DevicePosePhase::Direct,
+                ))?;
+                if let Route::HostFill(_, fill) = route {
+                    let id = ProgramValueId::new(block::X).map_err(prep)?;
+                    let spec = self.key.bf16_spec().map_err(prep)?;
+                    let src = match src.class() {
+                        HostMemoryClass::Output => {
+                            ManagedHostTensor::from_retained_output(id, spec, src.clone())
                         }
-                        let entry = GpuEntry {
-                            index: lane.index,
-                            dtype: *dtype,
-                            key: self.key.clone(),
-                            owner: Arc::new(Mutex::new(GpuOwner {
-                                request,
-                                session: consumer,
-                            })),
-                        };
-                        fill.put(lane.index, &entry).map_err(|e| retain(e, entry))?;
-                        outputs
+                        _ => ManagedHostTensor::new(id, spec, src.clone()),
                     }
-                    _ => {
-                        let p = lane.prepare(WanBlockSpec::pose(
-                            lane.index,
-                            grid,
-                            context.lengths,
-                            DevicePosePhase::Direct,
-                        ))?;
-                        if let Route::HostFill(_, fill) = route {
-                            let id = ProgramValueId::new(block::X).map_err(prep)?;
-                            let spec = self.key.bf16_spec().map_err(prep)?;
-                            let src = match src.class() {
-                                HostMemoryClass::Output => {
-                                    ManagedHostTensor::from_retained_output(id, spec, src.clone())
-                                }
-                                _ => ManagedHostTensor::new(id, spec, src.clone()),
-                            }
-                            .map_err(prep)?;
-                            fill.put(lane.index, &src).map_err(prep)?;
-                        }
-                        let ports = p
-                            .pose_forward_inputs(
-                                lane.checkpoint,
-                                lane.rotary,
-                                src,
-                                time,
-                                context.bytes.clone(),
-                            )
-                            .map_err(prep)?;
-                        lane.run_to(p, ports, "pose.live", destination)?
-                    }
-                };
+                    .map_err(prep)?;
+                    fill.put(lane.index, &src).map_err(prep)?;
+                }
+                let ports = p
+                    .pose_forward_inputs(
+                        lane.checkpoint,
+                        lane.rotary,
+                        src,
+                        time,
+                        context.bytes.clone(),
+                    )
+                    .map_err(prep)?;
+                let outputs = lane.run_to(p, ports, "pose.live", destination)?;
                 *x = Some(output(&outputs, block::OUTPUT)?);
                 outputs
             }

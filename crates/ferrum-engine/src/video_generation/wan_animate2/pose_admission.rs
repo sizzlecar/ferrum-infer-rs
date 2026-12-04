@@ -105,6 +105,7 @@ impl WanGeometryProfiles {
             WanPoseCacheConfig::Gpu {
                 dtype,
                 capacity_bytes,
+                ..
             } => (
                 dtype.encoded_window_bytes(rows, WIDTH as usize, BLOCKS)?,
                 capacity_bytes,

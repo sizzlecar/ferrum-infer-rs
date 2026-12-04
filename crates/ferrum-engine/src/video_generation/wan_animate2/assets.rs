@@ -122,6 +122,9 @@ pub enum WanPoseCacheConfig {
     Gpu {
         dtype: PoseCacheDtype,
         capacity_bytes: usize,
+        /// Hand off the BF16 residual directly to the next pose block on a cache miss.
+        #[serde(default)]
+        forward_residual: bool,
     },
 }
 impl WanPoseCacheConfig {
@@ -150,6 +153,7 @@ impl Default for WanPoseCacheConfig {
         Self::Gpu {
             dtype: PoseCacheDtype::Int8ConvRot,
             capacity_bytes: 7 << 30,
+            forward_residual: false,
         }
     }
 }
@@ -512,6 +516,29 @@ mod pin_tests {
             serde_json::from_str::<WanPipelineOptions>(r#"{"umt5_weight_storage":"fp16"}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn gpu_pose_cache_selects_residual_forwarding_per_geometry() {
+        let base = WanPipelineOptions::default();
+        let on = |options: WanPipelineOptions| {
+            matches!(
+                options.pose_cache,
+                WanPoseCacheConfig::Gpu {
+                    forward_residual: true,
+                    ..
+                }
+            )
+        };
+        let profiles: WanGeometryProfiles = serde_json::from_value(serde_json::json!([
+            {"width":32,"height":48,"num_frames":5,"retain_dit_between_requests":false,
+             "pose_cache":{"store":"gpu","dtype":"int8_convrot","capacity_bytes":33554432,"forward_residual":true}},
+            {"width":48,"height":32,"num_frames":5,"retain_dit_between_requests":false,
+             "pose_cache":{"store":"gpu","dtype":"bf16","capacity_bytes":33554432}}
+        ])).unwrap();
+        assert!(on(profiles.select(base, 32, 48, 5)));
+        assert!(!on(profiles.select(base, 48, 32, 5)));
+        assert!(!on(profiles.select(base, 64, 64, 5)));
     }
 
     #[test]

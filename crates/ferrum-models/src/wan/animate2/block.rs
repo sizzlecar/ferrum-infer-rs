@@ -114,7 +114,9 @@ impl Configuration {
             || matches!(self.branch, Branch::Reproject)
                 && matches!(
                     self.cache_phase,
-                    DevicePosePhase::PopulateInt8 | DevicePosePhase::PopulateWindowInt8
+                    DevicePosePhase::Populate
+                        | DevicePosePhase::PopulateInt8
+                        | DevicePosePhase::PopulateWindowInt8
                 )
     }
 
@@ -753,7 +755,7 @@ mod tests {
         }
     }
     #[test]
-    fn terminal_int8_pose_preserves_the_full_blocks_cache_and_kv_computation() {
+    fn terminal_pose_preserves_the_full_blocks_cache_and_kv_computation() {
         use crate::wan::animate2::pose_cache::{CODES, SCALES};
         let context = ContextLengths {
             image: 257,
@@ -770,8 +772,14 @@ mod tests {
                 height: 36,
                 width: 64,
             },
+            WanPatchGrid {
+                frames: 21,
+                height: 52,
+                width: 30,
+            },
         ] {
             for phase in [
+                DevicePosePhase::Populate,
                 DevicePosePhase::PopulateInt8,
                 DevicePosePhase::PopulateWindowInt8,
             ] {
@@ -786,6 +794,8 @@ mod tests {
                     .unwrap();
                 let full = full.family().program();
                 let tail = tail.family().program();
+                let saved_input =
+                    crate::wan::animate2::pose_cache::device_pose_input_mapping().unwrap();
                 assert_eq!(tail.states(), full.states());
                 assert_eq!(tail.outputs(), &full.outputs()[1..]);
                 assert_eq!(
@@ -793,7 +803,11 @@ mod tests {
                         .iter()
                         .map(|id| id.as_str())
                         .collect::<Vec<_>>(),
-                    [K, V, CODES, SCALES]
+                    if phase == DevicePosePhase::Populate {
+                        vec![K, V, saved_input.source_output.as_str()]
+                    } else {
+                        vec![K, V, CODES, SCALES]
+                    }
                 );
                 assert!(tail.inputs().iter().all(|port| port.as_str() != CONTEXT));
                 for node in &tail.blocks()[0].nodes {
