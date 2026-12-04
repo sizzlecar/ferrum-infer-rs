@@ -189,6 +189,7 @@ pub(super) struct Serving {
     pub max_num_seqs: Option<usize>,
     pub request_batch_max_wait_ms: u64,
     pub maximum_prompt_bytes: usize,
+    pub reference_download_concurrency: std::num::NonZeroUsize,
     pub upload_idle_timeout_seconds: u64,
     pub upload_timeout_seconds: u64,
 }
@@ -201,6 +202,7 @@ impl Default for Serving {
             max_num_seqs: None,
             request_batch_max_wait_ms: 0,
             maximum_prompt_bytes: 64 << 10,
+            reference_download_concurrency: std::num::NonZeroUsize::MIN,
             upload_idle_timeout_seconds: 30,
             upload_timeout_seconds: 300,
         }

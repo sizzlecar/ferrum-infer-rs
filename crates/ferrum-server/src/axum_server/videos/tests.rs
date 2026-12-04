@@ -32,6 +32,7 @@ pub(super) fn config() -> VideoHttpConfig {
             .join(format!("ferrum-video-jobs-{}", uuid::Uuid::new_v4())),
         retention: VideoJobRetention::default(),
         maximum_body_bytes: 16 * 1024,
+        reference_download_concurrency: std::num::NonZeroUsize::MIN,
         upload_idle_timeout: std::time::Duration::from_secs(30),
         upload_timeout: std::time::Duration::from_secs(300),
         maximum_prompt_bytes: 1024,

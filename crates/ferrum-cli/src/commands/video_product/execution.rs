@@ -316,6 +316,7 @@ pub(super) async fn serve(
                 ttl: std::time::Duration::from_secs(config.output.retention_seconds),
             },
             maximum_body_bytes,
+            reference_download_concurrency: config.serving.reference_download_concurrency,
             upload_idle_timeout: std::time::Duration::from_secs(
                 config.serving.upload_idle_timeout_seconds,
             ),

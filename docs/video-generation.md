@@ -240,6 +240,12 @@ releases ingress/Host allocations. These deadlines cover receiving the body,
 not generation or encoding time.
 Authentication uses the ordinary `serve --api-key` configuration.
 
+Video jobs download reference URLs sequentially by default. Set
+`serving.reference_download_concurrency` to 2 to overlap the character image
+and driving video downloads. The limit accepts any positive integer. Inline
+and downloaded references share the request byte limit, including responses
+without a declared length. The server validates references in input order.
+
 ## Batching and qualified limits
 
 Compatible requests can join and leave the shared denoising loop at step

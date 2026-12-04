@@ -8,7 +8,7 @@ use axum::{
     Router,
 };
 use ferrum_runtime::{HostMemoryClassLimits, HostMemoryLimits};
-use futures::stream;
+use futures::{stream, StreamExt};
 use std::{convert::Infallible, net::Ipv4Addr};
 
 pub(in crate::axum_server) async fn serve(router: Router) -> Url {
@@ -264,6 +264,7 @@ async fn failed_hops_log_status_or_connection_kind_without_disclosing_the_signed
                 signed,
                 &host(),
                 8,
+                &PayloadBudget::new(8),
                 Duration::from_secs(2),
                 Instant::now() + Duration::from_secs(3),
                 &mut trace,
@@ -280,6 +281,7 @@ async fn failed_hops_log_status_or_connection_kind_without_disclosing_the_signed
             missing.join("wait").unwrap(),
             &host(),
             8,
+            &PayloadBudget::new(8),
             Duration::from_millis(50),
             Instant::now() + Duration::from_millis(150),
             &mut trace,
@@ -321,4 +323,69 @@ async fn read_request(socket: &mut tokio::net::TcpStream) {
         .unwrap()
         .starts_with("GET "));
     while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+}
+
+#[tokio::test]
+async fn failing_chunked_body_releases_partial_bytes_for_another_download() {
+    let attempted = std::sync::Arc::new(tokio::sync::Notify::new());
+    let cursor = attempted.clone();
+    let origin = serve(
+        Router::new()
+            .route(
+                "/partial",
+                get(move || {
+                    let notify = cursor.clone();
+                    async move {
+                        let first =
+                            stream::once(async { Ok::<_, Infallible>(Bytes::from_static(b"abc")) });
+                        let overflow = stream::once(async move {
+                            notify.notified().await;
+                            Ok::<_, Infallible>(Bytes::from_static(b"de"))
+                        });
+                        Body::from_stream(first.chain(overflow))
+                    }
+                }),
+            )
+            .route("/valid", get(|| async { "1234" })),
+    )
+    .await;
+    let policy = MediaUrlPolicy::default()
+        .with_trusted_endpoint(&origin)
+        .unwrap();
+    let budget = PayloadBudget::new(4);
+    let host = host();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let failed = policy.download_with_budget(
+        origin.join("partial").unwrap(),
+        &host,
+        8,
+        &budget,
+        deadline,
+        Duration::from_secs(2),
+    );
+    let release = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while budget.0.load(Ordering::Relaxed) != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        attempted.notify_one();
+    };
+    let (failure, ()) = tokio::join!(failed, release);
+    assert!(failure.is_err());
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    let valid = policy
+        .download_with_budget(
+            origin.join("valid").unwrap(),
+            &host,
+            4,
+            &budget,
+            deadline,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid.bytes(), b"1234");
 }

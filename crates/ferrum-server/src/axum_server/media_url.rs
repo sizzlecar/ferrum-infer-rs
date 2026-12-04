@@ -7,6 +7,7 @@ use std::{
     error::Error as _,
     io,
     net::{IpAddr, SocketAddr},
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 use tokio::time::{timeout, timeout_at, Instant};
@@ -16,6 +17,50 @@ use headers::HeaderRetry;
 
 pub(super) const MAX_URL_BYTES: usize = 8192;
 const MAX_REDIRECTS: usize = 4;
+
+/// Wire payload bytes across all references in one video submission. The host
+/// memory account separately admits backing allocations and temporary copies.
+pub(super) struct PayloadBudget(AtomicUsize);
+
+impl PayloadBudget {
+    pub(super) fn new(bytes: usize) -> Self {
+        Self(AtomicUsize::new(bytes))
+    }
+
+    pub(super) fn claim(&self, bytes: usize) -> bool {
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes)
+            })
+            .is_ok()
+    }
+}
+
+struct PayloadReservation<'a> {
+    budget: &'a PayloadBudget,
+    bytes: usize,
+}
+
+impl PayloadReservation<'_> {
+    fn grow_to(&mut self, bytes: usize, trace: &DownloadTrace) -> Result<(), ServerError> {
+        if bytes > self.bytes {
+            if !self.budget.claim(bytes - self.bytes) {
+                return Err(trace.rejected(
+                    "request_payload_size",
+                    "remote media size exceeds configured request limit",
+                ));
+            }
+            self.bytes = bytes;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PayloadReservation<'_> {
+    fn drop(&mut self) {
+        self.budget.0.fetch_add(self.bytes, Ordering::Relaxed);
+    }
+}
 
 // All failure fields are closed classifications. reqwest and resolver errors can
 // contain an entire signed URL or a user-supplied host; never format either.
@@ -158,10 +203,30 @@ impl MediaUrlPolicy {
         deadline: Instant,
         idle: Duration,
     ) -> Result<ManagedHostBytes, ServerError> {
+        self.download_with_budget(
+            url,
+            host,
+            maximum,
+            &PayloadBudget::new(maximum),
+            deadline,
+            idle,
+        )
+        .await
+    }
+
+    pub(super) async fn download_with_budget(
+        &self,
+        url: Url,
+        host: &HostMemoryAccount,
+        maximum: usize,
+        budget: &PayloadBudget,
+        deadline: Instant,
+        idle: Duration,
+    ) -> Result<ManagedHostBytes, ServerError> {
         let mut trace = DownloadTrace::current();
         timeout_at(
             deadline,
-            self.download_hops(url, host, maximum, idle, deadline, &mut trace),
+            self.download_hops(url, host, maximum, budget, idle, deadline, &mut trace),
         )
         .await
         .map_err(|_| trace.timeout("total_deadline"))?
@@ -172,6 +237,7 @@ impl MediaUrlPolicy {
         mut url: Url,
         host: &HostMemoryAccount,
         maximum: usize,
+        budget: &PayloadBudget,
         idle: Duration,
         deadline: Instant,
         trace: &mut DownloadTrace,
@@ -207,7 +273,7 @@ impl MediaUrlPolicy {
                 }
                 StatusCode::OK => {
                     trace.phase = "body";
-                    let media = read_payload(response, host, maximum, idle, trace).await?;
+                    let media = read_payload(response, host, maximum, budget, idle, trace).await?;
                     if trace.enabled {
                         tracing::info!(target: "ferrum_video_jobs", event = "reference_http_completed",
                             hop, attempt = trace.attempt, bytes = media.bytes().len(),
@@ -237,6 +303,7 @@ async fn read_payload(
     mut response: reqwest::Response,
     host: &HostMemoryAccount,
     maximum: usize,
+    budget: &PayloadBudget,
     idle: Duration,
     trace: &DownloadTrace,
 ) -> Result<ManagedHostBytes, ServerError> {
@@ -256,6 +323,10 @@ async fn read_payload(
             "content_encoding",
             "unsupported remote media content encoding",
         ));
+    }
+    let mut reservation = PayloadReservation { budget, bytes: 0 };
+    if let Some(size) = declared {
+        reservation.grow_to(size as usize, trace)?;
     }
     let mut buffer: Option<ManagedHostBuffer> = None;
     let mut used = 0usize;
@@ -278,6 +349,7 @@ async fn read_payload(
             .ok_or_else(|| {
                 trace.rejected("payload_size", "remote media exceeds configured limit")
             })?;
+        reservation.grow_to(end, trace)?;
         if buffer.as_ref().is_none_or(|b| b.len() < end) {
             let size = declared
                 .map_or_else(
@@ -299,14 +371,19 @@ async fn read_payload(
         next_byte = Instant::now() + idle;
     }
     let backing = buffer.ok_or_else(|| trace.rejected("empty_body", "empty remote media"))?;
-    if backing.len() == used {
-        return Ok(backing.freeze());
-    }
-    let mut exact = host
-        .allocate_zeroed(HostMemoryClass::InputPreprocess, used)
-        .map_err(|e| ServerError::CapacityExceeded(e.to_string()))?;
-    exact.as_mut().copy_from_slice(&backing.as_ref()[..used]);
-    Ok(exact.freeze())
+    let bytes = if backing.len() == used {
+        backing.freeze()
+    } else {
+        let mut exact = host
+            .allocate_zeroed(HostMemoryClass::InputPreprocess, used)
+            .map_err(|e| ServerError::CapacityExceeded(e.to_string()))?;
+        exact.as_mut().copy_from_slice(&backing.as_ref()[..used]);
+        exact.freeze()
+    };
+    // Keep the returned bytes charged for the lifetime of this submission.
+    // Cancellation, transport failures and rejected payloads release the reservation.
+    reservation.bytes -= used;
+    Ok(bytes)
 }
 
 // A fresh client handles exactly one hop. Even if a connector normalizes the

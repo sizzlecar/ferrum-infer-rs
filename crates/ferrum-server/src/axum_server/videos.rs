@@ -41,6 +41,8 @@ pub struct VideoHttpConfig {
     pub job_directory: std::path::PathBuf,
     pub retention: VideoJobRetention,
     pub maximum_body_bytes: usize,
+    /// Maximum reference downloads that may be in flight for one job.
+    pub reference_download_concurrency: std::num::NonZeroUsize,
     /// Maximum time without receiving nonempty request body data.
     pub upload_idle_timeout: std::time::Duration,
     /// Maximum total time spent receiving the request body, not generating video.

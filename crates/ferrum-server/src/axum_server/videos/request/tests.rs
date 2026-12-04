@@ -702,4 +702,5 @@ fn sdk_image_form(url: &reqwest::Url) -> Request<axum::body::Body> {
         .unwrap()
 }
 
+mod parallel_download;
 mod queued_download;

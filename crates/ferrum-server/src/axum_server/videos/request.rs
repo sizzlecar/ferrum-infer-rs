@@ -11,7 +11,7 @@ use ferrum_engine::video_generation::{
 use ferrum_models::audio_input::WaveAudioPlan;
 use ferrum_models::image_input::{ImageInputError, ManagedRgba8Image};
 use ferrum_runtime::{HostMemoryAccount, HostMemoryClass, ManagedHostBuffer, ManagedHostBytes};
-use futures::StreamExt;
+use futures::{stream, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use std::borrow::Cow;
 use tokio::sync::OwnedSemaphorePermit;
@@ -146,62 +146,121 @@ impl Ingress {
         inputs: Vec<MediaInput>,
         parameters: &VideoGenerationParameters,
         deadline: tokio::time::Instant,
-        mut cancelled: tokio::sync::watch::Receiver<bool>,
+        cancelled: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Vec<VideoReference>, PreparationError> {
         let validation_error = |error| PreparationStage::ReferenceValidation.wrap(error);
-        let mut remaining = self.config.maximum_body_bytes;
-        let mut references = Vec::with_capacity(inputs.len());
+        let budget = media_url::PayloadBudget::new(self.config.maximum_body_bytes);
+        let mut downloads = Vec::with_capacity(inputs.len());
+        let mut ordered = Vec::with_capacity(inputs.len());
         for (index, input) in inputs.into_iter().enumerate() {
-            if *self.closing.borrow() {
-                return Err(validation_error(ServerError::ServiceUnavailable(
-                    "video service is shutting down".into(),
-                )));
-            }
-            if *cancelled.borrow() {
-                return Err(validation_error(invalid("video preparation cancelled")));
-            }
             let kind = input.kind();
-            let maximum = encoded_limit(kind, &self.config).min(remaining);
-            if maximum == 0 {
-                return Err(validation_error(invalid(
-                    "reference payloads exceed configured request limit",
-                )));
+            if let MediaInput::Encoded(_, bytes) = &input {
+                if bytes.is_empty() || bytes.len() > encoded_limit(kind, &self.config) {
+                    return Err(validation_error(invalid(
+                        "reference exceeds configured media limit",
+                    )));
+                }
+                if !budget.claim(bytes.len()) {
+                    return Err(validation_error(invalid(
+                        "reference payloads exceed configured request limit",
+                    )));
+                }
             }
-            let bytes = match input {
-                MediaInput::Encoded(_, bytes) => bytes,
-                MediaInput::Url(_, url) => self
-                    .download(index, kind, url, maximum, deadline, &mut cancelled)
-                    .await
-                    .map_err(|e| PreparationStage::ReferenceDownload.wrap(e))?,
-            };
-            if bytes.is_empty() || bytes.len() > maximum {
-                return Err(validation_error(invalid(
-                    "reference exceeds configured media limit",
-                )));
-            }
-            let encoded_bytes = bytes.len();
-            remaining -= encoded_bytes;
-            let validation = self.clone();
-            let parameters = parameters.clone();
-            let reference = tokio::task::spawn_blocking(move || {
-                validate_reference(
-                    &validation.host,
-                    &validation.config,
-                    &parameters,
-                    kind,
-                    bytes,
-                )
-            })
-            .await
-            .map_err(|e| validation_error(internal(e)))?
-            .inspect_err(|error| {
-                tracing::warn!(target: "ferrum_video_jobs", event = "reference_validation_failed",
-                    media_index = index, media_kind = ?kind, encoded_bytes, reason = error.reason,
-                    "video reference validation failed");
-            })?;
-            references.push(reference);
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            ordered.push((index, kind, receiver));
+            downloads.push((index, input, sender));
         }
-        Ok(references)
+        let fetch = stream::iter(downloads.into_iter().map(Ok)).try_for_each_concurrent(
+            self.config.reference_download_concurrency.get(),
+            |(index, input, sender)| {
+                self.fetch_reference(index, input, sender, &budget, deadline, cancelled.clone())
+            },
+        );
+        // Decode/probe in wire order while the other URL downloads. Keeping a
+        // single validator retains the original decoded-host-memory bound.
+        let validate = async {
+            let mut references = Vec::with_capacity(ordered.len());
+            for (index, kind, receiver) in ordered {
+                let (bytes, validated) = receiver
+                    .await
+                    .map_err(|_| validation_error(internal("reference download stopped")))?;
+                if *self.closing.borrow() {
+                    return Err(validation_error(ServerError::ServiceUnavailable(
+                        "video service is shutting down".into(),
+                    )));
+                }
+                if *cancelled.borrow() {
+                    return Err(validation_error(invalid("video preparation cancelled")));
+                }
+                let encoded_bytes = bytes.len();
+                let validation = self.clone();
+                let parameters = parameters.clone();
+                let reference = tokio::task::spawn_blocking(move || {
+                    validate_reference(
+                        &validation.host,
+                        &validation.config,
+                        &parameters,
+                        kind,
+                        bytes,
+                    )
+                })
+                .await
+                .map_err(|e| validation_error(internal(e)))?
+                .inspect_err(|error| {
+                    tracing::warn!(target: "ferrum_video_jobs", event = "reference_validation_failed",
+                        media_index = index, media_kind = ?kind, encoded_bytes, reason = error.reason,
+                        "video reference validation failed");
+                })?;
+                references.push(reference);
+                let _ = validated.send(());
+            }
+            Ok(references)
+        };
+        tokio::pin!(validate);
+        let fetched = tokio::select! {
+            biased;
+            result = fetch => result,
+            result = &mut validate => return result,
+        };
+        // A sibling fetch may fail while a blocking codec probe is in flight.
+        // Keep the admission slot until that probe has actually returned.
+        let references = validate.await;
+        fetched?;
+        references
+    }
+
+    async fn fetch_reference(
+        &self,
+        index: usize,
+        input: MediaInput,
+        sender: tokio::sync::oneshot::Sender<(ManagedHostBytes, tokio::sync::oneshot::Sender<()>)>,
+        budget: &media_url::PayloadBudget,
+        deadline: tokio::time::Instant,
+        mut cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), PreparationError> {
+        if *self.closing.borrow() {
+            return Err(PreparationStage::ReferenceValidation.wrap(
+                ServerError::ServiceUnavailable("video service is shutting down".into()),
+            ));
+        }
+        if *cancelled.borrow() {
+            return Err(
+                PreparationStage::ReferenceValidation.wrap(invalid("video preparation cancelled"))
+            );
+        }
+        let bytes = match input {
+            MediaInput::Encoded(_, bytes) => bytes,
+            MediaInput::Url(kind, url) => self
+                .download(index, kind, url, budget, deadline, &mut cancelled)
+                .await
+                .map_err(|e| PreparationStage::ReferenceDownload.wrap(e))?,
+        };
+        let (ack, validated) = tokio::sync::oneshot::channel();
+        if sender.send((bytes, ack)).is_ok() {
+            // Bound completed bodies waiting for earlier references to validate.
+            let _ = validated.await;
+        }
+        Ok(())
     }
 
     async fn download(
@@ -209,7 +268,7 @@ impl Ingress {
         index: usize,
         kind: VideoReferenceKind,
         url: reqwest::Url,
-        maximum: usize,
+        budget: &media_url::PayloadBudget,
         deadline: tokio::time::Instant,
         cancelled: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<ManagedHostBytes, ServerError> {
@@ -222,7 +281,7 @@ impl Ingress {
                 biased;
                 _=closing.changed()=>Err(ServerError::ServiceUnavailable("video service is shutting down".into())),
                 _=cancelled.changed()=>Err(invalid("video preparation cancelled")),
-                result=self.media_urls.download(url, &self.host, maximum, deadline, self.config.upload_idle_timeout)=>result,
+                result=self.media_urls.download_with_budget(url, &self.host, encoded_limit(kind, &self.config).min(self.config.maximum_body_bytes), budget, deadline, self.config.upload_idle_timeout)=>result,
             };
             tracing::info!(target: "ferrum_video_jobs", event = "reference_download_finished", success = result.is_ok(),
                 bytes = result.as_ref().ok().map(|b| b.len()), elapsed_ms = started.elapsed().as_millis() as u64,
@@ -233,7 +292,7 @@ impl Ingress {
 }
 
 /// A bounded, parsed request. Reading remote media and probing the codec can
-/// proceed in the background once the accepted job has been recorded on disk.
+/// proceed in the background after the server acknowledges the job.
 pub(super) struct Submission {
     input: ParsedVideo,
     ingress: Ingress,

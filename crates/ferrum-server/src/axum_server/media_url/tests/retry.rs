@@ -64,6 +64,7 @@ async fn recovers_header_eof_once_and_logs_recovery_without_a_failure() {
             base.join("private?signature=hidden").unwrap(),
             &host(),
             8,
+            &PayloadBudget::new(8),
             Duration::from_secs(2),
             Instant::now() + Duration::from_secs(5),
             &mut trace,

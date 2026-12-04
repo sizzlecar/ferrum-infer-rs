@@ -225,6 +225,20 @@ fn open_fast_h3(
 mod tests {
     use super::*;
     #[test]
+    fn serving_accepts_a_positive_reference_download_limit_and_defaults_to_serial() {
+        let parse = |json: &str| serde_json::from_str::<Serving>(json);
+        assert_eq!(parse("{}").unwrap().reference_download_concurrency.get(), 1);
+        assert_eq!(
+            parse(r#"{"reference_download_concurrency":2}"#)
+                .unwrap()
+                .reference_download_concurrency
+                .get(),
+            2
+        );
+        assert!(parse(r#"{"reference_download_concurrency":0}"#).is_err());
+    }
+
+    #[test]
     fn wan_profiles_follow_request_geometry_on_a_shared_registration_budget() {
         use ferrum_engine::video_generation::wan_animate2::assets::WanPoseCacheConfig;
         let mut document: serde_json::Value = serde_json::from_slice(include_bytes!(
