@@ -108,6 +108,16 @@ using the same media pipeline as uploaded data. The default destination policy
 allows public addresses. Operators can additionally trust their configured
 object-storage endpoint and public delivery base, including a path prefix.
 
+Video reference URLs and image-edit URL inputs use the same downloader. It can
+issue one additional application-level GET across the redirect chain after a DNS lookup fails, a connection
+breaks or times out before the response headers arrive, or the origin returns
+408, 429, 502, 503 or 504. Each attempt checks the destination addresses again.
+The retry waits at least 150 ms and honors a valid `Retry-After` within the
+original download deadline. If the requested delay exceeds the time left, the
+download fails immediately. A certificate or policy rejection, another HTTP
+error, or an interrupted response body ends the download. The HTTP client also
+retains its protocol-level handling of explicitly refused HTTP/2 streams.
+
 ```json
 {
   "model": "FastH3-Omni-NVFP4-QAD",

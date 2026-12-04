@@ -1,3 +1,5 @@
+mod retry;
+
 use super::*;
 use axum::{
     body::{Body, Bytes},
@@ -217,7 +219,7 @@ impl tracing::Subscriber for MediaEvents {
         );
         if fields
             .get("event")
-            .is_some_and(|s| s == "\"reference_http_failed\"")
+            .is_some_and(|s| s.starts_with("\"reference_http_"))
         {
             self.0.lock().unwrap().push(fields);
         }
@@ -226,14 +228,14 @@ impl tracing::Subscriber for MediaEvents {
 
 #[tokio::test(flavor = "current_thread")]
 async fn failed_hops_log_status_or_connection_kind_without_disclosing_the_signed_url() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let broken = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let responder = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        socket.read_exact(&mut [0; 1]).await.unwrap();
+        read_request(&mut socket).await;
         socket
             .write_all(b"invalid HTTP status line\r\n\r\n")
             .await
@@ -250,7 +252,7 @@ async fn failed_hops_log_status_or_connection_kind_without_disclosing_the_signed
     let mut trace = DownloadTrace {
         enabled: true,
         hop: 0,
-        phase: "url_policy",
+        ..DownloadTrace::current()
     };
     for base in [broken, missing.clone()] {
         let policy = MediaUrlPolicy::default()
@@ -258,7 +260,14 @@ async fn failed_hops_log_status_or_connection_kind_without_disclosing_the_signed
             .unwrap();
         let signed = base.join("private-object?signature=secret-value").unwrap();
         policy
-            .download_hops(signed, &host(), 8, Duration::from_secs(2), &mut trace)
+            .download_hops(
+                signed,
+                &host(),
+                8,
+                Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(3),
+                &mut trace,
+            )
             .await
             .unwrap_err();
     }
@@ -272,13 +281,18 @@ async fn failed_hops_log_status_or_connection_kind_without_disclosing_the_signed
             &host(),
             8,
             Duration::from_millis(50),
+            Instant::now() + Duration::from_millis(150),
             &mut trace,
         )
         .await
         .unwrap_err();
 
     responder.await.unwrap();
-    let rows = events.0.lock().unwrap();
+    let captured = events.0.lock().unwrap();
+    let rows: Vec<_> = captured
+        .iter()
+        .filter(|row| row["event"] == "\"reference_http_failed\"")
+        .collect();
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0]["phase"], "\"send_and_wait_for_headers\"");
     assert_eq!(rows[0]["reason"], "\"transport\"");
@@ -295,4 +309,16 @@ async fn failed_hops_log_status_or_connection_kind_without_disclosing_the_signed
             .iter()
             .any(|secret| text.contains(secret)));
     }
+}
+
+async fn read_request(socket: &mut tokio::net::TcpStream) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut lines = BufReader::new(socket).lines();
+    assert!(lines
+        .next_line()
+        .await
+        .unwrap()
+        .unwrap()
+        .starts_with("GET "));
+    while !lines.next_line().await.unwrap().unwrap().is_empty() {}
 }

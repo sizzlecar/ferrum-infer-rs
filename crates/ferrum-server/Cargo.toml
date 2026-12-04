@@ -41,6 +41,7 @@ thiserror = { workspace = true }
 
 # HTTP abstractions
 http = "1.0"
+httpdate = "1.0"
 http-body = "1.0"
 reqsign-aws-v4 = "3.3.1"
 reqsign-core = "3.3.2"

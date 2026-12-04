@@ -11,6 +11,9 @@ use std::{
 };
 use tokio::time::{timeout, timeout_at, Instant};
 
+mod headers;
+use headers::HeaderRetry;
+
 pub(super) const MAX_URL_BYTES: usize = 8192;
 const MAX_REDIRECTS: usize = 4;
 
@@ -22,24 +25,32 @@ struct FailureDetails {
     is_connect: Option<bool>,
     is_timeout: Option<bool>,
     http_status: Option<u16>,
+    os_error: Option<i32>,
+    incomplete: bool,
+    parse: bool,
 }
 impl FailureDetails {
     fn transport(error: &reqwest::Error) -> Self {
         let mut source = error.source();
-        let mut io_kind = None;
+        let mut details = Self {
+            is_connect: Some(error.is_connect()),
+            is_timeout: Some(error.is_timeout()),
+            ..Self::default()
+        };
         while let Some(cause) = source {
             if let Some(io) = cause.downcast_ref::<io::Error>() {
-                io_kind = Some(io.kind());
-                break;
+                details.io_kind = Some(io.kind());
+                if let Some(code) = io.raw_os_error() {
+                    details.os_error = Some(code);
+                }
+            }
+            if let Some(http) = cause.downcast_ref::<hyper::Error>() {
+                details.incomplete |= http.is_incomplete_message();
+                details.parse |= http.is_parse();
             }
             source = cause.source();
         }
-        Self {
-            io_kind,
-            is_connect: Some(error.is_connect()),
-            is_timeout: Some(error.is_timeout()),
-            http_status: None,
-        }
+        details
     }
 }
 
@@ -47,6 +58,8 @@ struct DownloadTrace {
     enabled: bool,
     hop: usize,
     phase: &'static str,
+    attempt: u8,
+    started: Instant,
 }
 impl DownloadTrace {
     fn current() -> Self {
@@ -55,15 +68,34 @@ impl DownloadTrace {
                 .metadata()
                 .is_some_and(|m| m.target() == "ferrum_video_jobs"),
             hop: 0,
+            attempt: 1,
+            started: Instant::now(),
             phase: "url_policy",
         }
     }
     fn failure(&self, reason: &'static str, details: FailureDetails) {
+        self.attempt_result(reason, &details, false, None);
+    }
+    fn attempt_result(
+        &self,
+        reason: &'static str,
+        details: &FailureDetails,
+        will_retry: bool,
+        delay: Option<Duration>,
+    ) {
         if self.enabled {
-            tracing::info!(target: "ferrum_video_jobs", event = "reference_http_failed",
-                hop = self.hop, phase = self.phase, reason, http_status = details.http_status,
+            let event = if will_retry {
+                "reference_http_retry"
+            } else {
+                "reference_http_failed"
+            };
+            tracing::info!(target: "ferrum_video_jobs", event,
+                hop = self.hop, attempt = self.attempt, phase = self.phase, reason, will_retry,
+                delay_ms = delay.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                elapsed_ms = self.started.elapsed().as_millis() as u64, http_status = details.http_status,
+                os_error = details.os_error, http_incomplete = details.incomplete, http_parse = details.parse,
                 is_connect = details.is_connect, is_timeout = details.is_timeout,
-                io_kind = details.io_kind.map(tracing::field::debug), "remote media download failed");
+                io_kind = details.io_kind.map(tracing::field::debug), "remote media GET attempt ended");
         }
     }
     fn timeout(&self, reason: &'static str) -> ServerError {
@@ -129,7 +161,7 @@ impl MediaUrlPolicy {
         let mut trace = DownloadTrace::current();
         timeout_at(
             deadline,
-            self.download_hops(url, host, maximum, idle, &mut trace),
+            self.download_hops(url, host, maximum, idle, deadline, &mut trace),
         )
         .await
         .map_err(|_| trace.timeout("total_deadline"))?
@@ -141,20 +173,13 @@ impl MediaUrlPolicy {
         host: &HostMemoryAccount,
         maximum: usize,
         idle: Duration,
+        deadline: Instant,
         trace: &mut DownloadTrace,
     ) -> Result<ManagedHostBytes, ServerError> {
+        let mut retry = HeaderRetry::new(deadline);
         for hop in 0..=MAX_REDIRECTS {
             trace.hop = hop;
-            let started = Instant::now();
-            let response = timeout(idle, self.connect(&url, trace))
-                .await
-                .map_err(|_| trace.timeout("idle_timeout"))??;
-            trace.phase = "response_headers";
-            if trace.enabled {
-                tracing::info!(target: "ferrum_video_jobs", event = "reference_http_headers", hop,
-                    http_status = response.status().as_u16(), elapsed_ms = started.elapsed().as_millis() as u64,
-                    "remote media response headers received");
-            }
+            let response = retry.get(self, &url, idle, trace, headers::lookup).await?;
             match response.status() {
                 StatusCode::MOVED_PERMANENTLY
                 | StatusCode::FOUND
@@ -182,7 +207,13 @@ impl MediaUrlPolicy {
                 }
                 StatusCode::OK => {
                     trace.phase = "body";
-                    return read_payload(response, host, maximum, idle, trace).await;
+                    let media = read_payload(response, host, maximum, idle, trace).await?;
+                    if trace.enabled {
+                        tracing::info!(target: "ferrum_video_jobs", event = "reference_http_completed",
+                            hop, attempt = trace.attempt, bytes = media.bytes().len(),
+                            elapsed_ms = trace.started.elapsed().as_millis() as u64, "remote media received");
+                    }
+                    return Ok(media);
                 }
                 status => {
                     trace.failure(
@@ -199,77 +230,6 @@ impl MediaUrlPolicy {
             }
         }
         unreachable!("redirect budget exhausts in the redirect arm")
-    }
-
-    async fn connect(
-        &self,
-        url: &Url,
-        trace: &mut DownloadTrace,
-    ) -> Result<reqwest::Response, ServerError> {
-        trace.phase = "url_policy";
-        if !valid_url(url) {
-            return Err(trace.rejected("invalid_url", "invalid remote HTTP(S) media URL"));
-        }
-        let host = url
-            .host_str()
-            .expect("validated host")
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        let port = url
-            .port_or_known_default()
-            .expect("validated HTTP(S) scheme");
-        let addresses: Vec<_> = if let Ok(ip) = host.parse::<IpAddr>() {
-            vec![SocketAddr::new(ip, port)]
-        } else {
-            trace.phase = "dns";
-            tokio::net::lookup_host((host, port))
-                .await
-                .map_err(|error| {
-                    trace.failure(
-                        "resolution_failed",
-                        FailureDetails {
-                            io_kind: Some(error.kind()),
-                            ..Default::default()
-                        },
-                    );
-                    invalid("could not resolve media host")
-                })?
-                .collect()
-        };
-        if addresses.is_empty() {
-            return Err(trace.rejected("no_addresses", "remote media destination is not permitted"));
-        }
-        trace.phase = "address_policy";
-        if !self.trusts(url) && addresses.iter().any(|a| !public_unicast(a.ip())) {
-            return Err(trace.rejected(
-                "destination_denied",
-                "remote media destination is not permitted",
-            ));
-        }
-        trace.phase = "http_client";
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .dns_resolver(std::sync::Arc::new(VerifiedAddresses(addresses)))
-            .build()
-            .map_err(|_| {
-                trace.failure("client_initialization", FailureDetails::default());
-                ServerError::InternalError("could not initialize media HTTP client".into())
-            })?;
-        trace.phase = "send_and_wait_for_headers";
-        client
-            .get(url.clone())
-            .header(header::ACCEPT_ENCODING, "identity")
-            .send()
-            .await
-            .map_err(|error| {
-                trace.failure("transport", FailureDetails::transport(&error));
-                invalid("could not retrieve remote media")
-            })
     }
 }
 
