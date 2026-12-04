@@ -232,6 +232,12 @@ impl VideoHttpService {
     pub(super) fn is_accepting(&self) -> bool {
         self.service.snapshot().accepting && !self.jobs.is_closing()
     }
+    pub(super) fn reader_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.reader_shutdown.subscribe()
+    }
+    pub(super) fn download_idle_timeout(&self) -> std::time::Duration {
+        self.config.upload_idle_timeout
+    }
     pub(super) fn registry(&self) -> ServedModelRegistry {
         self.registry.clone()
     }

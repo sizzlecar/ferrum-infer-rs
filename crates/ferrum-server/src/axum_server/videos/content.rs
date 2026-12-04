@@ -5,25 +5,14 @@ use axum::{
 };
 use ferrum_runtime::{HostMemoryAccount, HostMemoryClass, ManagedHostBuffer};
 use futures::StreamExt;
-use std::time::Duration;
-use std::{
-    io::{self, Read},
-    sync::Mutex,
-};
-use tokio::{sync::OwnedSemaphorePermit, time::Instant};
+use std::io::{self, Read};
+use tokio::sync::OwnedSemaphorePermit;
 
 struct Reader {
     reader: Box<dyn Read + Send>,
     // In-flight blocking reads keep this permit after Body cancellation.
     _permit: OwnedSemaphorePermit,
 }
-// The file and admission credit move together into each blocking read.
-struct Download {
-    idle: Option<(Reader, Option<ManagedHostBuffer>)>,
-    last_progress: Instant,
-    expired: bool,
-}
-
 #[derive(serde::Deserialize)]
 pub(in crate::axum_server) struct ContentQuery {
     variant: Option<String>,
@@ -60,8 +49,6 @@ pub(in crate::axum_server) async fn get(
             permit,
             videos.service.host_account().clone(),
             videos.config.read_buffer_bytes,
-            videos.reader_shutdown.subscribe(),
-            videos.config.upload_idle_timeout,
         )
     })
     .await
@@ -73,8 +60,6 @@ fn response(
     permit: OwnedSemaphorePermit,
     host: HostMemoryAccount,
     chunk_bytes: usize,
-    mut closing: tokio::sync::watch::Receiver<bool>,
-    idle_timeout: Duration,
 ) -> Result<Response, ServerError> {
     let initial = host
         .allocate_zeroed(HostMemoryClass::Output, chunk_bytes)
@@ -83,65 +68,23 @@ fn response(
         reader: source,
         _permit: permit,
     };
-    let download = Arc::new(Mutex::new(Download {
-        idle: Some((reader, Some(initial))),
-        last_progress: Instant::now(),
-        expired: false,
-    }));
-    // A peer may never poll this Body again. The watcher owns no artifact or
-    // permit and exits immediately on normal Body drop.
-    let pending = Arc::downgrade(&download);
-    let (body_lifetime, body_dropped) = tokio::sync::oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let retire_stalled = async {
-            if closing.wait_for(|value| *value).await.is_err() {
-                return;
-            }
-            let mut since = Instant::now();
-            loop {
-                tokio::time::sleep_until(since + idle_timeout).await;
-                let Some(pending) = pending.upgrade() else {
-                    return;
-                };
-                let mut reader = pending.lock().unwrap();
-                if reader.last_progress <= since {
-                    reader.expired = true;
-                    reader.idle.take();
-                    return;
-                }
-                since = reader.last_progress;
-            }
-        };
-        tokio::select! { _ = retire_stalled => {}, _ = body_dropped => {} }
-    });
     let stream = async_stream::try_stream! {
-        let _body_lifetime = body_lifetime;
-        let mut remaining = size;
-        while remaining > 0 {
-            let held = download.lock().unwrap().idle.take();
-            let (mut reader, buffer) = held.ok_or_else(stalled_download)?;
-            let mut bytes = match buffer {
+        let mut reader = reader;
+        let mut buffer = Some(initial);
+        loop {
+            let mut bytes: ManagedHostBuffer = match buffer.take() {
                 Some(buffer) => buffer,
                 None => host.allocate_zeroed(HostMemoryClass::Output, chunk_bytes).map_err(io::Error::other)?,
             };
-            let (reader, bytes, count) = tokio::task::spawn_blocking(move || {
+            // Dropping the HTTP connection releases the Body. A blocking read
+            // keeps the actual permit and file until its disk operation returns.
+            let (next, bytes, count) = tokio::task::spawn_blocking(move || {
                 let count = reader.reader.read(bytes.as_mut());
                 (reader, bytes, count)
             }).await.map_err(io::Error::other)?;
+            reader = next;
             let count = count?;
-            if count == 0 || count as u64 > remaining {
-                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "inconsistent video artifact length"))?;
-            }
-            remaining -= count as u64;
-            let active = {
-                let mut state = download.lock().unwrap();
-                if !state.expired && remaining != 0 {
-                    state.idle = Some((reader, None));
-                }
-                state.last_progress = Instant::now();
-                !state.expired
-            };
-            if !active { Err(stalled_download())?; }
+            if count == 0 { break; }
             let bytes = bytes.freeze().slice(0..count).map_err(io::Error::other)?;
             yield Bytes::from_owner(bytes);
         }
@@ -158,13 +101,6 @@ fn response(
         .into_response())
 }
 
-fn stalled_download() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::TimedOut,
-        "video content download stalled during shutdown",
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,63 +112,59 @@ mod tests {
         OutputBudget,
     };
 
-    #[tokio::test(start_paused = true)]
-    async fn stopping_reclaims_an_unpolled_download_without_waiting_on_the_client() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn stopped_tcp_peer_releases_its_real_reader_file_and_host_credit() {
         let readers = Arc::new(tokio::sync::Semaphore::new(1));
         let host = super::super::tests::host();
-        let (close, closing) = tokio::sync::watch::channel(false);
-        let response = response(
-            Box::new(io::Cursor::new(b"mp4")),
-            3,
-            readers.clone().try_acquire_owned().unwrap(),
-            host.clone(),
-            64,
-            closing,
-            Duration::from_secs(1),
-        )
-        .unwrap();
+        let permits = readers.clone();
+        let budget = host.clone();
+        let app = axum::Router::new().route(
+            "/video",
+            axum::routing::get(move || {
+                let permits = permits.clone();
+                let budget = budget.clone();
+                async move {
+                    let size = 512 << 20;
+                    response(
+                        Box::new(std::io::repeat(9).take(size)),
+                        size,
+                        permits.try_acquire_owned().unwrap(),
+                        budget,
+                        64 << 10,
+                    )
+                    .unwrap()
+                }
+            }),
+        );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let (done, jobs_done) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(crate::axum_server::listener::video::serve(
+            socket,
+            app,
+            Duration::from_millis(200),
+            async move {
+                jobs_done.await.unwrap();
+            },
+        ));
+        let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+        peer.write_all(b"GET /video HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), b'H');
         assert_eq!(readers.available_permits(), 0);
-        close.send_replace(true);
-        let permit = tokio::time::timeout(Duration::from_secs(2), readers.acquire())
+        done.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .unwrap()
             .unwrap();
+        let _credit = readers.acquire().await.unwrap();
         assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
-        assert!(axum::body::to_bytes(response.into_body(), 3).await.is_err());
-        drop(permit);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn download_that_keeps_reading_finishes_after_admission_closes() {
-        let host = super::super::tests::host();
-        let readers = Arc::new(tokio::sync::Semaphore::new(1));
-        let (close, closing) = tokio::sync::watch::channel(false);
-        let idle_timeout = Duration::from_secs(5);
-        let payload = b"complete video";
-        let mut stream = response(
-            Box::new(io::Cursor::new(payload)),
-            payload.len() as u64,
-            readers.clone().try_acquire_owned().unwrap(),
-            host.clone(),
-            2,
-            closing,
-            idle_timeout,
-        )
-        .unwrap()
-        .into_body()
-        .into_data_stream();
-        let mut received = stream.next().await.unwrap().unwrap().to_vec();
-        close.send_replace(true);
-        tokio::task::yield_now().await;
-        while received.len() < payload.len() {
-            tokio::time::advance(Duration::from_secs(3)).await;
-            let chunk = stream.next().await.unwrap().unwrap();
-            received.extend_from_slice(&chunk);
-        }
-        assert!(stream.next().await.is_none());
-        assert_eq!(received, payload);
-        assert_eq!(readers.available_permits(), 1);
-        assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        drop(peer);
     }
 
     #[tokio::test]
@@ -305,7 +237,6 @@ mod tests {
         let mut expected = [0u8; 17];
         artifact.open().unwrap().read_exact(&mut expected).unwrap();
         let readers = Arc::new(tokio::sync::Semaphore::new(1));
-        let (_signal, closing) = tokio::sync::watch::channel(false);
         // Moves the only artifact into the HTTP reader, just as deleting a
         // completed registry record while its download is already active.
         let source = artifact.open().unwrap();
@@ -317,8 +248,6 @@ mod tests {
             readers.clone().acquire_owned().await.unwrap(),
             host.clone(),
             17,
-            closing,
-            Duration::from_secs(1),
         )
         .unwrap();
         assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp4");

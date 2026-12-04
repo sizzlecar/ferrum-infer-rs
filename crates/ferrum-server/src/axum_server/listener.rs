@@ -1,4 +1,6 @@
 //! Own the listening socket from startup validation through HTTP drain.
+pub(super) mod video;
+
 use super::*;
 use std::{io, net::SocketAddr};
 
@@ -119,17 +121,23 @@ impl AxumServer {
         info!("Server listening on {}", listener.local_addr());
         on_listening(listener.local_addr());
         let lifecycle = Arc::clone(&self.lifecycle);
-        let videos = self.state.videos.clone();
-        axum::serve(listener.listener, app)
-            .with_graceful_shutdown(async move {
-                lifecycle.wait_for_shutdown().await;
-                // Keep status, cancellation and artifact routes reachable while accepted jobs finish.
-                if let Some(videos) = videos {
-                    videos.drain_jobs().await;
+        if let Some(videos) = self.state.videos.clone() {
+            let idle_timeout = videos.download_idle_timeout();
+            let mut readers_closed = videos.reader_shutdown();
+            video::serve(listener.listener, app, idle_timeout, async move {
+                tokio::select! {
+                    () = lifecycle.wait_for_shutdown() => {},
+                    _ = readers_closed.wait_for(|closed| *closed) => {},
                 }
+                videos.drain_jobs().await;
             })
-            .await
-            .map_err(|error| Error::network(format!("HTTP server failed: {error}")))?;
+            .await;
+        } else {
+            axum::serve(listener.listener, app)
+                .with_graceful_shutdown(async move { lifecycle.wait_for_shutdown().await })
+                .await
+                .map_err(|error| Error::network(format!("HTTP server failed: {error}")))?;
+        }
         Ok(())
     }
 }
