@@ -6,8 +6,8 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use ferrum_execution::{
     component::{
-        CompiledTensorComponent, ComponentInitializationConfig, ComponentWeightSource,
-        RetainedTensorComponentSession, TensorComponentPolicy,
+        CompiledTensorComponent, ComponentInitializationConfig, ComponentInitializationReceipt,
+        ComponentWeightSource, RetainedTensorComponentSession, TensorComponentPolicy,
     },
     TensorExecutionOutput, TensorSerialActor,
 };
@@ -77,13 +77,23 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
         let (plan, cache_hit) = self.plans.get(self, c)?;
         let plan_us = elapsed(start);
         let static_start = Instant::now();
+        let trace_decode = c.direction == WanVaeDirection::Decode
+            && tracing::enabled!(target: "ferrum_models::wan::vae", tracing::Level::DEBUG);
+        let trace_offset_us = || {
+            if trace_decode {
+                elapsed(static_start)
+            } else {
+                0
+            }
+        };
         let source = weights.weight_source(c, self.host)?;
+        let weight_source_us = trace_offset_us();
         let suffix = match c.phase {
             WanVaePhase::Whole => "whole",
             WanVaePhase::First => "first",
             WanVaePhase::Continue => "tail",
         };
-        let init = ComponentInitializationConfig {
+        let phase_init = ComponentInitializationConfig {
             request_id: RequestIdentity::new(format!("{}.{}", init.request_id.as_str(), suffix))?,
             run_id: RunId::new(format!("{}.{}", init.run_id.as_str(), suffix))?,
             transaction_id: TransactionId::new(format!(
@@ -94,31 +104,60 @@ impl<R: DeviceRuntime> WanVaeExecution<'_, R> {
             static_policy: init.static_policy.clone(),
             executor: init.executor.clone(),
         };
+        let maps_start_us = trace_offset_us();
         let maps = plan
             .maps
             .iter()
             .copied()
             .map(|map| map.managed(self.host))
             .collect::<Result<_, _>>()?;
+        let session_start_us = trace_offset_us();
         let session = plan
             .compiled
             .initialize_retained_with_pool_policy(
                 self.runtime.clone(),
                 self.host.clone(),
                 ComponentWeightSource::Stored(&source),
-                init,
+                phase_init,
                 c.phase,
                 ferrum_execution::component::ColdPoolInitializationPolicy::OnExecutionAdmission,
             )
             .map_err(WanVaeNativeError::new)
             .with_context(|| format!("initializing Wan VAE {suffix}"))?;
+        let static_us = elapsed(static_start);
+        if let (true, ComponentInitializationReceipt::Initialized { receipt }) =
+            (trace_decode, session.session().initialization_receipt())
+        {
+            let session_us = static_us - session_start_us;
+            tracing::debug!(
+                target: "ferrum_models::wan::vae",
+                request = %init.request_id,
+                phase = ?c.phase,
+                plan_cache_hit = cache_hit,
+                weight_source_us,
+                maps_us = session_start_us - maps_start_us,
+                static_initialization_us = static_us,
+                session_initialization_us = session_us,
+                session_outside_core_static_us = session_us.saturating_sub(receipt.total_duration_us()),
+                core_static_us = receipt.total_duration_us(),
+                core_setup_us = receipt.setup_duration_us(),
+                source_materialization_us = receipt.source_materialization_duration_us(),
+                staging_copy_us = receipt.staging_copy_duration_us(),
+                device_encode_us = receipt.device_encode_duration_us(),
+                submission_wait_us = receipt.submission_wait_duration_us(),
+                slowest_component = ?receipt.slowest_component_id(),
+                slowest_materialization_us = receipt.slowest_component_materialization_duration_us(),
+                uploaded_bytes = receipt.uploaded_bytes(),
+                "installed Wan VAE decode phase"
+            );
+        }
         Ok(Session {
             session,
             maps,
             plan,
             cache_hit,
             plan_us,
-            static_us: elapsed(static_start),
+            static_us,
         })
     }
     /// Execute one complete, directly compared graph. The returned primary
