@@ -184,11 +184,13 @@ SDK 2.41.1 processes the named `input_reference` argument as a file upload. Putt
 
 Ferrum retains the encoded MP4 locally before publishing it to S3. After publication, the completed job includes the S3 download link in its top-level `url`. If object storage is temporarily unavailable, the job can still complete and the SDK can download the retained bytes using the authenticated `GET /v1/videos/{id}/content` route. The server retries publication in the background while the artifact is retained. Retrieve the same job after publication to obtain its download link.
 
-To trace a submission in production, include `ferrum_video_jobs=info` in the service's `RUST_LOG` filter. Each job records submission time, reference download start and completion, time waiting for the codec, probe duration, engine admission, execution wait, local MP4 completion and object publication. Filter by the job UUID, for example:
+To trace a submission in production, include `ferrum_video_jobs=info` in the service's `RUST_LOG` filter. Set `JOB_ID` to the ID returned by `videos.create` and query the service journal.
 
 ```sh
-journalctl --user -u ferrum-wan-video.service --since today --no-pager | rg -F "$JOB_ID"
+journalctl --user -u ferrum-wan-video.service --since today --no-pager -o cat --grep="$JOB_ID"
 ```
+
+`submission_response.elapsed_ms` covers the HTTP handler. Compare it with the client's time to receive the ID. For each subsequent download, `reference_http_headers.http_status` and `reference_download_finished.elapsed_ms` identify slow or unavailable inputs. `codec_acquired.wait_ms` and `probe_finished.elapsed_ms` distinguish waiting for the codec from inspecting the media. `worker_started.queue_wait_ms` and `preparation_ms` measure engine queue and preparation time. `mp4_ready` marks local availability, and `publication_confirmed` marks a successful upload. A `publication_pending` event gives the next retry delay.
 
 In `/health`, `videos.preparing_jobs` counts accepted jobs whose references or output plans are being prepared. `videos.scheduler.pending_requests` counts jobs in the engine queue. Both contribute to the overall admission and resource accounting.
 
