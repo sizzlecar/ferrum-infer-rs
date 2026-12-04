@@ -179,9 +179,16 @@ OpenAI's hosted models. Ferrum returns the dimensions from the loaded model.
 
 ### Stored jobs
 
-Poll `GET /v1/videos/{id}` until `completed`, `failed` or `cancelled`.
-`in_progress` includes queuing, generation and encoding. Download a completed
-artifact from `GET /v1/videos/{id}/content`. `DELETE /v1/videos/{id}` requests
+An accepted ID is immediately available through `GET /v1/videos/{id}` and
+`GET /v1/videos`. Ferrum registers it in memory and writes its first record
+in the background. If the process crashes or the host loses power before that
+write is durable, the ID can be missing after restart. Orderly shutdown waits
+for the background job tasks. Poll the ID until `completed`, `failed` or
+`cancelled`. SDK submissions report `queued` during initial persistence and
+input preparation, then `in_progress` during generation and encoding. If the
+first write fails, polling the ID on that process reports `failed` with a
+`job_persistence` error. Download a completed artifact from
+`GET /v1/videos/{id}/content`. `DELETE /v1/videos/{id}` requests
 cancellation and cleanup; cancellation is observed at safe execution boundaries.
 `output.maximum_jobs` (default 16) limits uploads and running jobs. A completed
 job releases both its active slot and its encoder output session. Results use
@@ -192,8 +199,9 @@ allows 2 GiB (`output.maximum_spool_bytes`); these two byte limits are additive,
 with bounded job metadata in addition.
 
 `output.retention_seconds` defaults to 86400 (24 hours), measured from the
-returned `finished_at` timestamp, including failed/cancelled records. Expiry is
-reclaimed on the next job admission, lookup, completion or server startup.
+returned `finished_at` timestamp, including failed/cancelled records. Once a
+terminal job expires, lookup, listing and content download stop exposing it.
+Background job persistence, completion and server startup reclaim expired files.
 Capacity pressure may evict the oldest safe terminal records sooner. DELETE
 also reclaims results; downloads already holding a result can finish, and their
 files remain charged until the reader closes. If those readers occupy all
@@ -203,9 +211,10 @@ TTL: the service preserves their active admission and reports incomplete
 shutdown. Unknown files are preserved and cause startup to reject that store.
 
 Completed records and MP4s survive an orderly restart with the same directory.
-An unfinished job recovered after a restart reports `failed` with an interruption
-error; GPU computation is not resumed. The store rejects concurrent processes,
-corrupt committed records, and limits smaller than its existing stored data.
+A durably recorded unfinished job reports `failed` with an interruption error
+after restart. Rerunning generation requires a new request. The store rejects
+concurrent processes, corrupt committed records, and limits smaller than its
+existing stored data.
 Keep the directory on persistent local storage. Existing anonymous temporary
 spools from older processes are not adopted or treated as disposable user data.
 `ferrum run --output` continues to publish its requested destination directly;

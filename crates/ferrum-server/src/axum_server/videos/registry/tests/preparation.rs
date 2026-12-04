@@ -7,6 +7,139 @@ fn must_not_submit() -> Result<VideoJob, ServiceError> {
     panic!("a cancelled or failed preparation must not enter the engine")
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_initial_persistence_allows_two_acceptances_and_status_reads() {
+    let directory = Directory::new();
+    let jobs = Arc::new(directory.registry(2));
+    let timeout = std::time::Duration::from_secs(5);
+    let (locked, acquired) = oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let writer = jobs.clone();
+    let held = tokio::task::spawn_blocking(move || {
+        let _guard = writer.persistence();
+        locked.send(()).unwrap();
+        // Always let the writer proceed, even if both Tokio workers block.
+        wait.recv_timeout(timeout * 2)
+    });
+    tokio::time::timeout(timeout, acquired)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let registry = jobs.clone();
+    let root = directory.0.clone();
+    let reads = tokio::task::spawn_blocking(move || {
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let identity = VideoSubmissionIdentity::new(None);
+            let id = identity.request_id();
+            let path = root.join(format!("{id}.json"));
+            let snapshot = registry
+                .accept(
+                    identity,
+                    registry.reserve().unwrap(),
+                    42,
+                    sdk_metadata(),
+                    None,
+                    move |_, _| async move {
+                        let record: serde_json::Value =
+                            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                        assert_eq!(record["snapshot"]["presentation"]["queued"], true);
+                        Err::<Submit, _>(PreparationStage::ReferenceDownload.wrap(
+                            ServerError::RequestTimeout("test download timed out".into()),
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(snapshot.id, id);
+            assert_eq!(snapshot.status, Status::Queued);
+            ids.push(id);
+        }
+        let (page, more) = registry.list(None, true, 2).unwrap();
+        assert!(!more);
+        assert_eq!(page.len(), ids.len());
+        for &id in &ids {
+            assert!(page
+                .iter()
+                .any(|snapshot| snapshot.id == id && snapshot.status == Status::Queued));
+            assert_eq!(registry.get(id).unwrap().status, Status::Queued);
+            assert!(!root.join(format!("{id}.json")).exists());
+        }
+        assert_eq!(registry.len(), 2);
+        assert_eq!(registry.preparing_jobs(), 2);
+        assert_eq!(registry.available_slots(), 0);
+        assert_eq!(registry.retained_jobs(), 0);
+        assert!(!registry.is_closing());
+        ids
+    });
+    let visible = tokio::time::timeout(timeout, reads).await;
+    let _ = release.send(());
+    held.await
+        .unwrap()
+        .expect("persistence gate timed out before the test released it");
+    let ids = visible
+        .expect("admission and reads waited for the disk writer")
+        .unwrap();
+    let tasks = std::mem::take(&mut jobs.state().tasks);
+    for task in tasks {
+        tokio::time::timeout(timeout, task).await.unwrap().unwrap();
+    }
+    assert_eq!(jobs.available_slots(), 2);
+    drop(jobs);
+    let recovered = directory.registry(2);
+    for id in ids {
+        let snapshot = recovered.get(id).unwrap();
+        assert_eq!(snapshot.status, Status::Failed);
+        assert_eq!(
+            snapshot.error.as_deref(),
+            Some("reference_download: video input preparation timed out")
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_initial_write_leaves_the_accepted_id_failed_and_refunds_its_slot() {
+    let directory = Directory::new();
+    let jobs = Arc::new(directory.registry(1));
+    jobs.store.fail_next_record_write();
+    let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let called = prepared.clone();
+    let identity = VideoSubmissionIdentity::new(None);
+    let id = identity.request_id();
+    let accepted = jobs
+        .accept(
+            identity,
+            jobs.reserve().unwrap(),
+            42,
+            sdk_metadata(),
+            None,
+            move |_, _| async move {
+                called.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(must_not_submit as Submit)
+            },
+        )
+        .unwrap();
+    assert_eq!(accepted.id, id);
+    assert_eq!(accepted.status, Status::Queued);
+    let tasks = std::mem::take(&mut jobs.state().tasks);
+    for task in tasks {
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(!prepared.load(std::sync::atomic::Ordering::SeqCst));
+    let failed = jobs.get(id).unwrap();
+    assert_eq!(failed.status, Status::Failed);
+    assert_eq!(
+        failed.error.as_deref(),
+        Some("job_persistence: video acceptance could not be persisted")
+    );
+    assert_eq!(jobs.available_slots(), 1);
+    assert_eq!(jobs.preparing_jobs(), 0);
+    assert!(jobs.drain_error().is_some());
+}
+
 #[tokio::test]
 async fn accepted_id_is_persisted_while_preparing_then_exposes_terminal_failure() {
     let directory = Directory::new();
@@ -110,6 +243,36 @@ async fn delete_while_blocking_probe_runs_holds_admission_until_the_owner_return
     assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
     assert!(jobs.get(snapshot.id).is_none());
     assert!(jobs.drain_error().is_none());
+}
+
+#[test]
+fn expired_job_disappears_from_reads_before_its_record_is_reclaimed() {
+    let directory = Directory::new();
+    let jobs = directory.registry(1);
+    let id = Uuid::new_v4();
+    install_pending(&jobs, id, jobs.reserve().unwrap());
+    jobs.complete(id, Outcome::Finished(Err(VideoJobError::Cancelled)));
+    let cutoff = chrono::Utc::now().timestamp() - jobs.retention.ttl.as_secs() as i64;
+    jobs.state()
+        .entries
+        .get_mut(&id)
+        .unwrap()
+        .snapshot
+        .finished_at = Some(cutoff);
+
+    assert!(jobs.get(id).is_none());
+    assert!(jobs.artifact(id).is_none());
+    assert!(jobs.list(None, true, 2).unwrap().0.is_empty());
+    assert!(jobs.list(Some(id), true, 2).is_err());
+    let slot = jobs.reserve().unwrap();
+    let record = directory.0.join(format!("{id}.json"));
+    assert!(record.is_file());
+
+    let next = Uuid::new_v4();
+    install_pending(&jobs, next, slot);
+    jobs.complete(next, Outcome::Finished(Err(VideoJobError::Cancelled)));
+    assert!(!record.exists());
+    assert!(jobs.get(next).is_some());
 }
 
 #[test]

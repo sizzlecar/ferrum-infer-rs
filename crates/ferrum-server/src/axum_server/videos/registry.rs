@@ -27,6 +27,9 @@ pub(super) struct Registry {
     publication_slot: Arc<Semaphore>,
     retry_wake: Arc<tokio::sync::Notify>,
     state: Mutex<State>,
+    // Writers take this before inspecting a snapshot. Admission and metadata
+    // polling use only state, which is never held across filesystem I/O.
+    persistence: Mutex<()>,
     store: store::Store,
     retention: VideoJobRetention,
 }
@@ -187,10 +190,11 @@ impl Registry {
             publication_slot: Arc::new(Semaphore::new(1)),
             retry_wake: Default::default(),
             state: Mutex::new(state),
+            persistence: Mutex::new(()),
             store,
             retention,
         };
-        registry.prune(&mut registry.state(), chrono::Utc::now().timestamp());
+        registry.prune(chrono::Utc::now().timestamp());
         if let Some(error) = registry.drain_error() {
             anyhow::bail!(error);
         }
@@ -198,6 +202,33 @@ impl Registry {
     }
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn persistence(&self) -> MutexGuard<'_, ()> {
+        self.persistence.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A returned ID is immediately queryable. The owned worker establishes
+    /// its restart record before preparation or completion can advance.
+    async fn persist_initial(self: &Arc<Self>, id: Uuid) -> Result<(), &'static str> {
+        let registry = self.clone();
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let _writer = registry.persistence();
+            registry.prune(chrono::Utc::now().timestamp());
+            let snapshot = registry.state().entries[&id].snapshot.clone();
+            registry.store.write_initial(&snapshot)
+        })
+        .await;
+        let error = match result {
+            Ok(Ok(())) => {
+                tracing::info!(target:"ferrum_video_jobs", job_id=%id, event="acceptance_persisted", "initial video job record persisted");
+                return Ok(());
+            }
+            Ok(Err(error)) => error.to_string(),
+            Err(join) => join.to_string(),
+        };
+        tracing::error!(target:"ferrum_video_jobs", job_id=%id, event="acceptance_persistence_failed", %error, "initial video job record failed");
+        self.record_drain_error(format!("video acceptance persistence failed: {error}"));
+        Err("video acceptance could not be persisted")
     }
     pub fn len(&self) -> usize {
         self.state().entries.len()
@@ -241,7 +272,6 @@ impl Registry {
     }
     pub fn reserve(&self) -> Result<Arc<OwnedSemaphorePermit>, ServerError> {
         let mut state = self.state();
-        self.prune(&mut state, chrono::Utc::now().timestamp());
         self.accepting(&state)?;
         state.tasks.retain(|task| !task.is_finished());
         self.slots
@@ -280,13 +310,6 @@ impl Registry {
             encoded_bytes: None,
             url: None,
         };
-        // Recording failure after engine acceptance cancels the actual job but
-        // still installs its original waiter before returning an HTTP error.
-        let saved = self.store.write(&snapshot);
-        if let Err(error) = &saved {
-            cancel.cancel();
-            state.drain_error = Some(format!("video job persistence failed: {error}"));
-        }
         state.entries.insert(
             id,
             Entry {
@@ -300,15 +323,24 @@ impl Registry {
         );
         let registry = self.clone();
         state.tasks.push(tokio::spawn(async move {
+            let failure = registry.persist_initial(id).await.err();
+            if failure.is_some() {
+                job.cancel();
+            }
             let outcome = match AssertUnwindSafe(job.wait()).catch_unwind().await {
                 Ok(result) => Outcome::Finished(result),
                 Err(_payload) => Outcome::Panicked { _payload },
+            };
+            let outcome = match failure {
+                Some(reason) if !outcome.requires_retention() => {
+                    Outcome::PreparationFailed(PreparationStage::Persistence, reason)
+                }
+                _ => outcome,
             };
             registry
                 .finish_and_publish(id, outcome, storage.as_ref())
                 .await;
         }));
-        saved.map_err(internal)?;
         Ok(snapshot)
     }
     async fn finish_and_publish(
@@ -404,19 +436,22 @@ impl Registry {
     /// A restart can recognize a fully renamed MP4 by the encoder's original receipt,
     /// even if it interrupted the final Completed record write.
     fn checkpoint_encoded_output(&self, id: Uuid, (seed, bytes): (u64, u64)) -> anyhow::Result<()> {
-        let mut state = self.state();
-        let entry = state.entries.get_mut(&id).expect("live encoder record");
-        let mut checkpoint = entry.snapshot.clone();
+        let _writer = self.persistence();
+        let mut checkpoint = self.state().entries[&id].snapshot.clone();
         checkpoint.seed = seed;
         checkpoint.encoded_bytes = Some(bytes);
         self.store.write(&checkpoint)?;
-        entry.snapshot = checkpoint;
+        let mut state = self.state();
+        let entry = state.entries.get_mut(&id).expect("live encoder record");
+        entry.snapshot.seed = seed;
+        entry.snapshot.encoded_bytes = Some(bytes);
         Ok(())
     }
     fn reserve_output(&self, id: Uuid, bytes: u64) -> Option<anyhow::Result<store::Reservation>> {
-        let mut state = self.state();
-        self.prune(&mut state, chrono::Utc::now().timestamp());
-        if state
+        let _writer = self.persistence();
+        self.prune(chrono::Utc::now().timestamp());
+        if self
+            .state()
             .entries
             .get(&id)
             .expect("live waiter record")
@@ -433,10 +468,11 @@ impl Registry {
         // Eviction and the actual byte charge share one admission boundary.
         // Concurrent completions cannot both promise the same free extent.
         while !self.store.available(bytes) {
-            let Some(oldest) = Self::oldest_retired(&state) else {
+            let oldest = Self::oldest_retired(&self.state());
+            let Some(oldest) = oldest else {
                 break;
             };
-            if !self.remove(&mut state, oldest) {
+            if !self.remove(oldest) {
                 break;
             }
         }
@@ -449,85 +485,98 @@ impl Registry {
         stored_error: Option<String>,
         result_details: Option<(u64, u64)>,
     ) {
-        let mut state = self.state();
-        let closing = state.closing;
+        let _writer = self.persistence();
         let preparation_error = match &outcome {
             Outcome::PreparationFailed(stage, reason) => Some((*stage, *reason)),
             _ => None,
         };
-        let entry = state
-            .entries
-            .get_mut(&id)
-            .expect("live video job cannot be removed before completion");
-        let outcome = if matches!(outcome, Outcome::PreparationFailed(..))
-            && entry.snapshot.cancel_requested
-        {
-            entry.timing.cancelled_waiter = Some(Instant::now());
+        let (mut snapshot, closing, cancelled_preparation) = {
+            let mut state = self.state();
+            let closing = state.closing;
+            let entry = state.entries.get_mut(&id).expect("live video waiter");
+            let cancelled = preparation_error.is_some() && entry.snapshot.cancel_requested;
+            if cancelled {
+                entry.timing.cancelled_waiter = Some(Instant::now());
+            }
+            // Work has returned. Shutdown still joins this task through its durable completion.
+            entry.cancel = None;
+            (entry.snapshot.clone(), closing, cancelled)
+        };
+        let outcome = if cancelled_preparation {
             Outcome::Finished(Err(VideoJobError::Cancelled))
         } else {
             outcome
         };
-        entry.snapshot.finished_at = Some(chrono::Utc::now().timestamp());
+        snapshot.finished_at = Some(chrono::Utc::now().timestamp());
         if let Some((seed, bytes)) = result_details {
-            entry.snapshot.status = Status::Completed;
-            entry.snapshot.seed = seed;
-            entry.snapshot.encoded_bytes = Some(bytes);
+            snapshot.status = Status::Completed;
+            snapshot.seed = seed;
+            snapshot.encoded_bytes = Some(bytes);
         } else if let Some(error) = stored_error {
-            entry.snapshot.status = Status::Failed;
-            entry.snapshot.encoded_bytes = None;
-            entry.snapshot.error = Some(error);
+            snapshot.status = Status::Failed;
+            snapshot.encoded_bytes = None;
+            snapshot.error = Some(error);
         } else {
             match &outcome {
                 Outcome::Finished(Err(e)) if e.is_cancelled() && !outcome.requires_retention() => {
-                    entry.snapshot.status = if closing {
+                    snapshot.status = if closing {
                         Status::Failed
                     } else {
                         Status::Cancelled
                     };
                     if closing {
-                        entry.snapshot.error =
+                        snapshot.error =
                             Some("video generation interrupted by server shutdown".into());
                     }
                 }
                 Outcome::PreparationFailed(stage, message) => {
-                    entry.snapshot.status = Status::Failed;
-                    entry.snapshot.error = Some(format!("{}: {message}", stage.name()));
+                    snapshot.status = Status::Failed;
+                    snapshot.error = Some(format!("{}: {message}", stage.name()));
                 }
                 Outcome::Finished(Err(error)) => {
                     tracing::error!(job_id=%id, %error, "video job failed");
-                    entry.snapshot.status = Status::Failed;
-                    entry.snapshot.error = Some("video generation or encoding failed".into());
+                    snapshot.status = Status::Failed;
+                    snapshot.error = Some("video generation or encoding failed".into());
                 }
                 Outcome::Panicked { .. } => {
-                    entry.snapshot.status = Status::Failed;
-                    entry.snapshot.error =
+                    snapshot.status = Status::Failed;
+                    snapshot.error =
                         Some("video waiter panicked; server retains the original failure".into());
                 }
                 _ => unreachable!("completion must provide terminal status"),
             }
         }
-        entry.cancel = None;
+        let saved = self.store.write(&snapshot);
         let retained = outcome.requires_retention();
-        if !retained {
-            entry._slot.take();
-        }
-        let remove = entry.snapshot.delete_requested && !retained;
         // Safe failures have finished/reaped their work. Retaining their stderr
         // owners would also keep OutputSession admission indefinitely.
-        entry.outcome = Some(if retained || matches!(outcome, Outcome::Stored(_)) {
+        let terminal_owner = if retained || matches!(outcome, Outcome::Stored(_)) {
             outcome
         } else {
             Outcome::Retired
-        });
-        let saved = self.store.write(&entry.snapshot);
-        if let Err(error) = saved {
-            entry.snapshot.status = Status::Failed;
-            entry.snapshot.error = Some(
-                "video completion could not be persisted; server storage is unavailable".into(),
-            );
+        };
+        let mut state = self.state();
+        if let Err(error) = &saved {
+            snapshot.status = Status::Failed;
+            if !matches!(preparation_error, Some((PreparationStage::Persistence, _))) {
+                snapshot.error = Some(
+                    "video completion could not be persisted; server storage is unavailable".into(),
+                );
+            }
             state.drain_error = Some(format!("video completion persistence failed: {error}"));
+        }
+        let entry = state.entries.get_mut(&id).expect("live video waiter");
+        entry.snapshot = snapshot;
+        let previous_owner = entry.outcome.replace(terminal_owner);
+        if !retained {
+            entry._slot.take();
+        }
+        if saved.is_err() {
+            drop(state);
+            drop(previous_owner);
             return;
         }
+        let remove = entry.snapshot.delete_requested && !retained;
         if let Some((stage, reason)) =
             preparation_error.filter(|_| entry.snapshot.status == Status::Failed)
         {
@@ -536,21 +585,21 @@ impl Registry {
         if entry.artifact().is_some() {
             tracing::info!(target:"ferrum_video_jobs", job_id=%id, event="mp4_ready", encoded_bytes=entry.snapshot.encoded_bytes, "completed MP4 is available");
         }
-        if remove {
-            let elapsed = (entry.snapshot.status == Status::Cancelled)
-                .then(|| entry.timing.elapsed())
-                .flatten();
-            let requested = entry.timing.first_delete;
-            if self.remove(&mut state, id) {
-                if let (Some(waiter), Some(start)) = (elapsed, requested) {
-                    tracing::info!(target: "ferrum_server::video_retirement", job_id = %id,
-                        delete_to_cancelled_waiter_us = waiter.as_micros(),
-                        delete_to_record_removal_us = start.elapsed().as_micros(),
-                        "video cancellation and record removal confirmed");
-                }
+        let elapsed = (entry.snapshot.status == Status::Cancelled)
+            .then(|| entry.timing.elapsed())
+            .flatten();
+        let requested = entry.timing.first_delete;
+        drop(state);
+        drop(previous_owner);
+        if remove && self.remove(id) {
+            if let (Some(waiter), Some(start)) = (elapsed, requested) {
+                tracing::info!(target: "ferrum_server::video_retirement", job_id = %id,
+                    delete_to_cancelled_waiter_us = waiter.as_micros(),
+                    delete_to_record_removal_us = start.elapsed().as_micros(),
+                    "video cancellation and record removal confirmed");
             }
         }
-        self.prune(&mut state, chrono::Utc::now().timestamp());
+        self.prune(chrono::Utc::now().timestamp());
     }
     fn oldest_retired(state: &State) -> Option<Uuid> {
         state
@@ -566,52 +615,55 @@ impl Registry {
             })
             .map(|e| e.snapshot.id)
     }
-    fn prune(&self, state: &mut State, now: i64) {
+    // The caller owns the persistence gate throughout selection and removal.
+    fn prune(&self, now: i64) {
         loop {
+            let state = self.state();
             let retired = state
                 .entries
                 .values()
                 .filter(|e| e.outcome.as_ref().is_some_and(|o| !o.requires_retention()))
                 .count();
-            let Some(oldest) = Self::oldest_retired(state) else {
+            let Some(oldest) = Self::oldest_retired(&state) else {
                 break;
             };
             let entry = &state.entries[&oldest];
-            let age = now.saturating_sub(
-                entry
-                    .snapshot
-                    .finished_at
-                    .unwrap_or(entry.snapshot.created_at),
-            );
-            if retired <= self.retention.maximum_jobs && age < self.retention.ttl.as_secs() as i64 {
+            if retired <= self.retention.maximum_jobs && self.visible(entry, now) {
                 break;
             }
-            if !self.remove(state, oldest) {
+            drop(state);
+            if !self.remove(oldest) {
                 break;
             }
         }
     }
-    fn remove(&self, state: &mut State, id: Uuid) -> bool {
-        let entry = state.entries.get_mut(&id).expect("known retired job");
-        entry.snapshot.delete_requested = true;
+    fn remove(&self, id: Uuid) -> bool {
+        let (tombstone, artifact) = {
+            let mut state = self.state();
+            let entry = state.entries.get_mut(&id).expect("known retired job");
+            entry.snapshot.delete_requested = true;
+            let artifact = match &entry.outcome {
+                Some(Outcome::Stored(artifact)) => Some(artifact.clone()),
+                _ => None,
+            };
+            (entry.snapshot.clone(), artifact)
+        };
         // This tombstone survives a crash while a download owns the artifact.
-        let saved = self
-            .store
-            .write(&entry.snapshot)
-            .and_then(|()| match &entry.outcome {
-                Some(Outcome::Stored(artifact)) => {
-                    artifact.delete();
-                    Ok(())
-                }
-                _ => self.store.remove_record(id),
-            });
+        let saved = self.store.write(&tombstone).and_then(|()| match &artifact {
+            Some(artifact) => {
+                artifact.delete();
+                Ok(())
+            }
+            None => self.store.remove_record(id),
+        });
         match saved {
             Ok(()) => {
-                state.entries.remove(&id);
+                let removed = self.state().entries.remove(&id);
+                drop(removed);
                 true
             }
             Err(error) => {
-                state.drain_error = Some(format!("video record cleanup failed: {error}"));
+                self.record_drain_error(format!("video record cleanup failed: {error}"));
                 false
             }
         }
@@ -703,20 +755,29 @@ impl Registry {
         id: Uuid,
         target: Option<String>,
     ) -> anyhow::Result<()> {
-        let mut state = self.state();
-        if let Some(entry) = state.entries.get_mut(&id) {
-            if entry.snapshot.status == Status::Completed && !entry.snapshot.delete_requested {
-                let receipt =
-                    Some(target.map_or(ObjectPublication::Pending, ObjectPublication::Uploaded));
-                if entry.snapshot.object == receipt {
-                    return Ok(());
-                }
-                let mut updated = entry.snapshot.clone();
-                updated.object = receipt;
-                self.store.write(&updated)?;
-                entry.snapshot = updated;
+        let _writer = self.persistence();
+        let receipt = Some(target.map_or(ObjectPublication::Pending, ObjectPublication::Uploaded));
+        let mut updated = {
+            let state = self.state();
+            let Some(entry) = state.entries.get(&id) else {
+                return Ok(());
+            };
+            if entry.snapshot.status != Status::Completed
+                || entry.snapshot.delete_requested
+                || entry.snapshot.object == receipt
+            {
+                return Ok(());
             }
-        }
+            entry.snapshot.clone()
+        };
+        updated.object = receipt;
+        self.store.write(&updated)?;
+        let mut state = self.state();
+        let entry = state
+            .entries
+            .get_mut(&id)
+            .expect("live publication receipt");
+        entry.snapshot.object = updated.object;
         Ok(())
     }
 
@@ -727,9 +788,11 @@ impl Registry {
         &self,
         id: Uuid,
     ) -> Option<(super::publication::Publication, Artifact)> {
-        let mut state = self.state();
-        self.prune(&mut state, chrono::Utc::now().timestamp());
-        let entry = state.entries.get(&id)?;
+        let state = self.state();
+        let entry = state
+            .entries
+            .get(&id)
+            .filter(|e| self.visible(e, chrono::Utc::now().timestamp()))?;
         let artifact = entry.artifact()?;
         Some((entry.publication.clone(), artifact.clone()))
     }
@@ -741,9 +804,26 @@ impl Registry {
             .map(|entry| entry.publication.clone())
     }
     pub fn get(&self, id: Uuid) -> Option<Snapshot> {
-        let mut state = self.state();
-        self.prune(&mut state, chrono::Utc::now().timestamp());
-        state.entries.get(&id).map(|e| e.snapshot.clone())
+        let now = chrono::Utc::now().timestamp();
+        self.state()
+            .entries
+            .get(&id)
+            .filter(|e| self.visible(e, now))
+            .map(|e| e.snapshot.clone())
+    }
+    // The persistence worker reclaims expired entries before writing the next
+    // record. Reads enforce their expiry without taking the persistence lock.
+    fn visible(&self, entry: &Entry, now: i64) -> bool {
+        !entry
+            .outcome
+            .as_ref()
+            .is_some_and(|o| !o.requires_retention())
+            || now.saturating_sub(
+                entry
+                    .snapshot
+                    .finished_at
+                    .unwrap_or(entry.snapshot.created_at),
+            ) < self.retention.ttl.as_secs() as i64
     }
     pub fn list(
         &self,
@@ -751,13 +831,14 @@ impl Registry {
         ascending: bool,
         limit: usize,
     ) -> Result<(Vec<Snapshot>, bool), ServerError> {
-        let mut state = self.state();
-        self.prune(&mut state, chrono::Utc::now().timestamp());
+        let now = chrono::Utc::now().timestamp();
+        let state = self.state();
         let after = after
             .map(|id| {
                 state
                     .entries
                     .get(&id)
+                    .filter(|entry| self.visible(entry, now))
                     .map(|entry| (entry.snapshot.created_at, id))
                     .ok_or_else(|| invalid("unknown after cursor"))
             })
@@ -765,6 +846,7 @@ impl Registry {
         let mut jobs: Vec<_> = state
             .entries
             .values()
+            .filter(|entry| self.visible(entry, now))
             .map(|e| &e.snapshot)
             .filter(|s| {
                 after.is_none_or(|cursor| {
@@ -785,16 +867,20 @@ impl Registry {
         Ok((jobs.into_iter().take(limit).cloned().collect(), has_more))
     }
     pub fn artifact(&self, id: Uuid) -> Option<Result<Artifact, Snapshot>> {
-        let mut state = self.state();
-        self.prune(&mut state, chrono::Utc::now().timestamp());
-        state.entries.get(&id).map(|entry| {
-            entry
-                .artifact()
-                .cloned()
-                .ok_or_else(|| entry.snapshot.clone())
-        })
+        let now = chrono::Utc::now().timestamp();
+        self.state()
+            .entries
+            .get(&id)
+            .filter(|e| self.visible(e, now))
+            .map(|entry| {
+                entry
+                    .artifact()
+                    .cloned()
+                    .ok_or_else(|| entry.snapshot.clone())
+            })
     }
     pub fn delete(&self, id: Uuid) -> Result<Option<Snapshot>, ServerError> {
+        let _writer = self.persistence();
         let mut state = self.state();
         let Some(entry) = state.entries.get_mut(&id) else {
             return Ok(None);
@@ -813,11 +899,14 @@ impl Registry {
             .outcome
             .as_ref()
             .is_some_and(|o| !o.requires_retention());
-        if let Err(error) = self.store.write(&entry.snapshot) {
-            state.drain_error = Some(format!("video delete persistence failed: {error}"));
+        drop(state);
+        if terminal {
+            if !self.remove(id) {
+                return Err(internal("video deletion could not be completed"));
+            }
+        } else if let Err(error) = self.store.write(&response) {
+            self.record_drain_error(format!("video delete persistence failed: {error}"));
             return Err(internal("video deletion could not be persisted"));
-        } else if terminal && !self.remove(&mut state, id) {
-            return Err(internal("video deletion could not be completed"));
         }
         Ok(Some(response))
     }
@@ -834,18 +923,22 @@ impl Registry {
         std::mem::take(&mut state.tasks)
     }
     pub fn clear_retired(&self) {
+        let _writer = self.persistence();
         let mut state = self.state();
         // Stored artifacts keep files on drop. Only explicit DELETE/TTL grants
         // deletion authority, so orderly shutdown is restartable.
-        state
+        let retired: Vec<_> = state
             .entries
-            .retain(|_, e| e.outcome.as_ref().is_some_and(Outcome::requires_retention));
+            .extract_if(|_, e| !e.outcome.as_ref().is_some_and(Outcome::requires_retention))
+            .collect();
         if !state.entries.is_empty() {
             state.drain_error = Some(
                 "video jobs retain unreaped encoder or panic owners; retirement is incomplete"
                     .into(),
             );
         }
+        drop(state);
+        drop(retired);
     }
     pub fn record_drain_error(&self, error: String) {
         self.state().drain_error = Some(error);

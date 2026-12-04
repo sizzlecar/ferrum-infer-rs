@@ -6,6 +6,7 @@ use tracing::Instrument;
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::axum_server::videos) enum PreparationStage {
+    Persistence,
     ReferenceDownload,
     ReferenceValidation,
     OutputProbe,
@@ -18,6 +19,7 @@ impl PreparationStage {
     }
     pub(super) fn name(self) -> &'static str {
         match self {
+            Self::Persistence => "job_persistence",
             Self::ReferenceDownload => "reference_download",
             Self::ReferenceValidation => "reference_validation",
             Self::OutputProbe => "output_probe",
@@ -55,7 +57,7 @@ enum Prepared {
 }
 
 impl Registry {
-    /// Commit public status and attach the preparation owner before acknowledging this job.
+    /// Install public status and attach the preparation owner before acknowledging this job.
     /// The caller owns and joins any blocking probes before its preparation future returns.
     pub(in crate::axum_server::videos) fn accept<Prepare, F, Submit>(
         self: &Arc<Self>,
@@ -97,10 +99,6 @@ impl Registry {
         let accepting = self.accepting(&state);
         store::trace_acceptance_stage(id, "check_accepting", start.elapsed(), accepting.is_ok());
         accepting?;
-        if let Err(error) = self.store.write_initial(&snapshot) {
-            state.drain_error = Some(format!("video acceptance persistence failed: {error}"));
-            return Err(internal("video acceptance could not be persisted"));
-        }
         tracing::info!(target: "ferrum_video_jobs", job_id=%id, event="queued", "video job accepted");
         state.entries.insert(
             id,
@@ -117,6 +115,9 @@ impl Registry {
         let span = tracing::info_span!(target:"ferrum_video_jobs","video_preparation",job_id=%id);
         let task = async move {
             let work = async {
+                if let Err(reason) = jobs.persist_initial(id).await {
+                    return Outcome::PreparationFailed(PreparationStage::Persistence, reason);
+                }
                 if *cancelled.borrow() {
                     return Outcome::Finished(Err(VideoJobError::Cancelled));
                 }
@@ -166,6 +167,7 @@ impl Registry {
         id: Uuid,
         submit: impl FnOnce() -> Result<VideoJob, ServiceError>,
     ) -> Prepared {
+        let _writer = self.persistence();
         let mut state = self.state();
         let entry = &state.entries[&id];
         if state.closing || entry.snapshot.cancel_requested || entry.snapshot.delete_requested {
@@ -192,15 +194,22 @@ impl Registry {
             .get_mut(&id)
             .expect("queued job owns its worker");
         entry.cancel = Some(CancellationOwner::Running(job.cancellation_handle()));
-        entry.snapshot.status = Status::InProgress;
+        let mut snapshot = entry.snapshot.clone();
+        snapshot.status = Status::InProgress;
+        drop(state);
         let rejected = if job.correlation().request_id != id {
-            state.drain_error =
-                Some("engine returned a different video submission identity".into());
+            self.record_drain_error("engine returned a different video submission identity".into());
             Some("video submission identity mismatch")
-        } else if let Err(error) = self.store.write(&entry.snapshot) {
-            state.drain_error = Some(format!("video job persistence failed: {error}"));
+        } else if let Err(error) = self.store.write(&snapshot) {
+            self.record_drain_error(format!("video job persistence failed: {error}"));
             Some("video submission could not be persisted")
         } else {
+            self.state()
+                .entries
+                .get_mut(&id)
+                .expect("prepared video")
+                .snapshot
+                .status = Status::InProgress;
             None
         };
         if rejected.is_some() {

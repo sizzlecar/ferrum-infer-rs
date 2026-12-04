@@ -169,7 +169,10 @@ fn capacity_and_ttl_evict_only_safe_terminal_records_from_completion_time() {
     assert!(registry.get(long_job).is_some());
     let active = Uuid::new_v4();
     install_pending(&registry, active, registry.reserve().unwrap());
-    registry.prune(&mut registry.state(), finished + 31);
+    {
+        let _writer = registry.persistence();
+        registry.prune(finished + 31);
+    }
     assert!(registry.get(long_job).is_none());
     assert!(registry.get(active).is_some());
     let next = Uuid::new_v4();
@@ -196,7 +199,10 @@ fn panic_owner_stays_charged_through_delete_and_ttl() {
         },
     );
     registry.delete(id).unwrap();
-    registry.prune(&mut registry.state(), i64::MAX);
+    {
+        let _writer = registry.persistence();
+        registry.prune(i64::MAX);
+    }
     assert!(registry.get(id).is_some());
     assert!(registry.reserve().is_err());
     assert_eq!(host.usage().unwrap().allocated_bytes(), 128);

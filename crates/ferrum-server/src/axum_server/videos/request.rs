@@ -228,7 +228,7 @@ impl Ingress {
 }
 
 /// A bounded, parsed request. Reading remote media and probing the codec can
-/// proceed after this request has acquired a durable job identity.
+/// proceed in the background once the accepted job has been recorded on disk.
 pub(super) struct Submission {
     input: ParsedVideo,
     ingress: Ingress,

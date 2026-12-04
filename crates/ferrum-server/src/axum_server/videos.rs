@@ -351,10 +351,7 @@ async fn create_job(
             "video worker is not accepting jobs".into(),
         ));
     }
-    let jobs = videos.jobs.clone();
-    let reservation = tokio::task::spawn_blocking(move || jobs.reserve())
-        .await
-        .map_err(internal)??;
+    let reservation = videos.jobs.reserve()?;
     let sdk_request = request
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
@@ -376,28 +373,24 @@ async fn create_job(
         let resolve = videos.output_plan.clone();
         let jobs = videos.jobs.clone();
         let storage = videos.storage.clone();
-        tokio::task::spawn_blocking(move || {
-            jobs.accept(
-                identity,
-                reservation,
-                seed,
-                presentation,
-                storage,
-                move |identity, cancelled| async move {
-                    let (input, slot) = submission.resolve(cancelled.clone()).await?;
-                    if *cancelled.borrow() {
-                        return Err(registry::PreparationStage::ReferenceValidation
-                            .wrap(invalid("video preparation cancelled")));
-                    }
-                    let (input, output, _slot) = prepare_output(input, slot, resolve)
-                        .await
-                        .map_err(|e| registry::PreparationStage::OutputProbe.wrap(e))?;
-                    Ok(move || service.try_submit_with_identity(identity, input, output))
-                },
-            )
-        })
-        .await
-        .map_err(internal)??
+        jobs.accept(
+            identity,
+            reservation,
+            seed,
+            presentation,
+            storage,
+            move |identity, cancelled| async move {
+                let (input, slot) = submission.resolve(cancelled.clone()).await?;
+                if *cancelled.borrow() {
+                    return Err(registry::PreparationStage::ReferenceValidation
+                        .wrap(invalid("video preparation cancelled")));
+                }
+                let (input, output, _slot) = prepare_output(input, slot, resolve)
+                    .await
+                    .map_err(|e| registry::PreparationStage::OutputProbe.wrap(e))?;
+                Ok(move || service.try_submit_with_identity(identity, input, output))
+            },
+        )?
     } else {
         let (input, slot) = submission
             .resolve(videos.shutdown_signal.subscribe())
@@ -461,11 +454,7 @@ pub(super) async fn get(
     let Ok(id) = id.parse() else {
         return Ok(missing());
     };
-    let jobs = videos.jobs.clone();
-    let snapshot = tokio::task::spawn_blocking(move || jobs.get(id))
-        .await
-        .map_err(internal)?;
-    Ok(match snapshot {
+    Ok(match videos.jobs.get(id) {
         Some(value) => {
             let sdk = value.presentation.as_ref().is_some_and(|p| p.sdk);
             Json(sdk::view(
@@ -522,16 +511,11 @@ pub(super) async fn list(
     if !(1..=100).contains(&limit) {
         return Err(invalid("limit must be between 1 and 100"));
     }
-    let jobs = videos.jobs.clone();
-    let (snapshots, more) = tokio::task::spawn_blocking(move || {
-        jobs.list(
-            query.after,
-            matches!(query.order, Some(sdk::Order::Asc)),
-            limit,
-        )
-    })
-    .await
-    .map_err(internal)??;
+    let (snapshots, more) = videos.jobs.list(
+        query.after,
+        matches!(query.order, Some(sdk::Order::Asc)),
+        limit,
+    )?;
     let first = snapshots.first().map(|s| s.id);
     let last = snapshots.last().map(|s| s.id);
     let mut data = Vec::with_capacity(snapshots.len());
