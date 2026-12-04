@@ -297,6 +297,11 @@ fn condition_inputs(
         Some(cache) => cache,
         None => make_cache(cuda, options.pose_cache).map_err(fatal)?,
     };
+    record_stage(
+        &init.request_id,
+        "sampling_and_pose_cache_setup",
+        &mut stage_start,
+    );
     let continuation = Continuation {
         id: init.request_id.clone(),
         timesteps: Default::default(),
@@ -689,7 +694,13 @@ pub(super) fn build(
         }),
         batch_capacity: Box::new(|_, n, _| Ok(n == 1)),
         extend_stage: Box::new(|_, _, _| Err(invalid("Wan supports one active denoising request"))),
-        restore: Box::new(move |s, r| s.0.install(&restore_cuda, &r.context.init).map_err(fatal)),
+        restore: Box::new(move |stage, request| {
+            let mut start = Instant::now();
+            let init = &request.context.init;
+            stage.0.install(&restore_cuda, init).map_err(fatal)?;
+            record_stage(&init.request_id, "dit_weight_install", &mut start);
+            Ok(())
+        }),
         batch_scope: Box::new(move |members, scope| {
             let [r] = members else { return Ok(false) };
             if scope.is_none() {
