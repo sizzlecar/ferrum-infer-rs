@@ -164,7 +164,7 @@ pub struct WanPipelineOptions {
     pub fuse_modulation_layer_norm: bool,
     /// Run the three input VAE sequences on the worker lane used for conditioning.
     pub reuse_worker_for_vae_encode: bool,
-    /// Maximum reclaimable Host bytes for one normalized, unanchored motion-reference latent.
+    /// Maximum reclaimable Host bytes shared by normalized, unanchored motion-reference latents.
     pub neutral_motion_cache_bytes: usize,
     /// Decode a passthrough soundtrack during the first denoising step when Host credit is available.
     pub overlap_driving_audio_with_denoising: bool,

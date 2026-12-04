@@ -15,6 +15,10 @@ pub struct ReclaimableWanLatent {
     storage: ReclaimableHostBuffer,
 }
 impl ReclaimableWanLatent {
+    pub fn retained_bytes(&self) -> usize {
+        self.storage.retained_bytes()
+    }
+
     pub fn claim(self) -> Result<Option<WanLatentBuffer>> {
         let stored = self
             .storage

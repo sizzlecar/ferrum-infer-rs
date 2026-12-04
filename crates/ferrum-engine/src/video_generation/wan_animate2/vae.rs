@@ -15,7 +15,10 @@ use ferrum_models::{
     },
 };
 use ferrum_runtime::{DeviceRuntime, HostMemoryClass, RequestIdentity, RunId, TransactionId};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 /// Denoiser-domain F32 NCTHW latents. Raw posterior means are released once
 /// each channel-wise Wan21 transform completes.
@@ -79,7 +82,7 @@ fn video_geometry(media: &WanMediaPlan) -> Result<(u64, u64, u64)> {
 /// Owned by one worker with one immutable checkpoint and CUDA composition.
 #[derive(Default)]
 pub(super) struct NeutralMotionCache {
-    entry: Option<(NeutralMotionKey, ReclaimableWanLatent)>,
+    entries: VecDeque<(NeutralMotionKey, ReclaimableWanLatent)>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct NeutralMotionKey {
@@ -103,20 +106,38 @@ impl NeutralMotionCache {
         if has_anchor || limit == 0 {
             return encode();
         }
-        let cached = match self.entry.take() {
-            Some((old_key, latent)) if old_key == key => latent.claim()?,
-            _ => None,
+        let cached = match self.entries.iter().position(|(stored, _)| *stored == key) {
+            Some(index) => self
+                .entries
+                .remove(index)
+                .expect("matched cache entry")
+                .1
+                .claim()?,
+            None => None,
         };
+        let bytes = host.backing_bytes(key.shape.byte_len::<f32>()?)?;
+        let mut remaining = limit.checked_sub(bytes).unwrap_or(limit);
+        // Keep the most recently used extents first. Host pressure may already have reclaimed some.
+        self.entries.retain(|(_, stored)| {
+            let retained = stored.retained_bytes();
+            if retained == 0 || retained > remaining {
+                return false;
+            }
+            remaining -= retained;
+            true
+        });
         let hit = cached.is_some();
         let latent = match cached {
             Some(latent) => latent,
             None => encode()?,
         };
         live(cancelled)?;
-        self.entry = latent
-            .reclaimable_copy(host, limit)?
-            .map(|storage| (key, storage));
-        tracing::debug!(target: "ferrum_engine::wan_stages", cache_hit = hit, cached = self.entry.is_some(), "Wan neutral motion-reference VAE");
+        let storage = latent.reclaimable_copy(host, bytes.min(limit))?;
+        let cached = storage.is_some();
+        if let Some(storage) = storage {
+            self.entries.push_front((key, storage));
+        }
+        tracing::debug!(target: "ferrum_engine::wan_stages", cache_hit = hit, cached, "Wan neutral motion-reference VAE");
         Ok(latent)
     }
 }

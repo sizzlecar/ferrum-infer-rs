@@ -126,3 +126,58 @@ fn neutral_storage_yields_to_required_host_demand_and_small_limits_skip_caching(
     drop(cache);
     assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
 }
+
+#[test]
+fn alternating_neutral_geometries_reuse_only_what_fits_the_host_budget() {
+    use ferrum_models::wan::animate2::conditioning::Animate2LatentLayout;
+
+    let make_key = |width, height, frames| NeutralMotionKey {
+        config: WanVaeConfig::new(
+            WanVaeDirection::Encode,
+            frames as u64,
+            height as u64,
+            width as u64,
+        )
+        .unwrap(),
+        shape: Animate2LatentLayout::from_video(width, height, frames)
+            .unwrap()
+            .motion(),
+        ..geometry()
+    };
+    let portrait = make_key(480, 832, 81);
+    let landscape = make_key(1024, 576, 121);
+    let host = host(128 << 20);
+    let cancelled = AtomicBool::new(false);
+    let mut cache = NeutralMotionCache::default();
+    let mut encodes = Vec::new();
+    let portrait_bytes = host
+        .backing_bytes(portrait.shape.byte_len::<f32>().unwrap())
+        .unwrap();
+    let landscape_bytes = host
+        .backing_bytes(landscape.shape.byte_len::<f32>().unwrap())
+        .unwrap();
+    let both = portrait_bytes + landscape_bytes;
+    for (key, budget) in [
+        (portrait, both),
+        (landscape, both),
+        (portrait, both),
+        (landscape, both),
+        (landscape, landscape_bytes),
+        (portrait, both),
+    ] {
+        let marker = if key == portrait { 1.0 } else { 2.0 };
+        let latent = cache
+            .get_or_encode(key, false, &host, budget, &cancelled, || {
+                encodes.push(key.shape);
+                WanLatentBuffer::fill(&host, key.shape, |values| {
+                    values.fill(marker);
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert!(latent.values().iter().all(|&v| v == marker));
+        drop(latent);
+        assert!(host.usage().unwrap().allocated_bytes() <= budget);
+    }
+    assert_eq!(encodes, [portrait.shape, landscape.shape, portrait.shape]);
+}
