@@ -27,6 +27,7 @@
       "vae_convolution_workspace_bytes": 2147483648,
       "vae_spatial_attention": "cublas_f32",
       "reuse_worker_for_vae_encode": true,
+      "neutral_motion_cache_bytes": 33554432,
       "reuse_worker_for_vae_decode": true,
       "height": 576,
       "num_frames": 121,

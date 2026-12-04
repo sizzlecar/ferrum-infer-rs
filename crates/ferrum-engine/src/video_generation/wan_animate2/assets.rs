@@ -269,6 +269,7 @@ struct WanGeometryProfile {
     vae_spatial_attention: Option<ferrum_types::SpatialAttentionProfile>,
     vae_convolution_workspace_bytes: Option<u64>,
     reuse_worker_for_vae_encode: Option<bool>,
+    neutral_motion_cache_bytes: Option<usize>,
     overlap_driving_audio_with_denoising: Option<bool>,
     reuse_worker_for_vae_decode: Option<bool>,
     context_window: Option<ferrum_models::wan::animate2::sampling::WanContextWindow>,
@@ -291,6 +292,9 @@ impl WanGeometryProfile {
         options.reuse_worker_for_vae_encode = self
             .reuse_worker_for_vae_encode
             .unwrap_or(options.reuse_worker_for_vae_encode);
+        options.neutral_motion_cache_bytes = self
+            .neutral_motion_cache_bytes
+            .unwrap_or(options.neutral_motion_cache_bytes);
         options.overlap_driving_audio_with_denoising = self
             .overlap_driving_audio_with_denoising
             .unwrap_or(options.overlap_driving_audio_with_denoising);
