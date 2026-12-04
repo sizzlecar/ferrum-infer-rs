@@ -162,6 +162,8 @@ pub struct WanPipelineOptions {
     pub fuse_modulation_layer_norm: bool,
     /// Run the three input VAE sequences on the worker lane used for conditioning.
     pub reuse_worker_for_vae_encode: bool,
+    /// Maximum reclaimable Host bytes for one normalized, unanchored motion-reference latent.
+    pub neutral_motion_cache_bytes: usize,
     /// Decode a passthrough soundtrack during the first denoising step when Host credit is available.
     pub overlap_driving_audio_with_denoising: bool,
     /// Run the output VAE on the worker lane that completed denoising.
@@ -182,6 +184,7 @@ impl Default for WanPipelineOptions {
             convrot_output_policy: crate::ConvRotOutputPolicy::Separate,
             fuse_modulation_layer_norm: cfg!(feature = "cuda-layer-norm-f32-affine-bf16-io"),
             reuse_worker_for_vae_encode: false,
+            neutral_motion_cache_bytes: 0,
             overlap_driving_audio_with_denoising: false,
             reuse_worker_for_vae_decode: false,
             pose_cache: Default::default(),

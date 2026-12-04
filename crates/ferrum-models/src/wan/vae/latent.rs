@@ -1,11 +1,38 @@
 //! Accounted host F32 storage for the NCTHW diffusion/VAE boundary.
 use anyhow::{Context, Result};
 use ferrum_diffusion::SpatiotemporalLatentShape;
-use ferrum_runtime::{HostMemoryAccount, HostMemoryClass, ManagedHostBytes};
+use ferrum_runtime::{
+    HostMemoryAccount, HostMemoryClass, HostMemoryError, ManagedHostBytes, ReclaimableHostBuffer,
+};
 
 pub struct WanLatentBuffer {
     shape: SpatiotemporalLatentShape,
     bytes: ManagedHostBytes,
+}
+/// A complete latent that yields its accounted Host backing to required allocations.
+pub struct ReclaimableWanLatent {
+    shape: SpatiotemporalLatentShape,
+    storage: ReclaimableHostBuffer,
+}
+impl ReclaimableWanLatent {
+    pub fn claim(self) -> Result<Option<WanLatentBuffer>> {
+        let stored = self
+            .storage
+            .claim()
+            .map_err(|_| anyhow::anyhow!("unexpected registered Wan latent backing"))?;
+        let Some(buffer) = stored else {
+            return Ok(None);
+        };
+        let bytes = buffer.freeze();
+        anyhow::ensure!(
+            bytemuck::try_cast_slice::<u8, f32>(bytes.bytes()).is_ok(),
+            "reclaimed Wan F32 latent storage alignment"
+        );
+        Ok(Some(WanLatentBuffer {
+            shape: self.shape,
+            bytes,
+        }))
+    }
 }
 impl WanLatentBuffer {
     pub fn fill(
@@ -59,6 +86,42 @@ impl WanLatentBuffer {
     pub fn values(&self) -> &[f32] {
         // fill validated the complete backing alignment before freezing it.
         bytemuck::cast_slice(self.bytes.bytes())
+    }
+    /// Cache normalized F32 bytes without holding a required reservation between requests.
+    pub fn reclaimable_copy(
+        &self,
+        host: &HostMemoryAccount,
+        limit: usize,
+    ) -> Result<Option<ReclaimableWanLatent>> {
+        let data = self.bytes.bytes();
+        if host.backing_bytes(data.len())? > limit {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            host.owns(&self.bytes),
+            "Wan latent copy requires its original Host account"
+        );
+        let storage = match host.prepare_reclaimable_buffer(
+            HostMemoryClass::InputPreprocess,
+            data.len(),
+            |_| Ok(()),
+            |_| HostMemoryError::IncompatibleBacking,
+        ) {
+            Ok(storage) => storage,
+            Err(
+                HostMemoryError::Capacity { .. }
+                | HostMemoryError::ScopeCapacity { .. }
+                | HostMemoryError::AllocationFailed { .. },
+            ) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !storage.write_at(0, data)? {
+            return Ok(None);
+        }
+        Ok(Some(ReclaimableWanLatent {
+            shape: self.shape,
+            storage,
+        }))
     }
     pub fn normalize(&self, host: &HostMemoryAccount) -> Result<Self> {
         Self::fill(host, self.shape, |dst| {

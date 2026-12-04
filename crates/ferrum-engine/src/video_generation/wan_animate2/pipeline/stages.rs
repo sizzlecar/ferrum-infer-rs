@@ -1,3 +1,4 @@
+use super::super::vae::NeutralMotionCache;
 use super::*;
 use ferrum_models::wan::vae::WanVaeRunFailure;
 
@@ -64,6 +65,7 @@ fn init(n: u64) -> Result<ComponentInitializationConfig> {
 }
 type Outcome = ConditioningOutcome<ContextData, Continuation>;
 fn condition(
+    neutral_cache: &mut NeutralMotionCache,
     cuda: &WanCudaComposition,
     assets: &WanAssets,
     limits: ImageInputLimits,
@@ -87,7 +89,15 @@ fn condition(
         .map_err(invalid)?;
     let Some(first) = first else {
         return condition_inputs(
-            cuda, assets, limits, prepared, request, cancelled, lane, None,
+            neutral_cache,
+            cuda,
+            assets,
+            limits,
+            prepared,
+            request,
+            cancelled,
+            lane,
+            None,
         );
     };
     let cache = make_cache(cuda, prepared.options.pose_cache).map_err(fatal)?;
@@ -95,6 +105,7 @@ fn condition(
     let request_id = prepared.init.request_id.clone();
     let work = || {
         condition_inputs(
+            neutral_cache,
             cuda,
             assets,
             limits,
@@ -123,6 +134,7 @@ fn condition(
 
 #[allow(clippy::too_many_arguments)]
 fn condition_inputs(
+    neutral_cache: &mut NeutralMotionCache,
     cuda: &WanCudaComposition,
     assets: &WanAssets,
     limits: ImageInputLimits,
@@ -250,6 +262,7 @@ fn condition_inputs(
         limits,
         cancelled,
         options.reuse_worker_for_vae_encode.then_some(lane),
+        Some((neutral_cache, options)),
     ) {
         Ok(v) => v,
         Err(e) if cancelled.load(Ordering::Acquire) && clean_cancel(&e) => {
@@ -602,6 +615,7 @@ pub(super) fn build(
 ) -> VideoWorkerStages<Device, Prepared, ContextData, Stage> {
     let mut sequence = 0u64;
     let image_limits = codec.config().image;
+    let mut neutral_cache = NeutralMotionCache::default();
     let cond_cuda = cuda.clone();
     let cond_assets = assets.clone();
     let dit = assets.diffusion_model().clone();
@@ -649,7 +663,16 @@ pub(super) fn build(
         }),
         needs_auxiliary_model: Box::new(|p| !p.options.retain_dit_between_requests),
         condition: Box::new(move |p, r, c, l| {
-            condition(&cond_cuda, &cond_assets, image_limits, p, r, c, l)
+            condition(
+                &mut neutral_cache,
+                &cond_cuda,
+                &cond_assets,
+                image_limits,
+                p,
+                r,
+                c,
+                l,
+            )
         }),
         create_stage: Box::new(move |_| {
             Ok(Stage(

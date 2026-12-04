@@ -47,4 +47,4 @@ pub use execution::{
 pub use frames::WanDecodedFrame;
 
 mod latent;
-pub use latent::WanLatentBuffer;
+pub use latent::{ReclaimableWanLatent, WanLatentBuffer};

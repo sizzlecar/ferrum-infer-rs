@@ -1,5 +1,5 @@
 //! The Animate-2 VAE media clock, normalized conditioning and RGB publication.
-use super::WanMediaPlan;
+use super::{assets::WanPipelineOptions, WanMediaPlan};
 use anyhow::{ensure, Context, Result};
 use ferrum_diffusion::SpatiotemporalLatentShape;
 use ferrum_execution::{component::ComponentInitializationConfig, TensorSerialActor};
@@ -9,8 +9,8 @@ use ferrum_models::{
     wan::{
         animate2::conditioning::Animate2Conditioning,
         vae::{
-            WanLatentBuffer, WanVaeCheckpoint, WanVaeConfig, WanVaeDirection, WanVaeExecution,
-            WanVaeFrame, WanVaeRunReport,
+            ReclaimableWanLatent, WanLatentBuffer, WanVaeCheckpoint, WanVaeConfig, WanVaeDirection,
+            WanVaeExecution, WanVaeFrame, WanVaeRunReport,
         },
     },
 };
@@ -76,6 +76,50 @@ fn video_geometry(media: &WanMediaPlan) -> Result<(u64, u64, u64)> {
         u64::from(out.width),
     ))
 }
+/// Owned by one worker with one immutable checkpoint and CUDA composition.
+#[derive(Default)]
+pub(super) struct NeutralMotionCache {
+    entry: Option<(NeutralMotionKey, ReclaimableWanLatent)>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NeutralMotionKey {
+    config: WanVaeConfig,
+    shape: SpatiotemporalLatentShape,
+    spatial_attention: ferrum_types::SpatialAttentionProfile,
+    convolution_workspace_bytes: Option<u64>,
+    reuse_worker: bool,
+}
+impl NeutralMotionCache {
+    fn get_or_encode(
+        &mut self,
+        key: NeutralMotionKey,
+        has_anchor: bool,
+        host: &ferrum_runtime::HostMemoryAccount,
+        limit: usize,
+        cancelled: &AtomicBool,
+        encode: impl FnOnce() -> Result<WanLatentBuffer>,
+    ) -> Result<WanLatentBuffer> {
+        live(cancelled)?;
+        if has_anchor || limit == 0 {
+            return encode();
+        }
+        let cached = match self.entry.take() {
+            Some((old_key, latent)) if old_key == key => latent.claim()?,
+            _ => None,
+        };
+        let hit = cached.is_some();
+        let latent = match cached {
+            Some(latent) => latent,
+            None => encode()?,
+        };
+        live(cancelled)?;
+        self.entry = latent
+            .reclaimable_copy(host, limit)?
+            .map(|storage| (key, storage));
+        tracing::debug!(target: "ferrum_engine::wan_stages", cache_hit = hit, cached = self.entry.is_some(), "Wan neutral motion-reference VAE");
+        Ok(latent)
+    }
+}
 /// Encode reference, motion-reference and driving as three separate sequences
 /// whose causal histories start empty. The video reader is advanced one frame
 /// at a time on the media plan's original source interval.
@@ -95,6 +139,7 @@ pub fn encode_conditioning<R: DeviceRuntime>(
         image_limits,
         cancelled,
         None,
+        None,
     )
 }
 
@@ -106,6 +151,7 @@ pub(super) fn encode_conditioning_with_actor<R: DeviceRuntime>(
     image_limits: ImageInputLimits,
     cancelled: &AtomicBool,
     mut actor: Option<&mut TensorSerialActor<R>>,
+    neutral_cache: Option<(&mut NeutralMotionCache, WanPipelineOptions)>,
 ) -> Result<WanVaeConditioningLatents> {
     live(cancelled)?;
     let (frames, h, w) = video_geometry(media)?;
@@ -135,26 +181,45 @@ pub(super) fn encode_conditioning_with_actor<R: DeviceRuntime>(
     live(cancelled)?;
     let anchor = media.continuation_image(host, image_limits)?;
     let known_continuation = anchor.is_some();
-    let motion_reference = WanLatentBuffer::fill(host, shape, |mu| {
-        execution.encode_chunks_with_actor(
-            &full,
-            weights,
-            &ids(init, "motion")?,
-            actor.as_deref_mut(),
-            |chunk| {
-                live(cancelled)?;
-                media.motion_reference_chunk(
-                    &chunk.config,
-                    host,
-                    usize::try_from(chunk.video_start)?,
-                    anchor.as_ref(),
-                )
+    let mut encode_motion = || {
+        WanLatentBuffer::fill(host, shape, |mu| {
+            execution.encode_chunks_with_actor(
+                &full,
+                weights,
+                &ids(init, "motion")?,
+                actor.as_deref_mut(),
+                |chunk| {
+                    live(cancelled)?;
+                    media.motion_reference_chunk(
+                        &chunk.config,
+                        host,
+                        usize::try_from(chunk.video_start)?,
+                        anchor.as_ref(),
+                    )
+                },
+                mu,
+            )?;
+            Ok(())
+        })?
+        .normalize(host)
+    };
+    let motion_reference = match neutral_cache {
+        Some((cache, options)) => cache.get_or_encode(
+            NeutralMotionKey {
+                config: full,
+                shape,
+                spatial_attention: options.vae_spatial_attention,
+                convolution_workspace_bytes: options.vae_convolution_workspace_bytes,
+                reuse_worker: options.reuse_worker_for_vae_encode,
             },
-            mu,
-        )?;
-        Ok(())
-    })?
-    .normalize(host)?;
+            known_continuation,
+            host,
+            options.neutral_motion_cache_bytes,
+            cancelled,
+            encode_motion,
+        )?,
+        _ => encode_motion()?,
+    };
     drop(anchor);
     live(cancelled)?;
     let driving = WanLatentBuffer::fill(host, shape, |mu| {
@@ -253,3 +318,6 @@ pub(super) fn decode_output_with_actor<R: DeviceRuntime>(
     );
     Ok(report)
 }
+
+#[cfg(test)]
+mod neutral_motion_tests;
