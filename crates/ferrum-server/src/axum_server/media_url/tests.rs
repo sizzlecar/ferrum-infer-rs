@@ -193,3 +193,106 @@ async fn native_http_honors_redirects_stream_bytes_caps_and_deadlines() {
     ));
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }
+
+#[derive(Default)]
+struct MediaEvents(std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>);
+
+impl tracing::Subscriber for MediaEvents {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        meta.target() == "ferrum_video_jobs"
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = std::collections::BTreeMap::new();
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                fields.insert(field.name().to_owned(), format!("{value:?}"));
+            },
+        );
+        if fields
+            .get("event")
+            .is_some_and(|s| s == "\"reference_http_failed\"")
+        {
+            self.0.lock().unwrap().push(fields);
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failed_hops_log_status_or_connection_kind_without_disclosing_the_signed_url() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let broken = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let responder = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.read_exact(&mut [0; 1]).await.unwrap();
+        socket
+            .write_all(b"invalid HTTP status line\r\n\r\n")
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+    });
+    let missing = serve(Router::new().route(
+        "/wait",
+        get(|| async { std::future::pending::<String>().await }),
+    ))
+    .await;
+    let events = std::sync::Arc::new(MediaEvents::default());
+    let _guard = tracing::subscriber::set_default(events.clone());
+    let mut trace = DownloadTrace {
+        enabled: true,
+        hop: 0,
+        phase: "url_policy",
+    };
+    for base in [broken, missing.clone()] {
+        let policy = MediaUrlPolicy::default()
+            .with_trusted_endpoint(&base)
+            .unwrap();
+        let signed = base.join("private-object?signature=secret-value").unwrap();
+        policy
+            .download_hops(signed, &host(), 8, Duration::from_secs(2), &mut trace)
+            .await
+            .unwrap_err();
+    }
+
+    let policy = MediaUrlPolicy::default()
+        .with_trusted_endpoint(&missing)
+        .unwrap();
+    policy
+        .download_hops(
+            missing.join("wait").unwrap(),
+            &host(),
+            8,
+            Duration::from_millis(50),
+            &mut trace,
+        )
+        .await
+        .unwrap_err();
+
+    responder.await.unwrap();
+    let rows = events.0.lock().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["phase"], "\"send_and_wait_for_headers\"");
+    assert_eq!(rows[0]["reason"], "\"transport\"");
+    assert_eq!(rows[0]["is_connect"], "false");
+    assert_eq!(rows[0]["is_timeout"], "false");
+    assert_eq!(rows[1]["http_status"], "404");
+    assert_eq!(rows[1]["phase"], "\"response_headers\"");
+    assert_eq!(rows[2]["phase"], "\"send_and_wait_for_headers\"");
+    assert_eq!(rows[2]["reason"], "\"idle_timeout\"");
+    assert!(!rows[2].contains_key("http_status"));
+    for row in rows.iter() {
+        let text = format!("{row:?}");
+        assert!(!["http://", "127.0.0.1", "private-object", "secret-value"]
+            .iter()
+            .any(|secret| text.contains(secret)));
+    }
+}
