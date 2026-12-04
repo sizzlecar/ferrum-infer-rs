@@ -105,13 +105,9 @@ impl WanLatentBuffer {
             host.owns(&self.bytes),
             "Wan latent copy requires its original Host account"
         );
-        let storage = match host.prepare_reclaimable_buffer(
-            HostMemoryClass::InputPreprocess,
-            data.len(),
-            |_| Ok(()),
-            |_| HostMemoryError::IncompatibleBacking,
-        ) {
-            Ok(storage) => storage,
+        let storage = match host.cache_reclaimable_bytes(HostMemoryClass::InputPreprocess, data) {
+            Ok(Some(storage)) => storage,
+            Ok(None) => return Ok(None),
             Err(
                 HostMemoryError::Capacity { .. }
                 | HostMemoryError::ScopeCapacity { .. }
@@ -119,9 +115,6 @@ impl WanLatentBuffer {
             ) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        if !storage.write_at(0, data)? {
-            return Ok(None);
-        }
         Ok(Some(ReclaimableWanLatent {
             shape: self.shape,
             storage,

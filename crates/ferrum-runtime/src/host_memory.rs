@@ -307,14 +307,11 @@ impl HostMemoryAccount {
     }
 
     pub fn usage(&self) -> Result<HostMemoryUsage, HostMemoryError> {
-        let state = self.0.state.lock().map_err(|_| HostMemoryError::Poisoned)?;
-        if state.fail_closed {
-            return Err(HostMemoryError::Poisoned);
-        }
-        Ok(HostMemoryUsage {
-            committed: state.committed,
-            allocated: state.allocated,
-        })
+        self.0
+            .state
+            .lock()
+            .map_err(|_| HostMemoryError::Poisoned)?
+            .usage()
     }
 
     pub fn reserve(
@@ -400,6 +397,18 @@ impl HostMemoryAccount {
 pub struct HostMemoryUsage {
     committed: Counters,
     allocated: Counters,
+}
+
+impl State {
+    fn usage(&self) -> Result<HostMemoryUsage, HostMemoryError> {
+        if self.fail_closed {
+            return Err(HostMemoryError::Poisoned);
+        }
+        Ok(HostMemoryUsage {
+            committed: self.committed,
+            allocated: self.allocated,
+        })
+    }
 }
 
 impl HostMemoryUsage {

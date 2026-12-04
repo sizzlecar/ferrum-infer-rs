@@ -16,8 +16,15 @@ enum Status {
     Unconfirmed(ManagedHostBytes),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Speculative,
+    ReusableCache,
+}
+
 #[derive(Debug)]
 pub(super) struct Entry {
+    purpose: Purpose,
     class: HostMemoryClass,
     origin: Option<u64>,
     slot: Weak<Slot>,
@@ -181,6 +188,63 @@ impl HostMemoryAccount {
         initialize: impl FnOnce(&ManagedHostBytes) -> Result<(), E>,
         shared_error: impl FnOnce(ManagedHostBytes) -> E,
     ) -> Result<ReclaimableHostBuffer, E> {
+        self.prepare_reclaimable(class, bytes, Purpose::Speculative, initialize, shared_error)
+    }
+
+    /// Retain a pageable copy for reuse across requests. Foreground admission may
+    /// withdraw the backing during the copy or before its next use.
+    pub fn cache_reclaimable_bytes(
+        &self,
+        class: HostMemoryClass,
+        data: &[u8],
+    ) -> Result<Option<ReclaimableHostBuffer>, HostMemoryError> {
+        let slot = self.prepare_reclaimable(
+            class,
+            data.len(),
+            Purpose::ReusableCache,
+            |_| Ok(()),
+            |_| HostMemoryError::IncompatibleBacking,
+        )?;
+        Ok(slot.write_at(0, data)?.then_some(slot))
+    }
+
+    /// Report the physically charged subset owned by available reusable caches.
+    /// A slot being written, claimed or withdrawn may be omitted during activity.
+    /// Ordinary speculative buffers and unconfirmed releases remain fully visible
+    /// in allocated bytes. At rest an available cache includes its alignment charge.
+    pub fn usage_with_reclaimable_cache(
+        &self,
+    ) -> Result<(HostMemoryUsage, usize), HostMemoryError> {
+        let state = self.0.state.lock().map_err(|_| HostMemoryError::Poisoned)?;
+        let usage = state.usage()?;
+        let slots: Vec<_> = state
+            .reclaimable
+            .iter()
+            .filter(|entry| entry.purpose == Purpose::ReusableCache)
+            .filter_map(|entry| entry.slot.upgrade())
+            .collect();
+        let mut bytes = 0;
+        for slot in &slots {
+            // Registration and retirement may hold a slot while acquiring the ledger.
+            if let Ok(status) = slot.status.try_lock() {
+                if let Status::Ready(buffer) = &*status {
+                    bytes += buffer.charge.bytes;
+                }
+            }
+        }
+        // A last strong reference must be free to retire its charge through the ledger.
+        drop(state);
+        Ok((usage, bytes))
+    }
+
+    fn prepare_reclaimable<E: From<HostMemoryError>>(
+        &self,
+        class: HostMemoryClass,
+        bytes: usize,
+        purpose: Purpose,
+        initialize: impl FnOnce(&ManagedHostBytes) -> Result<(), E>,
+        shared_error: impl FnOnce(ManagedHostBytes) -> E,
+    ) -> Result<ReclaimableHostBuffer, E> {
         let slot = Arc::new(Slot::default());
         let mut guard = slot
             .status
@@ -192,6 +256,7 @@ impl HostMemoryAccount {
                 .reclaimable
                 .retain(|entry| entry.slot.strong_count() != 0);
             state.reclaimable.push(Entry {
+                purpose,
                 class,
                 origin: self
                     .1
@@ -268,6 +333,54 @@ mod tests {
             |_| HostMemoryError::InvalidReservation,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn observation_separates_live_pageable_cache_from_work_and_includes_alignment() {
+        let limits = HostMemoryLimits::new(
+            512,
+            HostMemoryClassLimits {
+                input_preprocess_bytes: 512,
+                output_bytes: 512,
+                transfer_staging_bytes: 0,
+                weight_backing_bytes: 0,
+            },
+        )
+        .unwrap();
+        let host = HostMemoryAccount::with_allocation_alignment(limits, 16).unwrap();
+        let class = HostMemoryClass::InputPreprocess;
+        let cache = host
+            .cache_reclaimable_bytes(class, &[7; 41])
+            .unwrap()
+            .unwrap();
+        let speculative = prepare(&host, class, 31);
+        let required = host.allocate_zeroed(HostMemoryClass::Output, 17).unwrap();
+        let observe = || {
+            let (usage, cached) = host.usage_with_reclaimable_cache().unwrap();
+            (usage.allocated_bytes(), cached)
+        };
+        let cache_bytes = host.backing_bytes(41).unwrap();
+        let work_bytes = host.backing_bytes(31).unwrap() + host.backing_bytes(17).unwrap();
+        assert_eq!(observe(), (cache_bytes + work_bytes, cache_bytes));
+        // An in-flight cache operation must never make the snapshot wait on the slot.
+        let guard = cache.slot.status.lock().unwrap();
+        assert_eq!(observe(), (cache_bytes + work_bytes, 0));
+        drop(guard);
+        let claimed = cache.claim().unwrap().unwrap();
+        assert_eq!(claimed.as_ref(), &[7; 41]);
+        assert_eq!(observe(), (cache_bytes + work_bytes, 0));
+        drop((claimed, required, speculative));
+        assert_eq!(observe(), (0, 0));
+
+        let cache = host
+            .cache_reclaimable_bytes(class, &[8; 41])
+            .unwrap()
+            .unwrap();
+        let busy = host.allocate_zeroed(class, 480).unwrap();
+        assert_eq!(observe(), (host.backing_bytes(480).unwrap(), 0));
+        assert!(cache.claim().unwrap().is_none());
+        drop(busy);
+        assert_eq!(observe(), (0, 0));
     }
 
     #[test]

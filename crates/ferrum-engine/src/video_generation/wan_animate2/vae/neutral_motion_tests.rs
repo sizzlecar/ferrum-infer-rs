@@ -157,13 +157,13 @@ fn alternating_neutral_geometries_reuse_only_what_fits_the_host_budget() {
         .backing_bytes(landscape.shape.byte_len::<f32>().unwrap())
         .unwrap();
     let both = portrait_bytes + landscape_bytes;
-    for (key, budget) in [
-        (portrait, both),
-        (landscape, both),
-        (portrait, both),
-        (landscape, both),
-        (landscape, landscape_bytes),
-        (portrait, both),
+    for (key, budget, expected_cache_bytes) in [
+        (portrait, both, portrait_bytes),
+        (landscape, both, both),
+        (portrait, both, both),
+        (landscape, both, both),
+        (landscape, landscape_bytes, landscape_bytes),
+        (portrait, both, both),
     ] {
         let marker = if key == portrait { 1.0 } else { 2.0 };
         let latent = cache
@@ -177,7 +177,11 @@ fn alternating_neutral_geometries_reuse_only_what_fits_the_host_budget() {
             .unwrap();
         assert!(latent.values().iter().all(|&v| v == marker));
         drop(latent);
-        assert!(host.usage().unwrap().allocated_bytes() <= budget);
+        let memory =
+            crate::video_generation::memory::VideoMemoryObservation::sample(&host, 0, None, false)
+                .unwrap();
+        assert_eq!(memory.host.reclaimable_cache_bytes, expected_cache_bytes);
+        assert_eq!(memory.host.allocated_bytes, expected_cache_bytes);
     }
     assert_eq!(encodes, [portrait.shape, landscape.shape, portrait.shape]);
 }
