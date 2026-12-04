@@ -369,6 +369,18 @@ pub(crate) struct Queued<R: ServiceRequest, O> {
     pub(crate) preparation_group: Option<Arc<()>>,
 }
 impl<R: ServiceRequest, O> Queued<R, O> {
+    fn record_admission(&self, now: Instant, batch_index: usize, batch_size: usize) {
+        let elapsed = now.duration_since(self.submitted);
+        let micros = |time: Duration| u64::try_from(time.as_micros()).unwrap_or(u64::MAX);
+        self.request.record_admission(AdmissionTiming {
+            correlation: self.trace.correlation,
+            batch_index,
+            batch_size,
+            queue_wait_us: micros(elapsed.saturating_sub(self.preparation_duration)),
+            queue_and_prepare_us: micros(elapsed),
+            preparation_us: micros(self.preparation_duration),
+        });
+    }
     pub(crate) fn pending_bytes(&self) -> usize {
         self.request
             .pending_bytes()

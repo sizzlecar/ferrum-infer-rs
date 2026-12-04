@@ -251,6 +251,7 @@ pub(crate) struct Running<R: ServiceRequest, O> {
     pub(crate) complete: bool,
 }
 pub(crate) struct Pending<R: ServiceRequest, O> {
+    admission_recorded: bool,
     pub(crate) job: Queued<R, O>,
     pub(crate) prepared: Option<BatchPreparation>,
     pub(crate) state: Option<DenoisingRequest>,
@@ -260,11 +261,19 @@ pub(crate) struct Pending<R: ServiceRequest, O> {
 impl<R: ServiceRequest, O> Pending<R, O> {
     pub(crate) fn new(job: Queued<R, O>) -> Self {
         Self {
+            admission_recorded: false,
             job,
             prepared: None,
             state: None,
             initialization: None,
             initialization_trace: None,
+        }
+    }
+    fn record_first_admission(&mut self, at: Instant, batch_index: usize, batch_size: usize) {
+        // A temporary capacity failure may return this original owner to the pending queue.
+        if !self.admission_recorded {
+            self.admission_recorded = true;
+            self.job.record_admission(at, batch_index, batch_size);
         }
     }
 }
@@ -862,6 +871,8 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                         {
                             return Ok(None);
                         }
+                        // Conditioning may run synchronously inside begin_initialization.
+                        candidate.record_first_admission(Instant::now(), 0, 1);
                         candidate.job.trace.initialization_started();
                         let span = candidate
                             .job

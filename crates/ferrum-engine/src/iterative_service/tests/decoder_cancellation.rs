@@ -183,6 +183,7 @@ async fn last_decoder_cancelled_after_its_fence_does_not_restore_empty_members_o
     )
     .unwrap();
     let request = |id| TimelineRequest {
+        admissions: None,
         id,
         frames: vec![10],
         transitions: 1,

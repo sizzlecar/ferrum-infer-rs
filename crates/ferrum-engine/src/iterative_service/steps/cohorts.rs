@@ -554,7 +554,11 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
             members,
             ..
         } = group;
-        let views = snapshot(members, closing);
+        let now = Instant::now();
+        let size = members.len();
+        let views = snapshot(members, closing, |index, pending| {
+            pending.record_first_admission(now, index, size)
+        });
         let begun =
             generator(worker)?.begin_initialization_cohort(prepared.as_mut().unwrap(), &views);
         match begun {
@@ -589,7 +593,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
         })
         .collect::<Vec<_>>();
     let Cohort { owner, members, .. } = group;
-    let views = snapshot(members, closing);
+    let views = snapshot(members, closing, |_, _| {});
     let result = generator(worker)?.advance_initialization_cohort(
         owner.as_mut().unwrap(),
         &views,
@@ -730,11 +734,16 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
 fn snapshot<R: ServiceRequest, O>(
     members: &mut [Member<R, O>],
     closing: bool,
+    mut on_participant: impl FnMut(usize, &mut Pending<R, O>),
 ) -> Vec<InitializationCohortRequest<'_, R>> {
     members
         .iter_mut()
-        .map(|member| {
+        .enumerate()
+        .map(|(index, member)| {
             member.cancelled |= closing || member.pending.job.cancelled.load(Ordering::Acquire);
+            if !member.cancelled {
+                on_participant(index, &mut member.pending);
+            }
             InitializationCohortRequest {
                 request_id: member.pending.job.trace.correlation.request_id,
                 request: &member.pending.job.request,

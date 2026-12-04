@@ -12,6 +12,7 @@ fn config() -> ServiceConfig {
 
 fn request(id: u64) -> TimelineRequest {
     TimelineRequest {
+        admissions: None,
         id,
         frames: vec![10],
         transitions: 3,
@@ -35,7 +36,10 @@ async fn detached_cancellation_reclaims_a_queued_slot_without_cancelling_other_j
     let service = ServiceCore::start(Box::new(worker(Some(reached), released)), config()).unwrap();
     let active = service.try_submit(request(1)).unwrap();
     boundary.recv_timeout(Duration::from_secs(10)).unwrap();
-    let queued = service.try_submit(request(2)).unwrap();
+    let cancelled_admissions = Arc::new(Mutex::new(Vec::new()));
+    let mut waiting = request(2);
+    waiting.admissions = Some(cancelled_admissions.clone());
+    let queued = service.try_submit(waiting).unwrap();
     let cancel = queued.cancellation_handle();
     let waiter = tokio::spawn(queued.wait());
     assert!(
@@ -53,6 +57,7 @@ async fn detached_cancellation_reclaims_a_queued_slot_without_cancelling_other_j
     release.send(()).unwrap();
     assert_eq!(active.wait().await.unwrap().id, 1);
     assert_eq!(replacement.wait().await.unwrap().id, 3);
+    assert!(cancelled_admissions.lock().unwrap().is_empty());
     assert!(service.shutdown().await.unwrap().failure.is_none());
 }
 

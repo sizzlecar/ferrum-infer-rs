@@ -11,6 +11,7 @@ struct TimelineRequest {
     id: u64,
     frames: Vec<u64>,
     transitions: usize,
+    admissions: Option<Arc<Mutex<Vec<AdmissionTiming>>>>,
 }
 impl ServiceRequest for TimelineRequest {
     fn pending_bytes(&self) -> usize {
@@ -18,6 +19,11 @@ impl ServiceRequest for TimelineRequest {
     }
     fn admission_bytes(&self) -> usize {
         self.pending_bytes()
+    }
+    fn record_admission(&self, timing: AdmissionTiming) {
+        if let Some(admissions) = &self.admissions {
+            admissions.lock().unwrap().push(timing);
+        }
     }
     fn kind(&self) -> &'static str {
         "timeline"
@@ -102,13 +108,16 @@ async fn finite_temporal_run_uses_completed_steps_and_preserves_retirement_evide
         },
         None,
     );
+    let admissions = Arc::new(Mutex::new(Vec::new()));
     let job = service
         .try_submit(TimelineRequest {
+            admissions: Some(admissions.clone()),
             id: 7,
             frames: vec![10, 20],
             transitions: 3,
         })
         .unwrap();
+    let correlation = job.correlation;
     let retired = service.run_to_completion(Box::new(worker));
     assert!(retired.failure.is_none());
     assert_eq!(
@@ -126,6 +135,13 @@ async fn finite_temporal_run_uses_completed_steps_and_preserves_retirement_evide
         .unwrap();
     assert_eq!(receipt, &*memberships.lock().unwrap());
     assert_eq!(service.snapshot().executed_requests, 1);
+    let timings = admissions.lock().unwrap();
+    let [timing] = timings.as_slice() else {
+        panic!("each admitted request must report its start exactly once");
+    };
+    assert_eq!(timing.correlation.request_id, correlation.request_id);
+    assert_eq!((timing.batch_index, timing.batch_size), (0, 1));
+    assert!(timing.queue_wait_us + timing.preparation_us <= timing.queue_and_prepare_us);
 }
 impl DenoisingGenerator for TimelineWorker {
     type Request = TimelineRequest;
@@ -161,8 +177,15 @@ impl DenoisingGenerator for TimelineWorker {
     fn start_request(
         &mut self,
         prepared: BatchPreparation,
-        _: &Self::Request,
+        request: &Self::Request,
     ) -> Result<DenoisingRequest, BatchError> {
+        if let Some(admissions) = &request.admissions {
+            assert_eq!(
+                admissions.lock().unwrap().len(),
+                1,
+                "start precedes conditioning"
+            );
+        }
         Ok(DenoisingRequest::new(prepared.into_inner::<Lane>()?))
     }
     fn try_prepare_batch(
@@ -269,6 +292,7 @@ async fn typed_temporal_requests_join_the_original_worker_with_independent_clock
     .unwrap();
     let older = service
         .try_submit(TimelineRequest {
+            admissions: None,
             id: 7,
             frames: vec![10, 20],
             transitions: 3,
@@ -278,6 +302,7 @@ async fn typed_temporal_requests_join_the_original_worker_with_independent_clock
     boundary.recv_timeout(Duration::from_secs(10)).unwrap();
     let newer = service
         .try_submit(TimelineRequest {
+            admissions: None,
             id: 9,
             frames: vec![100, 200, 300],
             transitions: 1,
