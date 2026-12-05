@@ -52,7 +52,7 @@ Set `inference.reuse_worker_for_vae_decode` to `true` to run the output VAE on t
 
 `inference.overlap_driving_audio_with_denoising` defaults to `false` and can be overridden for a geometry profile. When enabled for a driving video with a passthrough soundtrack, Ferrum tries to decode the selected audio segment on the CPU during the first denoising step. It uses the same FFmpeg filter, timestamps, and PCM format as the regular audio path. If the codec is busy, the temporary host buffer is reclaimed, or the first step ends before the audio is ready, Ferrum prepares the soundtrack during output as usual.
 
-For a GPU pose cache, set `pose_cache.forward_residual` to `true` to keep the BF16 activation on the GPU between successive pose blocks during the first pass. The last block only produces generation K/V and the cache entry. The default is `false`. Geometry profiles can select this option in their own GPU cache configuration.
+For a GPU pose cache, set `pose_cache.forward_residual` to `true` to keep the BF16 activation on the GPU between successive pose blocks during the first pass. The last block only produces generation K/V and the cache entry. Omitting the field selects `false`. The RTX 5090 example enables it for 480×832 at 81 frames.
 
 For CPU INT8 ConvRot pose caching, `pose_cache.readback_layout` selects how cold windows are archived. The RTX 5090 preset uses `window` for 1024×576, 121-frame requests. It registers one buffer per window and copies each layer's codes and scales directly into it. Omitting the field selects `per_layer`, which registers each layer's outputs. Set the field on the selected geometry's CPU pose cache when a geometry profile overrides the base inference configuration.
 

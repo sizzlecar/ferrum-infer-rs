@@ -70,6 +70,7 @@
       "pose_cache": {
         "store": "gpu",
         "dtype": "int8_convrot",
+        "forward_residual": true,
         "capacity_bytes": 7516192768
       },
       "retain_dit_between_requests": true

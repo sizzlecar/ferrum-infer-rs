@@ -242,15 +242,14 @@ mod tests {
     fn wan_profiles_follow_request_geometry_on_a_shared_registration_budget() {
         use ferrum_engine::video_generation::wan_animate2::assets::WanPoseCacheConfig;
         use ferrum_models::wan::animate2::block::WanRotaryFrequencyLayout;
-        let mut document: serde_json::Value = serde_json::from_slice(include_bytes!(
-            "../../../examples/config/wan-animate-2-rtx5090.json"
-        ))
-        .unwrap();
-        document["cuda"]["cudnn_library"] = "/fixture/libcudnn.so".into();
-        let parse = |value: &serde_json::Value| {
-            WanAnimate2Configuration::parse(&serde_json::to_vec(value).unwrap())
+        let preset = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples/config/wan-animate-2-rtx5090.json");
+        let VideoProductDocument::WanAnimate2(mut config) =
+            VideoProductDocument::load(&preset).unwrap()
+        else {
+            panic!("expected a Wan Animate-2 product configuration");
         };
-        let config = parse(&document).unwrap();
+        config.cuda.cudnn_library = Some("/fixture/libcudnn.so".into());
         let profile = |w, h, f| config.geometry_profiles.select(config.inference, w, h, f);
         for (w, h, f, window, bytes, resident) in [
             (480, 832, 81, None, 7usize << 30, true),
@@ -308,8 +307,13 @@ mod tests {
                 WanPoseCacheConfig::Cpu { capacity_bytes, .. } if window.is_some() => {
                     assert_eq!(capacity_bytes, bytes)
                 }
-                WanPoseCacheConfig::Gpu { capacity_bytes, .. } if window.is_none() => {
-                    assert_eq!(capacity_bytes, bytes)
+                WanPoseCacheConfig::Gpu {
+                    capacity_bytes,
+                    forward_residual,
+                    ..
+                } if window.is_none() => {
+                    assert_eq!(capacity_bytes, bytes);
+                    assert_eq!(forward_residual, (w, h, f) == (480, 832, 81));
                 }
                 other => panic!("unexpected pose cache {other:?}"),
             }
@@ -325,6 +329,11 @@ mod tests {
             .cuda_config(config.inference, &cuda)
             .is_err());
 
+        let mut document: serde_json::Value =
+            serde_json::from_reader(File::open(preset).unwrap()).unwrap();
+        let parse = |value: &serde_json::Value| {
+            WanAnimate2Configuration::parse(&serde_json::to_vec(value).unwrap())
+        };
         let entry = document["geometry_profiles"][0].clone();
         document["geometry_profiles"] = serde_json::json!([entry, entry]);
         assert!(parse(&document).is_err());
