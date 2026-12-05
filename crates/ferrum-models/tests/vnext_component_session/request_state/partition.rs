@@ -105,6 +105,82 @@ fn joint_device_output_initializes_independent_requests_without_host_readback() 
 }
 
 #[test]
+fn stateful_producer_hands_its_ready_output_to_two_successors() {
+    let c = ReferenceVNextComposition::create_with_capacity(
+        id("device.request.stateful.partition"),
+        32768,
+    )
+    .unwrap();
+    let host = host();
+    let mut source = component_with_rows(&c, &host, true, 4);
+    let middle = component_with_rows(&c, &host, false, 4);
+    let left = component(&c, &host, false);
+    let right = component(&c, &host, false);
+    let run = || id("run.stateful.partition");
+    let req = || id("request.stateful.partition");
+    let mut actor = TensorSerialActor::new(c.runtime().clone()).unwrap();
+    let mut middle_request = middle
+        .begin_request_from_compiled_shape(run(), req())
+        .unwrap();
+    source
+        .execute_initializing_request_on_actor(
+            &mut actor,
+            run(),
+            req(),
+            vec![joint_input(&host)],
+            &mut middle_request,
+            &[TensorRequestStateMapping {
+                source_output: id(CACHE),
+                destination_state: id(CACHE),
+                selection: TensorOutputSelection::Whole,
+            }],
+        )
+        .unwrap();
+    let mut first = left
+        .begin_request_from_compiled_shape(run(), req())
+        .unwrap();
+    let mut second = right
+        .begin_request_from_compiled_shape(run(), req())
+        .unwrap();
+    let before = c.runtime().snapshot().readback_bytes;
+    let outputs = middle_request
+        .execute_initializing_requests_on_actor(
+            &mut actor,
+            vec![joint_input(&host)],
+            &mut [
+                TensorRequestInitialization {
+                    request: &mut first,
+                    mappings: &selection(Y, 0, 2),
+                },
+                TensorRequestInitialization {
+                    request: &mut second,
+                    mappings: &selection(Y, 2, 2),
+                },
+            ],
+        )
+        .unwrap();
+    assert!(outputs.is_empty());
+    assert_eq!(c.runtime().snapshot().readback_bytes, before);
+    middle_request.close().unwrap();
+    for (mut successor, expected) in [
+        (first, [3., -6., 9., 12.]),
+        (second, [-15., 18., 21., -24.]),
+    ] {
+        let outputs = successor
+            .execute_on_actor(&mut actor, vec![input(&host, [0.; 4])])
+            .unwrap();
+        assert_eq!(outputs[0].bytes().bytes(), bytes(&expected));
+        successor.close().unwrap();
+    }
+    for session in [source, middle, left, right] {
+        close(session);
+    }
+    drop(actor);
+    assert_eq!(c.runtime().snapshot().live_allocations, 0);
+    assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
+}
+
+#[test]
 fn invalid_later_selection_submits_nothing_and_preserves_both_request_owners() {
     for (label, start, length) in [
         ("empty", 0, 0),

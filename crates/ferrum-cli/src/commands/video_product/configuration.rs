@@ -5,15 +5,14 @@ use ferrum_engine::{
         fast_h3::{
             assets::FastH3AssetPaths,
             conditioning::FastH3ConditioningReuse,
-            cuda::FastH3CudaConfig,
             denoising::{
                 DenoisingResidencyPolicy, FeedForwardPartitionPolicy, PredictionHandoffPolicy,
             },
         },
-        VideoRequestLimits, VideoServiceConfig,
+        VideoCudaRuntimeConfig, VideoRequestLimits, VideoServiceConfig,
     },
 };
-use ferrum_models::qwen_image21::image_input::ImageInputLimits;
+use ferrum_models::image_input::ImageInputLimits;
 use ferrum_models::spatial_tiles::SpatialTileBatch;
 use ferrum_output::{
     mp4::{H264AacFragmentedV1, H264SpeedPreset, Mp4EncoderConfig, Mp4Spool, Mp4SpoolLimits},
@@ -22,18 +21,25 @@ use ferrum_output::{
 use ferrum_types::{IterativeBatchPolicy, OutputConfig};
 use serde::Deserialize;
 use std::{
-    fs::File,
-    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Configuration {
+#[cfg_attr(
+    not(feature = "cuda-fast-h3"),
+    allow(
+        dead_code,
+        reason = "the FastH3 document is deserialized and validated on builds without its execution backend"
+    )
+)]
+pub(super) struct FastH3Configuration {
+    #[serde(default, rename = "architecture")]
+    _architecture: super::document::FastH3Architecture,
     pub model: String,
     pub source: Source,
-    pub cuda: FastH3CudaConfig,
+    pub cuda: VideoCudaRuntimeConfig,
     #[serde(default)]
     pub conditioning_reuse: FastH3ConditioningReuse,
     #[serde(default)]
@@ -67,6 +73,7 @@ pub(super) struct Input {
     directory: Option<PathBuf>,
     threads: u32,
     timeout_seconds: u64,
+    maximum_source_duration_seconds: u64,
 }
 impl Default for Input {
     fn default() -> Self {
@@ -76,6 +83,7 @@ impl Default for Input {
             directory: None,
             threads: 2,
             timeout_seconds: 120,
+            maximum_source_duration_seconds: 300,
         }
     }
 }
@@ -102,6 +110,7 @@ impl Input {
                 threads: self.threads,
                 timeout: Duration::from_secs(self.timeout_seconds),
                 maximum_duration: Duration::from_secs(16),
+                maximum_source_duration: Duration::from_secs(self.maximum_source_duration_seconds),
                 maximum_encoded_bytes: ImageInputLimits::DEFAULT_MAXIMUM_ENCODED_BYTES,
                 maximum_metadata_bytes: 64 << 10,
                 maximum_stderr_bytes: 16 << 10,
@@ -117,43 +126,16 @@ fn default_feed_forward_chunk_rows() -> std::num::NonZeroU64 {
 fn default_maximum_plan_nodes() -> std::num::NonZeroUsize {
     std::num::NonZeroUsize::new(16384).unwrap()
 }
-impl Configuration {
-    pub fn load(path: &Path) -> Result<Self> {
-        let mut data = Vec::new();
-        File::open(path)?
-            .take(1024 * 1024 + 1)
-            .read_to_end(&mut data)?;
-        ensure!(
-            data.len() <= 1024 * 1024,
-            "video configuration exceeds 1 MiB"
-        );
-        let mut value = Self::from_document(&data)?;
+impl FastH3Configuration {
+    pub(super) fn parse(data: &[u8]) -> Result<Self> {
+        let value = Self::from_document(data)?;
         ensure!(
             !value.model.trim().is_empty(),
             "video model name must be nonempty"
         );
-        value
-            .cuda
-            .resolve_cudnn(|| crate::commands::cudnn_library::resolve(None))?;
-        value.cuda.validate()?;
         value.conditioning_reuse.validate()?;
-        value.serving.service_config()?;
-        ensure!(
-            value.output.directory.is_absolute(),
-            "video output directory must be an absolute path"
-        );
-        ensure!(
-            value.output.maximum_jobs > 0 && value.output.maximum_jobs <= u32::MAX as usize / 3,
-            "video maximum_jobs exceeds the output file count bound"
-        );
-        ensure!(
-            value.output.maximum_retained_jobs > 0
-                && value.output.maximum_retained_jobs <= u32::MAX as usize
-                && value.output.maximum_retained_bytes >= value.output.maximum_encoded_bytes
-                && value.output.retention_seconds > 0
-                && value.output.retention_seconds <= i64::MAX as u64,
-            "video retention requires positive job/TTL limits and enough bytes for one maximum encoded output"
-        );
+
+        value.output.validate()?;
         Ok(value)
     }
 
@@ -177,10 +159,18 @@ impl Configuration {
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg_attr(
+    not(feature = "cuda-fast-h3"),
+    allow(
+        dead_code,
+        reason = "the FastH3 document is deserialized and validated on builds without its execution backend"
+    )
+)]
 pub(super) enum Source {
     ModelDirectory { path: PathBuf },
     Files { assets: FastH3AssetPaths },
 }
+#[cfg(feature = "cuda-fast-h3")]
 impl Source {
     pub fn paths(&self) -> FastH3AssetPaths {
         match self {
@@ -196,9 +186,10 @@ pub(super) struct Serving {
     pub batching: IterativeBatchPolicy,
     pub maximum_pending: usize,
     pub maximum_pending_bytes: usize,
-    pub max_num_seqs: usize,
+    pub max_num_seqs: Option<usize>,
     pub request_batch_max_wait_ms: u64,
     pub maximum_prompt_bytes: usize,
+    pub reference_download_concurrency: std::num::NonZeroUsize,
     pub upload_idle_timeout_seconds: u64,
     pub upload_timeout_seconds: u64,
 }
@@ -208,39 +199,47 @@ impl Default for Serving {
             batching: IterativeBatchPolicy::Auto,
             maximum_pending: 8,
             maximum_pending_bytes: 256 << 20,
-            max_num_seqs: 2,
+            max_num_seqs: None,
             request_batch_max_wait_ms: 0,
             maximum_prompt_bytes: 64 << 10,
+            reference_download_concurrency: std::num::NonZeroUsize::MIN,
             upload_idle_timeout_seconds: 30,
             upload_timeout_seconds: 300,
         }
     }
 }
 impl Serving {
-    pub fn service_config(&self) -> Result<VideoServiceConfig> {
+    pub fn service_config(
+        &self,
+        max_active: usize,
+        supports_motion_control: bool,
+        references: ferrum_engine::video_generation::VideoReferenceLimits,
+    ) -> Result<VideoServiceConfig> {
         ensure!(
             self.upload_idle_timeout_seconds > 0 && self.upload_timeout_seconds > 0,
             "video upload deadlines must be positive"
         );
+        let max_num_seqs = self.max_num_seqs.unwrap_or(max_active);
         ensure!(
-            (1..=2).contains(&self.max_num_seqs),
-            "this FastH3 preset supports one or two active denoising requests"
+            (1..=max_active).contains(&max_num_seqs),
+            "maximum active requests exceeds the selected video family capacity ({max_active})"
         );
         ensure!(
             self.maximum_prompt_bytes <= 64 << 10,
-            "FastH3 prompt capacity exceeds the declared conditioning preset"
+            "video prompt capacity exceeds the declared conditioning preset"
         );
         Ok(VideoServiceConfig::new(
             ServiceConfig {
                 batching: self.batching,
                 maximum_pending: self.maximum_pending,
                 maximum_pending_bytes: self.maximum_pending_bytes,
-                max_num_seqs: self.max_num_seqs,
+                max_num_seqs,
                 request_batch_max_wait_ms: self.request_batch_max_wait_ms,
             },
             VideoRequestLimits {
+                supports_motion_control,
                 maximum_prompt_bytes: self.maximum_prompt_bytes,
-                references: ferrum_engine::video_generation::fast_h3::REFERENCE_LIMITS,
+                references,
                 maximum_encoded_reference_bytes: ImageInputLimits::DEFAULT_MAXIMUM_ENCODED_BYTES,
             },
         )?)
@@ -317,7 +316,26 @@ pub(super) struct PreparedOutput {
     pub encoder: Mp4EncoderConfig,
 }
 impl Output {
-    pub async fn prepare(&self) -> Result<PreparedOutput> {
+    pub(super) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.directory.is_absolute(),
+            "video output directory must be an absolute path"
+        );
+        ensure!(
+            self.maximum_jobs > 0 && self.maximum_jobs <= u32::MAX as usize / 3,
+            "video maximum_jobs exceeds the output file count bound"
+        );
+        ensure!(
+            self.maximum_retained_jobs > 0
+                && self.maximum_retained_jobs <= u32::MAX as usize
+                && self.maximum_retained_bytes >= self.maximum_encoded_bytes
+                && self.retention_seconds > 0
+                && self.retention_seconds <= i64::MAX as u64,
+            "video retention requires positive job/TTL limits and enough bytes for one maximum encoded output"
+        );
+        Ok(())
+    }
+    pub async fn prepare(&self, audio_profiles: &[Option<u32>]) -> Result<PreparedOutput> {
         let ffmpeg = super::media::output_ffmpeg(
             self.ffmpeg.as_deref(),
             std::env::var_os("PATH").as_deref(),
@@ -359,13 +377,18 @@ impl Output {
         };
         let codec = ferrum_output::mp4::Mp4Encoder::new(encoder.clone(), spool.clone())
             .map_err(|e| anyhow::anyhow!("video codec configuration: {e}"))?;
-        codec.check_output_profile(budget.try_open_session()?).await.map_err(|error| {
-            anyhow::anyhow!(
-                "MP4 output check with {} failed: {error}. The video encoder requires FFmpeg with libx264 and AAC. {}",
-                encoder.ffmpeg.display(),
-                String::from_utf8_lossy(error.stderr()).trim()
-            )
-        })?;
+        for &rate in audio_profiles {
+            codec
+                .check_track_profile(budget.try_open_session()?, rate)
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "MP4 output check with {} (audio rate {rate:?}) failed: {error}. {}",
+                        encoder.ffmpeg.display(),
+                        String::from_utf8_lossy(error.stderr()).trim()
+                    )
+                })?;
+        }
         Ok(PreparedOutput {
             budget,
             spool,
@@ -388,8 +411,9 @@ mod tests {
             "model_directory": model,
             "output_directory": output,
         });
-        let compact = Configuration::from_document(&serde_json::to_vec(&short).unwrap()).unwrap();
-        let expanded = Configuration::from_document(include_bytes!(
+        let compact =
+            FastH3Configuration::from_document(&serde_json::to_vec(&short).unwrap()).unwrap();
+        let expanded = FastH3Configuration::from_document(include_bytes!(
             "../../../examples/config/fast-h3-video-cuda.json"
         ))
         .unwrap();

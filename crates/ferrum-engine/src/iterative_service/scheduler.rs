@@ -823,22 +823,7 @@ pub(crate) fn worker_loop<R: ServiceRequest, O: Send + 'static>(
             let batch_size = batch.len();
             for (batch_index, job) in batch.into_iter().enumerate() {
                 if prepared.is_ok() {
-                    job.request.record_admission(AdmissionTiming {
-                        batch_index,
-                        batch_size,
-                        queue_wait_us: u64::try_from(
-                            now.duration_since(job.submitted)
-                                .saturating_sub(job.preparation_duration)
-                                .as_micros(),
-                        )
-                        .unwrap_or(u64::MAX),
-                        queue_and_prepare_us: u64::try_from(
-                            now.duration_since(job.submitted).as_micros(),
-                        )
-                        .unwrap_or(u64::MAX),
-                        preparation_us: u64::try_from(job.preparation_duration.as_micros())
-                            .unwrap_or(u64::MAX),
-                    });
+                    job.record_admission(now, batch_index, batch_size);
                 }
                 requests.push(job.request);
                 responses.push((

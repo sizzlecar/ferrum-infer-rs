@@ -13,11 +13,27 @@ struct Reader {
     // In-flight blocking reads keep this permit after Body cancellation.
     _permit: OwnedSemaphorePermit,
 }
+#[derive(serde::Deserialize)]
+pub(in crate::axum_server) struct ContentQuery {
+    variant: Option<String>,
+}
+
 pub(in crate::axum_server) async fn get(
     State(state): State<AppState>,
-    Path(id): Path<uuid::Uuid>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<ContentQuery>,
 ) -> Result<Response, ServerError> {
+    if query
+        .variant
+        .as_deref()
+        .is_some_and(|variant| variant != "video")
+    {
+        return Err(invalid("this video service provides the video variant"));
+    }
     let videos = available(&state)?.clone();
+    let Ok(id) = id.parse() else {
+        return Ok(missing());
+    };
     // Lookup can reclaim expired records and sync deletion tombstones. Keep
     // disk work off the async executor, and bound artifact owners before lookup.
     tokio::task::spawn_blocking(move || {
@@ -33,7 +49,6 @@ pub(in crate::axum_server) async fn get(
             permit,
             videos.service.host_account().clone(),
             videos.config.read_buffer_bytes,
-            videos.shutdown_signal.subscribe(),
         )
     })
     .await
@@ -45,7 +60,6 @@ fn response(
     permit: OwnedSemaphorePermit,
     host: HostMemoryAccount,
     chunk_bytes: usize,
-    mut closing: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Response, ServerError> {
     let initial = host
         .allocate_zeroed(HostMemoryClass::Output, chunk_bytes)
@@ -55,28 +69,23 @@ fn response(
         _permit: permit,
     };
     let stream = async_stream::try_stream! {
-        let mut reader=reader;
-        let mut buffer=Some(initial);
+        let mut reader = reader;
+        let mut buffer = Some(initial);
         loop {
-            if *closing.borrow() { break; }
-            // Each yielded Bytes retains its actual allocation. If downstream
-            // retains chunks, Host capacity remains charged; allocation failure
-            // terminates the download rather than allocating outside admission.
-            let mut bytes:ManagedHostBuffer=match buffer.take() { Some(b)=>b, None=>host.allocate_zeroed(HostMemoryClass::Output,chunk_bytes).map_err(io::Error::other)? };
-            let work=tokio::task::spawn_blocking(move || {
-                let count=reader.reader.read(bytes.as_mut());
-                (reader,bytes,count)
-            });
-            let observed=tokio::select! {
-                result=work=>Some(result),
-                changed=closing.changed()=> { let _=changed; None }
+            let mut bytes: ManagedHostBuffer = match buffer.take() {
+                Some(buffer) => buffer,
+                None => host.allocate_zeroed(HostMemoryClass::Output, chunk_bytes).map_err(io::Error::other)?,
             };
-            let Some(observed)=observed else { break; };
-            let (next,bytes,count)=observed.map_err(io::Error::other)?;
-            reader=next;
-            let count=count?;
-            if count==0 { break; }
-            let bytes=bytes.freeze().slice(0..count).map_err(io::Error::other)?;
+            // Dropping the HTTP connection releases the Body. A blocking read
+            // keeps the actual permit and file until its disk operation returns.
+            let (next, bytes, count) = tokio::task::spawn_blocking(move || {
+                let count = reader.reader.read(bytes.as_mut());
+                (reader, bytes, count)
+            }).await.map_err(io::Error::other)?;
+            reader = next;
+            let count = count?;
+            if count == 0 { break; }
+            let bytes = bytes.freeze().slice(0..count).map_err(io::Error::other)?;
             yield Bytes::from_owner(bytes);
         }
     };
@@ -97,12 +106,67 @@ mod tests {
     use super::*;
     use ferrum_output::{
         mp4::{
-            H264AacFragmentedV1, H264SpeedPreset, Mp4Encoder, Mp4EncoderConfig, Mp4Spool,
-            Mp4SpoolLimits, VideoAudioSpec,
+            AudioTrackSpec, H264AacFragmentedV1, H264SpeedPreset, Mp4Encoder, Mp4EncoderConfig,
+            Mp4Spool, Mp4SpoolLimits, VideoAudioSpec,
         },
         OutputBudget,
     };
+
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn stopped_tcp_peer_releases_its_real_reader_file_and_host_credit() {
+        let readers = Arc::new(tokio::sync::Semaphore::new(1));
+        let host = super::super::tests::host();
+        let permits = readers.clone();
+        let budget = host.clone();
+        let app = axum::Router::new().route(
+            "/video",
+            axum::routing::get(move || {
+                let permits = permits.clone();
+                let budget = budget.clone();
+                async move {
+                    let size = 512 << 20;
+                    response(
+                        Box::new(std::io::repeat(9).take(size)),
+                        size,
+                        permits.try_acquire_owned().unwrap(),
+                        budget,
+                        64 << 10,
+                    )
+                    .unwrap()
+                }
+            }),
+        );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let (done, jobs_done) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(crate::axum_server::listener::video::serve(
+            socket,
+            app,
+            Duration::from_millis(200),
+            Duration::from_secs(3),
+            async move {
+                jobs_done.await.unwrap();
+            },
+        ));
+        let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+        peer.write_all(b"GET /video HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), b'H');
+        assert_eq!(readers.available_permits(), 0);
+        done.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let _credit = readers.acquire().await.unwrap();
+        assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        drop(peer);
+    }
 
     #[tokio::test]
     #[ignore = "requires explicitly installed ffmpeg/libx264/AAC on PATH"]
@@ -118,8 +182,10 @@ mod tests {
             frames: 4,
             fps_numerator: 24,
             fps_denominator: 1,
-            audio_sample_rate: 32000,
-            audio_sample_frames: 5400,
+            audio: Some(AudioTrackSpec {
+                sample_rate: 32000,
+                sample_frames: 5400,
+            }),
         };
         let rgb = host
             .allocate_zeroed(HostMemoryClass::Output, spec.rgb_bytes().unwrap())
@@ -163,7 +229,7 @@ mod tests {
             .try_admit(output.try_open_session().unwrap(), spec)
             .unwrap()
             .unwrap()
-            .start(rgb, pcm)
+            .start(rgb, Some(pcm))
             .unwrap()
             .wait()
             .await
@@ -172,7 +238,6 @@ mod tests {
         let mut expected = [0u8; 17];
         artifact.open().unwrap().read_exact(&mut expected).unwrap();
         let readers = Arc::new(tokio::sync::Semaphore::new(1));
-        let (_signal, closing) = tokio::sync::watch::channel(false);
         // Moves the only artifact into the HTTP reader, just as deleting a
         // completed registry record while its download is already active.
         let source = artifact.open().unwrap();
@@ -184,7 +249,6 @@ mod tests {
             readers.clone().acquire_owned().await.unwrap(),
             host.clone(),
             17,
-            closing,
         )
         .unwrap();
         assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp4");

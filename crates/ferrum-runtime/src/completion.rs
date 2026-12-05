@@ -457,6 +457,11 @@ impl<R: DeviceRuntime> ExecutionLane<R> {
         &self.runtime
     }
 
+    /// Whether this lane belongs to the exact runtime instance owning a component.
+    pub fn belongs_to_runtime(&self, runtime: &Arc<R>) -> bool {
+        Arc::ptr_eq(&self.runtime, runtime)
+    }
+
     pub(crate) fn runtime_arc(&self) -> &Arc<R> {
         &self.runtime
     }

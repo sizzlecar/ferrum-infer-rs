@@ -184,7 +184,7 @@ fn prepared_convolution_binds_owner_shape_policy_and_actual_selection() {
         Arc::new(CudaCudnnOwner {
             inner: Mutex::new(None),
             fingerprint: "test-owner".into(),
-            workspace_limit_bytes: 128,
+            workspace_limit_bytes: 32,
         })
     };
     let owner = make_owner();
@@ -192,12 +192,16 @@ fn prepared_convolution_binds_owner_shape_policy_and_actual_selection() {
     let selected = selected_algorithm();
     let fingerprint = convolution_fingerprint(owner.fingerprint(), shape, 128, selected);
     let prepared = PreparedConv {
+        workspace_limit_bytes: 128,
         owner: Arc::clone(&owner),
         shape: shape.into(),
         direction: ConvolutionDirection::Forward,
         selected,
         fingerprint: fingerprint.clone(),
     };
+    // The 64-byte algorithm fits the explicit 128-byte convolution limit,
+    // while the same owner retains its 32-byte default for other operations.
+    assert_eq!(owner.workspace_limit_bytes(), 32);
     assert_eq!(prepared.workspace_bytes(), 64);
     assert!(prepared
         .validate_invocation(&owner, shape, Some(&fingerprint))
@@ -367,6 +371,7 @@ fn transposed_prepared_identity_cannot_be_used_as_forward_or_with_another_owner(
     let forward_fingerprint = convolution_fingerprint(owner.fingerprint(), shape, 128, selected);
     assert_ne!(fingerprint, forward_fingerprint);
     let prepared = PreparedConv {
+        workspace_limit_bytes: 128,
         owner: owner.clone(),
         shape: shape.into(),
         direction,
@@ -399,6 +404,7 @@ fn transposed_prepared_identity_cannot_be_used_as_forward_or_with_another_owner(
         .validate_transposed_invocation(&owner, swapped, Some(&fingerprint))
         .is_err());
     let forward = PreparedConv {
+        workspace_limit_bytes: 128,
         owner: owner.clone(),
         shape: shape.into(),
         direction: ConvolutionDirection::Forward,

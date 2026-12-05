@@ -142,21 +142,6 @@ pub(super) fn prepared(
     )
 }
 
-pub(super) fn check(bytes: &[u8], expected: &[u16]) {
-    assert_eq!(bytes.len(), 2 * expected.len());
-    for (i, (bytes, &expected)) in bytes.chunks_exact(2).zip(expected).enumerate() {
-        let actual = u16::from_le_bytes([bytes[0], bytes[1]]);
-        if expected & 0x7fff > 0x7f80 {
-            assert!(
-                actual & 0x7fff > 0x7f80,
-                "channel norm[{i}] expected NaN, got {actual:04x}"
-            );
-        } else {
-            assert_eq!(actual, expected, "channel norm[{i}]");
-        }
-    }
-}
-
 #[test]
 fn old_tree_fixture_covers_nonassociativity_padding_ieee_and_nchw_batch_tail() {
     for channels in [96, 144, 288, 4096] {

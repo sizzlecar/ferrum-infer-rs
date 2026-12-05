@@ -3228,6 +3228,7 @@ fn idle_target_replacement_allocation_failure_keeps_old_frontier_and_releases_gr
             .state
             .lock()
             .unwrap()
+            .usage
             .claimed_bytes,
         state.resident_bytes
     );
@@ -4981,6 +4982,7 @@ fn multi_pool_nth_allocation_failure_has_zero_partial_publication() {
                 .state
                 .lock()
                 .unwrap()
+                .usage
                 .claimed_bytes,
             0
         );
@@ -5047,6 +5049,7 @@ fn publication_failure_withdraws_chunks_to_typed_quarantine() {
             .state
             .lock()
             .unwrap()
+            .usage
             .claimed_bytes,
         64
     );
@@ -6786,7 +6789,7 @@ fn maintenance_panic_cancels_pending_capacity_and_poison_closes_the_controller()
         .state
         .lock()
         .unwrap();
-    assert_eq!(account.claimed_bytes, 0);
+    assert_eq!(account.usage.claimed_bytes, 0);
     drop(account);
     assert!(harness
         .root

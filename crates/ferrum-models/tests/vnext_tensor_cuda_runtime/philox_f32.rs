@@ -112,10 +112,11 @@ fn execute_states(
     results
 }
 
-#[test]
-#[ignore = "requires CUDA; actual direct F32 cuRAND, native oracle and managed resource retirement"]
-fn managed_cuda_philox_direct_f32_has_native_mantissa_and_preserves_bf16_sequence() {
-    oracle::known_answers();
+fn cuda_fixture() -> (
+    Arc<CudaDeviceRuntime>,
+    OperationRuntimeRegistry<CudaDeviceRuntime>,
+    CapabilityCatalog,
+) {
     let runtime = Arc::new(
         CudaDeviceRuntime::new_tensor_eager(CudaTensorRuntimeConfig {
             device: cuda_tensor_runtime_config(0, id("device.cuda.0")).unwrap(),
@@ -156,6 +157,14 @@ fn managed_cuda_philox_direct_f32_has_native_mantissa_and_preserves_bf16_sequenc
     let catalog = registry
         .capability_catalog(descriptor.clone(), vec![engine])
         .unwrap();
+    (runtime, registry, catalog)
+}
+
+#[test]
+#[ignore = "requires CUDA; actual direct F32 cuRAND, native oracle and managed resource retirement"]
+fn managed_cuda_philox_direct_f32_has_native_mantissa_and_preserves_bf16_sequence() {
+    oracle::known_answers();
+    let (runtime, registry, catalog) = cuda_fixture();
     let geometry = CudaPhiloxDeviceGeometry::query(&runtime).unwrap();
     let first_round = u64::from(geometry.multiprocessors())
         * u64::from(geometry.max_threads_per_multiprocessor() / 256)
@@ -245,4 +254,110 @@ fn managed_cuda_philox_direct_f32_has_native_mantissa_and_preserves_bf16_sequenc
         assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
     }
     drop((catalog, registry, runtime));
+}
+
+#[test]
+#[ignore = "requires CUDA and FERRUM_TEST_LCM_CAPTURE with independent Torch generator offsets and samples"]
+fn managed_cuda_lcm_draws_match_captured_torch_generator() {
+    use ferrum_diffusion::{FlowMatchLcmSchedule, ModelSamplingSd3Shift};
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct Capture {
+        seed: u64,
+        lcm_noise: Vec<Case>,
+    }
+    #[derive(Deserialize)]
+    struct Case {
+        shape: [usize; 5],
+        draws: Vec<Draw>,
+    }
+    #[derive(Deserialize)]
+    struct Draw {
+        before: u64,
+        after: u64,
+        sample_bits: Vec<i32>,
+    }
+
+    let path = std::env::var_os("FERRUM_TEST_LCM_CAPTURE").expect("supply Torch LCM capture JSON");
+    let capture: Capture = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    assert!(!capture.lcm_noise.is_empty());
+    let (runtime, registry, catalog) = cuda_fixture();
+    let geometry = CudaPhiloxDeviceGeometry::query(&runtime).unwrap();
+    for case in capture.lcm_noise {
+        let [batch, channels, frames, height, width] = case.shape;
+        assert!(case.shape.iter().all(|&n| n > 0) && !case.draws.is_empty());
+        let count = case
+            .shape
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .unwrap();
+        let launch = geometry.launch_f32(count as u64).unwrap();
+        let mut sampler = FlowMatchLcmSchedule::simple(
+            ModelSamplingSd3Shift::new(5.0).unwrap(),
+            case.draws.len() + 1,
+        )
+        .unwrap()
+        .start(capture.seed, launch.offset_advance())
+        .unwrap();
+        let mut states = Vec::new();
+        for draw in &case.draws {
+            let step = sampler.current_step().unwrap();
+            let state = step.noise_state().unwrap();
+            assert_eq!(state.offset(), draw.before);
+            assert_eq!(state.offset() + launch.offset_advance(), draw.after);
+            states.push(state);
+            sampler.commit(step).unwrap();
+        }
+        assert!(sampler.current_step().unwrap().noise_state().is_none());
+        let capacity = count
+            .checked_mul(4)
+            .unwrap()
+            .checked_mul(states.len())
+            .unwrap();
+        let host = HostMemoryAccount::new(
+            HostMemoryLimits::new(
+                capacity + 16,
+                HostMemoryClassLimits {
+                    input_preprocess_bytes: 16,
+                    output_bytes: capacity,
+                    transfer_staging_bytes: 0,
+                    weight_backing_bytes: 0,
+                },
+            )
+            .unwrap(),
+        );
+        let outputs = execute_states(
+            &runtime,
+            &registry,
+            &catalog,
+            &host,
+            NormalNoisePrecision::F32,
+            count as u64,
+            &states,
+        );
+        let mut exact = 0;
+        let mut max_abs = 0.0_f32;
+        for (draw, output) in case.draws.iter().zip(outputs) {
+            assert_eq!(draw.sample_bits.len(), frames);
+            for (frame, &bits) in draw.sample_bits.iter().enumerate() {
+                let offset = frame * height * width * 4;
+                let actual =
+                    f32::from_le_bytes(output.bytes()[offset..offset + 4].try_into().unwrap());
+                let expected = f32::from_bits(bits as u32);
+                let error = (actual - expected).abs();
+                assert!(
+                    error <= 2e-5 * (1.0 + expected.abs()),
+                    "shape={:?} offset={} frame={frame} actual={actual} expected={expected}",
+                    case.shape,
+                    draw.before
+                );
+                max_abs = max_abs.max(error);
+                exact += usize::from(actual.to_bits() == expected.to_bits());
+            }
+        }
+        println!("shape={batch}x{channels}x{frames}x{height}x{width} draws={} advance={} blocks={} exact={exact}/{} max_abs={max_abs}",
+            states.len(), launch.offset_advance(), launch.blocks(), frames * states.len());
+        assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    }
 }

@@ -1,6 +1,7 @@
 use super::*;
 use ferrum_runtime::{
-    ElementType, ManagedHostTensor, ProgramValueId, ResolvedTensorLayout, ResolvedTensorSpec,
+    ElementType, HostMemoryAccount, HostMemoryClass, ManagedHostTensor, ProgramValueId,
+    ResolvedTensorLayout, ResolvedTensorSpec,
 };
 use half::bf16;
 use serde::Deserialize;
@@ -212,10 +213,10 @@ impl QwenImage21ImageProcessor {
         limits: ImageInputLimits,
     ) -> ImageInputResult<QwenImage21ConditionInputs> {
         image.validate_parent(host)?;
-        let (width, height) = Self::condition_dimensions(image.width, image.height)?;
+        let (width, height) = Self::condition_dimensions(image.width(), image.height())?;
         // Resize before white compositing. RGBA resampling preserves the
         // premultiplied-alpha roundings; VAE retains all four channels.
-        let resized = resize::lanczos(host, image, width, height, limits)?;
+        let resized = crate::image_input::lanczos(host, image, width, height, limits)?;
         self.prepare_resized(host, &resized)
     }
 
@@ -283,7 +284,7 @@ impl QwenImage21ImageProcessor {
         image: &ManagedRgba8Image,
     ) -> ImageInputResult<QwenImage21ConditionInputs> {
         image.validate_parent(host)?;
-        let width = image.width as usize;
+        let width = image.width() as usize;
         let ConditionLayout {
             pixels,
             gh,
@@ -292,9 +293,14 @@ impl QwenImage21ImageProcessor {
             columns,
             patch_bytes,
             vae_bytes,
-        } = self.condition_layout(image.width, image.height)?;
+        } = self.condition_layout(image.width(), image.height())?;
         let patch_spec = tensor_spec(vec![rows as u64, columns as u64])?;
-        let vae_spec = tensor_spec(vec![1, 4, u64::from(image.height), u64::from(image.width)])?;
+        let vae_spec = tensor_spec(vec![
+            1,
+            4,
+            u64::from(image.height()),
+            u64::from(image.width()),
+        ])?;
         let mut reservations = host
             .reserve_many(&[
                 (HostMemoryClass::InputPreprocess, patch_bytes),
@@ -303,7 +309,7 @@ impl QwenImage21ImageProcessor {
             .into_iter();
         let mut patches = reservations.next().unwrap().allocate_zeroed()?;
         let mut vae = reservations.next().unwrap().allocate_zeroed()?;
-        let rgba = image.bytes.bytes();
+        let rgba = image.bytes().bytes();
         // Vision rows: block_y, block_x, merge_y, merge_x. Columns:
         // channel, repeated temporal frame, patch_y, patch_x.
         for row in 0..rows {
@@ -344,8 +350,8 @@ impl QwenImage21ImageProcessor {
             patches,
             vae,
             grid: [1, gh as u64, gw as u64],
-            width: image.width,
-            height: image.height,
+            width: image.width(),
+            height: image.height(),
         })
     }
 }

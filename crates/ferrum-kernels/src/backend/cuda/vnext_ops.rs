@@ -129,6 +129,8 @@ pub use tensor_dense_bf16::{
     NUMERICAL_PROFILE_ID as CUDA_DENSE_BF16_NUMERICAL_PROFILE_ID,
     NUMERICAL_PROFILE_IDENTITY as CUDA_DENSE_BF16_NUMERICAL_PROFILE_IDENTITY,
 };
+#[cfg(feature = "cuda-layer-norm-f32-affine-bf16-io")]
+pub use tensor_silu::cuda_vnext_layer_norm_f32_affine_bf16_io_provider;
 pub use tensor_silu::{
     channelwise_f32_numerical_profile, cnn_f32_numerical_profile, cuda_vnext_cnn_f32_providers,
     cuda_vnext_cnn_f32_providers_with_fused_f32, cuda_vnext_cnn_f32_providers_with_native_options,
@@ -140,6 +142,8 @@ pub use tensor_silu::{
     ADDCMUL_NUMERICAL_PROFILE_ID as CUDA_ADDCMUL_BF16_NUMERICAL_PROFILE_ID,
     ATTENTION_NUMERICAL_IDENTITY as CUDA_STRUCTURED_ATTENTION_BF16_NUMERICAL_PROFILE_IDENTITY,
     ATTENTION_NUMERICAL_PROFILE_ID as CUDA_STRUCTURED_ATTENTION_BF16_NUMERICAL_PROFILE_ID,
+    AXIAL_ROPE_NUMERICAL_IDENTITY as CUDA_AXIAL_ADJACENT_ROPE_BF16_NUMERICAL_PROFILE_IDENTITY,
+    AXIAL_ROPE_NUMERICAL_PROFILE_ID as CUDA_AXIAL_ADJACENT_ROPE_BF16_NUMERICAL_PROFILE_ID,
     BATCHED_F32_NUMERICAL_PROFILE_ID as CUDA_BATCHED_F32_NUMERICAL_PROFILE_ID,
     BATCHED_ROW_CONCAT_PROFILE_ID as CUDA_BATCHED_ROW_CONCAT_BF16_NUMERICAL_PROFILE_ID,
     BATCHED_SUFFIX_APPEND_F32_PROFILE_ID as CUDA_BATCHED_SUFFIX_APPEND_F32_NUMERICAL_PROFILE_ID,
@@ -219,6 +223,10 @@ pub use tensor_silu::{
     TRANSPORT_NUMERICAL_IDENTITY as CUDA_TRANSPORT_BF16_NUMERICAL_PROFILE_IDENTITY,
     UNIT_HEAD_RMS_PARTIAL_ROPE_F32_PROFILE_ID as CUDA_UNIT_HEAD_RMS_PARTIAL_ROPE_F32_NUMERICAL_PROFILE_ID,
     ZERO_CENTERED_RMS_NORM_PROFILE_ID as CUDA_ZERO_CENTERED_RMS_NORM_BF16_NUMERICAL_PROFILE_ID,
+};
+pub use tensor_silu::{
+    cuda_vnext_cutlass_spatial_bf16_provider, cuda_vnext_sage_dense_provider,
+    cuda_vnext_sage_dense_shared_prefix_provider, CudaSageDenseConfig,
 };
 
 const TOKEN_EMBEDDING_PROVIDER_ID: &str = "provider.cuda.token_embedding.f16";
@@ -489,6 +497,8 @@ pub fn cuda_tensor_runtime_config(
         CapabilityId::new(ferrum_runtime::ROW_SOFTMAX_RANK4_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::PACK_HEAD_AXIS_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::PACK_HEAD_AXIS_F32_TO_BF16_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::COMFY_PACK_ROWS_CAPABILITY)?,
+        CapabilityId::new(ferrum_runtime::COMFY_UNPACK_ROWS_CAPABILITY)?,
         CapabilityId::new(ferrum_runtime::HEAD_FP8_ROUNDTRIP_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::INDEXED_HEAD_FP8_ROUNDTRIP_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::MASKED_TILE_MEAN_BF16_F32_CAPABILITY_ID)?,
@@ -505,11 +515,15 @@ pub fn cuda_tensor_runtime_config(
         CapabilityId::new(ferrum_runtime::GELU_TANH_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::GELU_ERF_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::PATCH_PROJECTION_F32_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::BYTE_LOOKUP_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::RESHAPE_COPY_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::ROW_SCATTER_REPLACE_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::ROW_SCATTER_ADD_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::COMFY_CONVROT_W4A8_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::COMFY_CONVROT_W8A8_BF16_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::COMFY_CONVROT_W8A8_BIAS_BF16_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::COMFY_CONVROT_W8A8_F32_INPUT_BIAS_BF16_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::COMFY_CONVROT_W4A8_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::COMFY_CONVROT_W8A8_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::COMFY_CONVROT_INT8_EMBEDDING_F32_CAPABILITY_ID)?,
@@ -542,9 +556,11 @@ pub fn cuda_tensor_runtime_config(
         CapabilityId::new(ferrum_runtime::LAYER_NORM_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::HEAD_RMS_NORM_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::ADJACENT_ROPE_BF16_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::AXIAL_ADJACENT_ROPE_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::STRUCTURED_ATTENTION_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::STRUCTURED_ATTENTION_FUSED_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::CROSS_ATTENTION_FUSED_BF16_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::SHARED_PREFIX_ATTENTION_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::ZERO_CENTERED_RMS_NORM_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::GELU_TANH_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::ROW_GATHER_BF16_CAPABILITY_ID)?,
@@ -554,6 +570,8 @@ pub fn cuda_tensor_runtime_config(
         CapabilityId::new(ferrum_runtime::SPLIT_LEADING_BATCH_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::LeadingBatchBf16Kind::Merge.view_capability_id())?,
         CapabilityId::new(ferrum_runtime::LeadingBatchBf16Kind::Split.view_capability_id())?,
+        CapabilityId::new(ferrum_runtime::NCHW_TO_PLANE_ROWS_BF16_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::PLANE_ROWS_TO_NCHW_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::BATCHED_ROW_CONCAT_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::PLAIN_RESIDUAL_ADD_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::HALF_SPLIT_ROPE_BF16_CAPABILITY_ID)?,
@@ -565,6 +583,7 @@ pub fn cuda_tensor_runtime_config(
         CapabilityId::new(ferrum_runtime::STRUCTURED_GQA_ATTENTION_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::STRUCTURED_GQA_ATTENTION_FUSED_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::STRUCTURED_GQA_ATTENTION_F32_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::RELATIVE_BIAS_GQA_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::CONV2D_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::CHANNEL_L2_NORM_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::CHANNEL_L2_NORM_IMAGE_BF16_CAPABILITY_ID)?,
@@ -605,6 +624,20 @@ pub fn cuda_tensor_runtime_config_enable_cutlass_fused_f32(
         native.as_bytes(),
     ]);
     Ok(())
+}
+
+/// The compiled CUTLASS unit provides the biased BF16 ABI and binds the two
+/// source-matched providers used by the Wan MLP and attention projections.
+pub fn cuda_cutlass_int8_fused_output_has_bias() -> bool {
+    cfg!(all(
+        feature = "cuda-cutlass-int8-fused-output",
+        ferrum_native_int8_output_bias
+    )) && [
+        ferrum_runtime::COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID,
+        ferrum_runtime::COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID,
+    ]
+    .into_iter()
+    .all(crate::native_ops::cutlass_int8_fused_output::compiled_binding_matches)
 }
 
 /// Enable ConvRot's separately locked fused INT8 output implementation. The
@@ -915,7 +948,11 @@ pub fn cuda_vnext_tensor_providers_with_cudnn(
     tensor_silu::providers_with_cudnn(runtime, config, selected)
 }
 
-pub use tensor_silu::CudaCudnnOperation;
+pub use tensor_silu::{
+    cuda_vnext_providers_with_conv_workspaces, cuda_vnext_providers_with_policies,
+    cuda_vnext_providers_with_spatial_alternatives, CudaCudnnOperation, CudaTensorProviderPolicies,
+    CudaTensorProviders,
+};
 /// Select original convolution and attention providers for multiple phases
 /// sharing one tensor module, cuDNN owner and optional bounded SDPA cache.
 /// Register only the explicitly selected contracts. Vendor segmented attention
@@ -928,7 +965,34 @@ pub fn cuda_vnext_tensor_providers_with_cudnn_selection<'a>(
     vendor: &[CudaCudnnOperation],
     selected: &[CudaTensorOperation],
 ) -> Result<Vec<Box<dyn OperationProvider<CudaDeviceRuntime>>>, CudaDeviceRuntimeError> {
-    tensor_silu::providers_with_cudnn_selection(runtime, config.into(), policy, vendor, selected)
+    tensor_silu::providers_with_cudnn_selection(
+        runtime,
+        config.into(),
+        policy,
+        vendor,
+        selected,
+        None,
+    )
+}
+
+/// Use the pinned CUTLASS BF16 output epilogue for the selected ConvRot projections,
+/// sharing the original tensor module and cuDNN owner with the other operators.
+pub fn cuda_vnext_tensor_providers_with_cudnn_and_fused_convrot<'a>(
+    runtime: &CudaDeviceRuntime,
+    config: impl Into<super::vnext_runtime::CudnnLibrarySelection<'a>>,
+    policy: Option<super::vnext_runtime::CudnnSdpaPlanPolicy>,
+    vendor: &[CudaCudnnOperation],
+    selected: &[CudaTensorOperation],
+    convrot: Option<&CudaConvRotFusedOutputConfig>,
+) -> Result<Vec<Box<dyn OperationProvider<CudaDeviceRuntime>>>, CudaDeviceRuntimeError> {
+    tensor_silu::providers_with_cudnn_selection(
+        runtime,
+        config.into(),
+        policy,
+        vendor,
+        selected,
+        convrot,
+    )
 }
 
 /// Opt-in segmented cuDNN SDPA alongside the selected native operations and

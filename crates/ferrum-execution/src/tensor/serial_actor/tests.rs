@@ -124,8 +124,11 @@ impl DeviceRuntime for Runtime {
 
 #[test]
 fn successful_calls_keep_one_lane_until_its_last_owner_retires() {
+    let foreign = runtime();
     let runtime = runtime();
     let mut actor = TensorSerialActor::new(runtime.clone()).unwrap();
+    assert!(actor.belongs_to_runtime(&runtime));
+    assert!(!actor.belongs_to_runtime(&foreign));
     assert!(!actor.is_failed());
     let first = actor.execute(|lane| Ok(lane.id())).unwrap();
     let retained = actor.execute(|lane| Ok(lane.clone())).unwrap();

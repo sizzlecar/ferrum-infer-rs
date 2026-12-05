@@ -52,7 +52,9 @@ pub use run::execute_run_source;
 pub use run::{execute_run_source_with_image, execute_run_source_with_images};
 pub use serve::execute_serve;
 pub use serve::execute_serve_source;
+#[cfg(test)]
 pub(crate) use serve::execute_serve_source_with_api_key;
+pub(crate) use serve::execute_serve_source_with_storage;
 
 use clap::{parser::ValueSource, ArgMatches, Args};
 use std::{fmt, path::PathBuf};
@@ -184,8 +186,9 @@ pub struct ImageRunArgs {
     /// PNG or MP4 destination, created exclusively. Required for media generation.
     #[arg(long, value_name = "FILE")]
     pub output: Option<PathBuf>,
-    /// Ordered RGB/RGBA PNG inputs. Repeat --image for additional references.
-    #[arg(long, value_name = "PNG")]
+    /// Ordered reference images. Video accepts PNG, JPEG or WebP.
+    /// Image editing accepts 8-bit RGB/RGBA PNG.
+    #[arg(long, value_name = "FILE")]
     pub image: Vec<PathBuf>,
     /// Image width in pixels (image default: 512; never rounded).
     #[arg(long)]

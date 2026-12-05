@@ -4,6 +4,8 @@
 //! that are shared across the entire Ferrum ecosystem. It is designed to be lightweight
 //! and dependency-free to avoid circular dependencies.
 
+pub mod video_attention;
+pub use video_attention::{SpatialAttentionProfile, WanAttentionProfile};
 pub mod auto_config;
 pub mod backend_context;
 pub mod benchmark_correlation;

@@ -1,0 +1,123 @@
+{
+  "architecture": "wan_animate_2",
+  "model": "wan-animate-2",
+  "source": {
+    "diffusion_model": "/opt/ferrum/models/diffusion_models/wan_animate_2_distill_int8_convrot.safetensors",
+    "text_encoder": "/opt/ferrum/models/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+    "clip_vision": "/opt/ferrum/models/clip_vision/clip_vision_h.safetensors",
+    "vae": "/opt/ferrum/models/vae/Wan2_1_VAE_bf16.safetensors"
+  },
+  "inference": {
+    "attention": "bf16_sdpa",
+    "sampling": {
+      "steps": 10,
+      "shift": 5.0
+    },
+    "pose_cache": {
+      "store": "gpu",
+      "dtype": "int8_convrot",
+      "capacity_bytes": 7516192768
+    },
+    "feed_forward_chunk_rows": null,
+    "retain_dit_between_requests": true
+  },
+  "geometry_profiles": [
+    {
+      "width": 1024,
+      "rotary_frequency_layout": "per_axis",
+      "retain_projected_context": true,
+      "vae_convolution_workspace_bytes": 2147483648,
+      "vae_spatial_attention": "cublas_f32",
+      "reuse_worker_for_vae_encode": true,
+      "neutral_motion_cache_bytes": 33554432,
+      "reuse_worker_for_vae_decode": true,
+      "height": 576,
+      "num_frames": 121,
+      "context_window": {
+        "length": 9,
+        "overlap": 3
+      },
+      "pose_cache": {
+        "store": "cpu",
+        "dtype": "int8_convrot",
+        "readback_layout": "window",
+        "capacity_bytes": 21474836480
+      },
+      "retain_dit_between_requests": false
+    },
+    {
+      "width": 480,
+      "height": 832,
+      "num_frames": 121,
+      "context_window": {
+        "length": 21,
+        "overlap": 8
+      },
+      "pose_cache": {
+        "store": "cpu",
+        "dtype": "int8_convrot",
+        "capacity_bytes": 13958643712
+      },
+      "retain_dit_between_requests": false
+    },
+    {
+      "width": 480,
+      "height": 832,
+      "num_frames": 81,
+      "neutral_motion_cache_bytes": 33554432,
+      "vae_decode_convolution_workspace_bytes": 2147483648,
+      "vae_decode_spatial_attention": "cublas_f32",
+      "pose_cache": {
+        "store": "gpu",
+        "dtype": "int8_convrot",
+        "forward_residual": true,
+        "capacity_bytes": 7516192768
+      },
+      "retain_dit_between_requests": true
+    }
+  ],
+  "cuda": {
+    "device": 0,
+    "host_bytes": 30064771072,
+    "device_bytes": 31138512896,
+    "bootstrap_bytes": 402653184,
+    "stream_bytes": 16777216,
+    "maximum_commands_per_submission": 32768,
+    "staging_bytes": 16777216,
+    "native_bytes": 67108864,
+    "cudnn_opaque_bytes": 268435456,
+    "workspace_bytes": 536870912,
+    "plan_cache_bytes": 268435456,
+    "maximum_native_plans": 128,
+    "maximum_native_bindings": 1024,
+    "execution_order": "serial",
+    "minimum_pinned_weight_upload_bytes": 8388608
+  },
+  "serving": {
+    "batching": "auto",
+    "maximum_pending": 8,
+    "maximum_pending_bytes": 268435456,
+    "max_num_seqs": 1,
+    "request_batch_max_wait_ms": 0,
+    "maximum_prompt_bytes": 65536,
+    "upload_idle_timeout_seconds": 30,
+    "upload_timeout_seconds": 300
+  },
+  "input": {
+    "threads": 2,
+    "timeout_seconds": 300
+  },
+  "output": {
+    "directory": "/var/tmp/ferrum-wan-video",
+    "maximum_jobs": 16,
+    "maximum_retained_jobs": 128,
+    "maximum_retained_bytes": 8589934592,
+    "retention_seconds": 86400,
+    "maximum_spool_bytes": 2147483648,
+    "maximum_encoded_bytes": 134217728,
+    "threads": 15,
+    "timeout_seconds": 600,
+    "crf": 23,
+    "speed": "ultrafast"
+  }
+}

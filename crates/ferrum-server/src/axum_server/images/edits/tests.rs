@@ -114,9 +114,14 @@ async fn ordered_image_array_fields_respect_backend_count_and_release_every_ingr
             (names[0], first.as_slice(), true),
             (names[1], second.as_slice(), true),
         ];
-        let (_, images) = parse_images(multipart(wire(&fields)).await, &host, 2)
-            .await
-            .unwrap();
+        let (_, images) = parse_images(
+            multipart(wire(&fields)).await,
+            &host,
+            2,
+            &MediaUrlPolicy::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(images.len(), 2);
         assert_eq!(images[0].bytes(), first);
         assert_eq!(images[1].bytes(), second);
@@ -125,9 +130,14 @@ async fn ordered_image_array_fields_respect_backend_count_and_release_every_ingr
             .all(|image| host.owns(image) && image.class() == HostMemoryClass::InputPreprocess));
         drop(images);
         assert_eq!(host.usage().unwrap().committed_bytes(), 0);
-        assert!(parse_images(multipart(wire(&fields)).await, &host, 1)
-            .await
-            .is_err());
+        assert!(parse_images(
+            multipart(wire(&fields)).await,
+            &host,
+            1,
+            &MediaUrlPolicy::default()
+        )
+        .await
+        .is_err());
         assert_eq!(host.usage().unwrap().committed_bytes(), 0);
     }
     let fields = [
@@ -137,9 +147,14 @@ async fn ordered_image_array_fields_respect_backend_count_and_release_every_ingr
         ("image[]", second.as_slice(), true),
         ("prompt", b"duplicate".as_slice(), false),
     ];
-    assert!(parse_images(multipart(wire(&fields)).await, &host, 8)
-        .await
-        .is_err());
+    assert!(parse_images(
+        multipart(wire(&fields)).await,
+        &host,
+        8,
+        &MediaUrlPolicy::default()
+    )
+    .await
+    .is_err());
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
     for count in [8, 10] {
         let payloads: Vec<_> = (0..count)
@@ -155,18 +170,28 @@ async fn ordered_image_array_fields_respect_backend_count_and_release_every_ingr
                 .map(|bytes| ("image[]", bytes.as_slice(), true)),
         );
         let body = wire(&fields);
-        let (_, images) = parse_images(multipart(body.clone()).await, &host, count)
-            .await
-            .unwrap();
+        let (_, images) = parse_images(
+            multipart(body.clone()).await,
+            &host,
+            count,
+            &MediaUrlPolicy::default(),
+        )
+        .await
+        .unwrap();
         assert!(images
             .iter()
             .zip(&payloads)
             .all(|(image, bytes)| image.bytes() == bytes));
         assert_eq!(images.len(), count);
         drop(images);
-        assert!(parse_images(multipart(body).await, &host, count - 1)
-            .await
-            .is_err());
+        assert!(parse_images(
+            multipart(body).await,
+            &host,
+            count - 1,
+            &MediaUrlPolicy::default()
+        )
+        .await
+        .is_err());
         assert_eq!(host.usage().unwrap().committed_bytes(), 0);
         assert!(
             edit_body_limit(count)
@@ -684,5 +709,35 @@ async fn two_k_png_round_trip_and_invalid_inputs_use_the_actual_router() {
     }
     images.shutdown().await.unwrap();
     assert!(!images.take_shutdown().await.unwrap().has_failure());
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[tokio::test]
+async fn url_form_part_and_uploaded_png_preserve_picture_order() {
+    use axum::{routing::get, Router};
+    let remote = b"\x89PNG\r\n\x1a\nremote";
+    let base = media_url::tests::serve(
+        Router::new().route("/bucket/reference", get(|| async { remote.as_slice() })),
+    )
+    .await;
+    let policy = MediaUrlPolicy::default()
+        .with_trusted_endpoint(&base.join("bucket").unwrap())
+        .unwrap();
+    let url = base.join("bucket/reference").unwrap();
+    let file = b"\x89PNG\r\n\x1a\nfile";
+    let host = account(32 * 1024);
+    let body = wire(&[
+        ("image[]", url.as_str().as_bytes(), false),
+        ("image[]", file, true),
+        ("prompt", b"combine", false),
+        ("model", b"image", false),
+    ]);
+    let (_, images) = parse_images(multipart(body).await, &host, 2, &policy)
+        .await
+        .unwrap();
+    assert_eq!(images[0].bytes(), remote);
+    assert_eq!(images[1].bytes(), file);
+    assert!(images.iter().all(|image| host.owns(image)));
+    drop(images);
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }

@@ -531,3 +531,46 @@ fn poisoned_account_fails_closed_including_after_existing_owner_drops() {
         Err(HostMemoryError::Poisoned)
     ));
 }
+
+#[test]
+fn explicit_native_retirement_retains_bytes_until_unique_and_confirmed() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct Registration {
+        releasable: Arc<AtomicBool>,
+        attempts: Arc<AtomicUsize>,
+    }
+    // SAFETY: this test registration never accesses memory and confirms
+    // release only after its owner marks the simulated native operation done.
+    unsafe impl NativeHostMemoryRegistration for Registration {
+        fn release(&mut self) -> bool {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            self.releasable.load(Ordering::SeqCst)
+        }
+    }
+    let a = account(1024);
+    let owner = a
+        .allocate_zeroed(HostMemoryClass::Output, 64)
+        .unwrap()
+        .freeze();
+    let releasable = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    owner
+        .try_register_native(3, |_, _| {
+            Ok::<_, ()>(Registration {
+                releasable: releasable.clone(),
+                attempts: attempts.clone(),
+            })
+        })
+        .unwrap();
+    let retained = owner.slice(0..1).unwrap();
+    let owner = owner.try_retire_native().unwrap_err();
+    assert_eq!(attempts.load(Ordering::SeqCst), 0);
+    drop(retained);
+    let owner = owner.try_retire_native().unwrap_err();
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(a.usage().unwrap().allocated_bytes(), owner.backing_bytes());
+    releasable.store(true, Ordering::SeqCst);
+    owner.try_retire_native().unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(a.usage().unwrap().allocated_bytes(), 0);
+}

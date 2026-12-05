@@ -22,6 +22,10 @@ pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_UPSTREAM_Q6_F16: u32 = 9;
 pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W4A8: u32 = 10;
 /// Already-rotated signed INT8 weights with per-output [N,1] F32 scales.
 pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8: u32 = 11;
+/// Scaled W8 accumulator plus BF16 channel bias, added in F32 before output rounding.
+pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8_BIAS: u32 = 17;
+pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8_F32_INPUT_BIAS: u32 = 18;
+pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_GELU_TANH_W8A8_BIAS: u32 = 19;
 /// Gate|up BF16 -> F32 SwiGLU -> H256 -> BF16/A8, canonical W4 weights.
 pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_SWIGLU_F32_W4A8: u32 = 12;
 /// The same F32 SwiGLU activation with canonical rotated signed INT8 weights.
@@ -32,6 +36,9 @@ pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W4A8_F32: u32 = 14;
 pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8_F32: u32 = 15;
 /// Selected I8 rows, F32 scale/H256, explicit source dtype boundary -> F32.
 pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_INT8_EMBEDDING_F32: u32 = 16;
+
+/// Dense noncausal INT8/I32 QK, tile-wise F16 PV and FP32 online softmax.
+pub const NUMERICAL_ARITHMETIC_SCHEMA_VERSION_SAGE_DENSE_ATTENTION_BF16: u32 = 20;
 
 /// The layout's source compute dtype, independent of serialized I8 codes and
 /// the F32 result consumed by the transformer. There is no implicit default.
@@ -138,6 +145,10 @@ pub enum FloatingStorageRounding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "stage", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NumericalArithmeticStage {
+    /// SageAttention 1.0.6 with smooth_k=false: per-head Q128/K64 absmax
+    /// INT8 with ties away; I32 dot; FP32 block scales, max/exp2/sum;
+    /// FP16 P/V product per 64 keys; FP32 rescaling and BF16 final store.
+    SageDenseAttentionInt8QkF16PvBf16 {},
     /// Closed semantics of `operation.comfy_convrot_codebook_w4a8.bf16` v1:
     /// regular H4^4 with FP32 1/2-scaled stages; scale=max(min(amax,BF16_MAX)
     /// *RN32(1/127),1e-30); RNE(B(B(x)/B(scale))) clipped to [-128,127];
@@ -149,6 +160,13 @@ pub enum NumericalArithmeticStage {
     /// W4A8, but consumes canonical I8[N,K] directly, including -128, with
     /// F32 scales [N,1]. No codebook, decoding, bias or broadcasting.
     ComfyConvRotW8A8Projection {},
+    /// The same scaled F32 accumulator, RN32(+ BF16 channel bias), then BF16 RNE.
+    ComfyConvRotW8A8BiasProjection {},
+    /// F32 activation through H256 with the BF16 quantizer and biased BF16 epilogue.
+    ComfyConvRotW8A8F32InputBiasProjection {},
+    /// BF16 X to the source FP32 tanh-GELU inside H256, followed by BF16/A8,
+    /// I32 dot, FP32 row and channel scaling plus BF16 bias, then BF16 store.
+    ComfyConvRotGeluTanhW8A8BiasProjection {},
     /// Gate|up BF16[M,2K] -> RN32(gate / RN32(1+exp_f32(-gate))) ->
     /// RN32(*up), with no intermediate BF16 conversion. Then the closed W4
     /// H256/A8/INT32/epilogue boundaries above. Exponential implementation is
@@ -226,6 +244,13 @@ pub enum NumericalArithmeticStage {
 }
 
 impl StagedNumericalArithmetic {
+    pub fn sage_dense_attention_bf16() -> Self {
+        Self {
+            schema_version: NUMERICAL_ARITHMETIC_SCHEMA_VERSION_SAGE_DENSE_ATTENTION_BF16,
+            stages: vec![NumericalArithmeticStage::SageDenseAttentionInt8QkF16PvBf16 {}],
+        }
+    }
+
     pub fn comfy_convrot_int8_embedding_f32(
         dequantized_dtype: ComfyEmbeddingDequantizedDtype,
     ) -> Self {
@@ -262,6 +287,25 @@ impl StagedNumericalArithmetic {
         }
     }
 
+    pub fn comfy_convrot_gelu_tanh_w8a8_bias_bf16() -> Self {
+        Self {
+            schema_version: NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_GELU_TANH_W8A8_BIAS,
+            stages: vec![NumericalArithmeticStage::ComfyConvRotGeluTanhW8A8BiasProjection {}],
+        }
+    }
+    pub fn comfy_convrot_w8a8_f32_input_bias_bf16() -> Self {
+        Self {
+            schema_version: NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8_F32_INPUT_BIAS,
+            stages: vec![NumericalArithmeticStage::ComfyConvRotW8A8F32InputBiasProjection {}],
+        }
+    }
+    pub fn comfy_convrot_w8a8_bias_bf16() -> Self {
+        Self {
+            schema_version: NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8_BIAS,
+            stages: vec![NumericalArithmeticStage::ComfyConvRotW8A8BiasProjection {}],
+        }
+    }
+
     pub fn comfy_convrot_w8a8_bf16() -> Self {
         Self {
             schema_version: NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8,
@@ -286,8 +330,12 @@ impl StagedNumericalArithmetic {
                 | NumericalArithmeticStage::ComfyConvRotW8A8F32Projection {},
             ) => Some(ElementType::F32),
             Some(
-                NumericalArithmeticStage::ComfyConvRotW4A8Projection {}
+                NumericalArithmeticStage::SageDenseAttentionInt8QkF16PvBf16 {}
+                | NumericalArithmeticStage::ComfyConvRotW4A8Projection {}
                 | NumericalArithmeticStage::ComfyConvRotW8A8Projection {}
+                | NumericalArithmeticStage::ComfyConvRotW8A8BiasProjection {}
+                | NumericalArithmeticStage::ComfyConvRotW8A8F32InputBiasProjection {}
+                | NumericalArithmeticStage::ComfyConvRotGeluTanhW8A8BiasProjection {}
                 | NumericalArithmeticStage::ComfyConvRotSwiGluF32W4A8Projection {}
                 | NumericalArithmeticStage::ComfyConvRotSwiGluF32W8A8Projection {},
             ) => Some(ElementType::Bf16),
@@ -307,6 +355,13 @@ impl StagedNumericalArithmetic {
     /// Family registration still has to reproduce this declaration; operation
     /// and provider versions must implement it before any plan can execute it.
     pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version == NUMERICAL_ARITHMETIC_SCHEMA_VERSION_SAGE_DENSE_ATTENTION_BF16 {
+            return match self.stages.as_slice() {
+                [NumericalArithmeticStage::SageDenseAttentionInt8QkF16PvBf16 {}] => Ok(()),
+                _ => Err("dense SageAttention schema requires its INT8 QK/F16 PV pipeline".into()),
+            };
+        }
+
         if self.schema_version
             == NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_INT8_EMBEDDING_F32
         {
@@ -340,6 +395,36 @@ impl StagedNumericalArithmetic {
             return match self.stages.as_slice() {
                 [NumericalArithmeticStage::ComfyConvRotSwiGluF32W8A8Projection {}] => Ok(()),
                 _ => Err("F32 SwiGLU ConvRot W8A8 schema requires exactly its closed activation/projection policy".into()),
+            };
+        }
+        if self.schema_version
+            == NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_GELU_TANH_W8A8_BIAS
+        {
+            return match self.stages.as_slice() {
+                [NumericalArithmeticStage::ComfyConvRotGeluTanhW8A8BiasProjection {}] => Ok(()),
+                _ => Err(
+                    "GELU W8 ConvRot requires its explicitly activated biased projection".into(),
+                ),
+            };
+        }
+        if self.schema_version
+            == NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8_F32_INPUT_BIAS
+        {
+            return match self.stages.as_slice() {
+                [NumericalArithmeticStage::ComfyConvRotW8A8F32InputBiasProjection {}] => Ok(()),
+                _ => Err(
+                    "mixed F32-input/BF16-quantizer W8 requires its biased projection policy"
+                        .into(),
+                ),
+            };
+        }
+        if self.schema_version == NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8_BIAS {
+            return match self.stages.as_slice() {
+                [NumericalArithmeticStage::ComfyConvRotW8A8BiasProjection {}] => Ok(()),
+                _ => Err(
+                    "biased W8 ConvRot requires one projection with F32 channel-bias addition"
+                        .into(),
+                ),
             };
         }
         if self.schema_version == NUMERICAL_ARITHMETIC_SCHEMA_VERSION_COMFY_CONVROT_W8A8 {
@@ -498,6 +583,14 @@ impl StagedNumericalArithmetic {
 #[cfg(test)]
 mod comfy_tests {
     use super::*;
+    #[test]
+    fn sage_precision_is_distinct_from_floating_and_projection_profiles() {
+        let mut profile = StagedNumericalArithmetic::sage_dense_attention_bf16();
+        profile.validate().unwrap();
+        assert_eq!(profile.output_type(), Some(ElementType::Bf16));
+        profile.stages = StagedNumericalArithmetic::comfy_convrot_w8a8_bf16().stages;
+        assert!(profile.validate().is_err());
+    }
     #[test]
     fn comfy_convrot_schema_is_closed_and_cannot_replace_legacy_stages() {
         for policy in [

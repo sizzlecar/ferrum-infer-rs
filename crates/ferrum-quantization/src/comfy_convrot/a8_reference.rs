@@ -44,7 +44,7 @@ impl ComfyQuantizedMatrix<'_> {
     }
     /// Online regular ConvRot, dynamic per-row A8, exact INT32 dot product,
     /// then RN32(acc * row_scale), RN32(* channel_scale), BF16 RNE.
-    /// Bias/correction and stochastic activation rounding are not supported.
+    /// This entrypoint retains the bias-free numerical contract.
     /// The returned intermediate values allow kernel qualification to isolate
     /// activation quantization from integer GEMM and output rounding.
     pub fn linear_bf16_a8_reference(
@@ -52,6 +52,25 @@ impl ComfyQuantizedMatrix<'_> {
         activation: &[u16],
         rows: usize,
     ) -> Result<ComfyA8Bf16Reference> {
+        self.linear_bf16_a8_with_bias_reference(activation, rows, None)
+    }
+
+    /// W8 supports a BF16 bias per output channel. Add it to the scaled
+    /// F32 accumulator before the single final BF16 rounding.
+    pub fn linear_bf16_a8_with_bias_reference(
+        &self,
+        activation: &[u16],
+        rows: usize,
+        bias: Option<&[u16]>,
+    ) -> Result<ComfyA8Bf16Reference> {
+        if let Some(bias) = bias {
+            if !matches!(self.components, ComfyQuantizationComponents::Int8 { .. })
+                || bias.len() != self.rows
+                || bias.iter().any(|bits| !bf16::from_bits(*bits).is_finite())
+            {
+                return Err(invalid("W8 bias must be finite BF16 [N]"));
+            }
+        }
         if rows == 0 || rows.checked_mul(self.columns) != Some(activation.len()) {
             return Err(invalid("activation shape differs from BF16 [M,K]"));
         }
@@ -66,7 +85,7 @@ impl ComfyQuantizedMatrix<'_> {
             }
             rotated.push(value);
         }
-        self.linear_f32_activation_a8_reference(rotated, rows)
+        self.linear_f32_activation_a8_reference(rotated, rows, bias)
     }
 
     /// BF16 gate|up [M,2K] -> F32 SiLU(gate)*up with no intermediate BF16
@@ -104,20 +123,25 @@ impl ComfyQuantizedMatrix<'_> {
                 activated.push(value);
             }
         }
-        self.linear_f32_activation_a8_reference(activated, rows)
+        self.linear_f32_activation_a8_reference(activated, rows, None)
     }
 
     fn linear_f32_activation_a8_reference(
         &self,
         rotated: Vec<f32>,
         rows: usize,
+        bias: Option<&[u16]>,
     ) -> Result<ComfyA8Bf16Reference> {
         let reference = self.linear_a8_reference(rotated, rows, true)?;
         let mut output_bf16 = Vec::new();
         output_bf16
             .try_reserve_exact(reference.output_f32.len())
             .map_err(invalid)?;
-        for value in reference.output_f32 {
+        for (i, value) in reference.output_f32.into_iter().enumerate() {
+            let value = match bias {
+                Some(bias) => value + bf16::from_bits(bias[i % self.rows]).to_f32(),
+                None => value,
+            };
             let value = bf16::from_f32(value);
             if !value.is_finite() {
                 return Err(invalid("BF16 A8 reference output is nonfinite"));
@@ -245,6 +269,46 @@ mod tests {
     use super::*;
     fn tensor<'a>(dtype: Dtype, shape: &'a [u64], bytes: &'a [u8]) -> ComfyQuantTensor<'a> {
         ComfyQuantTensor::new(dtype, shape, bytes).unwrap()
+    }
+
+    #[test]
+    fn w8_bias_is_added_to_scaled_f32_before_output_rounding() {
+        let scales = [1.002_f32 / 256., 1.002_f32 / 256.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let weights = [1; 2 * 256];
+        let matrix = ComfyQuantizedMatrix::new(
+            ComfyQuantizationMetadata::Int8Tensorwise {
+                convrot: true,
+                convrot_groupsize: 256,
+            },
+            tensor(Dtype::I8, &[2, 256], &weights),
+            ComfyQuantizationComponents::Int8 {
+                scale: tensor(Dtype::F32, &[2, 1], &scales),
+            },
+        )
+        .unwrap();
+        let activation = [bf16::ONE.to_bits(); 512];
+        let bias = [bf16::NEG_ONE.to_bits(), bf16::ONE.to_bits()];
+        let biased = matrix
+            .linear_bf16_a8_with_bias_reference(&activation, 2, Some(&bias))
+            .unwrap();
+        let raw = matrix.linear_bf16_a8_reference(&activation, 2).unwrap();
+        let accumulator: i32 = biased.activation_i8[..256]
+            .iter()
+            .map(|&q| i32::from(q))
+            .sum();
+        let scaled = (accumulator as f32 * biased.row_scales[0]) * (1.002_f32 / 256.);
+        let expected = [scaled - 1., scaled + 1.].map(|v| bf16::from_f32(v).to_bits());
+        assert_eq!(biased.output_bf16, expected.repeat(2));
+        assert_ne!(
+            expected[0],
+            bf16::from_f32(bf16::from_bits(raw.output_bf16[0]).to_f32() - 1.).to_bits()
+        );
+        assert!(matrix
+            .linear_bf16_a8_with_bias_reference(&activation, 2, Some(&bias[..1]))
+            .is_err());
     }
 
     #[test]

@@ -101,11 +101,7 @@ pub trait ServiceRequest: Send + 'static {
     fn admission_bytes(&self) -> usize;
     fn kind(&self) -> &'static str;
     fn record_admission(&self, timing: AdmissionTiming) {
-        tracing::debug!(target: "ferrum_engine::iterative_service::timing",
-            request_kind = self.kind(), batch_index = timing.batch_index,
-            batch_size = timing.batch_size, queue_wait_us = timing.queue_wait_us,
-            queue_and_prepare_us = timing.queue_and_prepare_us,
-            preparation_us = timing.preparation_us, "request admitted to execution");
+        timing.record(self.kind());
     }
 }
 
@@ -113,11 +109,22 @@ pub trait ServiceRequest: Send + 'static {
 /// with the request adapter, which may record its own stable observation schema.
 #[derive(Clone, Copy, Debug)]
 pub struct AdmissionTiming {
+    pub correlation: RequestCorrelation,
     pub batch_index: usize,
     pub batch_size: usize,
     pub queue_wait_us: u64,
     pub queue_and_prepare_us: u64,
     pub preparation_us: u64,
+}
+
+impl AdmissionTiming {
+    pub(crate) fn record(&self, kind: &'static str) {
+        tracing::debug!(target: "ferrum_engine::iterative_service::timing",
+            request_kind = kind, batch_index = self.batch_index,
+            batch_size = self.batch_size, queue_wait_us = self.queue_wait_us,
+            queue_and_prepare_us = self.queue_and_prepare_us,
+            preparation_us = self.preparation_us, "request admitted to execution");
+    }
 }
 
 fn host_admission_error(error: ferrum_runtime::HostMemoryError) -> BatchError {
@@ -362,6 +369,18 @@ pub(crate) struct Queued<R: ServiceRequest, O> {
     pub(crate) preparation_group: Option<Arc<()>>,
 }
 impl<R: ServiceRequest, O> Queued<R, O> {
+    fn record_admission(&self, now: Instant, batch_index: usize, batch_size: usize) {
+        let elapsed = now.duration_since(self.submitted);
+        let micros = |time: Duration| u64::try_from(time.as_micros()).unwrap_or(u64::MAX);
+        self.request.record_admission(AdmissionTiming {
+            correlation: self.trace.correlation,
+            batch_index,
+            batch_size,
+            queue_wait_us: micros(elapsed.saturating_sub(self.preparation_duration)),
+            queue_and_prepare_us: micros(elapsed),
+            preparation_us: micros(self.preparation_duration),
+        });
+    }
     pub(crate) fn pending_bytes(&self) -> usize {
         self.request
             .pending_bytes()
@@ -478,7 +497,10 @@ impl<R: ServiceRequest, O> Shared<R, O> {
         self.resources.notify();
         // Pair with the waiter's predicate check and atomic unlock/wait.
         // Atomic cancellation alone cannot prevent a lost Condvar wake.
-        let _state = self.lock();
+        let mut state = self.lock();
+        // These owners are still in the FIFO. Prepared or submitted work
+        // stays with the worker until its existing retirement boundary.
+        prune_cancelled(&mut state.queue);
         self.changed.notify_all();
     }
 }
@@ -580,7 +602,6 @@ impl<R: ServiceRequest, O: Send + 'static> ServiceCore<R, O> {
     ) -> Result<Self, ServiceError> {
         Self::start_with_host(worker, config, None)
     }
-    #[cfg(any(test, feature = "cuda-fast-h3"))]
     pub(crate) fn start_with_host(
         worker: Box<dyn BatchWorker<Request = R, Output = O>>,
         config: impl Into<ServiceConfig>,
@@ -654,6 +675,13 @@ impl<R: ServiceRequest, O: Send + 'static> ServiceCore<R, O> {
         worker_loop(worker, self.shared.clone())
     }
 
+    pub(crate) fn queue_backing_bytes(&self) -> usize {
+        self.shared
+            .lock()
+            .queue_backing
+            .as_ref()
+            .map_or(0, HostMemoryReservation::backing_bytes)
+    }
     pub(crate) fn snapshot(&self) -> ServiceSnapshot {
         let state = self.shared.lock();
         ServiceSnapshot {
@@ -855,6 +883,9 @@ pub(crate) fn prune_cancelled<R: ServiceRequest, O>(queue: &mut VecDeque<Queued<
     while index < queue.len() {
         if queue[index].cancelled.load(Ordering::Acquire) {
             if let Some(job) = queue.remove(index) {
+                tracing::debug!(target: "ferrum_engine::request_retirement",
+                    job_id = %job.trace.correlation.request_id,
+                    "cancelled queued request retired before preparation");
                 let _ = job.response.send(Err(job.trace.error(
                     ServiceErrorKind::Cancelled,
                     "image request cancelled before execution",

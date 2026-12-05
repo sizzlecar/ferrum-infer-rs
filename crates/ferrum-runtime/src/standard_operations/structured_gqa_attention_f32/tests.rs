@@ -48,6 +48,19 @@ fn independent_f32_ports_reject_half_and_keep_compact_gqa_mask_semantics() {
     let kv = tensor(4, ElementType::F32);
     let attrs = attributes();
     let g = StructuredGqaAttentionF32Geometry::new(&q, &kv, &kv, &q, &attrs).unwrap();
+    let relative = relative_bias_gqa_f32_contract().unwrap();
+    assert_eq!(relative.descriptor().inputs.len(), 4);
+    let table = |rows, width| {
+        ResolvedTensorSpec::new(
+            vec![rows, width],
+            ElementType::F32,
+            crate::ResolvedTensorLayout::Contiguous,
+        )
+        .unwrap()
+    };
+    assert_eq!(g.relative_bias_bytes(&table(5, 4)).unwrap(), 80);
+    assert!(g.relative_bias_bytes(&table(3, 4)).is_err());
+    assert!(g.relative_bias_bytes(&table(5, 2)).is_err());
     assert_eq!(
         (g.query_heads(), g.key_value_heads(), g.group_size()),
         (4, 2, 2)

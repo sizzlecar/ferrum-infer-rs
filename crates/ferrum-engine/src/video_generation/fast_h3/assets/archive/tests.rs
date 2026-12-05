@@ -1,6 +1,6 @@
 use super::*;
 use crate::video_generation::fast_h3::assets::*;
-use ferrum_models::qwen_image21::image_input::ImageInputLimits;
+use ferrum_models::image_input::ImageInputLimits;
 use safetensors::{
     tensor::{serialize_to_file, TensorView},
     Dtype,

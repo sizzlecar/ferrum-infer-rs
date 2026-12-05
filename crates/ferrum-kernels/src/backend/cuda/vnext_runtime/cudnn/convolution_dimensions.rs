@@ -211,6 +211,7 @@ mod tests {
         let direction = ConvolutionDirection::Forward;
         let fingerprint = s.fingerprint(owner.fingerprint(), 128, selected, direction);
         let p = PreparedConv {
+            workspace_limit_bytes: 128,
             owner: owner.clone(),
             shape: s.into(),
             direction,

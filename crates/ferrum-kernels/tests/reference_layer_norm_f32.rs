@@ -13,3 +13,18 @@ fn stored_f32_layer_norm_centers_general_widths_and_preserves_separate_affine() 
     );
     assert_eq!(c.runtime().snapshot().live_allocations, 0);
 }
+
+#[test]
+fn staged_bf16_io_keeps_rne_ties_and_separate_f32_affine() {
+    let c =
+        ReferenceVNextComposition::create(fixture::id("device.reference.layer_norm_cast_chain"))
+            .unwrap();
+    fixture::compare_bf16(
+        c.runtime().clone(),
+        c.registry(),
+        c.catalog(),
+        c.weight_materializers(),
+        None,
+    );
+    assert_eq!(c.runtime().snapshot().live_allocations, 0);
+}

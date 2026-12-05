@@ -61,9 +61,9 @@ fn opaque_and_plan_reservations_share_the_process_capacity_account() {
     assert!(after_release.process_epoch() > before_release.process_epoch());
     assert_eq!(after_release.plan_epoch(), before_release.plan_epoch());
     let additional_plan = DeviceCapacityReservation::reserve(&plan_budget, 64).unwrap();
-    assert_eq!(account.state.lock().unwrap().claimed_bytes, 128);
+    assert_eq!(owner.usage().unwrap().claimed_bytes, 128);
     drop((plan, additional_plan));
-    assert_eq!(account.state.lock().unwrap().claimed_bytes, 0);
+    assert_eq!(owner.usage().unwrap().claimed_bytes, 0);
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn clones_retain_one_claim_and_the_budget_until_the_last_native_owner() {
     assert!(!other_owner.owns(&native_alias));
     assert_eq!(held.bytes(), 48);
     assert_eq!(held.kind(), DeviceOpaqueMemoryKind::Stream);
-    assert_eq!(owner.budget.account.state.lock().unwrap().claimed_bytes, 48);
+    assert_eq!(owner.usage().unwrap().claimed_bytes, 48);
 
     drop((owner, same_owner, held));
     assert!(budget.upgrade().is_some());
@@ -106,10 +106,7 @@ fn zero_reservations_keep_the_ceiling_without_claiming_a_byte() {
     let zero_alias = zero.clone();
     assert_eq!(zero.bytes(), 0);
     assert!(limited.owns(&zero));
-    assert_eq!(
-        limited.budget.account.state.lock().unwrap().claimed_bytes,
-        0
-    );
+    assert_eq!(limited.usage().unwrap().claimed_bytes, 0);
     drop((limited, zero));
 
     assert!(matches!(
@@ -148,7 +145,7 @@ fn opening_an_owner_rejects_invalid_limits_and_conflicting_live_metadata() {
     conflicting.runtime_implementation_fingerprint = "invalid".to_owned();
     assert!(DeviceCapacityOwner::open(&conflicting, 128).is_err());
     assert_eq!(held.bytes(), 65);
-    assert_eq!(owner.budget.account.state.lock().unwrap().claimed_bytes, 65);
+    assert_eq!(owner.usage().unwrap().claimed_bytes, 65);
 }
 
 #[test]
@@ -158,12 +155,9 @@ fn overflowing_claims_leave_the_existing_reservation_intact() {
         .reserve(DeviceOpaqueMemoryKind::Bootstrap, u64::MAX)
         .unwrap();
     assert!(owner.reserve(DeviceOpaqueMemoryKind::Stream, 1).is_err());
-    assert_eq!(
-        owner.budget.account.state.lock().unwrap().claimed_bytes,
-        u64::MAX
-    );
+    assert_eq!(owner.usage().unwrap().claimed_bytes, u64::MAX);
     drop(held);
-    assert_eq!(owner.budget.account.state.lock().unwrap().claimed_bytes, 0);
+    assert_eq!(owner.usage().unwrap().claimed_bytes, 0);
 }
 
 #[test]
@@ -193,10 +187,7 @@ fn capacity_observation_is_read_only_and_does_not_authorize_a_later_allocation()
         Err(VNextError::DeviceCapacityUnavailable(_))
     ));
     assert_eq!(observer.budget.availability_snapshot().unwrap(), before);
-    assert_eq!(
-        observer.budget.account.state.lock().unwrap().claimed_bytes,
-        96
-    );
+    assert_eq!(observer.usage().unwrap().claimed_bytes, 96);
 
     // Another owner may win after a positive observation. Original admission
     // must still reject the stale prediction and preserve the existing claim.
@@ -233,4 +224,38 @@ fn capacity_observation_respects_other_live_ceilings_and_fail_closed_state() {
     observer.budget.account.state.lock().unwrap().poisoned = true;
     assert!(observer.check_available_bytes(0).is_err());
     assert!(observer.check_available_bytes(1).is_err());
+}
+
+#[test]
+fn snapshot_tracks_split_grants_and_partially_released_static_claims() {
+    let owner = DeviceCapacityOwner::open(&descriptor(256), 256).unwrap();
+    let other = owner.budget.account.register_budget(256).unwrap();
+    let bootstrap = owner
+        .reserve(DeviceOpaqueMemoryKind::Bootstrap, 16)
+        .unwrap();
+    let lane = owner.reserve(DeviceOpaqueMemoryKind::Stream, 4).unwrap();
+    let mut weights = other
+        .account
+        .claim(&other, 80, super::DeviceClaimOrigin::Static)
+        .unwrap();
+    let mut frame = DeviceCapacityReservation::reserve(&other, 64)
+        .unwrap()
+        .commit_split(&[48, 16])
+        .unwrap();
+    weights.release_bytes(8);
+    drop(frame.pop());
+    let before = other.availability_snapshot().unwrap();
+    assert_eq!(
+        owner.usage().unwrap(),
+        super::DeviceCapacityUsage {
+            claimed_bytes: 140,
+            opaque_bootstrap_bytes: 16,
+            opaque_stream_bytes: 4,
+            plan_static_bytes: 72,
+            dynamic_backing_bytes: 48,
+        }
+    );
+    assert_eq!(other.availability_snapshot().unwrap(), before);
+    drop((weights, frame, bootstrap, lane));
+    assert_eq!(owner.usage().unwrap(), Default::default());
 }

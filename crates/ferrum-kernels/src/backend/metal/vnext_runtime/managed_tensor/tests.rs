@@ -91,12 +91,11 @@ fn fixed_tensor_attribution_survives_a_real_metal_submission_without_fake_tokens
 
 #[test]
 fn no_copy_upload_retains_aligned_host_charge_and_readback_writes_only_its_piece() {
-    for class in [HostMemoryClass::InputPreprocess, HostMemoryClass::Output] {
-        check_no_copy_upload(class);
-    }
+    check_no_copy_upload(HostMemoryClass::InputPreprocess, HostMemoryClass::Output);
+    check_no_copy_upload(HostMemoryClass::Output, HostMemoryClass::InputPreprocess);
 }
 
-fn check_no_copy_upload(class: HostMemoryClass) {
+fn check_no_copy_upload(class: HostMemoryClass, output_class: HostMemoryClass) {
     struct CapacityChanged(std::sync::mpsc::SyncSender<()>);
     impl std::task::Wake for CapacityChanged {
         fn wake(self: Arc<Self>) {
@@ -150,7 +149,7 @@ fn check_no_copy_upload(class: HostMemoryClass) {
             .unwrap()
             .terminal()
             .is_succeeded());
-        let mut output = host.allocate_zeroed(HostMemoryClass::Output, 16).unwrap();
+        let mut output = host.allocate_zeroed(output_class, 16).unwrap();
         let output_charge = host.usage().unwrap().allocated_bytes() - input_charge;
         output.as_mut().fill(91);
         assert!(runtime
@@ -168,11 +167,6 @@ fn check_no_copy_upload(class: HostMemoryClass) {
         assert_eq!(
             host.usage().unwrap().class_committed_bytes(class),
             input_charge
-                + if class == HostMemoryClass::Output {
-                    output_charge
-                } else {
-                    0
-                }
         );
         drop(fence);
         (output, output_charge)

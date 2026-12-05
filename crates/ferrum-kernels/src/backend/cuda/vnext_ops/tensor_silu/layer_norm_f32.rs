@@ -82,7 +82,7 @@ impl OperationResourceEstimator for Provider {
                 "F32 LayerNorm estimator received another operation",
             ));
         }
-        geometry(r.values(), r.attributes()).map_err(invalid_plan)?;
+        geometry(r.values(), r.attributes(), ElementType::F32).map_err(invalid_plan)?;
         Ok(OperationResourceEstimate::new(
             self.descriptor.resource_estimator_id(),
             self.descriptor.resource_estimator_version(),
@@ -137,7 +137,7 @@ impl Provider {
         {
             return Err("requires F32 LayerNorm fixed tensor contract".into());
         }
-        let g = geometry(p.bindings(), p.attributes())?;
+        let g = geometry(p.bindings(), p.attributes(), ElementType::F32)?;
         let mut regions = Vec::with_capacity(4);
         for (role, n) in [
             (ResolvedValueRole::Input, 0),
@@ -199,9 +199,10 @@ impl Provider {
         .map_err(|e| e.to_string())
     }
 }
-fn geometry(
+pub(super) fn geometry(
     b: &[ResolvedValueBinding],
     attrs: &BTreeMap<AttributeId, SemanticValue>,
+    activation: ElementType,
 ) -> Result<LayerNormF32Geometry, String> {
     if b.len() != 4
         || attrs.len() != 1
@@ -220,7 +221,13 @@ fn geometry(
         return Err("requires rational epsilon".into());
     };
     let x = |n| binding(b, ResolvedValueRole::Input, n).map(|v| v.tensor());
-    LayerNormF32Geometry::new(
+    let validate = match activation {
+        ElementType::F32 => LayerNormF32Geometry::new,
+        #[cfg(feature = "cuda-layer-norm-f32-affine-bf16-io")]
+        ElementType::Bf16 => LayerNormF32Geometry::with_bf16_io,
+        _ => return Err("unsupported LayerNorm activation dtype".into()),
+    };
+    validate(
         x(0)?,
         x(1)?,
         x(2)?,

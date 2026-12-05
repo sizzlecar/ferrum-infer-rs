@@ -1,20 +1,6 @@
-//! Ferrum asynchronous video jobs. This is a concrete bounded job protocol,
-//! not an OpenAI video compatibility claim or another inference scheduler.
-//!
-//! `POST /v1/videos` takes JSON `model`, `prompt`, `seed`, `width`, `height`,
-//! `num_frames`, integer `fps`, and ordered `references` objects with `type`
-//! (`image`/`audio`) and `data_url` (PNG/WAVE). The legacy image-only
-//! `image_reference: [{image_url: "data:image/png;base64,..."}]` remains accepted
-//! as an alternative. Unknown controls and mixed representations are rejected.
-//! GET `/v1/videos/{id}` returns the original service request ID and one of
-//! `in_progress`, `completed`, `failed`, `cancelled`. `in_progress` covers queue,
-//! model and codec work; no unsupported stage/percentage estimate is emitted.
-//! Content is available only after real completion at `/v1/videos/{id}/content`.
-//! DELETE requests cancellation and cleanup. A live record remains visible
-//! until its waiter finishes; completed deletion does not invalidate readers
-//! already holding its artifact. Completed outputs have independent durable
-//! retention; TTL and capacity reclaim old terminal jobs without holding active
-//! output sessions. Restart recovers records, not unfinished GPU computations.
+//! Bounded asynchronous video jobs. Multipart requests use the OpenAI Videos
+//! wire format. Existing JSON submissions retain their Ferrum response shape.
+//! Both paths share model admission, durable job records and MP4 downloads.
 use super::{AppState, ServerError};
 use crate::model_registry::{ServedModelKind, ServedModelRegistry};
 use axum::{
@@ -26,17 +12,20 @@ use axum::{
 use ferrum_engine::{
     iterative_service::{ServiceError, ServiceErrorKind},
     video_generation::{
-        VideoGenerationParameters, VideoOutputPlan, VideoReferenceLimits, VideoService,
-        VideoServiceShutdown,
+        VideoGenerationRequest, VideoGeometryDefaults, VideoOutputPlan, VideoReferenceLimits,
+        VideoRequestPreflight, VideoService, VideoServiceShutdown, VideoSubmissionIdentity,
     },
 };
 use ferrum_models::audio_input::AudioInputLimits;
-use ferrum_models::qwen_image21::image_input::ImageInputLimits;
-use std::sync::Arc;
+use ferrum_models::image_input::ImageInputLimits;
+use std::{sync::Arc, time::Instant};
+use tracing::Instrument;
 
 pub(super) mod content;
+mod publication;
 mod registry;
 mod request;
+mod sdk;
 #[cfg(test)]
 mod tests;
 
@@ -52,12 +41,16 @@ pub struct VideoHttpConfig {
     pub job_directory: std::path::PathBuf,
     pub retention: VideoJobRetention,
     pub maximum_body_bytes: usize,
-    /// Maximum time without receiving nonempty request body data.
+    /// Maximum reference downloads that may be in flight for one job.
+    pub reference_download_concurrency: std::num::NonZeroUsize,
+    /// Idle interval for request uploads and for existing MP4 downloads during shutdown.
     pub upload_idle_timeout: std::time::Duration,
-    /// Maximum total time spent receiving the request body, not generating video.
+    /// Total deadline for an incoming body or for HTTP flush after accepted jobs retire.
     pub upload_timeout: std::time::Duration,
     pub maximum_prompt_bytes: usize,
     pub references: VideoReferenceLimits,
+    pub geometry_defaults: VideoGeometryDefaults,
+    pub supports_motion_control: bool,
     pub image_limits: ImageInputLimits,
     pub audio_limits: AudioInputLimits,
     pub maximum_readers: u32,
@@ -141,9 +134,8 @@ impl VideoHttpConfig {
 /// Resolves an actual model output plan and opens its one original output
 /// session. In particular the model declares the precise audio sample count;
 /// the HTTP layer never computes it by truncating video frames / fps.
-pub type VideoOutputPlanResolver = Arc<
-    dyn Fn(&VideoGenerationParameters) -> Result<VideoOutputPlan, VideoPlanError> + Send + Sync,
->;
+pub type VideoOutputPlanResolver =
+    Arc<dyn Fn(&VideoGenerationRequest) -> Result<VideoOutputPlan, VideoPlanError> + Send + Sync>;
 
 /// The composition root can reject unsupported geometry without constructing
 /// an engine-private ServiceError. Original output admission errors keep their
@@ -159,23 +151,42 @@ pub enum VideoPlanError {
 #[derive(Clone)]
 pub struct VideoHttpService {
     model_name: Arc<str>,
+    media_urls: super::MediaUrlPolicy,
     service: Arc<VideoService>,
     config: VideoHttpConfig,
     output_plan: VideoOutputPlanResolver,
+    preflight: Option<VideoRequestPreflight>,
     registry: ServedModelRegistry,
     jobs: Arc<registry::Registry>,
+    storage: Option<crate::storage::S3ObjectStore>,
     readers: Arc<tokio::sync::Semaphore>,
+    reader_shutdown: tokio::sync::watch::Sender<bool>,
     shutdown_signal: tokio::sync::watch::Sender<bool>,
     shutdown: Arc<tokio::sync::Mutex<Shutdown>>,
 }
 #[derive(Default)]
 struct Shutdown {
+    jobs: Option<tokio::task::JoinHandle<()>>,
+    jobs_drained: bool,
     task: Option<tokio::task::JoinHandle<Result<VideoServiceShutdown, String>>>,
     completed: bool,
     owner: Option<VideoServiceShutdown>,
     error: Option<String>,
 }
 impl VideoHttpService {
+    /// Use the model's media-independent checks to accept SDK and remote-input
+    /// jobs before fetching references and opening an input codec.
+    pub fn with_request_preflight(mut self, preflight: VideoRequestPreflight) -> Self {
+        self.preflight = Some(preflight);
+        self
+    }
+
+    /// Applies the server-configured trust boundary for remote reference media.
+    pub fn with_media_url_policy(mut self, policy: super::MediaUrlPolicy) -> Self {
+        self.media_urls = policy;
+        self
+    }
+
     pub fn new(
         model_name: impl Into<String>,
         service: impl Into<Arc<VideoService>>,
@@ -193,8 +204,10 @@ impl VideoHttpService {
         let (shutdown_signal, _) = tokio::sync::watch::channel(false);
         Ok(Self {
             model_name: model_name.into(),
+            media_urls: Default::default(),
             service: service.into(),
             output_plan,
+            preflight: None,
             registry,
             jobs: Arc::new(registry::Registry::new(
                 config.maximum_jobs,
@@ -202,7 +215,9 @@ impl VideoHttpService {
                 config.retention,
                 config.maximum_readers as usize,
             )?),
+            storage: None,
             readers: Arc::new(tokio::sync::Semaphore::new(config.maximum_readers as usize)),
+            reader_shutdown: tokio::sync::watch::channel(false).0,
             shutdown_signal,
             shutdown: Default::default(),
             config,
@@ -217,43 +232,87 @@ impl VideoHttpService {
     pub(super) fn is_accepting(&self) -> bool {
         self.service.snapshot().accepting && !self.jobs.is_closing()
     }
+    pub(super) fn reader_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.reader_shutdown.subscribe()
+    }
+    pub(super) fn shutdown_transfer_limits(&self) -> (std::time::Duration, std::time::Duration) {
+        (self.config.upload_idle_timeout, self.config.upload_timeout)
+    }
     pub(super) fn registry(&self) -> ServedModelRegistry {
         self.registry.clone()
     }
     pub(super) fn health(&self) -> serde_json::Value {
+        let mut scheduler = self.service.snapshot();
+        scheduler.accepting &= !self.jobs.is_closing();
+        let active_jobs = self
+            .config
+            .maximum_jobs
+            .saturating_sub(self.jobs.available_slots());
+        let idle =
+            active_jobs == 0 && scheduler.active_requests == 0 && scheduler.pending_requests == 0;
+        let memory = match self.service.memory_observation(idle) {
+            Ok(snapshot) => serde_json::json!(snapshot),
+            Err(error) => serde_json::json!({"error":error.to_string()}),
+        };
         serde_json::json!({
             "model": self.model_name(),
             "ready": self.is_accepting(),
             "protocol": "ferrum-video-jobs-v1",
             "jobs": self.jobs.len(),
-            "active_jobs": self.config.maximum_jobs.saturating_sub(self.jobs.available_slots()),
+            "active_jobs": active_jobs,
+            "preparing_jobs": self.jobs.preparing_jobs(),
+            "memory": memory,
             "maximum_jobs": self.config.maximum_jobs,
             "retained_jobs": self.jobs.retained_jobs(),
             "retained_bytes": self.jobs.retained_bytes(),
             "maximum_retained_jobs": self.config.retention.maximum_jobs,
             "maximum_retained_bytes": self.config.retention.maximum_bytes,
             "retention_seconds": self.config.retention.ttl.as_secs(),
-            "scheduler": self.service.snapshot(),
+            "scheduler": scheduler,
         })
     }
-    /// Cancellation of an observer leaves this sole shutdown task installed.
-    /// It drains original job waiters (including kill/reap), reader operations
-    /// and then the one iterative worker. Failure owners stay in shared state.
+    /// Keep the original drain alive even when an observer times out or disconnects.
+    pub(super) async fn drain_jobs(&self) {
+        let mut state = self.shutdown.lock().await;
+        if state.jobs_drained {
+            return;
+        }
+        let task = state.jobs.get_or_insert_with(|| {
+            let tasks = self.jobs.close();
+            // Body uploads have no accepted ID yet. Accepted reference downloads
+            // observe their own explicit cancellation handle instead.
+            self.shutdown_signal.send_replace(true);
+            let jobs = self.jobs.clone();
+            let storage = self.storage.clone();
+            tokio::spawn(async move {
+                for task in tasks {
+                    if let Err(error) = task.await {
+                        jobs.record_drain_error(format!("video waiter failed: {error}"));
+                    }
+                }
+                if let Some(storage) = storage {
+                    jobs.drain_first_publications(&storage).await;
+                }
+            })
+        });
+        if let Err(error) = task.await {
+            self.jobs
+                .record_drain_error(format!("video drain failed: {error}"));
+        }
+        state.jobs.take();
+        state.jobs_drained = true;
+        self.jobs.close_readers();
+        self.reader_shutdown.send_replace(true);
+    }
+
+    /// Retire readers and the iterative worker after the accepted jobs and their uploads.
     pub async fn shutdown(&self) -> ferrum_types::Result<()> {
+        self.drain_jobs().await;
         let mut state = self.shutdown.lock().await;
         if !state.completed {
             if state.task.is_none() {
                 let service = self.clone();
-                // Stop admission synchronously before spawning the drain.
-                let tasks = service.jobs.close();
-                service.shutdown_signal.send_replace(true);
                 state.task = Some(tokio::spawn(async move {
-                    let mut error = None;
-                    for task in tasks {
-                        if let Err(e) = task.await {
-                            error.get_or_insert_with(|| format!("video waiter failed: {e}"));
-                        }
-                    }
                     // A cancelled Body may leave one blocking file read. Its
                     // original reader permit remains inside that operation.
                     let _readers = service
@@ -268,11 +327,6 @@ impl VideoHttpService {
                         .await
                         .map_err(|e| e.to_string())?;
                     service.jobs.clear_retired();
-                    // Preserve the actual retirement even if a waiter panicked.
-                    if let Some(error) = error {
-                        tracing::error!(%error, "video shutdown waiter failure");
-                        service.jobs.record_drain_error(error);
-                    }
                     Ok(owner)
                 }));
             }
@@ -305,56 +359,212 @@ impl VideoHttpService {
 pub(super) async fn create(
     State(state): State<AppState>,
     request: axum::extract::Request,
+) -> Response {
+    let identity = VideoSubmissionIdentity::new(None);
+    let span = tracing::info_span!(target: "ferrum_video_jobs", "video_job", job_id = %identity.request_id());
+    async move {
+        let started = Instant::now();
+        tracing::info!(target: "ferrum_video_jobs", event = "submission_received", "video submission received");
+        let response = create_job(&state, request, identity).await.into_response();
+        tracing::info!(target: "ferrum_video_jobs", event = "submission_response", http_status = response.status().as_u16(),
+            elapsed_ms = started.elapsed().as_millis() as u64, "video submission response ready");
+        response
+    }.instrument(span).await
+}
+
+async fn create_job(
+    state: &AppState,
+    request: axum::extract::Request,
+    identity: VideoSubmissionIdentity,
 ) -> Result<Response, ServerError> {
-    let videos = available(&state)?;
-    let jobs = videos.jobs.clone();
-    let reservation = tokio::task::spawn_blocking(move || jobs.reserve())
-        .await
-        .map_err(internal)??;
-    let (input, reservation) = request::read(request, videos, reservation).await?;
-    let seed = input.parameters.seed;
-    let output = (videos.output_plan)(&input.parameters).map_err(|e| match e {
-        VideoPlanError::Invalid(message) => invalid(message),
-        VideoPlanError::Service(error) => service_error(error),
-    })?;
-    // Registry lock covers the synchronous submit/installation boundary so a
-    // concurrent shutdown cannot miss an accepted job. The blocking operation
-    // installs its independent waiter even if its HTTP observer disconnects.
-    let videos = videos.clone();
-    let response = tokio::task::spawn_blocking(move || {
-        videos.jobs.submit(reservation, seed, || {
-            videos.service.try_submit(input, output)
+    let videos = available(state)?;
+    if !videos.service.snapshot().accepting {
+        return Err(ServerError::ServiceUnavailable(
+            "video worker is not accepting jobs".into(),
+        ));
+    }
+    let reservation = videos.jobs.reserve()?;
+    let sdk_request = request
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<mime::Mime>().ok())
+        .is_some_and(|v| v.type_() == mime::MULTIPART && v.subtype() == mime::FORM_DATA);
+    let submission = request::parse(request, videos, reservation.clone()).await?;
+    let seed = submission.parameters().seed;
+    let geometry = videos.config.geometry_defaults.duration;
+    let response = if let Some(preflight) = videos
+        .preflight
+        .as_ref()
+        .filter(|_| sdk_request || submission.has_remote_reference())
+    {
+        let spec = submission.preflight(preflight)?;
+        let presentation =
+            sdk::Presentation::from_geometry(videos.model_name(), spec, sdk_request, geometry);
+        let service = videos.service.clone();
+        let resolve = videos.output_plan.clone();
+        let jobs = videos.jobs.clone();
+        let storage = videos.storage.clone();
+        jobs.accept(
+            identity,
+            reservation,
+            seed,
+            presentation,
+            storage,
+            move |identity, cancelled| async move {
+                let (input, slot) = submission.resolve(cancelled.clone()).await?;
+                if *cancelled.borrow() {
+                    return Err(registry::PreparationStage::ReferenceValidation
+                        .wrap(invalid("video preparation cancelled")));
+                }
+                let (input, output, _slot) = prepare_output(input, slot, resolve)
+                    .await
+                    .map_err(|e| registry::PreparationStage::OutputProbe.wrap(e))?;
+                Ok(move || service.try_submit_with_identity(identity, input, output))
+            },
+        )?
+    } else {
+        let (input, slot) = submission
+            .resolve_unaccepted()
+            .await
+            .map_err(registry::PreparationError::into_server_error)?;
+        let (input, output, slot) = prepare_output(input, slot, videos.output_plan.clone()).await?;
+        let videos = videos.clone();
+        tokio::task::spawn_blocking(move || {
+            let presentation =
+                sdk::Presentation::new(videos.model_name(), output.spec(), sdk_request, geometry);
+            videos
+                .jobs
+                .submit(slot, seed, presentation, videos.storage.clone(), || {
+                    videos
+                        .service
+                        .try_submit_with_identity(identity, input, output)
+                })
         })
+        .await
+        .map_err(internal)??
+    };
+    let status = if sdk_request {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((status, Json(sdk::view(response, sdk_request)?)).into_response())
+}
+
+// Keep the admission permit with the blocking codec through completion, even
+// when a synchronous HTTP client disconnects during the probe.
+async fn prepare_output(
+    input: VideoGenerationRequest,
+    slot: Arc<tokio::sync::OwnedSemaphorePermit>,
+    resolve: VideoOutputPlanResolver,
+) -> Result<
+    (
+        VideoGenerationRequest,
+        VideoOutputPlan,
+        Arc<tokio::sync::OwnedSemaphorePermit>,
+    ),
+    ServerError,
+> {
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        let output = resolve(&input).map_err(|e| match e {
+            VideoPlanError::Invalid(message) => invalid(message),
+            VideoPlanError::Service(error) => service_error(error),
+        })?;
+        Ok((input, output, slot))
     })
     .await
-    .map_err(internal)??;
-    Ok((StatusCode::ACCEPTED, Json(response)).into_response())
+    .map_err(internal)?
 }
 pub(super) async fn get(
     State(state): State<AppState>,
-    Path(id): Path<uuid::Uuid>,
+    Path(id): Path<String>,
 ) -> Result<Response, ServerError> {
-    let jobs = available(&state)?.jobs.clone();
-    let snapshot = tokio::task::spawn_blocking(move || jobs.get(id))
-        .await
-        .map_err(internal)?;
-    Ok(match snapshot {
-        Some(value) => Json(value).into_response(),
+    let videos = available(&state)?;
+    let Ok(id) = id.parse() else {
+        return Ok(missing());
+    };
+    Ok(match videos.jobs.get(id) {
+        Some(value) => {
+            let sdk = value.presentation.as_ref().is_some_and(|p| p.sdk);
+            Json(sdk::view(
+                videos
+                    .jobs
+                    .with_output_url(
+                        videos.storage.as_ref(),
+                        value,
+                        publication::UrlRead::Retrieve,
+                    )
+                    .await?,
+                sdk,
+            )?)
+            .into_response()
+        }
         None => missing(),
     })
 }
 pub(super) async fn delete(
     State(state): State<AppState>,
-    Path(id): Path<uuid::Uuid>,
+    Path(id): Path<String>,
 ) -> Result<Response, ServerError> {
-    let jobs = available(&state)?.jobs.clone();
-    let snapshot = tokio::task::spawn_blocking(move || jobs.delete(id))
-        .await
-        .map_err(internal)??;
+    let videos = available(&state)?;
+    let Ok(id) = id.parse() else {
+        return Ok(missing());
+    };
+    videos.delete_output(id).await?;
+    let jobs = videos.jobs.clone();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        let snapshot = jobs.delete(id)?;
+        Ok::<_, ServerError>(snapshot.map(|job| {
+            let deleted = jobs.get(id).is_none();
+            (job, deleted)
+        }))
+    })
+    .await
+    .map_err(internal)??;
     Ok(match snapshot {
-        Some(value) => Json(value).into_response(),
+        Some((value, deleted)) if value.presentation.as_ref().is_some_and(|p| p.sdk) => {
+            Json(serde_json::json!({"id":value.id,"object":"video.deleted","deleted":deleted}))
+                .into_response()
+        }
+        Some((value, _)) => Json(sdk::view(value, false)?).into_response(),
         None => missing(),
     })
+}
+pub(super) async fn list(
+    State(state): State<AppState>,
+    query: Result<axum::extract::Query<sdk::ListQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, ServerError> {
+    let videos = available(&state)?;
+    let axum::extract::Query(query) = query.map_err(invalid)?;
+    let limit = query.limit.unwrap_or(20);
+    if !(1..=100).contains(&limit) {
+        return Err(invalid("limit must be between 1 and 100"));
+    }
+    let (snapshots, more) = videos.jobs.list(
+        query.after,
+        matches!(query.order, Some(sdk::Order::Asc)),
+        limit,
+    )?;
+    let first = snapshots.first().map(|s| s.id);
+    let last = snapshots.last().map(|s| s.id);
+    let mut data = Vec::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        data.push(sdk::view(
+            videos
+                .jobs
+                .with_output_url(
+                    videos.storage.as_ref(),
+                    snapshot,
+                    publication::UrlRead::List,
+                )
+                .await?,
+            true,
+        )?);
+    }
+    Ok(Json(serde_json::json!({"object":"list","data":data,"first_id":first,"last_id":last,"has_more":more})).into_response())
 }
 fn available(state: &AppState) -> Result<&VideoHttpService, ServerError> {
     state

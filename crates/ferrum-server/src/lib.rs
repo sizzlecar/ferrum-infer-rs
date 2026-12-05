@@ -21,6 +21,7 @@ pub mod chat_template;
 pub mod middleware;
 pub mod model_registry;
 pub mod openai;
+pub mod storage;
 pub mod traits;
 pub mod types;
 
@@ -51,7 +52,7 @@ pub use middleware::{
 pub use axum_server::{
     default_chat_sampling_params, init_prometheus_recorder, AxumServer, BoundHttpListener,
 };
-pub use axum_server::{ImageHttpConfig, ImageHttpService};
+pub use axum_server::{ImageHttpConfig, ImageHttpService, MediaUrlPolicy};
 pub use axum_server::{
     VideoHttpConfig, VideoHttpService, VideoJobRetention, VideoOutputPlanResolver, VideoPlanError,
 };

@@ -50,3 +50,46 @@ extern "C" __global__ void ferrum_vnext_half_split_rope_f32(
         output[i]=__fadd_rn(p,q);
     }
 }
+
+// Adjacent BF16 pairs use one supplied F32 row per axis coordinate.
+// One block walks a whole token row; the compact table is common to all heads.
+template <typename Index, bool wan128>
+__device__ __forceinline__ void ferrum_axial_adjacent_rope_rows(
+    const uint16_t* input, const float* table, uint16_t* output,
+    Index rows, Index columns, Index frames, Index height, Index width,
+    Index head_dim, Index temporal_pairs, Index vertical_pairs) {
+    for (Index row = blockIdx.x; row < rows; row += gridDim.x) {
+        const Index line = row / width;
+        const Index x = row % width;
+        const Index y = line % height;
+        const Index t = wan128 ? line / height : (line / height) % frames;
+        for (Index column = threadIdx.x; column < columns / 2; column += blockDim.x) {
+            const Index pair = wan128 ? column % 64 : column % (head_dim / 2);
+            const Index axis = pair < temporal_pairs ? t
+                             : pair < temporal_pairs + vertical_pairs ? y : x;
+            const Index frequency = axis * head_dim + 2 * pair;
+            const uint64_t start = uint64_t(row) * columns + 2 * column;
+            const float a = ferrum_bf16_decode(input[start]);
+            const float b = ferrum_bf16_decode(input[start + 1]);
+            const float c = table[frequency];
+            const float s = table[frequency + 1];
+            output[start] = ferrum_bf16_rne(__fmaf_rn(a, c, -__fmul_rn(b, s)));
+            output[start + 1] = ferrum_bf16_rne(__fmaf_rn(b, c, __fmul_rn(a, s)));
+        }
+    }
+}
+
+extern "C" __global__ void ferrum_vnext_axial_adjacent_rope_bf16(
+    const uint16_t* input, const float* table, uint16_t* output,
+    uint64_t rows, uint64_t columns, uint64_t frames, uint64_t height, uint64_t width,
+    uint64_t head_dim, uint64_t temporal_pairs, uint64_t vertical_pairs) {
+    ferrum_axial_adjacent_rope_rows<uint64_t, false>(input, table, output,
+        rows, columns, frames, height, width, head_dim, temporal_pairs, vertical_pairs);
+}
+
+extern "C" __global__ void ferrum_vnext_axial_adjacent_rope_128_bf16(
+    const uint16_t* input, const float* table, uint16_t* output,
+    uint32_t rows, uint32_t columns, uint32_t height, uint32_t width) {
+    ferrum_axial_adjacent_rope_rows<uint32_t, true>(input, table, output,
+        rows, columns, 1, height, width, 128, 22, 21);
+}

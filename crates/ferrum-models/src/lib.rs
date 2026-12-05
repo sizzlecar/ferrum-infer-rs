@@ -12,6 +12,7 @@
 
 pub mod audio_input;
 mod block_quantized_linear;
+pub mod clip_vision;
 pub mod common;
 pub mod definition;
 pub mod deltanet_s1;
@@ -21,6 +22,7 @@ mod fp8_linear;
 pub mod gguf_config;
 pub mod gguf_engine_loader;
 pub mod hf_download;
+pub mod image_input;
 pub mod image_pixels;
 pub mod legacy_capabilities;
 pub mod loader;
@@ -47,8 +49,10 @@ pub mod tensor_wrapper;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod tokenizer;
+pub mod umt5_text;
 pub mod video_input;
 pub mod vnext;
+pub mod wan;
 pub mod weight_format;
 
 pub use common::{DecoderOnlyLLM, LlmRuntimeConfig, ModelTokenExecutionMode};

@@ -22,6 +22,32 @@ pub use serial_actor::{TensorSerialActor, TensorSerialActorStreamRequirements};
 #[cfg(test)]
 mod output_slices;
 
+/// Issued on exactly one producer fence. An existing request advances its own
+/// ready state, or initializes previously unexecuted independent consumers.
+enum StatePublication<'a, R: DeviceRuntime> {
+    Initialize(
+        &'a [(
+            &'a TensorRequestStateTarget<R>,
+            &'a [TensorRequestStateMapping],
+        )],
+    ),
+    Advance(
+        &'a TensorRequestStateTarget<R>,
+        &'a [TensorRequestStateMapping],
+    ),
+}
+impl<R: DeviceRuntime> StatePublication<'_, R> {
+    fn captures(&self, output: &ProgramValueId) -> bool {
+        let mapped = |mappings: &[TensorRequestStateMapping]| {
+            mappings.iter().any(|m| &m.source_output == output)
+        };
+        match self {
+            Self::Initialize(targets) => targets.iter().any(|(_, mappings)| mapped(mappings)),
+            Self::Advance(_, mappings) => mapped(mappings),
+        }
+    }
+}
+
 /// Bounds physical-backing maintenance, not logical capacity waiting.
 #[derive(Debug, Clone, Copy)]
 pub struct TensorExecutorConfig {
@@ -135,6 +161,48 @@ impl<R: DeviceRuntime> fmt::Debug for TensorExecutionError<R> {
     }
 }
 
+/// One whole compiled Host output and its byte offset in an existing allocation.
+pub struct TensorHostReadbackMapping {
+    pub source_output: ProgramValueId,
+    pub destination_offset_bytes: u64,
+}
+
+/// The exclusive request-owned allocation remains with its caller across a
+/// blocking execution. Only a successful return authorizes using the new bytes.
+pub struct TensorHostReadbackTarget<'a> {
+    pub buffer: &'a mut ManagedHostBuffer,
+    pub mappings: &'a [TensorHostReadbackMapping],
+}
+
+impl<'a> TensorHostReadbackTarget<'a> {
+    fn bind(
+        self,
+        host: &HostMemoryAccount,
+        outputs: &mut Vec<(CompiledTensorPort, CompletionReadbackRequest)>,
+    ) -> Result<ManagedCompletionReadbackTarget<'a>, VNextError> {
+        // The caller lends already charged storage. No reservation, charge
+        // transfer or refund occurs here; a sibling request-phase grant keeps
+        // its own physical charge, exactly as for a managed tensor input.
+        if !host.owns_buffer(self.buffer) {
+            return Err(invalid("readback target belongs to another Host account"));
+        }
+        let mut regions = Vec::with_capacity(self.mappings.len());
+        for mapping in self.mappings {
+            // Device-published ports were already removed; removing a mapped
+            // port here also rejects duplicate sources before any submission.
+            let index = outputs
+                .iter()
+                .position(|(port, _)| port.value_id() == &mapping.source_output)
+                .ok_or_else(|| {
+                    invalid("direct readback requires a distinct, unmapped compiled Host output")
+                })?;
+            let (_, request) = outputs.remove(index);
+            regions.push((request, mapping.destination_offset_bytes));
+        }
+        ManagedCompletionReadbackTarget::new(self.buffer, regions)
+    }
+}
+
 /// Compiled output (or an explicitly selected batch item) with an immutable,
 /// accounted Host owner.
 #[derive(Debug, Clone)]
@@ -145,6 +213,10 @@ pub struct TensorExecutionOutput {
 }
 
 impl TensorExecutionOutput {
+    /// Consume this output and transfer its exact managed backing to the caller.
+    pub fn into_bytes(self) -> ManagedHostBytes {
+        self.bytes
+    }
     pub fn value_id(&self) -> &ProgramValueId {
         &self.value_id
     }
@@ -332,7 +404,7 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
         inputs: Vec<ManagedHostTensor>,
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
         let work = self.binding.bind_inputs(inputs)?;
-        self.execute_bound(run_id, request_id, work, None, None, None)
+        self.execute_bound(run_id, request_id, work, None, None, None, None)
     }
 
     /// Execute through a scheduler-owned serial lane. Admission and completion
@@ -346,7 +418,7 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
         actor.execute(|lane| {
             let work = self.binding.bind_inputs(inputs)?;
-            self.execute_bound(run_id, request_id, work, None, None, Some(lane))
+            self.execute_bound(run_id, request_id, work, None, None, Some(lane), None)
         })
     }
 
@@ -356,8 +428,9 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
         request_id: RequestIdentity,
         work: ResourceWorkShape,
         request_session: Option<Arc<SequenceSession<R>>>,
-        initialize: Option<&[(&TensorRequestStateTarget<R>, &[TensorRequestStateMapping])]>,
+        publication: Option<StatePublication<'_, R>>,
         execution_lane: Option<&Arc<ExecutionLane<R>>>,
+        readback_target: Option<TensorHostReadbackTarget<'_>>,
     ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
         // Device timing is explicit and defaults to Off. Host tracing alone
         // does not enable events or alter the admission/retirement sequence.
@@ -372,19 +445,20 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
         let _entered = trace.enter();
         let total_started = trace_enabled.then(Instant::now);
         let persistent_request = request_session.is_some();
-        let outputs = self
+        let mut outputs = self
             .outputs
             .iter()
             .filter(|(port, _)| {
-                !initialize.is_some_and(|destinations| {
-                    destinations.iter().any(|(_, mappings)| {
-                        mappings.iter().any(|m| &m.source_output == port.value_id())
-                    })
-                })
+                !publication
+                    .as_ref()
+                    .is_some_and(|p| p.captures(port.value_id()))
             })
             .cloned()
             .collect::<Vec<_>>();
-        if outputs.is_empty() && initialize.is_none() {
+        let direct = readback_target
+            .map(|target| target.bind(self.host_account(), &mut outputs))
+            .transpose()?;
+        if outputs.is_empty() && direct.is_none() && publication.is_none() {
             return Err(
                 invalid("tensor execution requires at least one Host completion output").into(),
             );
@@ -440,8 +514,13 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
         let step_admission_us = host_wall_us(admission_started);
         let wave_started = trace_enabled.then(Instant::now);
         let mut wave = self.prepare_wave(&step)?;
-        if let Some(destinations) = initialize {
-            wave.initialize_tensor_request_states(self.executable.execution_plan(), destinations)?;
+        match publication {
+            Some(StatePublication::Initialize(targets)) => {
+                wave.initialize_tensor_request_states(self.executable.execution_plan(), targets)?
+            }
+            Some(StatePublication::Advance(target, mappings)) => wave
+                .advance_tensor_request_state(self.executable.execution_plan(), target, mappings)?,
+            None => {}
         }
         drop(step);
         let wave_prepare_us = host_wall_us(wave_started);
@@ -510,7 +589,7 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
         };
         let (handle, submission_observation) = handle.into_parts();
         let wait_started = trace_enabled.then(Instant::now);
-        let completion = if readbacks.is_empty() {
+        let completion = if readbacks.is_empty() && direct.is_none() {
             // All outputs have explicit admitted Device destinations. The
             // ordinary terminal transition still publishes their states and
             // retires the producer; no dummy Host output or readback is needed.
@@ -519,7 +598,7 @@ impl<R: DeviceRuntime> PreparedTensorExecutor<R> {
                 .map(|observation| (observation, Some(Ok(Vec::new()))))
         } else {
             handle
-                .wait_with_managed_readbacks(readbacks)
+                .wait_with_managed_readback_target(readbacks, direct)
                 .map(|observed| observed.into_parts())
         };
         let (observation, output) = match completion {

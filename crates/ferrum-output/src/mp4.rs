@@ -40,8 +40,14 @@ pub struct VideoAudioSpec {
     pub frames: u64,
     pub fps_numerator: u32,
     pub fps_denominator: u32,
-    pub audio_sample_rate: u32,
-    pub audio_sample_frames: u64,
+    pub audio: Option<AudioTrackSpec>,
+}
+
+/// Interleaved stereo F32LE frames at their original AAC-compatible rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioTrackSpec {
+    pub sample_rate: u32,
+    pub sample_frames: u64,
 }
 impl VideoAudioSpec {
     pub fn rgb_bytes(self) -> Result<usize, Mp4Error> {
@@ -56,7 +62,8 @@ impl VideoAudioSpec {
     pub fn pcm_bytes(self) -> Result<usize, Mp4Error> {
         self.validate()?;
         extent(
-            self.audio_sample_frames
+            self.audio
+                .map_or(0, |track| track.sample_frames)
                 .checked_mul(8)
                 .ok_or_else(|| Mp4Error::invalid("stereo F32LE extent overflow"))?,
         )
@@ -69,10 +76,35 @@ impl VideoAudioSpec {
             || self.frames == 0
             || self.fps_numerator == 0
             || self.fps_denominator == 0
-            || self.audio_sample_rate != 32000
-            || self.audio_sample_frames == 0
         {
-            return Err(Mp4Error::invalid("H264 yuv420p requires positive even dimensions and frame rate/lengths; this AAC profile requires 32000-Hz stereo"));
+            return Err(Mp4Error::invalid(
+                "H264 yuv420p requires positive even dimensions, frame count and frame rate",
+            ));
+        }
+        if let Some(track) = self.audio {
+            // Native AAC sample rates. Reject other rates before ffmpeg can
+            // implicitly resample the input to its nearest supported rate.
+            if track.sample_frames == 0
+                || !matches!(
+                    track.sample_rate,
+                    7350 | 8000
+                        | 11025
+                        | 12000
+                        | 16000
+                        | 22050
+                        | 24000
+                        | 32000
+                        | 44100
+                        | 48000
+                        | 64000
+                        | 88200
+                        | 96000
+                )
+            {
+                return Err(Mp4Error::invalid(
+                    "AAC requires a supported sample rate and positive sample count",
+                ));
+            }
         }
         Ok(())
     }
@@ -263,10 +295,17 @@ impl Mp4Encoder {
         })
     }
 
-    /// Encode one black frame and a short stereo silence through the configured
-    /// H.264/AAC muxer. The worker owns and retires its process and temporary
-    /// files exactly as for a full encode. No input decoder is involved.
+    /// Probe the original H.264 / stereo 32 kHz AAC profile.
     pub async fn check_output_profile(&self, session: OutputSession) -> Result<(), Mp4Error> {
+        self.check_track_profile(session, Some(32_000)).await
+    }
+
+    /// Encode one frame through the same bounded worker used for publication.
+    pub async fn check_track_profile(
+        &self,
+        session: OutputSession,
+        sample_rate: Option<u32>,
+    ) -> Result<(), Mp4Error> {
         use std::io::Read;
 
         let mut config = (*self.config).clone();
@@ -279,8 +318,10 @@ impl Mp4Encoder {
             frames: 1,
             fps_numerator: 25,
             fps_denominator: 1,
-            audio_sample_rate: 32000,
-            audio_sample_frames: 1280,
+            audio: sample_rate.map(|sample_rate| AudioTrackSpec {
+                sample_rate,
+                sample_frames: u64::from(sample_rate).div_ceil(25),
+            }),
         };
         let permit = encoder.try_admit(session, spec)?.ok_or_else(|| {
             Mp4Error::new(
@@ -288,8 +329,9 @@ impl Mp4Encoder {
                 "no output capacity for the MP4 encoder check",
             )
         })?;
+        let pcm = spec.pcm_bytes()?;
         let artifact = permit
-            .start(vec![0; spec.rgb_bytes()?], vec![0; spec.pcm_bytes()?])?
+            .start(vec![0; spec.rgb_bytes()?], spec.audio.map(|_| vec![0; pcm]))?
             .wait()
             .await?;
         let mut header = [0; 8];
@@ -311,6 +353,7 @@ impl Mp4Encoder {
     ) -> Result<Option<Mp4EncodingPermit>, Mp4Error> {
         let rgb_bytes = spec.rgb_bytes()?;
         let pcm_bytes = spec.pcm_bytes()?;
+        let files = 2 + usize::from(spec.audio.is_some());
         let disk_bytes = (rgb_bytes as u64)
             .checked_add(pcm_bytes as u64)
             .and_then(|n| n.checked_add(self.config.maximum_encoded_bytes))
@@ -325,7 +368,7 @@ impl Mp4Encoder {
         // scheduler probe: its refund notification would wake that same
         // waiter forever without any external resource change. This is only
         // a probe; try_reserve below remains the atomic grant authority.
-        if !self.spool.capacity_available(disk_bytes, 3)? {
+        if !self.spool.capacity_available(disk_bytes, files)? {
             return Ok(None);
         }
         let Some(buffers) = session
@@ -334,7 +377,7 @@ impl Mp4Encoder {
         else {
             return Ok(None);
         };
-        let Some(entry) = self.spool.try_reserve(disk_bytes, 3)? else {
+        let Some(entry) = self.spool.try_reserve(disk_bytes, files)? else {
             return Ok(None);
         };
         Ok(Some(Mp4EncodingPermit {
@@ -361,12 +404,15 @@ pub struct Mp4EncodingPermit {
 impl Mp4EncodingPermit {
     /// Move the original admitted owners (e.g. ManagedHostBytes), without a
     /// full input copy. The worker retains both through process reaping.
-    pub fn start<R, P>(self, rgb: R, stereo_f32le: P) -> Result<Mp4EncodingJob, Mp4Error>
+    pub fn start<R, P>(self, rgb: R, stereo_f32le: Option<P>) -> Result<Mp4EncodingJob, Mp4Error>
     where
         R: AsRef<[u8]> + Send + 'static,
         P: AsRef<[u8]> + Send + 'static,
     {
-        if rgb.as_ref().len() != self.rgb_bytes || stereo_f32le.as_ref().len() != self.pcm_bytes {
+        if rgb.as_ref().len() != self.rgb_bytes
+            || stereo_f32le.as_ref().map(|pcm| pcm.as_ref().len())
+                != self.spec.audio.map(|_| self.pcm_bytes)
+        {
             return Err(Mp4Error::invalid(
                 "source byte lengths differ from exact RGB24/stereo F32LE spec",
             ));

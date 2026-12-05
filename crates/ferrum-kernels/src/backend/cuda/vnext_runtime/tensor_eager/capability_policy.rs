@@ -19,6 +19,8 @@ pub(crate) fn validate(capabilities: &BTreeSet<CapabilityId>) -> Result<(), Stri
         if [
             ferrum_runtime::LeadingBatchBf16Kind::Merge.view_capability_id(),
             ferrum_runtime::LeadingBatchBf16Kind::Split.view_capability_id(),
+            ferrum_runtime::NCHW_TO_PLANE_ROWS_BF16_CAPABILITY_ID,
+            ferrum_runtime::PLANE_ROWS_TO_NCHW_BF16_CAPABILITY_ID,
         ]
         .contains(&capability.as_str())
         {
@@ -43,6 +45,8 @@ pub(crate) fn validate(capabilities: &BTreeSet<CapabilityId>) -> Result<(), Stri
                 | ferrum_runtime::CHANNEL_BIAS_ADD_BF16_CAPABILITY_ID
                 | ferrum_runtime::ROW_CENTER_BF16_CAPABILITY_ID
                 | ferrum_runtime::HEAD_FP8_ROUNDTRIP_BF16_CAPABILITY_ID
+                | ferrum_runtime::COMFY_PACK_ROWS_CAPABILITY
+                | ferrum_runtime::COMFY_UNPACK_ROWS_CAPABILITY
                 | ferrum_runtime::INDEXED_HEAD_FP8_ROUNDTRIP_BF16_CAPABILITY_ID
                 | ferrum_runtime::MASKED_TILE_MEAN_BF16_F32_CAPABILITY_ID
                 | ferrum_runtime::FIR_RESAMPLE1D_F32_CAPABILITY_ID
@@ -60,11 +64,15 @@ pub(crate) fn validate(capabilities: &BTreeSet<CapabilityId>) -> Result<(), Stri
                 | ferrum_runtime::GELU_TANH_F32_CAPABILITY_ID
                 | ferrum_runtime::GELU_ERF_F32_CAPABILITY_ID
                 | ferrum_runtime::PATCH_PROJECTION_F32_CAPABILITY_ID
+                | ferrum_runtime::BYTE_LOOKUP_F32_CAPABILITY_ID
                 | ferrum_runtime::RESHAPE_COPY_F32_CAPABILITY_ID
                 | ferrum_runtime::ROW_SCATTER_REPLACE_F32_CAPABILITY_ID
                 | ferrum_runtime::ROW_SCATTER_ADD_F32_CAPABILITY_ID
                 | ferrum_runtime::COMFY_CONVROT_W4A8_BF16_CAPABILITY_ID
                 | ferrum_runtime::COMFY_CONVROT_W8A8_BF16_CAPABILITY_ID
+                | ferrum_runtime::COMFY_CONVROT_W8A8_BIAS_BF16_CAPABILITY_ID
+                | ferrum_runtime::COMFY_CONVROT_W8A8_F32_INPUT_BIAS_BF16_CAPABILITY_ID
+                | ferrum_runtime::COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_CAPABILITY_ID
                 | ferrum_runtime::COMFY_CONVROT_W4A8_F32_CAPABILITY_ID
                 | ferrum_runtime::COMFY_CONVROT_W8A8_F32_CAPABILITY_ID
                 | crate::native_ops::cutlass_int8_fused_output::CAPABILITY_ID
@@ -85,6 +93,7 @@ pub(crate) fn validate(capabilities: &BTreeSet<CapabilityId>) -> Result<(), Stri
                 | ferrum_runtime::ROW_SELECTED_ADDCMUL_FMA_BF16_CAPABILITY_ID
                 | ferrum_runtime::BATCHED_SUFFIX_APPEND_F32_CAPABILITY_ID
                 | ferrum_runtime::LAYER_NORM_F32_CAPABILITY_ID
+                | ferrum_runtime::LAYER_NORM_F32_AFFINE_BF16_IO_CAPABILITY_ID
                 | ferrum_runtime::CONV2D_F32_CAPABILITY_ID
                 | ferrum_runtime::CONV3D_F32_CAPABILITY_ID
                 | ferrum_runtime::CONV_TRANSPOSE2D_F32_CAPABILITY_ID
@@ -115,8 +124,13 @@ pub(crate) fn validate(capabilities: &BTreeSet<CapabilityId>) -> Result<(), Stri
                 | ferrum_runtime::LAYER_NORM_BF16_CAPABILITY_ID
                 | ferrum_runtime::HEAD_RMS_NORM_BF16_CAPABILITY_ID
                 | ferrum_runtime::ADJACENT_ROPE_BF16_CAPABILITY_ID
+                | ferrum_runtime::AXIAL_ADJACENT_ROPE_BF16_CAPABILITY_ID
                 | ferrum_runtime::STRUCTURED_ATTENTION_BF16_CAPABILITY_ID
                 | ferrum_runtime::STRUCTURED_ATTENTION_FUSED_BF16_CAPABILITY_ID
+                | ferrum_runtime::SPATIAL_ATTENTION_FUSED_BF16_CAPABILITY_ID
+                | ferrum_runtime::SAGE_DENSE_ATTENTION_BF16_CAPABILITY_ID
+                | ferrum_runtime::SAGE_DENSE_SHARED_PREFIX_ATTENTION_BF16_CAPABILITY_ID
+                | ferrum_runtime::SHARED_PREFIX_ATTENTION_BF16_CAPABILITY_ID
                 | ferrum_runtime::CROSS_ATTENTION_FUSED_BF16_CAPABILITY_ID
                 | ferrum_runtime::ZERO_CENTERED_RMS_NORM_BF16_CAPABILITY_ID
                 | ferrum_runtime::GELU_TANH_BF16_CAPABILITY_ID
@@ -136,6 +150,7 @@ pub(crate) fn validate(capabilities: &BTreeSet<CapabilityId>) -> Result<(), Stri
                 | ferrum_runtime::STRUCTURED_GQA_ATTENTION_BF16_CAPABILITY_ID
                 | ferrum_runtime::STRUCTURED_GQA_ATTENTION_FUSED_BF16_CAPABILITY_ID
                 | ferrum_runtime::STRUCTURED_GQA_ATTENTION_F32_CAPABILITY_ID
+                | ferrum_runtime::RELATIVE_BIAS_GQA_F32_CAPABILITY_ID
                 | ferrum_runtime::STRUCTURED_GQA_ATTENTION_FUSED_F32_CAPABILITY_ID
                 | ferrum_runtime::CONV2D_BF16_CAPABILITY_ID
                 | ferrum_runtime::CHANNEL_L2_NORM_BF16_CAPABILITY_ID

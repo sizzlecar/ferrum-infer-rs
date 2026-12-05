@@ -25,6 +25,8 @@ use scope::{ScopeAuthority, ScopeCredit};
 mod scope_exchange;
 pub use scope_exchange::HostMemoryScopeExchangeFailure;
 use scope_exchange::ScopeRefund;
+mod reclaimable;
+pub use reclaimable::ReclaimableHostBuffer;
 mod registration;
 mod scope_shrink;
 pub use registration::NativeHostMemoryRegistration;
@@ -120,6 +122,8 @@ pub enum HostMemoryError {
     Poisoned,
     #[error("host byte slice is inverted or exceeds its retained owner")]
     InvalidSlice,
+    #[error("host backing must be exclusive, unregistered, and match the target reservation and parent account")]
+    IncompatibleBacking,
     #[error("host reservation scope is closed")]
     ScopeClosed,
     #[error(
@@ -183,6 +187,7 @@ struct State {
     allocated: Counters,
     fail_closed: bool,
     next_scope: u64,
+    reclaimable: Vec<reclaimable::Entry>,
     scopes: BTreeMap<u64, ScopeCredit>,
     scope_refunds: BTreeMap<u64, ScopeRefund>,
 }
@@ -269,6 +274,11 @@ impl HostMemoryAccount {
         Arc::ptr_eq(&self.0, &bytes.backing.charge.account.0)
     }
 
+    /// Whether an exclusive buffer was charged to this parent Host account.
+    pub fn owns_buffer(&self, buffer: &ManagedHostBuffer) -> bool {
+        self.same_parent(&buffer.charge.account)
+    }
+
     /// Exact admission provenance for borrowing an allocation in an operation
     /// whose peak was reserved from this view. Parent identity alone cannot
     /// authorize spending a sibling phase's backing allowance.
@@ -297,14 +307,11 @@ impl HostMemoryAccount {
     }
 
     pub fn usage(&self) -> Result<HostMemoryUsage, HostMemoryError> {
-        let state = self.0.state.lock().map_err(|_| HostMemoryError::Poisoned)?;
-        if state.fail_closed {
-            return Err(HostMemoryError::Poisoned);
-        }
-        Ok(HostMemoryUsage {
-            committed: state.committed,
-            allocated: state.allocated,
-        })
+        self.0
+            .state
+            .lock()
+            .map_err(|_| HostMemoryError::Poisoned)?
+            .usage()
     }
 
     pub fn reserve(
@@ -318,11 +325,19 @@ impl HostMemoryAccount {
 
     /// Atomically reserve a whole set of independent backing allocations.
     /// Failure changes neither the parent nor any class counter. This is a
-    /// non-waiting API: orchestration can reserve output before acquiring DMA
-    /// slots instead of holding one scarce resource while waiting for another.
+    /// non-waiting API for ordinary owners. Previously authorized speculative
+    /// backing can be synchronously withdrawn before returning temporary pressure.
     pub fn reserve_many(
         &self,
         requests: &[(HostMemoryClass, usize)],
+    ) -> Result<Vec<HostMemoryReservation>, HostMemoryError> {
+        self.reserve_many_with_priority(requests, reclaimable::Admission::Required)
+    }
+
+    fn reserve_many_with_priority(
+        &self,
+        requests: &[(HostMemoryClass, usize)],
+        priority: reclaimable::Admission,
     ) -> Result<Vec<HostMemoryReservation>, HostMemoryError> {
         if requests.is_empty() {
             return Err(HostMemoryError::InvalidReservation);
@@ -343,15 +358,14 @@ impl HostMemoryAccount {
                     .len()
                     .saturating_mul(std::mem::size_of::<HostMemoryReservation>()),
             })?;
-        let mut state = self.0.state.lock().map_err(|_| HostMemoryError::Poisoned)?;
-        if state.fail_closed {
-            return Err(HostMemoryError::Poisoned);
-        }
-        let scoped = self.scoped_demand(&state, demand)?;
-        let unreserved = demand.subtract(scoped).expect("scoped demand is a subset");
-        let next = self.check_admission(&state, unreserved)?;
-        self.consume_scope(&mut state, scoped);
-        state.committed = next;
+        self.with_admission(priority, |state| {
+            let scoped = self.scoped_demand(state, demand)?;
+            let unreserved = demand.subtract(scoped).expect("scoped demand is a subset");
+            let next = self.check_admission(state, unreserved)?;
+            self.consume_scope(state, scoped);
+            state.committed = next;
+            Ok(())
+        })?;
         // Capacity is already allocated, and these operations cannot fail.
         for &(class, bytes) in requests {
             reservations.push(HostMemoryReservation {
@@ -383,6 +397,18 @@ impl HostMemoryAccount {
 pub struct HostMemoryUsage {
     committed: Counters,
     allocated: Counters,
+}
+
+impl State {
+    fn usage(&self) -> Result<HostMemoryUsage, HostMemoryError> {
+        if self.fail_closed {
+            return Err(HostMemoryError::Poisoned);
+        }
+        Ok(HostMemoryUsage {
+            committed: self.committed,
+            allocated: self.allocated,
+        })
+    }
 }
 
 impl HostMemoryUsage {
@@ -513,6 +539,60 @@ impl HostMemoryReservation {
 
     pub fn allocate_zeroed(self) -> Result<ManagedHostBuffer, HostMemoryError> {
         self.allocate(None)
+    }
+
+    /// Transfer a fully owned allocation to this already admitted scope and class.
+    /// The physical bytes, alignment and address are preserved. Native registrations
+    /// must be retired first. On failure both the source and reservation retire normally.
+    pub fn adopt_buffer(
+        mut self,
+        mut source: ManagedHostBuffer,
+    ) -> Result<ManagedHostBuffer, HostMemoryError> {
+        if source.len() != self.logical_bytes
+            || source.charge.bytes != self.charge.bytes
+            || !source.charge.account.same_parent(&self.charge.account)
+            || !source
+                .registrations
+                .get_mut()
+                .map_err(|_| HostMemoryError::Poisoned)?
+                .is_empty()
+        {
+            return Err(HostMemoryError::IncompatibleBacking);
+        }
+        // Both commitments already exist. Move the one live physical charge
+        // under the ledger mutex, then refund the previous scope via normal Drop.
+        {
+            let mut state = self
+                .charge
+                .account
+                .0
+                .state
+                .lock()
+                .map_err(|_| HostMemoryError::Poisoned)?;
+            if state.fail_closed {
+                return Err(HostMemoryError::Poisoned);
+            }
+            let next = state
+                .allocated
+                .subtract(Counters::single(source.charge.class, source.charge.bytes))
+                .and_then(|v| v.add(Counters::single(self.charge.class, self.charge.bytes)));
+            let Some(next) = next.filter(|v| {
+                source.charge.allocated
+                    && !self.charge.allocated
+                    && v.classes
+                        .iter()
+                        .zip(state.committed.classes)
+                        .all(|(&allocated, committed)| allocated <= committed)
+            }) else {
+                state.fail_closed = true;
+                return Err(HostMemoryError::Poisoned);
+            };
+            state.allocated = next;
+            source.charge.allocated = false;
+            self.charge.allocated = true;
+        }
+        std::mem::swap(&mut *source.charge, &mut self.charge);
+        Ok(source)
     }
 
     fn allocate(mut self, source: Option<&[u8]>) -> Result<ManagedHostBuffer, HostMemoryError> {

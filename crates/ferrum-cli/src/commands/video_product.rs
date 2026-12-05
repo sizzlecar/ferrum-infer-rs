@@ -2,20 +2,17 @@
 use clap::{parser::ValueSource, ArgMatches, Args};
 use std::{any::Any, fmt, path::PathBuf};
 
-#[cfg(feature = "cuda-fast-h3")]
 mod configuration;
-#[cfg(feature = "cuda-fast-h3")]
+mod document;
 mod execution;
-#[cfg(any(feature = "cuda-fast-h3", test))]
 mod media;
-#[cfg(any(feature = "cuda-fast-h3", test))]
 mod preset;
 #[cfg(test)]
 mod tests;
 
 #[derive(Debug, Default, Args)]
 pub struct VideoProductArgs {
-    /// FastH3 video configuration: an RTX 5090 preset or a full configuration.
+    /// Video model configuration or an RTX 5090 preset.
     #[arg(long, value_name = "JSON")]
     pub video_config: Option<PathBuf>,
 }
@@ -24,14 +21,14 @@ pub struct VideoProductArgs {
 pub struct VideoRunArgs {
     #[command(flatten)]
     pub product: VideoProductArgs,
-    /// Exact video frame count (FastH3 default: 124). Never rounded or truncated.
+    /// Exact video frame count. The selected video family supplies its default.
     #[arg(long, requires = "video_config")]
     pub num_frames: Option<u32>,
-    /// Integer video frame rate (FastH3 default: 24).
+    /// Integer video frame rate. The selected video family supplies its default.
     #[arg(long, requires = "video_config")]
     pub fps: Option<u32>,
-    /// Ordered reference: image=FILE.png, video=FILE.mp4 or audio=FILE.wav (32 kHz).
-    /// Repeat to mix media; use --image for the image-only shorthand.
+    /// Ordered reference, such as image=FILE.jpg, video=FILE.mp4 or audio=FILE.wav (32 kHz).
+    /// Repeat to mix media or use --image for image inputs.
     #[arg(
         long = "reference",
         value_name = "KIND=FILE",
@@ -39,6 +36,15 @@ pub struct VideoRunArgs {
         conflicts_with = "image"
     )]
     pub references: Vec<VideoReferencePath>,
+    /// Motion-branch controls as JSON. continue_motion accepts a PNG, JPEG or WebP file path.
+    #[arg(long, requires="video_config", value_name="JSON", value_parser=parse_motion)]
+    pub motion_control: Option<ferrum_engine::video_generation::VideoMotionControl<PathBuf>>,
+}
+
+fn parse_motion(
+    value: &str,
+) -> Result<ferrum_engine::video_generation::VideoMotionControl<PathBuf>, String> {
+    serde_json::from_str(value).map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +100,7 @@ pub fn validate_cli_matches(
             "output",
             "image",
             "references",
+            "motion_control",
             "width",
             "height",
             "seed",
@@ -126,21 +133,16 @@ pub fn validate_cli_matches(
 
 pub struct VideoRunRequest {
     pub config: PathBuf,
-    pub parameters: ferrum_engine::video_generation::VideoGenerationParameters,
+    pub prompt: String,
+    pub motion_control: Option<ferrum_engine::video_generation::VideoMotionControl<PathBuf>>,
+    pub seed: u64,
+    pub geometry: ferrum_engine::video_generation::VideoGeometryOverrides,
     pub references: Vec<VideoReferencePath>,
     pub destination: PathBuf,
 }
 
 pub async fn execute_run(request: VideoRunRequest) -> Result<(), VideoProductError> {
-    #[cfg(feature = "cuda-fast-h3")]
-    {
-        execution::run(request).await
-    }
-    #[cfg(not(feature = "cuda-fast-h3"))]
-    {
-        let _ = request;
-        Err(anyhow::anyhow!("FastH3 video generation requires the cuda-fast-h3 feature").into())
-    }
+    execution::run(request).await
 }
 
 pub async fn execute_serve(
@@ -150,15 +152,22 @@ pub async fn execute_serve(
     aliases: Vec<String>,
     api_key: Option<ferrum_server::ApiKey>,
 ) -> Result<(), VideoProductError> {
-    #[cfg(feature = "cuda-fast-h3")]
-    {
-        execution::serve(config, host, port, aliases, api_key).await
-    }
-    #[cfg(not(feature = "cuda-fast-h3"))]
-    {
-        let _ = (config, host, port, aliases, api_key);
-        Err(anyhow::anyhow!("FastH3 video serving requires the cuda-fast-h3 feature").into())
-    }
+    execute_serve_with_storage(config, host, port, aliases, api_key, None).await
+}
+
+pub(super) async fn execute_serve_with_storage(
+    config: PathBuf,
+    host: String,
+    port: u16,
+    aliases: Vec<String>,
+    api_key: Option<ferrum_server::ApiKey>,
+    storage: Option<&ferrum_server::storage::S3StorageConfig>,
+) -> Result<(), VideoProductError> {
+    let storage = storage
+        .map(ferrum_server::storage::S3ObjectStore::new)
+        .transpose()
+        .map_err(anyhow::Error::from)?;
+    execution::serve(config, host, port, aliases, api_key, storage).await
 }
 
 /// Keep original model/worker/codec retirement owners alive through reporting.
@@ -170,14 +179,12 @@ pub enum VideoProductError {
     },
 }
 impl VideoProductError {
-    #[cfg(feature = "cuda-fast-h3")]
     fn retain<T: Any + Send>(diagnostic: impl Into<String>, owner: T) -> Self {
         Self::Retained {
             diagnostic: diagnostic.into(),
             owner: Box::new(owner),
         }
     }
-    #[cfg(feature = "cuda-fast-h3")]
     fn retain_error<E: fmt::Display + Send + 'static>(stage: &'static str, error: E) -> Self {
         let owner = Box::new(error);
         let diagnostic =

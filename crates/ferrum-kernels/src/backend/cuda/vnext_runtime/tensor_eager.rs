@@ -17,8 +17,10 @@ mod cache_preparation;
 pub use cache_preparation::CudaTensorCachePreparation;
 mod causal_commands;
 mod native_module_owner;
+mod optional_module;
 use crate::backend::cuda_static_native_module_capacity::StaticNativeModuleCapacity;
 pub(crate) use native_module_owner::{CudaTensorNativeModuleRetention, StaticNativeModule};
+pub(crate) use optional_module::CudaOptionalModuleRetention;
 
 /// Default bound, including uploads, initialization and compute commands.
 /// The actual bound is explicitly configured and enters runtime identity.
@@ -83,6 +85,9 @@ pub(super) struct TensorEagerState {
     streams: AtomicUsize,
     provider_live: AtomicBool,
     native_modules: StaticNativeModuleCapacity,
+    sage_module: Mutex<Option<Arc<CudaOptionalModuleRetention>>>,
+    spatial_fmha_module: Mutex<Option<Arc<CudaOptionalModuleRetention>>>,
+    layer_norm_module: Mutex<Option<Arc<CudaOptionalModuleRetention>>>,
     causal_profile: Option<CudaDenseF16CausalProfile>,
     causal_modules: Mutex<std::sync::Weak<CudaCausalProviderRetention>>,
 }
@@ -450,6 +455,11 @@ impl CudaDeviceRuntime {
     ) -> Result<Self, CudaDeviceRuntimeError> {
         options.native_lane_reuse.validate(config.maximum_streams)?;
         options.native_allocation_reuse.validate()?;
+        if options.pinned_tensor_input_bytes.is_some() && options.pinned_weight_upload.is_none() {
+            return Err(CudaDeviceRuntimeError::contract(
+                "explicit tensor pin quota requires a managed Host registry",
+            ));
+        }
         if let Some(policy) = options.pinned_weight_upload {
             policy.validate()?;
         }
@@ -490,6 +500,11 @@ impl CudaDeviceRuntime {
     ) -> Result<Self, CudaDeviceRuntimeError> {
         options.native_lane_reuse.validate(config.maximum_streams)?;
         options.native_allocation_reuse.validate()?;
+        if options.pinned_tensor_input_bytes.is_some() && options.pinned_weight_upload.is_none() {
+            return Err(CudaDeviceRuntimeError::contract(
+                "explicit tensor pin quota requires a managed Host registry",
+            ));
+        }
         if let Some(policy) = options.pinned_weight_upload {
             policy.validate()?;
         }
@@ -616,6 +631,10 @@ impl CudaDeviceRuntime {
             hash.update((policy.minimum_allocation_bytes as u64).to_le_bytes());
             hash.update((policy.maximum_allocation_bytes.get() as u64).to_le_bytes());
             hash.update((policy.maximum_registered_bytes.get() as u64).to_le_bytes());
+            if let Some(input) = options.pinned_tensor_input_bytes {
+                hash.update(b"explicit-tensor-input-quota-v1");
+                hash.update((input.get() as u64).to_le_bytes());
+            }
             hash.update(include_bytes!("pinned_host.rs"));
         }
         // Allocator ownership/recovery is part of the executable runtime
@@ -702,6 +721,9 @@ impl CudaDeviceRuntime {
             streams: AtomicUsize::new(0),
             provider_live: AtomicBool::new(false),
             native_modules: StaticNativeModuleCapacity::default(),
+            sage_module: Mutex::default(),
+            spatial_fmha_module: Mutex::default(),
+            layer_norm_module: Mutex::default(),
             causal_profile: causal,
             causal_modules: Mutex::new(std::sync::Weak::new()),
         });
@@ -785,6 +807,7 @@ impl CudaDeviceRuntime {
                 pinned_host::CudaPinnedHostRegistry::new(
                     Arc::clone(&runtime.context),
                     policy.maximum_registered_bytes.get(),
+                    options.pinned_tensor_input_bytes,
                 )?,
                 policy,
             ));
@@ -903,12 +926,24 @@ impl CudaDeviceRuntime {
         // Do not change the threshold: repeated native-owner replacement must
         // not accumulate historical allowances or disable future cache reuse.
         if let Some(pool) = owner.allocation_pool.as_ref() {
+            let started =
+                tracing::enabled!(target: "ferrum_kernels::cuda_allocator", tracing::Level::DEBUG)
+                    .then(std::time::Instant::now);
             self.allocation_stream.synchronize().map_err(|error| {
                 CudaDeviceRuntimeError::driver("native owner allocation synchronization", error)
             })?;
+            let synchronized = started.map(|_| std::time::Instant::now());
             pool.trim_idle().map_err(|error| {
                 CudaDeviceRuntimeError::driver("native owner allocation pool trim", error)
             })?;
+            if let (Some(started), Some(synchronized)) = (started, synchronized) {
+                tracing::debug!(target: "ferrum_kernels::cuda_allocator",
+                    runtime_instance = self.runtime_instance,
+                    allocation_stream_sync_us = (synchronized - started).as_micros(),
+                    pool_trim_us = synchronized.elapsed().as_micros(),
+                    "prepared CUDA allocation pool for a native owner"
+                );
+            }
         }
         Ok(())
     }
@@ -1003,6 +1038,9 @@ mod tests {
             streams: AtomicUsize::new(0),
             provider_live: AtomicBool::new(false),
             native_modules: StaticNativeModuleCapacity::default(),
+            sage_module: Mutex::default(),
+            spatial_fmha_module: Mutex::default(),
+            layer_norm_module: Mutex::default(),
             causal_profile: None,
             causal_modules: Mutex::new(std::sync::Weak::new()),
         });
@@ -1059,6 +1097,9 @@ mod tests {
             streams: AtomicUsize::new(0),
             provider_live: AtomicBool::new(false),
             native_modules: StaticNativeModuleCapacity::default(),
+            sage_module: Mutex::default(),
+            spatial_fmha_module: Mutex::default(),
+            layer_norm_module: Mutex::default(),
             causal_profile: Some(
                 CudaDenseF16CausalProfile::new(32, "test-declaration-v1").unwrap(),
             ),

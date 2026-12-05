@@ -180,28 +180,26 @@ impl HostMemoryAccount {
         budgets: &[(HostMemoryClass, usize)],
     ) -> Result<HostMemoryScope, HostMemoryError> {
         let (demand, classes) = self.scope_demand(budgets)?;
-        let mut state = self.0.state.lock().map_err(|_| HostMemoryError::Poisoned)?;
-        if state.fail_closed {
-            return Err(HostMemoryError::Poisoned);
-        }
-        let next = self.check_admission(&state, demand)?;
-        let id = state.next_scope;
-        let next_id = id
-            .checked_add(1)
-            .ok_or(HostMemoryError::ArithmeticOverflow)?;
-        let authority = Arc::new(ScopeAuthority { id, classes });
-        state.scopes.insert(
-            id,
-            ScopeCredit {
-                capacity: demand,
-                remaining: demand,
-                inherited: Counters::default(),
-            },
-        );
-        state.next_scope = next_id;
-        state.committed = next;
-        Ok(HostMemoryScope {
-            account: HostMemoryAccount(self.0.clone(), Some(authority)),
+        self.with_admission(reclaimable::Admission::Required, |state| {
+            let next = self.check_admission(state, demand)?;
+            let id = state.next_scope;
+            let next_id = id
+                .checked_add(1)
+                .ok_or(HostMemoryError::ArithmeticOverflow)?;
+            let authority = Arc::new(ScopeAuthority { id, classes });
+            state.scopes.insert(
+                id,
+                ScopeCredit {
+                    capacity: demand,
+                    remaining: demand,
+                    inherited: Counters::default(),
+                },
+            );
+            state.next_scope = next_id;
+            state.committed = next;
+            Ok(HostMemoryScope {
+                account: HostMemoryAccount(self.0.clone(), Some(authority)),
+            })
         })
     }
 

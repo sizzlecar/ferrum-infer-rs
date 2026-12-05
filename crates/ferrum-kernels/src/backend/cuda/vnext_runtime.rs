@@ -103,7 +103,8 @@ pub use tensor_eager::{
     CUDA_TENSOR_MAX_COMMANDS_PER_SUBMISSION,
 };
 pub(crate) use tensor_eager::{
-    CudaTensorNativeModuleRetention, CudaTensorProviderRetention, StaticNativeModule,
+    CudaOptionalModuleRetention, CudaTensorNativeModuleRetention, CudaTensorProviderRetention,
+    StaticNativeModule,
 };
 use tensor_io::validate_tensor_command;
 
@@ -234,6 +235,11 @@ enum CudaRuntimePurpose {
 pub enum CudaDeviceRuntimeError {
     Contract(String),
     Capacity(VNextError),
+    PinnedHostCapacity {
+        requested: usize,
+        retained: usize,
+        limit: usize,
+    },
     Allocation(DriverError),
     Driver {
         operation: &'static str,
@@ -263,7 +269,7 @@ impl CudaDeviceRuntimeError {
 
     fn driver_code(&self) -> Option<cudarc::driver::sys::CUresult> {
         match self {
-            Self::Contract(_) | Self::Capacity(_) => None,
+            Self::Contract(_) | Self::Capacity(_) | Self::PinnedHostCapacity { .. } => None,
             Self::Allocation(source) | Self::Driver { source, .. } => Some(source.0),
             Self::Blas { .. } => None,
         }
@@ -286,6 +292,7 @@ impl fmt::Display for CudaDeviceRuntimeError {
         match self {
             Self::Contract(message) => formatter.write_str(message),
             Self::Capacity(error) => write!(formatter, "{error}"),
+            Self::PinnedHostCapacity { requested, retained, limit } => write!(formatter, "CUDA pinned Host capacity exceeded: owner={requested}, retained={retained}, limit={limit}"),
             Self::Allocation(source) => write!(formatter, "CUDA allocation failed: {source:?}"),
             Self::Driver { operation, source } => {
                 write!(formatter, "CUDA {operation} failed: {source:?}")
@@ -300,7 +307,7 @@ impl fmt::Display for CudaDeviceRuntimeError {
 impl Error for CudaDeviceRuntimeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Contract(_) => None,
+            Self::Contract(_) | Self::PinnedHostCapacity { .. } => None,
             Self::Capacity(error) => Some(error),
             Self::Allocation(_) | Self::Driver { .. } => None,
             Self::Blas { source, .. } => Some(source),
@@ -6959,7 +6966,11 @@ impl DeviceRuntime for CudaDeviceRuntime {
         self.validate_stream(stream)?;
         self.validate_buffer(source)?;
         if layout.element_type() != source.descriptor.element_type
-            || destination.class() != ferrum_runtime::HostMemoryClass::Output
+            || !matches!(
+                destination.class(),
+                ferrum_runtime::HostMemoryClass::Output
+                    | ferrum_runtime::HostMemoryClass::InputPreprocess
+            )
         {
             return Err(CudaDeviceRuntimeError::contract(
                 "managed CUDA readback dtype or host class differs",

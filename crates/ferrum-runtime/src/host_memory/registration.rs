@@ -25,6 +25,39 @@ pub(super) struct Registration {
 }
 
 impl ManagedHostBytes {
+    /// Explicitly retire a complete, exclusively owned allocation. A view
+    /// retained by a device command and an unconfirmed native unregister both
+    /// return the original charged owner for recovery. Release is idempotent.
+    pub fn try_retire_native(self) -> Result<(), Self> {
+        let mut backing = self.try_thaw()?;
+        let regs = backing
+            .registrations
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registrations = regs.len();
+        let timing = (registrations != 0
+            && tracing::enabled!(target: "ferrum_runtime::host_retirement", tracing::Level::TRACE))
+        .then(std::time::Instant::now);
+        if !regs.iter_mut().all(|r| r.native.release()) {
+            if let Some(start) = timing {
+                tracing::trace!(target: "ferrum_runtime::host_retirement", registrations,
+                    backing_bytes = backing.bytes.len(), native_release_us = start.elapsed().as_micros() as u64,
+                    "native Host retirement retained backing");
+            }
+            return Err(backing.freeze());
+        }
+        regs.clear();
+        let released = timing.map(|start| (start, std::time::Instant::now(), backing.bytes.len()));
+        drop(backing);
+        if let Some((start, released, backing_bytes)) = released {
+            tracing::trace!(target: "ferrum_runtime::host_retirement", registrations, backing_bytes,
+                native_release_us = (released - start).as_micros() as u64,
+                backing_drop_us = released.elapsed().as_micros() as u64,
+                "registered Host backing retired");
+        }
+        Ok(())
+    }
+
     /// Register this original allocation once for a backend-specific key.
     /// Slices share the registration; the factory receives the complete physical
     /// backing and original logical range, never only the caller's slice.

@@ -1,9 +1,7 @@
 //! Released Ref2VA image presentation, shared by its vision and VAE consumers.
 //! RGB conversion precedes Lanczos resizing; the encoder then uses ImageNet
 //! channel normalization in F32, separately from Qwen's fused half-range input.
-use crate::qwen_image21::image_input::{
-    ImageInputLimits, ImageLanczosResizePlan, ManagedRgba8Image,
-};
+use crate::image_input::{ImageInputLimits, ImageLanczosResizePlan, ManagedRgba8Image};
 use anyhow::{ensure, Result};
 use ferrum_runtime::*;
 

@@ -10,3 +10,12 @@ extern "C" __global__ void ferrum_vnext_float_cast(
         }
     }
 }
+
+// Copy words so signed zeros, subnormals and NaN payloads survive unchanged.
+extern "C" __global__ void ferrum_vnext_byte_lookup_f32(
+    const uint8_t* codes, const uint32_t* table, uint32_t* output, uint64_t elements) {
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < elements; i += uint64_t(gridDim.x) * blockDim.x) {
+        output[i] = table[codes[i]];
+    }
+}

@@ -27,9 +27,24 @@ struct Arguments {
     /// Server origin, without /v1/videos.
     #[arg(long)]
     base_url: String,
+    /// Time Ferrum delivery through the job's published URL at this HTTP(S) origin.
+    #[arg(long, conflicts_with_all = ["comfy_workflow", "lifecycle_plan"])]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    published_video_origin: Option<String>,
     /// Ordered request JSON files. The same sequence is replayed in every cell.
     #[arg(long, required = true)]
     request_json: Vec<PathBuf>,
+    /// ComfyUI API workflow documents in request-json order. Each declares request_sha256,
+    /// prompt, upload_ports (node/input per media reference) and output_node (SaveVideo).
+    /// An upload port can set source_url to fetch its frozen input from HTTP(S) during timing.
+    #[arg(long, conflicts_with_all = ["lifecycle_plan", "cancel_on_timeout"])]
+    comfy_workflow: Vec<PathBuf>,
+    /// Dedicated input for the unmeasured warmup before each cell.
+    #[arg(long, conflicts_with = "lifecycle_plan")]
+    warmup_request_json: Option<PathBuf>,
+    /// Native ComfyUI workflow bound to the dedicated warmup input.
+    #[arg(long, requires_all = ["warmup_request_json", "comfy_workflow"])]
+    warmup_comfy_workflow: Option<PathBuf>,
     /// Human-supplied hardware, model/precision/revision, server version and workload provenance.
     #[arg(long)]
     provenance: PathBuf,
@@ -173,7 +188,7 @@ async fn main() -> Result<()> {
                 let outcome = client::run_cell(
                     client.clone(),
                     &report.arguments,
-                    &report.input.requests,
+                    report.input.for_phase(phase),
                     phase,
                     concurrency,
                     width,

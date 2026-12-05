@@ -201,6 +201,8 @@ pub fn reference_vnext_capabilities() -> Result<BTreeSet<CapabilityId>, VNextErr
         CapabilityId::new(ferrum_runtime::MERGE_LEADING_BATCH_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::LeadingBatchBf16Kind::Merge.view_capability_id())?,
         CapabilityId::new(ferrum_runtime::LeadingBatchBf16Kind::Split.view_capability_id())?,
+        CapabilityId::new(ferrum_runtime::NCHW_TO_PLANE_ROWS_BF16_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::PLANE_ROWS_TO_NCHW_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::SPLIT_LEADING_BATCH_BF16_CAPABILITY_ID)?,
         CapabilityId::new(BATCHED_ROW_CONCAT_BF16_CAPABILITY_ID)?,
         CapabilityId::new(ZERO_CENTERED_RMS_NORM_BF16_CAPABILITY_ID)?,
@@ -431,6 +433,8 @@ pub fn reference_vnext_operation_registry(
                 .view_contract()
                 .map_err(contract_error)?,
         ),
+        Box::new(ferrum_runtime::nchw_to_plane_rows_bf16_contract().map_err(contract_error)?),
+        Box::new(ferrum_runtime::plane_rows_to_nchw_bf16_contract().map_err(contract_error)?),
         Box::new(ferrum_runtime::packed_swiglu_bf16_contract().map_err(contract_error)?),
         Box::new(
             ferrum_runtime::head_rms_partial_rope_single_round_bf16_contract()
@@ -567,6 +571,14 @@ pub fn reference_vnext_operation_registry(
         Box::new(ReferenceRowTransportProvider::new(
             runtime,
             ReferenceRowTransportKind::SplitLeadingBatchView,
+        )?),
+        Box::new(ReferenceRowTransportProvider::new(
+            runtime,
+            ReferenceRowTransportKind::NchwToPlaneRows,
+        )?),
+        Box::new(ReferenceRowTransportProvider::new(
+            runtime,
+            ReferenceRowTransportKind::PlaneRowsToNchw,
         )?),
         reference_vnext_packed_swiglu_bf16_provider(runtime)?,
         super::reference_vnext_head_rms_partial_rope_single_round_bf16_provider(runtime)?,

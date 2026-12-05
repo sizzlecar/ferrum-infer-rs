@@ -38,6 +38,24 @@ impl<R: DeviceRuntime> TensorRequestInputBinding<R> {
                 .capacity_anchor(),
         ))
     }
+    /// Admit exactly this compiled plan's fixed shape before the next video
+    /// frame exists. This proof has no upload or execution authority.
+    pub fn admission_from_compiled_shape(&self) -> Result<ResourceWorkShape, VNextError> {
+        let _lifecycle = self
+            .binding
+            .runtime
+            .resources
+            .read_lifecycle("admit fixed tensor shape")?;
+        let root: Arc<dyn Any + Send + Sync> = self.binding.runtime.resources.clone();
+        Ok(ResourceWorkShape::from_tensor_evidence(
+            TensorWorkEvidence::exact_request_anchor(
+                root,
+                self.binding.runtime.evidence(),
+                &self.binding.ports,
+                self.scope.clone(),
+            )?,
+        ))
+    }
     pub fn bind_inputs(
         &self,
         inputs: Vec<ManagedHostTensor>,
@@ -131,6 +149,11 @@ impl<R: DeviceRuntime> TensorExecutionBinding<R> {
         let evidence = work
             .tensor_evidence()
             .ok_or_else(|| invalid_resource("tensor upload requires tensor evidence"))?;
+        if evidence.capacity_only() {
+            return Err(invalid_resource(
+                "capacity-only tensor evidence cannot supply an execution",
+            ));
+        }
         self.ports
             .inputs()
             .iter()

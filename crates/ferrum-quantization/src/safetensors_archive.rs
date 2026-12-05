@@ -49,11 +49,21 @@ unsafe impl StableHostMemory for SafetensorsShard {
 // immutable-checkpoint contract forbids modifying or truncating its file.
 unsafe impl ImmutableFileMappedHostMemory for SafetensorsShard {}
 
+/// Select whether immutable file descriptors are retained for independent
+/// weight-materialization views. Shared archives use only their original maps.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SafetensorsMappingPolicy {
+    #[default]
+    Shared,
+    ScopedMaterialization,
+}
+
 /// Mmap-backed, once-indexed safetensors archive shared by vNext model
 /// packages. Tensor payload access does not reparse shard headers.
 pub struct SafetensorsArchive {
     shards: Vec<Arc<SafetensorsShard>>,
-    tensors: BTreeMap<String, TensorMeta>,
+    tensors: Arc<BTreeMap<String, TensorMeta>>,
+    scoped_files: Option<Arc<[File]>>,
     read_ahead: SafetensorsReadAheadPolicy,
 }
 
@@ -124,6 +134,20 @@ impl SafetensorsArchive {
     /// is missing or invalid. As with [`Self::open`], filesystem symlinks are
     /// followed and the mapped file must remain immutable while retained.
     pub fn open_single_file(model_dir: impl AsRef<Path>, basename: &str) -> Result<Self> {
+        Self::open_single_file_with_mapping_policy(
+            model_dir,
+            basename,
+            SafetensorsMappingPolicy::Shared,
+        )
+    }
+
+    /// Use the same explicit filename and immutable file identity for any
+    /// independent materialization views requested later.
+    pub fn open_single_file_with_mapping_policy(
+        model_dir: impl AsRef<Path>,
+        basename: &str,
+        policy: SafetensorsMappingPolicy,
+    ) -> Result<Self> {
         if basename.len() <= ".safetensors".len()
             || !basename.ends_with(".safetensors")
             || basename.contains(['/', '\\', ':'])
@@ -133,10 +157,10 @@ impl SafetensorsArchive {
                 "safetensors single file must be an explicit .safetensors basename within the model directory",
             ));
         }
-        Self::open_shards(vec![(
-            basename.to_owned(),
-            model_dir.as_ref().join(basename),
-        )])
+        Self::open_shards_with_policy(
+            vec![(basename.to_owned(), model_dir.as_ref().join(basename))],
+            policy,
+        )
     }
 
     /// Opens an explicitly selected weight-map index in `model_dir`.
@@ -161,6 +185,15 @@ impl SafetensorsArchive {
     }
 
     fn open_shards(shard_paths: Vec<(String, PathBuf)>) -> Result<Self> {
+        Self::open_shards_with_policy(shard_paths, SafetensorsMappingPolicy::Shared)
+    }
+
+    fn open_shards_with_policy(
+        shard_paths: Vec<(String, PathBuf)>,
+        policy: SafetensorsMappingPolicy,
+    ) -> Result<Self> {
+        let mut scoped_files = (policy == SafetensorsMappingPolicy::ScopedMaterialization)
+            .then(|| Vec::with_capacity(shard_paths.len()));
         let mut shards = Vec::with_capacity(shard_paths.len());
         let mut tensors = BTreeMap::new();
         for (shard_index, (relative_path, path)) in shard_paths.into_iter().enumerate() {
@@ -193,6 +226,9 @@ impl SafetensorsArchive {
                     )));
                 }
             }
+            if let Some(files) = &mut scoped_files {
+                files.push(file);
+            }
             shards.push(Arc::new(SafetensorsShard {
                 relative_path,
                 mmap,
@@ -205,9 +241,44 @@ impl SafetensorsArchive {
         }
         Ok(Self {
             shards,
-            tensors,
+            tensors: Arc::new(tensors),
+            scoped_files: scoped_files.map(Arc::from),
             read_ahead: SafetensorsReadAheadPolicy::Off,
         })
+    }
+
+    /// Allocate an independent read-only view for one materialization scope.
+    /// The index is shared and each new mapping uses the originally opened
+    /// file. A retained tensor region keeps its own view alive through DMA.
+    pub fn materialization_view(&self) -> Result<Option<Self>> {
+        let Some(files) = &self.scoped_files else {
+            return Ok(None);
+        };
+        let shards = self
+            .shards
+            .iter()
+            .zip(files.iter())
+            .map(|(original, file)| {
+                // SAFETY: these are the very same immutable open files indexed by
+                // the archive. Each new Mmap has its own Arc-backed lifetime.
+                let mmap = unsafe { Mmap::map(file) }.map_err(|e| {
+                    FerrumError::io(format!(
+                        "map materialization view for {}: {e}",
+                        original.relative_path
+                    ))
+                })?;
+                Ok(Arc::new(SafetensorsShard {
+                    relative_path: original.relative_path.clone(),
+                    mmap,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(Self {
+            shards,
+            tensors: self.tensors.clone(),
+            scoped_files: self.scoped_files.clone(),
+            read_ahead: self.read_ahead,
+        }))
     }
 
     pub fn tensor(&self, external_name: &str) -> Result<SafetensorsTensor<'_>> {
@@ -248,6 +319,19 @@ impl SafetensorsArchive {
 
     pub fn contains(&self, external_name: &str) -> bool {
         self.tensors.contains_key(external_name)
+    }
+
+    /// Header-only layout, including format markers with an empty payload.
+    /// No host memory region or weight component is created.
+    pub fn tensor_layout(&self, external_name: &str) -> Result<(Dtype, &[u64])> {
+        self.tensors
+            .get(external_name)
+            .map(|meta| (meta.dtype, meta.shape.as_slice()))
+            .ok_or_else(|| {
+                FerrumError::model(format!(
+                    "tensor {external_name:?} is absent from safetensors"
+                ))
+            })
     }
 
     pub fn tensor_count(&self) -> usize {
@@ -857,6 +941,70 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn materialization_view_keeps_its_original_file_and_only_its_own_mapping_lease() {
+        let directory = tempdir().unwrap();
+        let name = "weights.safetensors";
+        let path = directory.path().join(name);
+        let write = |bytes: &[u8]| {
+            serialize_to_file(
+                BTreeMap::from([(
+                    "weight",
+                    TensorView::new(Dtype::U8, vec![bytes.len()], bytes).unwrap(),
+                )]),
+                &None,
+                &path,
+            )
+            .unwrap()
+        };
+        write(&[2, 3, 5, 7]);
+        let shared = SafetensorsArchive::open_single_file(directory.path(), name).unwrap();
+        assert!(shared.materialization_view().unwrap().is_none());
+        drop(shared);
+        let policy = SafetensorsReadAheadPolicy::WillNeed {
+            maximum_range_bytes: 4096,
+        };
+        let archive = SafetensorsArchive::open_single_file_with_mapping_policy(
+            directory.path(),
+            name,
+            SafetensorsMappingPolicy::ScopedMaterialization,
+        )
+        .unwrap()
+        .with_read_ahead(policy)
+        .unwrap();
+        #[cfg(unix)]
+        {
+            // Replacing the directory entry must never bypass the original
+            // file selection or its completed header/encoding validation.
+            std::fs::rename(&path, directory.path().join("old.safetensors")).unwrap();
+            write(&[11, 13, 17, 19]);
+        }
+        let original = Arc::downgrade(&archive.shards[0]);
+        let view = archive.materialization_view().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&archive.tensors, &view.tensors));
+        assert_eq!(view.read_ahead_policy(), policy);
+        let lease = view
+            .tensor("weight")
+            .unwrap()
+            .retained_host_memory()
+            .clone();
+        let scoped = Arc::downgrade(&view.shards[0]);
+        assert_ne!(
+            lease.bytes().as_ptr(),
+            archive.tensor("weight").unwrap().bytes().as_ptr()
+        );
+        drop(view);
+        drop(archive);
+        assert!(original.upgrade().is_none());
+        assert!(scoped.upgrade().is_some());
+        assert_eq!(
+            lease.readonly_file_mapping().unwrap().bytes(),
+            &[2, 3, 5, 7]
+        );
+        drop(lease);
+        assert!(scoped.upgrade().is_none());
+    }
 
     #[test]
     fn explicit_single_file_selects_bf16_and_retains_only_its_payload() {

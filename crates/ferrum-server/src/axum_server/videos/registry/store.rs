@@ -12,6 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -193,12 +194,30 @@ impl Store {
                 record.version == 1 && record.snapshot.id == *id,
                 "invalid video job record identity"
             );
-            let snapshot = record.snapshot;
+            let mut snapshot = record.snapshot;
+            if snapshot
+                .presentation
+                .as_mut()
+                .is_some_and(|m| std::mem::take(&mut m.queued))
+            {
+                ensure!(
+                    snapshot.status == Status::InProgress,
+                    "invalid queued video status"
+                );
+                snapshot.status = Status::Queued;
+            }
+            snapshot.object = snapshot
+                .presentation
+                .as_mut()
+                .and_then(|m| m.publication.take());
             ensure!(
                 snapshot.error.as_ref().is_none_or(|e| e.len() <= 1024),
                 "video job error metadata is too large"
             );
-            if snapshot.status == Status::Completed && !snapshot.delete_requested {
+            let encoded = snapshot.status == Status::InProgress
+                && snapshot.encoded_bytes.is_some()
+                && suffixes.contains("mp4");
+            if (snapshot.status == Status::Completed || encoded) && !snapshot.delete_requested {
                 let bytes = snapshot
                     .encoded_bytes
                     .context("completed video has no byte receipt")?;
@@ -228,7 +247,16 @@ impl Store {
                 self.remove_record(id)?;
                 continue;
             }
-            if snapshot.status == Status::InProgress {
+            if snapshot.status == Status::InProgress
+                && snapshot.encoded_bytes.is_some()
+                && self.path(id, "mp4").exists()
+            {
+                // Only copy_reserved can rename this file, after checking its length and
+                // ftyp against the encoder receipt. Recovery validated it before any cleanup.
+                snapshot.status = Status::Completed;
+                snapshot.finished_at = Some(chrono::Utc::now().timestamp());
+                self.write(&snapshot)?;
+            } else if matches!(snapshot.status, Status::Queued | Status::InProgress) {
                 remove_if_exists(&self.path(id, "mp4"))?;
                 snapshot.status = Status::Failed;
                 snapshot.finished_at = Some(chrono::Utc::now().timestamp());
@@ -245,14 +273,47 @@ impl Store {
     }
 
     pub fn write(&self, snapshot: &Snapshot) -> Result<()> {
+        self.write_record(snapshot, |_| {})
+    }
+
+    pub(super) fn write_initial(&self, snapshot: &Snapshot) -> Result<()> {
+        let mut stage = "prepare_record";
+        let mut started = Instant::now();
+        let result = self.write_record(snapshot, |next| {
+            trace_acceptance_stage(snapshot.id, stage, started.elapsed(), true);
+            stage = next;
+            started = Instant::now();
+        });
+        trace_acceptance_stage(snapshot.id, stage, started.elapsed(), result.is_ok());
+        result
+    }
+
+    fn write_record(
+        &self,
+        snapshot: &Snapshot,
+        mut begin_stage: impl FnMut(&'static str),
+    ) -> Result<()> {
         #[cfg(test)]
         if self.0.fail_record_write.swap(false, Ordering::AcqRel) {
             bail!("injected video record write failure");
         }
-        let bytes = serde_json::to_vec(&Record {
+        let mut record = Record {
             version: 1,
             snapshot: snapshot.clone(),
-        })?;
+        };
+        if record.snapshot.status == Status::Queued {
+            let meta = record
+                .snapshot
+                .presentation
+                .as_mut()
+                .context("queued video has no request metadata")?;
+            meta.queued = true;
+            record.snapshot.status = Status::InProgress;
+        }
+        if let Some(meta) = &mut record.snapshot.presentation {
+            meta.publication = snapshot.object.clone();
+        }
+        let bytes = serde_json::to_vec(&record)?;
         ensure!(
             bytes.len() as u64 <= RECORD_LIMIT,
             "video job metadata exceeds record bound"
@@ -275,16 +336,21 @@ impl Store {
             );
             remove_if_exists(&temporary)?;
         }
+        begin_stage("file_write");
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temporary)?;
         file.write_all(&bytes)?;
+        begin_stage("file_sync");
         file.sync_all()?;
+        begin_stage("rename");
         fs::rename(temporary, self.path(snapshot.id, "json"))?;
         if new_record {
+            begin_stage("record_accounting");
             self.0.usage.lock().unwrap().records += 1;
         }
+        begin_stage("directory_sync");
         sync_directory(&self.0.root)?;
         Ok(())
     }
@@ -531,6 +597,16 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn trace_acceptance_stage(
+    id: Uuid,
+    stage: &'static str,
+    elapsed: Duration,
+    success: bool,
+) {
+    tracing::info!(target: "ferrum_video_jobs", job_id = %id, event = "acceptance_stage",
+        stage, elapsed_ms = elapsed.as_millis() as u64, success, "video job acceptance stage completed");
+}
+
 fn sync_directory(_path: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(_path)?.sync_all()?;

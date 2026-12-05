@@ -13,7 +13,7 @@ pub(super) struct RetainedFunctions {
     // releases these owners before returning the one module capacity permit.
     functions: [CudaFunction; 7],
     norm_functions: [CudaFunction; 4],
-    rope_function: CudaFunction,
+    rope_functions: [CudaFunction; 3],
     attention_function: CudaFunction,
     fused_attention_functions: [CudaFunction; 3],
     transport_functions: [CudaFunction; 5],
@@ -23,13 +23,13 @@ pub(super) struct RetainedFunctions {
     gqa_attention_function: CudaFunction,
     gqa_attention_f32_function: CudaFunction,
     spatial_functions: [CudaFunction; 3],
-    extended_spatial_functions: [CudaFunction; 3],
+    extended_spatial_functions: [CudaFunction; 4],
     spatial_matmul_functions: [CudaFunction; 3],
     philox_function: CudaFunction,
     philox_f32_function: CudaFunction,
     primitive_function: CudaFunction,
     block_decode_function: CudaFunction,
-    comfy_convrot_functions: [CudaFunction; 9],
+    comfy_convrot_functions: [CudaFunction; 15],
     head_axis_pack_function: CudaFunction,
     head_fp8_roundtrip_bf16_function: CudaFunction,
     float_cast_function: CudaFunction,
@@ -43,6 +43,7 @@ pub(super) struct RetainedFunctions {
     packed_swiglu_bf16_function: CudaFunction,
     row_selected_rms_modulation_bf16_function: CudaFunction,
     gelu_f32_function: CudaFunction,
+    byte_lookup_f32_function: CudaFunction,
     reshape_copy_f32_function: CudaFunction,
     row_scatter_f32_function: CudaFunction,
     channelwise_f32_function: CudaFunction,
@@ -95,9 +96,17 @@ impl RetainedFunctions {
                         CudaDeviceRuntimeError::driver("BF16 HeadRMS carry function load", error)
                     })?,
             ];
-            let rope_function = module.load_function(rope::FUNCTION).map_err(|error| {
-                CudaDeviceRuntimeError::driver("BF16 adjacent RoPE function load", error)
-            })?;
+            let [token, axial, axial_128] = [
+                rope::FUNCTION,
+                rope::AXIAL_FUNCTION,
+                rope::AXIAL_128_FUNCTION,
+            ]
+            .map(|name| {
+                module.load_function(name).map_err(|e| {
+                    CudaDeviceRuntimeError::driver("BF16 adjacent RoPE function load", e)
+                })
+            });
+            let rope_functions = [token?, axial?, axial_128?];
             let attention_function =
                 module.load_function(attention::FUNCTION).map_err(|error| {
                     CudaDeviceRuntimeError::driver("BF16 structured attention function load", error)
@@ -200,8 +209,9 @@ impl RetainedFunctions {
                 module.load_function(spatial_extended::Kind::Attention.function()),
                 module.load_function(spatial_extended::Kind::Gather.function()),
                 module.load_function(spatial_extended::Kind::GroupMean.function()),
+                module.load_function(spatial_extended::TILED_ATTENTION_FN),
             ];
-            let [attention, gather, group_mean] = extended_spatial_functions;
+            let [attention, gather, group_mean, tiled_attention] = extended_spatial_functions;
             let extended_spatial_functions = [
                 attention.map_err(|e| {
                     CudaDeviceRuntimeError::driver("BF16 spatial attention function load", e)
@@ -211,6 +221,9 @@ impl RetainedFunctions {
                 })?,
                 group_mean.map_err(|e| {
                     CudaDeviceRuntimeError::driver("BF16 spatial group mean function load", e)
+                })?,
+                tiled_attention.map_err(|e| {
+                    CudaDeviceRuntimeError::driver("BF16 tiled spatial attention function load", e)
                 })?,
             ];
             let load_spatial_matmul = |name| {
@@ -250,25 +263,21 @@ impl RetainedFunctions {
                 "ferrum_comfy_quantize_activation_f32_i8",
                 "ferrum_comfy_int8_epilogue_f32",
                 "ferrum_comfy_convrot_int8_embedding_f32",
+                "ferrum_comfy_int8_epilogue_bias_bf16",
+                "ferrum_comfy_pack_rows_bf16",
+                "ferrum_comfy_unpack_rows_bf16",
+                "ferrum_comfy_gelu_tanh_convrot_bf16_f32",
+                "ferrum_comfy_convrot_quantize_bf16_i8",
+                "ferrum_comfy_gelu_convrot_quantize_bf16_i8",
             ]
             .map(|name| module.load_function(name));
-            let [rotate, quantize, decode, epilogue, swiglu_rotate, f32_rotate, f32_quantize, f32_epilogue, embedding] =
-                comfy_convrot_functions;
-            let comfy_convrot_functions = [
-                rotate,
-                quantize,
-                decode,
-                epilogue,
-                swiglu_rotate,
-                f32_rotate,
-                f32_quantize,
-                f32_epilogue,
-                embedding,
-            ]
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| CudaDeviceRuntimeError::driver("ConvRot W4A8 function load", error))?;
-            let comfy_convrot_functions: [CudaFunction; 9] =
+            let comfy_convrot_functions = comfy_convrot_functions
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| {
+                    CudaDeviceRuntimeError::driver("ConvRot W4A8 function load", error)
+                })?;
+            let comfy_convrot_functions: [CudaFunction; 15] =
                 comfy_convrot_functions.try_into().map_err(|_| {
                     CudaDeviceRuntimeError::contract(
                         "ConvRot function list differs from its module ABI",
@@ -361,6 +370,9 @@ impl RetainedFunctions {
             let gelu_f32_function = module
                 .load_function(gelu_f32::FUNCTION)
                 .map_err(|e| CudaDeviceRuntimeError::driver("F32 GELU function load", e))?;
+            let byte_lookup_f32_function = module
+                .load_function(byte_lookup_f32::FUNCTION)
+                .map_err(|e| CudaDeviceRuntimeError::driver("byte lookup function load", e))?;
             let reshape_copy_f32_function = module
                 .load_function(reshape_copy_f32::FUNCTION)
                 .map_err(|e| CudaDeviceRuntimeError::driver("F32 reshape function load", e))?;
@@ -398,7 +410,7 @@ impl RetainedFunctions {
             Ok::<_, CudaDeviceRuntimeError>((
                 pointwise,
                 normalization,
-                rope_function,
+                rope_functions,
                 attention_function,
                 fused_attention_functions,
                 transport,
@@ -428,6 +440,7 @@ impl RetainedFunctions {
                 packed_swiglu_bf16_function,
                 row_selected_rms_modulation_bf16_function,
                 gelu_f32_function,
+                byte_lookup_f32_function,
                 reshape_copy_f32_function,
                 row_scatter_f32_function,
                 channelwise_f32_function,
@@ -442,7 +455,7 @@ impl RetainedFunctions {
         let (
             functions,
             norm_functions,
-            rope_function,
+            rope_functions,
             attention_function,
             fused_attention_functions,
             transport_functions,
@@ -472,6 +485,7 @@ impl RetainedFunctions {
             packed_swiglu_bf16_function,
             row_selected_rms_modulation_bf16_function,
             gelu_f32_function,
+            byte_lookup_f32_function,
             reshape_copy_f32_function,
             row_scatter_f32_function,
             channelwise_f32_function,
@@ -496,7 +510,7 @@ impl RetainedFunctions {
         Ok(Arc::new(Self {
             functions,
             norm_functions,
-            rope_function,
+            rope_functions,
             attention_function,
             fused_attention_functions,
             transport_functions,
@@ -526,6 +540,7 @@ impl RetainedFunctions {
             packed_swiglu_bf16_function,
             row_selected_rms_modulation_bf16_function,
             gelu_f32_function,
+            byte_lookup_f32_function,
             reshape_copy_f32_function,
             row_scatter_f32_function,
             channelwise_f32_function,
@@ -597,6 +612,9 @@ impl RetainedFunctions {
     pub(super) fn gelu_f32_function(&self) -> &CudaFunction {
         &self.gelu_f32_function
     }
+    pub(super) fn byte_lookup_f32_function(&self) -> &CudaFunction {
+        &self.byte_lookup_f32_function
+    }
     pub(super) fn reshape_copy_f32_function(&self) -> &CudaFunction {
         &self.reshape_copy_f32_function
     }
@@ -635,8 +653,8 @@ impl RetainedFunctions {
         &self.philox_function
     }
 
-    pub(super) fn extended_spatial_function(&self, kind: spatial_extended::Kind) -> &CudaFunction {
-        &self.extended_spatial_functions[kind.index()]
+    pub(super) fn extended_spatial_function(&self, index: usize) -> &CudaFunction {
+        &self.extended_spatial_functions[index]
     }
 
     pub(super) fn spatial_function(&self, index: usize) -> &CudaFunction {
@@ -659,7 +677,13 @@ impl RetainedFunctions {
     }
 
     pub(super) fn rope_function(&self) -> &CudaFunction {
-        &self.rope_function
+        &self.rope_functions[0]
+    }
+    pub(super) fn axial_rope_function(&self) -> &CudaFunction {
+        &self.rope_functions[1]
+    }
+    pub(super) fn axial_rope_128_function(&self) -> &CudaFunction {
+        &self.rope_functions[2]
     }
 
     pub(super) fn attention_function(&self) -> &CudaFunction {

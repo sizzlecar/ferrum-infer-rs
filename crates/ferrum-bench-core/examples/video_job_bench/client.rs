@@ -18,12 +18,17 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, task::JoinSet};
 
+#[path = "comfy.rs"]
+pub(super) mod comfy;
+
 #[path = "lifecycle.rs"]
 pub(super) mod lifecycle;
 
 pub struct Client {
     http: reqwest::Client,
+    media_http: reqwest::Client,
     endpoint: Url,
+    published_video_origin: Option<Url>,
     poll_interval: Duration,
     timeout: Duration,
     json_limit: usize,
@@ -48,22 +53,54 @@ enum Status {
     Canceled,
 }
 
+fn http_origin(value: &str) -> Result<Url> {
+    let url = Url::parse(value)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err(
+            "expected an HTTP(S) origin without credentials, path, query or fragment".into(),
+        );
+    }
+    Ok(url)
+}
+
+fn matches_delivery_origin(url: &Url, origin: &Url) -> bool {
+    url.scheme() == origin.scheme()
+        && url.origin() == origin.origin()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
 impl Client {
     pub async fn new(arguments: &Arguments) -> Result<Self> {
-        let mut endpoint = Url::parse(&arguments.base_url)?;
-        if !matches!(endpoint.scheme(), "http" | "https")
-            || endpoint.host_str().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-            || endpoint.path() != "/"
-        {
-            return Err(
-                "base-url must be an HTTP(S) origin without credentials, path or query".into(),
-            );
-        }
+        let mut endpoint = http_origin(&arguments.base_url)?;
         endpoint.set_path("/v1/videos");
+        let published_video_origin = arguments
+            .published_video_origin
+            .as_deref()
+            .map(http_origin)
+            .transpose()?;
+        let redirects = match &published_video_origin {
+            Some(origin) => {
+                let origin = origin.clone();
+                reqwest::redirect::Policy::custom(move |attempt| {
+                    if attempt.previous().len() < 4
+                        && matches_delivery_origin(attempt.url(), &origin)
+                    {
+                        attempt.follow()
+                    } else {
+                        attempt.stop()
+                    }
+                })
+            }
+            None => reqwest::redirect::Policy::limited(4),
+        };
         let mut headers = header::HeaderMap::new();
         if let Some(path) = &arguments.bearer_token_file {
             let token = tokio::fs::read_to_string(path).await?;
@@ -76,7 +113,13 @@ impl Client {
                 .default_headers(headers)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
+            // Media origins use a separate client with no inference API credentials.
+            media_http: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(redirects)
+                .build()?,
             endpoint,
+            published_video_origin,
             poll_interval: Duration::from_millis(arguments.poll_interval_ms),
             timeout: Duration::from_secs(arguments.timeout_seconds),
             json_limit: arguments.maximum_json_bytes,
@@ -138,18 +181,31 @@ impl Client {
         }
         let raw = self.json(response).await?;
         observation.submission_seconds = Some(start.elapsed().as_secs_f64());
-        observation.last_job = Some(raw.clone());
+        let receipt = self.job_receipt(&raw);
+        observation.last_job = Some(receipt.clone());
         let initial: Job = serde_json::from_value(raw.clone())?;
         self.job_url(&initial.id, false)?;
         observation.job_id = Some(initial.id);
         // Retain the receipt even if this process is later interrupted.
         if let Err(error) =
-            super::input::write_json_atomic(&output.with_extension("submission.json"), &raw).await
+            super::input::write_json_atomic(&output.with_extension("submission.json"), &receipt)
+                .await
         {
             observation.evidence_error = Some(format!("submission receipt: {error}"));
             return Err(error);
         }
         Ok(raw)
+    }
+
+    fn job_receipt(&self, raw: &Value) -> Value {
+        let mut receipt = raw.clone();
+        // A presigned delivery URL is a credential. Keep the raw URL in memory only.
+        if self.published_video_origin.is_some() {
+            if let Some(object) = receipt.as_object_mut() {
+                object.remove("url");
+            }
+        }
+        receipt
     }
 
     async fn execute(
@@ -159,10 +215,15 @@ impl Client {
         start: Instant,
         observation: &mut Observation,
     ) -> Result<()> {
+        if let Some(workflow) = &request.comfy {
+            return workflow
+                .execute(self, request, output, start, observation)
+                .await;
+        }
         let mut raw = self.submit(request, output, start, observation).await?;
         loop {
-            observation.last_job = Some(raw.clone());
-            let job: Job = serde_json::from_value(raw)?;
+            observation.last_job = Some(self.job_receipt(&raw));
+            let job = Job::deserialize(&raw)?;
             let url = self.job_url(&job.id, false)?;
             if observation.job_id.as_ref().is_some_and(|id| id != &job.id) {
                 return Err("polled job ID does not match submitted ID".into());
@@ -171,8 +232,27 @@ impl Client {
             match job.status {
                 Status::Completed => {
                     observation.remote_terminal_unknown = false;
-                    observation.terminal_observed_seconds = Some(start.elapsed().as_secs_f64());
-                    break;
+                    observation
+                        .terminal_observed_seconds
+                        .get_or_insert_with(|| start.elapsed().as_secs_f64());
+                    let Some(origin) = &self.published_video_origin else {
+                        break;
+                    };
+                    if let Some(link) = raw.get("url").filter(|value| !value.is_null()) {
+                        let link = link.as_str().ok_or("invalid published video URL")?;
+                        let url = Url::parse(link).map_err(|_| "invalid published video URL")?;
+                        if !matches_delivery_origin(&url, origin) {
+                            return Err(
+                                "published video URL does not match the configured delivery origin"
+                                    .into(),
+                            );
+                        }
+                        observation.published_url_observed_seconds =
+                            Some(start.elapsed().as_secs_f64());
+                        return self
+                            .download_from(self.media_http.get(url), output, start, observation)
+                            .await;
+                    }
                 }
                 Status::Failed | Status::Cancelled | Status::Canceled => {
                     observation.remote_terminal_unknown = false;
@@ -195,7 +275,21 @@ impl Client {
         observation: &mut Observation,
     ) -> Result<()> {
         let url = self.job_url(observation.job_id.as_deref().ok_or("missing job ID")?, true)?;
-        let mut response = self.http.get(url).send().await?.error_for_status()?;
+        self.download_from(self.http.get(url), output, start, observation)
+            .await
+    }
+
+    async fn download_from(
+        &self,
+        request: reqwest::RequestBuilder,
+        output: &std::path::Path,
+        start: Instant,
+        observation: &mut Observation,
+    ) -> Result<()> {
+        let mut response = request.send().await.map_err(reqwest::Error::without_url)?;
+        if !response.status().is_success() {
+            return Err(format!("artifact download returned HTTP {}", response.status()).into());
+        }
         if response
             .content_length()
             .is_some_and(|size| size > self.artifact_limit)
@@ -209,7 +303,11 @@ impl Client {
             .await?;
         let mut bytes = 0u64;
         let mut hash = Sha256::new();
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
             if chunk.len() as u64 > self.artifact_limit.saturating_sub(bytes) {
                 return Err("artifact exceeds configured byte limit".into());
             }
@@ -222,7 +320,7 @@ impl Client {
             return Err("downloaded artifact is empty".into());
         }
         observation.artifact_received_seconds = Some(start.elapsed().as_secs_f64());
-        observation.artifact = Some(output.clone());
+        observation.artifact = Some(output.to_owned());
         observation.artifact_bytes = Some(bytes);
         observation.artifact_sha256 = Some(format!("{:x}", hash.finalize()));
         Ok(())
@@ -248,9 +346,17 @@ impl Client {
             Ok(Ok(())) => {}
             Ok(Err(error)) => observation.error = Some(error.to_string()),
             Err(_) => {
+                let detail = if self.published_video_origin.is_some()
+                    && observation.terminal_observed_seconds.is_some()
+                    && observation.published_url_observed_seconds.is_none()
+                {
+                    " while waiting for the completed video's published URL"
+                } else {
+                    ""
+                };
                 observation.error = Some(format!(
-                    "client deadline exceeded ({} seconds)",
-                    self.timeout.as_secs()
+                    "client deadline exceeded{detail} ({} seconds)",
+                    self.timeout.as_secs_f64()
                 ));
                 if self.cancel_on_timeout && observation.remote_terminal_unknown {
                     if let Some(id) = &observation.job_id {
@@ -398,7 +504,11 @@ pub async fn run_cell(
                 tokio::fs::read(directory.join(format!("request-{index}.submission.json"))).await
             {
                 if let Ok(raw) = serde_json::from_slice::<Value>(&bytes) {
-                    record.job_id = raw.get("id").and_then(Value::as_str).map(str::to_owned);
+                    record.job_id = raw
+                        .get("id")
+                        .or_else(|| raw.get("prompt_id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
                     record.last_job = Some(raw);
                 }
             }

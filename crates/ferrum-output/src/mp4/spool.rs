@@ -37,9 +37,9 @@ impl Mp4Spool {
     /// Requires a new directory: existing/unowned files are never counted as
     /// free capacity or silently removed. This is a process-scoped store.
     pub fn create(root: impl AsRef<Path>, limits: Mp4SpoolLimits) -> Result<Self, Mp4Error> {
-        if limits.maximum_bytes == 0 || limits.maximum_files < 3 {
+        if limits.maximum_bytes == 0 || limits.maximum_files < 2 {
             return Err(Mp4Error::invalid(
-                "spool needs positive byte capacity and at least three staging files",
+                "spool needs positive byte capacity and at least two staging files",
             ));
         }
         let builder = &mut fs::DirBuilder::new();
@@ -136,7 +136,9 @@ impl SpoolEntry {
             ));
         }
         fs::remove_file(self.path("rgb.raw"))?;
-        fs::remove_file(self.path("audio.f32le"))?;
+        if receipt.spec.audio.is_some() {
+            fs::remove_file(self.path("audio.f32le"))?;
+        }
         fs::rename(temporary, self.path("video.mp4"))?;
         {
             let mut usage = self.store.0.usage.lock().unwrap_or_else(|e| e.into_inner());

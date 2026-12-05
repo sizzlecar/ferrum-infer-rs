@@ -19,11 +19,20 @@ pub(super) fn host() -> HostMemoryAccount {
 }
 pub(super) fn config() -> VideoHttpConfig {
     VideoHttpConfig {
+        supports_motion_control: false,
+        geometry_defaults: ferrum_engine::video_generation::VideoGeometryDefaults {
+            duration: ferrum_engine::video_generation::VideoDurationGeometry::Frames,
+            width: 32,
+            height: 24,
+            num_frames: 4,
+            fps: 24,
+        },
         maximum_jobs: 2,
         job_directory: std::env::temp_dir()
             .join(format!("ferrum-video-jobs-{}", uuid::Uuid::new_v4())),
         retention: VideoJobRetention::default(),
         maximum_body_bytes: 16 * 1024,
+        reference_download_concurrency: std::num::NonZeroUsize::MIN,
         upload_idle_timeout: std::time::Duration::from_secs(30),
         upload_timeout: std::time::Duration::from_secs(300),
         maximum_prompt_bytes: 1024,
@@ -52,6 +61,7 @@ async fn actual_router_returns_unavailable_without_a_video_factory() {
     let id = uuid::Uuid::new_v4();
     for (method, path) in [
         ("POST", "/v1/videos".to_owned()),
+        ("GET", "/v1/videos".to_owned()),
         ("GET", format!("/v1/videos/{id}")),
         ("GET", format!("/v1/videos/{id}/content")),
         ("DELETE", format!("/v1/videos/{id}")),

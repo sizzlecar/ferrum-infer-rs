@@ -11,6 +11,8 @@ pub struct Observation {
     pub dispatch_offset_seconds: f64,
     pub submission_seconds: Option<f64>,
     pub terminal_observed_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_url_observed_seconds: Option<f64>,
     pub artifact_received_seconds: Option<f64>,
     pub request_returned_seconds: f64,
     pub polls: usize,
@@ -35,6 +37,7 @@ impl Observation {
             dispatch_offset_seconds,
             submission_seconds: None,
             terminal_observed_seconds: None,
+            published_url_observed_seconds: None,
             artifact_received_seconds: None,
             request_returned_seconds: 0.0,
             polls: 0,

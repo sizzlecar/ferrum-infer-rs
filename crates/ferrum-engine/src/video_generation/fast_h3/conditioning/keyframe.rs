@@ -6,15 +6,15 @@ use ferrum_models::{
     fast_h3::{
         FastH3ReferenceImagePlan, PreparedFastH3ReferenceImage, FAST_H3_REFERENCE_IMAGE_SHORT_EDGE,
     },
-    qwen_image21::image_input::{ImageInputLimits, ManagedRgba8Image},
+    image_input::{ImageInputLimits, ManagedRgba8Image},
 };
 
 pub fn prepare_reference_image(
-    encoded_png: &ManagedHostBytes,
+    encoded: &ManagedHostBytes,
     host: &HostMemoryAccount,
     limits: ImageInputLimits,
 ) -> anyhow::Result<PreparedFastH3ReferenceImage> {
-    let image = ManagedRgba8Image::decode_png(host, encoded_png, limits)?;
+    let image = ManagedRgba8Image::decode_video_reference(host, encoded, limits)?;
     FastH3ReferenceImagePlan::new(
         image.width(),
         image.height(),

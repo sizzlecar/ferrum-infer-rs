@@ -172,6 +172,21 @@ pub(super) fn provider(
     kernels: Arc<RetainedFunctions>,
     owner: Arc<CudaCudnnOwner>,
 ) -> Result<Box<dyn OperationProvider<CudaDeviceRuntime>>, CudaDeviceRuntimeError> {
+    let limit = owner.workspace_limit_bytes();
+    provider_with_limit(runtime, kernels, owner, limit)
+}
+
+pub(super) fn provider_with_limit(
+    runtime: &CudaDeviceRuntime,
+    kernels: Arc<RetainedFunctions>,
+    owner: Arc<CudaCudnnOwner>,
+    workspace_limit_bytes: u64,
+) -> Result<Box<dyn OperationProvider<CudaDeviceRuntime>>, CudaDeviceRuntimeError> {
+    if workspace_limit_bytes > isize::MAX as u64 {
+        return Err(CudaDeviceRuntimeError::contract(
+            "invalid BF16 convolution workspace limit",
+        ));
+    }
     let capability = CapabilityId::new(CONV2D_BF16_CAPABILITY_ID).map_err(contract_error)?;
     if !runtime.descriptor().capabilities.contains(&capability) {
         return Err(CudaDeviceRuntimeError::contract(
@@ -185,6 +200,14 @@ pub(super) fn provider(
         NUMERICAL_IDENTITY.as_bytes(),
         owner.fingerprint().as_bytes(),
     ]);
+    let implementation = if workspace_limit_bytes == owner.workspace_limit_bytes() {
+        implementation
+    } else {
+        implementation_fingerprint(&[
+            implementation.as_bytes(),
+            &workspace_limit_bytes.to_le_bytes(),
+        ])
+    };
     let estimator = implementation_fingerprint(&[ESTIMATOR.as_bytes(), implementation.as_bytes()]);
     let descriptor = OperationProviderDescriptor::new(
         ProviderId::new(PROVIDER).map_err(contract_error)?,
@@ -214,10 +237,12 @@ pub(super) fn provider(
         descriptor,
         kernels,
         owner,
+        workspace_limit_bytes,
     }))
 }
 
 struct ConvProvider {
+    workspace_limit_bytes: u64,
     descriptor: OperationProviderDescriptor,
     kernels: Arc<RetainedFunctions>,
     owner: Arc<CudaCudnnOwner>,
@@ -240,7 +265,7 @@ impl OperationResourceEstimator for ConvProvider {
         let s = geometry(request.values(), request.attributes(), 0).map_err(invalid_plan)?;
         let prepared = self
             .owner
-            .prepare_convolution(s.native)
+            .prepare_convolution_with_limit(s.native, self.workspace_limit_bytes)
             .map_err(|e| invalid_plan(e.to_string()))?;
         let s = s
             .with_workspace(prepared.workspace_bytes())

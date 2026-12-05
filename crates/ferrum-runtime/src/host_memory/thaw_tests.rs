@@ -1,5 +1,81 @@
 use super::*;
 
+#[test]
+fn adoption_moves_one_live_charge_across_admitted_scopes_without_copying() {
+    let physical = 127;
+    let host = account(physical * 2, 64);
+    let from = host
+        .reserve_scope(&[(HostMemoryClass::Output, physical)])
+        .unwrap();
+    let to = host
+        .reserve_scope(&[(HostMemoryClass::InputPreprocess, physical)])
+        .unwrap();
+    let mut source = from
+        .account()
+        .allocate_zeroed(HostMemoryClass::Output, 11)
+        .unwrap();
+    source.as_mut().fill(17);
+    let address = source.as_ref().as_ptr();
+    let reservation = to
+        .account()
+        .reserve(HostMemoryClass::InputPreprocess, 11)
+        .unwrap();
+    let dest = reservation.adopt_buffer(source).unwrap().freeze();
+    assert_eq!(dest.bytes().as_ptr(), address);
+    assert_eq!(dest.bytes(), &[17; 11]);
+    assert!(to.account().owns_in_scope(&dest));
+    assert_eq!(dest.class(), HostMemoryClass::InputPreprocess);
+    let usage = host.usage().unwrap();
+    assert_eq!(usage.allocated_bytes(), physical);
+    assert_eq!(usage.class_allocated_bytes(HostMemoryClass::Output), 0);
+    assert_eq!(
+        usage.class_allocated_bytes(HostMemoryClass::InputPreprocess),
+        physical
+    );
+    drop(from.account().reserve(HostMemoryClass::Output, 11).unwrap());
+    from.close().unwrap();
+    to.close().unwrap();
+    assert_eq!(host.usage().unwrap().committed_bytes(), physical);
+    drop(dest);
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
+fn adoption_rejects_foreign_account_wrong_extent_and_live_native_registration() {
+    let host = account(4096, 64);
+    let other = account(4096, 64);
+    let source = || host.allocate_zeroed(HostMemoryClass::Output, 4).unwrap();
+    for (target, size) in [(&other, 4), (&host, 5)] {
+        assert!(matches!(
+            target
+                .reserve(HostMemoryClass::InputPreprocess, size)
+                .unwrap()
+                .adopt_buffer(source()),
+            Err(HostMemoryError::IncompatibleBacking)
+        ));
+    }
+    struct Registration;
+    // SAFETY: the fixture makes no native registration and releases immediately.
+    unsafe impl NativeHostMemoryRegistration for Registration {
+        fn release(&mut self) -> bool {
+            true
+        }
+    }
+    let bytes = source().freeze();
+    bytes
+        .try_register_native(0, |_, _| Ok::<_, ()>(Registration))
+        .unwrap();
+    let exclusive = bytes.try_thaw().unwrap();
+    assert!(matches!(
+        host.reserve(HostMemoryClass::InputPreprocess, 4)
+            .unwrap()
+            .adopt_buffer(exclusive),
+        Err(HostMemoryError::IncompatibleBacking)
+    ));
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    assert_eq!(other.usage().unwrap().committed_bytes(), 0);
+}
+
 fn account(total: usize, alignment: usize) -> HostMemoryAccount {
     HostMemoryAccount::with_allocation_alignment(
         HostMemoryLimits::new(

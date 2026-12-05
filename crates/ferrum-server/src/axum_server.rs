@@ -62,10 +62,12 @@ use uuid::Uuid;
 mod chat_stream;
 mod images;
 mod listener;
+mod media_url;
 mod output;
 mod profile_delivery;
 mod responses;
 mod videos;
+pub use media_url::MediaUrlPolicy;
 
 pub use images::{ImageHttpConfig, ImageHttpService};
 pub use listener::BoundHttpListener;
@@ -474,7 +476,7 @@ impl AxumServer {
             .route("/v1/responses", post(responses::responses_handler))
             .route("/v1/completions", post(completions_handler))
             .route("/v1/images/generations", post(images::generations_handler))
-            .route("/v1/videos", post(videos::create))
+            .route("/v1/videos", post(videos::create).get(videos::list))
             .route("/v1/videos/:id", get(videos::get).delete(videos::delete))
             .route("/v1/videos/:id/content", get(videos::content::get))
             .route(

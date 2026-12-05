@@ -60,6 +60,14 @@ pub(crate) fn retire_exits<R: ServiceRequest, O: Send + 'static>(
                     }
                     Ok(Some(_)) => unreachable!(),
                 };
+                // Keep every original member in worker custody if a fence fails.
+                for r in running.iter_mut() {
+                    worker
+                        .denoising_generator()
+                        .unwrap()
+                        .retire_request(&mut r.state)
+                        .map_err(BatchError::Fatal)?;
+                }
                 for r in running.drain(..) {
                     if r.job.cancelled.load(Ordering::Acquire) {
                         worker
@@ -93,6 +101,11 @@ pub(crate) fn retire_exits<R: ServiceRequest, O: Send + 'static>(
             index += 1;
             continue;
         }
+        worker
+            .denoising_generator()
+            .unwrap()
+            .retire_request(&mut running[index].state)
+            .map_err(BatchError::Fatal)?;
         let r = running.remove(index);
         if r.job.cancelled.load(Ordering::Acquire) {
             worker
@@ -222,6 +235,9 @@ pub(crate) fn drain_finished<R: ServiceRequest, O: Send + 'static>(
 }
 
 fn cancel<R: ServiceRequest, O>(shared: &Shared<R, O>, r: Running<R, O>) {
+    tracing::debug!(target: "ferrum_engine::request_retirement",
+        job_id = %r.job.trace.correlation.request_id,
+        "cancelled running request reached its retirement boundary");
     drop(r.state);
     shared.lock().active -= 1;
     reject_job(

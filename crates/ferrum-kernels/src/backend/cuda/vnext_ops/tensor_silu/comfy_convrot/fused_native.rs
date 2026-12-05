@@ -96,26 +96,45 @@ impl Native {
         shape: Shape,
         storage: Storage,
     ) -> Result<Arc<Prepared>, CudaDeviceRuntimeError> {
-        let request = crate::native_ops::cutlass_int8_fused_output::native_shape(
-            if storage.f32() {
-                ElementType::F32
-            } else {
-                ElementType::Bf16
-            },
-            shape.rows,
-            shape.outputs,
-            shape.inputs,
-        );
+        let shape_for_rows = |rows| {
+            crate::native_ops::cutlass_int8_fused_output::native_shape(
+                if storage.f32() {
+                    ElementType::F32
+                } else {
+                    ElementType::Bf16
+                },
+                rows,
+                shape.outputs,
+                shape.inputs,
+            )
+        };
+        let request = shape_for_rows(shape.launch_rows);
+        let tail_rows = shape.rows % shape.launch_rows;
+        let tail = (tail_rows > 0).then(|| shape_for_rows(tail_rows)).flatten();
+        if tail_rows > 0 && tail.is_some() != request.is_some() {
+            return Err(CudaDeviceRuntimeError::contract(
+                "incompatible ConvRot output tile geometries",
+            ));
+        }
         let mut info = Info::default();
-        if let Some(request) = &request {
-            prepare(request, &mut info)?;
-            info.validate()
+        for shape in request.iter().chain(&tail) {
+            let mut tile_info = Info::default();
+            prepare(shape, &mut tile_info, storage.uses_bias())?;
+            tile_info
+                .validate()
                 .map_err(|e| CudaDeviceRuntimeError::contract(e.to_string()))?;
+            if info != Info::default() && info != tile_info {
+                return Err(CudaDeviceRuntimeError::contract(
+                    "ConvRot remainder requires a different native tile or workspace",
+                ));
+            }
+            info = tile_info;
         }
         let fingerprint = implementation_fingerprint(&[
             self.identity.as_bytes(),
             storage.profile().as_bytes(),
             &shape.rows.to_le_bytes(),
+            &shape.launch_rows.to_le_bytes(),
             &shape.inputs.to_le_bytes(),
             &shape.outputs.to_le_bytes(),
             &[u8::from(request.is_some())],
@@ -128,7 +147,9 @@ impl Native {
         Ok(Arc::new(Prepared {
             native: Arc::clone(self),
             request,
-            geometry: [shape.rows, shape.outputs, shape.inputs],
+            tail,
+            uses_bias: storage.uses_bias(),
+            geometry: [shape.rows, shape.outputs, shape.inputs, shape.launch_rows],
             fingerprint,
         }))
     }
@@ -137,7 +158,9 @@ impl Native {
 pub(super) struct Prepared {
     native: Arc<Native>,
     request: Option<NativeShape>,
-    geometry: [u64; 3],
+    tail: Option<NativeShape>,
+    uses_bias: bool,
+    geometry: [u64; 4],
     pub(super) fingerprint: String,
 }
 impl Prepared {
@@ -153,26 +176,40 @@ impl Prepared {
         if !Arc::ptr_eq(native, &self.native) || fingerprint != Some(self.fingerprint.as_str()) {
             return Err("ConvRot prepared native owner or fingerprint differs".into());
         }
-        if self.geometry != [shape.rows, shape.outputs, shape.inputs] {
+        if self.geometry != [shape.rows, shape.outputs, shape.inputs, shape.launch_rows] {
             return Err("ConvRot prepared native geometry differs".into());
         }
         Ok(())
     }
     pub(super) unsafe fn run(
         &self,
+        rows: u64,
         activation: u64,
         weight: u64,
         row_scale: u64,
         channel_scale: u64,
+        bias: Option<u64>,
         output: u64,
         stream: *mut std::ffi::c_void,
     ) -> Result<(), CudaDeviceRuntimeError> {
-        let request = self.request.as_ref().ok_or_else(|| {
-            CudaDeviceRuntimeError::contract("ConvRot native launch missing fused plan")
-        })?;
+        let request = self
+            .request
+            .iter()
+            .chain(&self.tail)
+            .find(|shape| u64::from(shape.rows) == rows)
+            .ok_or_else(|| {
+                CudaDeviceRuntimeError::contract(
+                    "ConvRot launch row count differs from its prepared tiles",
+                )
+            })?;
         if stream.is_null() {
             return Err(CudaDeviceRuntimeError::contract(
                 "ConvRot native launch requires an explicit stream",
+            ));
+        }
+        if self.uses_bias != bias.is_some() {
+            return Err(CudaDeviceRuntimeError::contract(
+                "fused INT8 bias binding differs from prepared signature",
             ));
         }
         let bindings = Bindings {
@@ -183,10 +220,23 @@ impl Prepared {
             output,
         };
         bindings
-            .validate(request)
+            .validate_with_bias(request, bias)
             .map_err(|e| CudaDeviceRuntimeError::contract(e.to_string()))?;
         #[cfg(feature = "cuda-cutlass-int8-fused-output")]
         {
+            if let Some(bias) = bias {
+                #[cfg(ferrum_native_int8_output_bias)]
+                return status(unsafe {
+                    ferrum_int8_fused_output_run_bias_v1(request, &bindings, bias, stream)
+                });
+                #[cfg(not(ferrum_native_int8_output_bias))]
+                {
+                    let _ = bias;
+                    return Err(CudaDeviceRuntimeError::contract(
+                        "native archive lacks the fused INT8 bias ABI",
+                    ));
+                }
+            }
             status(unsafe { ferrum_int8_fused_output_run_v1(request, &bindings, stream) })
         }
         #[cfg(not(feature = "cuda-cutlass-int8-fused-output"))]
@@ -198,14 +248,26 @@ impl Prepared {
         }
     }
 }
-fn prepare(request: &NativeShape, info: &mut Info) -> Result<(), CudaDeviceRuntimeError> {
+fn prepare(
+    request: &NativeShape,
+    info: &mut Info,
+    uses_bias: bool,
+) -> Result<(), CudaDeviceRuntimeError> {
     #[cfg(feature = "cuda-cutlass-int8-fused-output")]
     {
+        if uses_bias {
+            #[cfg(ferrum_native_int8_output_bias)]
+            return status(unsafe { ferrum_int8_fused_output_prepare_bias_v1(request, info) });
+            #[cfg(not(ferrum_native_int8_output_bias))]
+            return Err(CudaDeviceRuntimeError::contract(
+                "native archive lacks the fused INT8 bias ABI",
+            ));
+        }
         status(unsafe { ferrum_int8_fused_output_prepare_v1(request, info) })
     }
     #[cfg(not(feature = "cuda-cutlass-int8-fused-output"))]
     {
-        let _ = (request, info);
+        let _ = (request, info, uses_bias);
         Err(CudaDeviceRuntimeError::contract(
             "fused INT8 output artifact not compiled",
         ))
@@ -223,6 +285,18 @@ fn status(code: i32) -> Result<(), CudaDeviceRuntimeError> {
 }
 #[cfg(feature = "cuda-cutlass-int8-fused-output")]
 unsafe extern "C" {
+    #[cfg(ferrum_native_int8_output_bias)]
+    fn ferrum_int8_fused_output_prepare_bias_v1(
+        request: *const NativeShape,
+        info: *mut Info,
+    ) -> i32;
+    #[cfg(ferrum_native_int8_output_bias)]
+    fn ferrum_int8_fused_output_run_bias_v1(
+        request: *const NativeShape,
+        bindings: *const Bindings,
+        bias: u64,
+        stream: *mut std::ffi::c_void,
+    ) -> i32;
     fn ferrum_int8_fused_output_prepare_v1(request: *const NativeShape, info: *mut Info) -> i32;
     fn ferrum_int8_fused_output_run_v1(
         request: *const NativeShape,

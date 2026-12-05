@@ -41,7 +41,12 @@ H.264/AAC encoders and fragmented MP4 output. An absolute `output.ffmpeg`
 selects a different encoder. Reference video decoding uses the same FFmpeg by
 default; set `input.ffmpeg` to select a separate build. Ferrum looks for
 ffprobe beside the input FFmpeg first, then on PATH. Set `input.ffprobe` to
-override that choice. PNG and WAVE references work without ffprobe.
+override that choice. Still-image and WAVE references work without ffprobe.
+
+For frame-indexed driving video, `input.maximum_source_duration_seconds`
+bounds the latest segment endpoint on the source clock (default 300 seconds).
+Each segment can span up to 16 seconds. FastH3 reads its reference from the
+beginning using the existing 16-second probe window.
 
 This preset explicitly declares 29 GiB of managed device capacity, 4 GiB of
 managed Host buffers, 32768 graph nodes/command records, automatic FFN row
@@ -84,7 +89,10 @@ the requested frame count must already satisfy `5 + 17*n`. Common tested
 counts are 124, 243 and 362, approximately 5, 10 and 15 seconds respectively.
 The actual encoded duration follows those frame counts.
 
-Images are static RGB/RGBA8 PNGs. Standalone audio references are 32 kHz mono
+Video jobs accept static JPEG, PNG and WebP reference images. The decoder identifies
+the format from the file contents and applies the configured byte, dimension and pixel limits.
+For inline data URLs, use `image/jpeg`, `image/png` or `image/webp`.
+Standalone audio references are 32 kHz mono
 or stereo PCM8/16/24/32 or IEEE-F32 WAVE. Video references are decoded by the
 configured FFmpeg/ffprobe; MP4, WebM, QuickTime and Matroska MIME types are
 accepted by HTTP. The model selects up to the first 15 seconds and limits the
@@ -95,8 +103,23 @@ that every combination fits the configured memory budget.
 ## HTTP jobs
 
 The `ferrum-video-jobs-v1` protocol is asynchronous. Submit JSON to
-`POST /v1/videos` with the required fields below. `data_url` contains the actual
-base64-encoded file; the server does not fetch external URLs.
+`POST /v1/videos` with the required fields below. Supply each ordered reference
+as a base64 data URL in `data_url` or an HTTP(S) address in `url`. A presigned
+S3 URL works directly. The server downloads under its configured ingress timeout
+and media byte limits, validates each redirect, and checks the resulting bytes
+using the same media pipeline as uploaded data. The default destination policy
+allows public addresses. Operators can additionally trust their configured
+object-storage endpoint and public delivery base, including a path prefix.
+
+Video reference URLs and image-edit URL inputs use the same downloader. It can
+issue one additional application-level GET across the redirect chain after a DNS lookup fails, a connection
+breaks or times out before the response headers arrive, or the origin returns
+408, 429, 502, 503 or 504. Each attempt checks the destination addresses again.
+The retry waits at least 150 ms and honors a valid `Retry-After` within the
+original download deadline. If the requested delay exceeds the time left, the
+download fails immediately. A certificate or policy rejection, another HTTP
+error, or an interrupted response body ends the download. The HTTP client also
+retains its protocol-level handling of explicitly refused HTTP/2 streams.
 
 ```json
 {
@@ -116,9 +139,69 @@ base64-encoded file; the server does not fetch external URLs.
 Use `type: "video"` with `data:video/mp4;base64,...`, or `type: "audio"`
 with `data:audio/wav;base64,...` for the other reference kinds.
 
-Poll `GET /v1/videos/{id}` until `completed`, `failed` or `cancelled`.
-`in_progress` includes queuing, generation and encoding. Download a completed
-artifact from `GET /v1/videos/{id}/content`. `DELETE /v1/videos/{id}` requests
+### OpenAI Videos SDK
+
+Point the OpenAI SDK at the server's `/v1` base URL. The standard multipart
+fields are `prompt`, `model`, `size` (`WIDTHxHEIGHT`), `seconds` and
+`input_reference`. Supply a prompt. An omitted model selects the loaded model.
+Omitting size or duration uses the corresponding geometry default. For Wan at
+24 fps, `seconds="5"` selects 121 frames, including both endpoints.
+
+Pass Ferrum's extensions in the SDK's `extra_body` dictionary.
+
+| Field | Value | When to supply it |
+| --- | --- | --- |
+| `seed` | Unsigned 64-bit integer | Set it to reproduce a request, including seed `0`. The server picks a seed when omitted. |
+| `num_frames` | Positive integer | Select an exact frame count accepted by the model. Omit `seconds` when supplying it. |
+| `driving_video` | HTTP(S) URL or video data URL | Wan requires a driving video and one character image. For FastH3, a video counts toward its configured reference limits. A raw multipart client can also upload the video as a file part. |
+| `motion_control` | Dictionary of optional Wan controls | Set a pose prompt, strength, denoising interval, soundtrack policy or continuation anchor. FastH3 rejects this field. See the [Wan motion controls](wan-animate-2.md#wan-motion-controls). |
+
+For local image files, use the SDK's named `input_reference` argument. For an
+image URL, SDK 2.41.1 accepts
+`extra_body={"input_reference": {"image_url": "https://media.example.com/reference.png"}}`.
+The server's media fetch policy and byte limits apply to input URLs. For
+multipart requests use `size` for dimensions and the model's configured frame
+rate. The native JSON form additionally supports `width`, `height`, `fps` and
+ordered `references` or the legacy `image_reference` array.
+
+```python
+from pathlib import Path
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="local")
+video = client.videos.create_and_poll(
+    model="wan-animate-2",
+    prompt="Follow the movement in the driving clip",
+    input_reference=Path("reference.png"),
+    size="1024x576",
+    seconds="5",
+    extra_body={"driving_video": "https://media.example.com/driving.mp4", "seed": 42},
+)
+if video.status == "completed":
+    client.videos.download_content(video.id).write_to_file("result.mp4")
+else:
+    raise RuntimeError(video.error)
+```
+
+Multipart submissions return a video job object. The `progress` field is 0
+while work is pending and 100 after successful completion. Poll with
+`retrieve`, enumerate jobs with `list` (`after`, `limit`, `order`), and
+reclaim an artifact with `delete`. Active deletion requests cancel the job
+at its next safe boundary. The SDK's built-in Sora size literals describe
+OpenAI's hosted models. Ferrum returns the dimensions from the loaded model.
+
+### Stored jobs
+
+An accepted ID is immediately available through `GET /v1/videos/{id}` and
+`GET /v1/videos`. Ferrum registers it in memory and writes its first record
+in the background. If the process crashes or the host loses power before that
+write is durable, the ID can be missing after restart. Orderly shutdown waits
+for the background job tasks. Poll the ID until `completed`, `failed` or
+`cancelled`. SDK submissions report `queued` during initial persistence and
+input preparation, then `in_progress` during generation and encoding. If the
+first write fails, polling the ID on that process reports `failed` with a
+`job_persistence` error. Download a completed artifact from
+`GET /v1/videos/{id}/content`. `DELETE /v1/videos/{id}` requests
 cancellation and cleanup; cancellation is observed at safe execution boundaries.
 `output.maximum_jobs` (default 16) limits uploads and running jobs. A completed
 job releases both its active slot and its encoder output session. Results use
@@ -129,8 +212,9 @@ allows 2 GiB (`output.maximum_spool_bytes`); these two byte limits are additive,
 with bounded job metadata in addition.
 
 `output.retention_seconds` defaults to 86400 (24 hours), measured from the
-returned `finished_at` timestamp, including failed/cancelled records. Expiry is
-reclaimed on the next job admission, lookup, completion or server startup.
+returned `finished_at` timestamp, including failed/cancelled records. Once a
+terminal job expires, lookup, listing and content download stop exposing it.
+Background job persistence, completion and server startup reclaim expired files.
 Capacity pressure may evict the oldest safe terminal records sooner. DELETE
 also reclaims results; downloads already holding a result can finish, and their
 files remain charged until the reader closes. If those readers occupy all
@@ -140,9 +224,10 @@ TTL: the service preserves their active admission and reports incomplete
 shutdown. Unknown files are preserved and cause startup to reject that store.
 
 Completed records and MP4s survive an orderly restart with the same directory.
-An unfinished job recovered after a restart reports `failed` with an interruption
-error; GPU computation is not resumed. The store rejects concurrent processes,
-corrupt committed records, and limits smaller than its existing stored data.
+A durably recorded unfinished job reports `failed` with an interruption error
+after restart. Rerunning generation requires a new request. The store rejects
+concurrent processes, corrupt committed records, and limits smaller than its
+existing stored data.
 Keep the directory on persistent local storage. Existing anonymous temporary
 spools from older processes are not adopted or treated as disposable user data.
 `ferrum run --output` continues to publish its requested destination directly;
@@ -151,9 +236,21 @@ HTTP retention settings apply to `ferrum serve`.
 Uploads have a 30-second idle deadline
 (`serving.upload_idle_timeout_seconds`) and a 300-second total deadline
 (`serving.upload_timeout_seconds`). Exceeding either returns HTTP 408 and
-releases ingress/Host allocations. These deadlines cover receiving the body,
-not generation or encoding time.
+releases ingress/Host allocations. Generation and encoding have their own lifecycle.
 Authentication uses the ordinary `serve --api-key` configuration.
+
+During a graceful video service restart, a submission that has not been accepted
+receives HTTP 503. Jobs with an ID continue through preparation, inference,
+encoding and their first object-store delivery. When those jobs finish, the
+same idle and total limits apply to flushing remaining HTTP responses. A
+successful socket write renews only the idle deadline. Clients may retry an
+interrupted MP4 download after restart using its existing video ID.
+
+Video jobs download reference URLs sequentially by default. Set
+`serving.reference_download_concurrency` to 2 to overlap the character image
+and driving video downloads. The limit accepts any positive integer. Inline
+and downloaded references share the request byte limit, including responses
+without a declared length. The server validates references in input order.
 
 ## Batching and qualified limits
 

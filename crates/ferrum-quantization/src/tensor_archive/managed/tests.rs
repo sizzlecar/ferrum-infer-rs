@@ -7,6 +7,7 @@ mod affine;
 mod bf16_simd;
 mod bf16_widen;
 mod diagnostics;
+mod f16_widen;
 mod reuse;
 mod streaming;
 

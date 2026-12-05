@@ -4366,6 +4366,8 @@ pub trait DeviceRuntime: Send + Sync + 'static {
     /// including errors and unwind, must leave no backend access to destination.
     /// Async DMA implementations must decline until they can satisfy that
     /// contract; they must never retain a borrowed destination past this call.
+    /// An Output allocation receives an ordinary result. An InputPreprocess
+    /// allocation receives explicit caller-selected ranges for subsequent use.
     /// `output_layout` describes this region's piece, not the entire destination.
     /// `region.destination_offset_bytes` selects its position in that allocation.
     /// `false` declines without enqueuing or modifying the destination.

@@ -102,6 +102,7 @@ const CORE_PTX_HEADERS: &[&str] = &[
     "kernels/vnext_causal_attention_impl.cuh",
     "kernels/paged_varlen_attention_vllm_impl.cuh",
     "kernels/vnext_comfy_convrot.cuh",
+    "kernels/vnext_comfy_convrot_rows.cuh",
     "kernels/vnext_comfy_convrot_embedding.cuh",
     "kernels/vnext_fused_head_rms_partial_rope.cuh",
     "kernels/vnext_head_rms_partial_rope_single_round_bf16.cuh",
@@ -790,6 +791,22 @@ fn link_native_operator_artifact_set() -> Option<ResolvedCudaNativeBuildCoverage
         {
             println!("cargo:rustc-cfg=ferrum_native_mmvq_pdl");
         }
+        if resolved.manifest.operator
+            == ferrum_native_ops::cutlass_int8_fused_output::CUTLASS_INT8_FUSED_OUTPUT_OPERATOR
+            && resolved.manifest.operator_abi_version == "1"
+            && resolved.manifest.linkage == NativeOperatorLinkage::Static
+            && ferrum_native_ops::cutlass_int8_fused_output::CUTLASS_INT8_FUSED_OUTPUT_BIAS_EXPORTS
+                .iter()
+                .all(|symbol| {
+                    resolved
+                        .manifest
+                        .exports
+                        .iter()
+                        .any(|e| e.as_str() == *symbol)
+                })
+        {
+            println!("cargo:rustc-cfg=ferrum_native_int8_output_bias");
+        }
         inventory.push(serde_json::json!({
             "schema_version": resolved.manifest.schema_version,
             "operator": resolved.manifest.operator,
@@ -1296,6 +1313,7 @@ sha256={} import_dir={}",
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(ferrum_native_mmvq_pdl)");
+    println!("cargo:rustc-check-cfg=cfg(ferrum_native_int8_output_bias)");
     println!("cargo:rustc-check-cfg=cfg(ferrum_native_flashinfer_xqa)");
     initialize_cuda_build_summary_receipt();
     println!("cargo:rerun-if-changed=build.rs");

@@ -5,6 +5,7 @@
 
 use super::{json_rejection_detail, AppState, ServerError};
 use crate::model_registry::{ServedModelKind, ServedModelRegistry};
+use crate::storage::S3ObjectStore;
 use axum::{
     extract::{rejection::JsonRejection, State},
     http::header,
@@ -50,9 +51,11 @@ pub struct ImageHttpConfig {
 #[derive(Clone)]
 pub struct ImageHttpService {
     model_name: Arc<str>,
+    media_urls: super::MediaUrlPolicy,
     service: Arc<ImageService>,
     config: ImageHttpConfig,
     output: OutputBudget,
+    storage: Option<S3ObjectStore>,
     registry: ServedModelRegistry,
     shutdown: Arc<tokio::sync::Mutex<ImageShutdownState>>,
 }
@@ -67,6 +70,12 @@ struct ImageShutdownState {
 }
 
 impl ImageHttpService {
+    /// Applies the server-configured trust boundary for remote reference media.
+    pub fn with_media_url_policy(mut self, policy: super::MediaUrlPolicy) -> Self {
+        self.media_urls = policy;
+        self
+    }
+
     pub fn new(
         model_name: impl Into<String>,
         service: impl Into<Arc<ImageService>>,
@@ -97,14 +106,22 @@ impl ImageHttpService {
         let output = OutputBudget::new(config.output.clone())?;
         Ok(Self {
             model_name: model_name.into(),
+            media_urls: Default::default(),
             service,
             config,
             output,
+            storage: None,
             registry,
             shutdown: Arc::new(tokio::sync::Mutex::new(ImageShutdownState::default())),
         })
     }
 
+    pub fn with_s3(mut self, storage: S3ObjectStore) -> anyhow::Result<Self> {
+        let policy = crate::MediaUrlPolicy::for_storage(&storage)?;
+        self = self.with_media_url_policy(policy);
+        self.storage = Some(storage);
+        Ok(self)
+    }
     pub fn model_name(&self) -> &str {
         &self.model_name
     }
@@ -199,8 +216,8 @@ pub(super) struct ImageRequest {
     n: u32,
     #[serde(default)]
     size: Option<String>,
-    #[serde(default = "b64_json")]
-    response_format: String,
+    #[serde(default)]
+    response_format: Option<String>,
     #[serde(default)]
     seed: Option<u64>,
 }
@@ -208,11 +225,27 @@ pub(super) struct ImageRequest {
 fn one() -> u32 {
     1
 }
-fn b64_json() -> String {
-    "b64_json".into()
-}
 
 impl ImageRequest {
+    fn output_store(
+        &self,
+        storage: Option<&S3ObjectStore>,
+    ) -> Result<Option<S3ObjectStore>, ServerError> {
+        match self.response_format.as_deref() {
+            None => Ok(storage.cloned()),
+            Some("b64_json") => Ok(None),
+            Some("url") if storage.is_some() => Ok(storage.cloned()),
+            Some("url") => Err(ServerError::unsupported_feature(
+                "URL output requires configured S3 storage",
+                Some("response_format"),
+            )),
+            Some(_) => Err(ServerError::invalid_request(
+                "response_format must be url or b64_json",
+                Some("response_format"),
+            )),
+        }
+    }
+
     fn convert(
         self,
         model_name: &str,
@@ -228,12 +261,6 @@ impl ImageRequest {
             return Err(ServerError::unsupported_feature(
                 "image generation supports n=1 only",
                 Some("n"),
-            ));
-        }
-        if self.response_format != "b64_json" {
-            return Err(ServerError::unsupported_feature(
-                "image response_format must be b64_json",
-                Some("response_format"),
             ));
         }
         let (width, height) = match self.size {
@@ -309,6 +336,7 @@ pub(super) async fn generations_handler(
         .images
         .as_ref()
         .ok_or_else(|| ServerError::ServiceUnavailable("image generator not loaded".into()))?;
+    let storage = request.output_store(images.storage.as_ref())?;
     let request = request.convert(images.model_name(), &images.config)?;
     images
         .service
@@ -320,7 +348,7 @@ pub(super) async fn generations_handler(
         .output
         .try_open_session()
         .map_err(|error| ServerError::CapacityExceeded(error.to_string()))?;
-    let response = admit_response(images, session, &request)?;
+    let response = admit_response(images, session, &request, storage.is_some())?;
     let wait_started = Instant::now();
     let job = images
         .service
@@ -338,18 +366,24 @@ pub(super) async fn generations_handler(
             "image response grant belongs to another output gate".into(),
         ))
     })?;
-    encode_result(admission, result, queue_and_generation_wait_us)
-        .await
-        .map(|response| correlation.response(response))
-        .map_err(|error| correlation.error(error))
+    encode_result(
+        admission,
+        result,
+        queue_and_generation_wait_us,
+        storage.as_ref(),
+    )
+    .await
+    .map(|response| correlation.response(response))
+    .map_err(|error| correlation.error(error))
 }
 
 fn admit_response(
     images: &ImageHttpService,
     session: ferrum_output::OutputSession,
     request: &ImageGenerationRequest,
+    png: bool,
 ) -> Result<Arc<response::ResponseGate>, ServerError> {
-    response::ResponseGate::new(
+    response::ResponseGate::for_delivery(
         session,
         images.service.host_account().clone(),
         PngDimensions::new(request.width.into(), request.height.into())
@@ -357,6 +391,7 @@ fn admit_response(
         images.config.png_limits,
         images.config.rgba_scratch_bytes,
         images.service.retained_output_bytes(),
+        png,
     )
     .map(Arc::new)
 }
@@ -365,8 +400,10 @@ async fn encode_result(
     response: response::Admission,
     result: ferrum_engine::image_generation::ImageGenerationOutput,
     queue_and_generation_wait_us: u64,
+    storage: Option<&S3ObjectStore>,
 ) -> Result<Response, ServerError> {
     let encode_started = Instant::now();
+    let created = response.created();
     let session = response.session();
     let encoded = response.encode(result.rgba.clone()).await;
     let response_encode_us =
@@ -389,6 +426,17 @@ async fn encode_result(
     drop(result);
     let response_release_us =
         u64::try_from(release_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if let Some(storage) = storage {
+        let key = format!("images/{}.png", uuid::Uuid::new_v4());
+        let object = storage
+            .upload_bytes(&key, "image/png", bytes)
+            .await
+            .map_err(|error| ServerError::ServiceUnavailable(error.to_string()))?;
+        return Ok(
+            Json(serde_json::json!({"created":created,"data":[{"url":object.url}]}))
+                .into_response(),
+        );
+    }
     let response = (
         [(header::CONTENT_TYPE, "application/json")],
         super::output::retained_body(session, axum::body::Body::from(bytes)),

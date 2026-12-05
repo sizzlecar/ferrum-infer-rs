@@ -1,12 +1,12 @@
 //! Ordered geometry and simultaneous Host payloads, before request admission.
-//! PNG headers are only scheduling hints; execution still uses the strict
-//! decoder and checks the resulting dimensions against these original plans.
+//! Image headers supply scheduling hints. Execution decodes the reference
+//! and checks its oriented dimensions against the admitted plan.
 use super::*;
 use anyhow::{ensure, Context};
 use ferrum_models::{
     fast_h3::{FastH3ReferenceImagePlan, FAST_H3_REFERENCE_IMAGE_SHORT_EDGE},
+    image_input::video_reference_layout_hint,
     qwen3_vl_vision::Qwen3VLVisionImagePlan,
-    qwen_image21::image_input::png_dimensions_hint,
 };
 
 pub(crate) struct ImageConditioningPlan {
@@ -142,11 +142,11 @@ pub(super) fn plan(
                 continue;
             }
         };
-        let (width, height) = png_dimensions_hint(encoded.bytes(), limits.image)
-            .context("reference requires a bounded static RGB(A)8 PNG")?;
+        let layout = video_reference_layout_hint(encoded.bytes(), limits.image)
+            .context("reference requires a supported still image within the configured limits")?;
         let reference = FastH3ReferenceImagePlan::new(
-            width,
-            height,
+            layout.width,
+            layout.height,
             FAST_H3_REFERENCE_IMAGE_SHORT_EDGE,
             limits.image,
         )?;
@@ -164,13 +164,13 @@ pub(super) fn plan(
         output_bytes = output_bytes.max(add(output_floor, retained_visual)?);
         let decoded = payload(
             host,
-            &[u64::from(height), u64::from(width), 4],
+            &[u64::from(layout.height), u64::from(layout.width), 4],
             ElementType::U8,
         )?;
-        input_bytes = input_bytes.max(add(
-            add(decoded, reference.input_peak_bytes(host)?)?,
-            retained_latents,
-        )?);
+        // The transposed RGBA buffer, when needed, is produced before resizing.
+        let rotation_scratch = if layout.needs_transpose { decoded } else { 0 };
+        let scratch = rotation_scratch.max(reference.input_peak_bytes(host)?);
+        input_bytes = input_bytes.max(add(add(decoded, scratch)?, retained_latents)?);
         let latent = payload(
             host,
             &[

@@ -45,6 +45,8 @@
 //! registry.register_backend_factory("my_backend", Arc::new(MyBackendFactory));
 //! ```
 
+mod convrot_output;
+pub use convrot_output::ConvRotOutputPolicy;
 pub mod builder;
 pub mod continuous_engine;
 mod executor_binding;

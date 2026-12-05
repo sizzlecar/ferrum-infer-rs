@@ -43,7 +43,12 @@ mod conv_transpose2d_f32;
 mod cudnn_composition;
 pub use conv_transpose2d_f32::NUMERICAL_PROFILE_ID as CONV_TRANSPOSE2D_F32_NUMERICAL_PROFILE_ID;
 pub(super) use cudnn_composition::providers as providers_with_cudnn_selection;
-pub use cudnn_composition::CudaCudnnOperation;
+pub use cudnn_composition::{
+    providers_with_conv_workspaces as cuda_vnext_providers_with_conv_workspaces,
+    providers_with_policies as cuda_vnext_providers_with_policies,
+    providers_with_spatial_alternatives as cuda_vnext_providers_with_spatial_alternatives,
+    CudaCudnnOperation, CudaTensorProviderPolicies, CudaTensorProviders,
+};
 mod head_axis_pack;
 mod head_fp8_roundtrip_bf16;
 pub use head_axis_pack::{
@@ -63,6 +68,10 @@ mod signal_f32;
 pub use signal_f32::NUMERICAL_PROFILE as SIGNAL_F32_NUMERICAL_PROFILE_ID;
 mod head_rms_partial_rope_single_round_bf16;
 mod layer_norm_f32;
+#[cfg(feature = "cuda-layer-norm-f32-affine-bf16-io")]
+mod layer_norm_f32_affine_bf16_io;
+#[cfg(feature = "cuda-layer-norm-f32-affine-bf16-io")]
+pub use layer_norm_f32_affine_bf16_io::cuda_vnext_layer_norm_f32_affine_bf16_io_provider;
 mod packed_swiglu_bf16;
 mod row_selected_rms_modulation_bf16;
 pub use cnn_f32::numerical_profile as cnn_f32_numerical_profile;
@@ -135,6 +144,7 @@ pub use row_selected_bf16::ADDCMUL_FMA_PROFILE as ROW_SELECTED_ADDCMUL_FMA_BF16_
 pub use row_selected_bf16::ADDCMUL_PROFILE as ROW_SELECTED_ADDCMUL_BF16_PROFILE_ID;
 pub use row_selected_bf16::MODULATION_PROFILE as ROW_SELECTED_MODULATION_BF16_PROFILE_ID;
 pub use row_selected_modulation::NUMERICAL_PROFILE as ROW_SELECTED_MODULATION_BF16_F32_PROFILE_ID;
+mod byte_lookup_f32;
 mod gelu_f32;
 mod reshape_copy_f32;
 pub use reshape_copy_f32::NUMERICAL_PROFILE as RESHAPE_COPY_F32_PROFILE_ID;
@@ -149,6 +159,7 @@ pub use pointwise_f32::RESIDUAL_NUMERICAL_PROFILE as PLAIN_RESIDUAL_ADD_F32_PROF
 pub use pointwise_f32::SILU_MUL_NUMERICAL_PROFILE as SILU_MUL_F32_PROFILE_ID;
 pub use pointwise_f32::SILU_NUMERICAL_PROFILE as SILU_F32_PROFILE_ID;
 mod comfy_convrot;
+mod comfy_convrot_rows;
 pub(super) use comfy_convrot::fused_output_source_fingerprint;
 pub use comfy_convrot::CudaConvRotFusedOutputConfig;
 mod comfy_embedding;
@@ -179,6 +190,7 @@ pub use cudnn_gqa::{
 };
 mod cudnn_cross_attention;
 mod cudnn_segmented;
+mod cudnn_shared_prefix;
 mod fused_head_rms_partial_rope;
 mod row_rms_addcmul;
 pub use row_rms_addcmul::{
@@ -190,12 +202,19 @@ mod geometry;
 mod gqa;
 mod gqa_f32;
 mod gqa_fused_f32;
+mod sage_dense;
+mod spatial_fmha;
 pub use gqa_f32::{
     NUMERICAL_IDENTITY as GQA_F32_NUMERICAL_IDENTITY,
     NUMERICAL_PROFILE_ID as GQA_F32_NUMERICAL_PROFILE_ID,
 };
 pub(super) use gqa_fused_f32::source_fingerprint as fused_f32_source_fingerprint;
 pub use gqa_fused_f32::CudaCutlassFusedF32Config;
+pub use sage_dense::{
+    cuda_vnext_sage_dense_provider, cuda_vnext_sage_dense_shared_prefix_provider,
+    CudaSageDenseConfig,
+};
+pub use spatial_fmha::cuda_vnext_cutlass_spatial_bf16_provider;
 mod half_split_rope;
 pub use fused_head_rms_partial_rope::NUMERICAL_PROFILE_ID as FUSED_HEAD_RMS_PARTIAL_ROPE_NUMERICAL_PROFILE_ID;
 mod norm;
@@ -249,6 +268,8 @@ pub use norm::{
     NUMERICAL_IDENTITY as NORM_NUMERICAL_IDENTITY,
 };
 pub use rope::{
+    AXIAL_IDENTITY as AXIAL_ROPE_NUMERICAL_IDENTITY,
+    AXIAL_PROFILE_ID as AXIAL_ROPE_NUMERICAL_PROFILE_ID,
     NUMERICAL_IDENTITY as ROPE_NUMERICAL_IDENTITY,
     NUMERICAL_PROFILE_ID as ROPE_NUMERICAL_PROFILE_ID,
 };
@@ -454,6 +475,11 @@ pub(super) fn numerical_fingerprint() -> String {
             "/kernels/vnext_batched_f32.cuh"
         )),
         include_bytes!("tensor_silu/head_axis_pack.rs"),
+        include_bytes!("tensor_silu/comfy_convrot_rows.rs"),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/kernels/vnext_comfy_convrot_rows.cuh"
+        )),
         include_bytes!("tensor_silu/head_fp8_roundtrip_bf16.rs"),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -481,6 +507,7 @@ pub(super) fn numerical_fingerprint() -> String {
         )),
         include_bytes!("tensor_silu/pointwise_f32.rs"),
         include_bytes!("tensor_silu/gelu_f32.rs"),
+        include_bytes!("tensor_silu/byte_lookup_f32.rs"),
         include_bytes!("tensor_silu/reshape_copy_f32.rs"),
         include_bytes!("tensor_silu/row_scatter_f32.rs"),
         include_bytes!(concat!(
@@ -577,6 +604,7 @@ pub(super) fn numerical_fingerprint() -> String {
         include_bytes!("tensor_silu/philox_f32.rs"),
         philox::BUILD_IDENTITY_SHA256.as_bytes(),
         include_bytes!("tensor_silu/rope.rs"),
+        rope::AXIAL_IDENTITY.as_bytes(),
         include_bytes!("tensor_silu/attention.rs"),
         include_bytes!("tensor_silu/selection.rs"),
         include_bytes!("tensor_silu/text_projection.rs"),

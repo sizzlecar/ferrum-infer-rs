@@ -69,6 +69,9 @@ pub struct ServerCliConfig {
     /// Optional bearer API key. Exported configurations redact this value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<ferrum_server::ApiKey>,
+    /// Object storage for image and video HTTP outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3: Option<ferrum_server::storage::S3StorageConfig>,
     /// Default host
     pub host: String,
 
@@ -872,6 +875,7 @@ impl Default for ServerCliConfig {
     fn default() -> Self {
         Self {
             api_key: None,
+            s3: None,
             host: "127.0.0.1".to_string(),
             port: 8000,
             config_path: "server.toml".to_string(),

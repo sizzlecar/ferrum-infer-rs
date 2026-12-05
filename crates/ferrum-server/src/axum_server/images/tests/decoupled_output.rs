@@ -137,6 +137,23 @@ impl Decoder {
     }
 }
 impl ImageGenerator for Decoder {
+    fn supports_edits(&self) -> bool {
+        true
+    }
+    fn edit(
+        &mut self,
+        request: ferrum_engine::image_generation::ImageEditRequest,
+    ) -> Result<ImageGenerationOutput, ImageBatchError> {
+        // Exercise normal edit ingress and the same real reference-runtime decoder output.
+        ferrum_models::image_input::ManagedRgba8Image::decode_png(
+            &self.host,
+            &request.image,
+            Default::default(),
+        )
+        .map_err(|e| ImageBatchError::InvalidInput(e.to_string()))?;
+        self.generate_batch(vec![request.generation])
+            .map(|mut output| output.remove(0))
+    }
     fn host_account(&self) -> &HostMemoryAccount {
         &self.host
     }

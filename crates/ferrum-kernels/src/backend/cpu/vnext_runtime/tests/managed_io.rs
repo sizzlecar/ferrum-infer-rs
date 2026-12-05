@@ -71,10 +71,16 @@ fn managed_upload_keeps_original_sliced_owner_without_a_second_cpu_allocation() 
 
 #[test]
 fn managed_readback_writes_only_the_declared_piece_into_the_original_output() {
+    for class in [HostMemoryClass::Output, HostMemoryClass::InputPreprocess] {
+        check_managed_readback(class);
+    }
+}
+
+fn check_managed_readback(class: HostMemoryClass) {
     let runtime = runtime(8);
     let source = buffer(&runtime, &[10, 11, 12, 13, 14, 15, 16, 17]);
     let host = host();
-    let mut output = host.allocate_zeroed(HostMemoryClass::Output, 6).unwrap();
+    let mut output = host.allocate_zeroed(class, 6).unwrap();
     output.as_mut().fill(0xaa);
     let pointer = output.as_ref().as_ptr();
     let mut stream = runtime.create_stream().unwrap();

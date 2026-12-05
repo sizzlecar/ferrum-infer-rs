@@ -6,6 +6,58 @@ fn open(directory: &Directory) -> (Store, Vec<Snapshot>) {
 }
 
 #[test]
+fn publication_receipts_remain_readable_with_the_previous_strict_jobs_v1_schema() {
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyRecord {
+        version: u32,
+        snapshot: LegacySnapshot,
+    }
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacySnapshot {
+        id: Uuid,
+        status: Status,
+        created_at: i64,
+        finished_at: Option<i64>,
+        seed: u64,
+        presentation: Option<LegacyMetadata>,
+        cancel_requested: bool,
+        delete_requested: bool,
+        error: Option<String>,
+        encoded_bytes: Option<u64>,
+        url: Option<String>,
+    }
+    #[derive(Deserialize, Serialize)]
+    struct LegacyMetadata {
+        sdk: bool,
+        model: String,
+        size: String,
+        seconds: String,
+    }
+
+    let directory = Directory::new();
+    let (store, _) = open(&directory);
+    let mut job = pending(Uuid::new_v4());
+    job.presentation = Some(super::super::tests::sdk_metadata());
+    for receipt in [
+        super::super::ObjectPublication::Pending,
+        super::super::ObjectPublication::Uploaded("destination".to_owned()),
+    ] {
+        job.object = Some(receipt);
+        store.write(&job).unwrap();
+        let contents = fs::read(store.path(job.id, "json")).unwrap();
+        let old: LegacyRecord = serde_json::from_slice(&contents).unwrap();
+        assert_eq!(old.snapshot.id, job.id);
+        assert_eq!(old.snapshot.presentation.as_ref().unwrap().size, "1024x576");
+        assert!(old.snapshot.url.is_none());
+        let prior_bytes = serde_json::to_vec(&old).unwrap();
+        let new: Record = serde_json::from_slice(&prior_bytes).unwrap();
+        assert!(new.snapshot.presentation.unwrap().publication.is_none());
+    }
+}
+
+#[test]
 fn unfinished_records_and_owned_copy_residue_recover_as_interrupted() {
     let directory = Directory::new();
     let (store, _) = open(&directory);
@@ -20,6 +72,39 @@ fn unfinished_records_and_owned_copy_residue_recover_as_interrupted() {
     assert!(records[0].error.as_ref().unwrap().contains("interrupted"));
     assert!(!store.path(id, "mp4.part").exists());
     assert!(!store.path(id, "json.next").exists());
+}
+
+#[test]
+fn restart_between_mp4_rename_and_completed_record_recovers_only_the_whole_receipted_file() {
+    let directory = Directory::new();
+    let (store, _) = open(&directory);
+    let mut renamed = pending(Uuid::new_v4());
+    renamed.encoded_bytes = Some(STORED_BYTES.len() as u64);
+    store.write(&renamed).unwrap();
+    let published = store
+        .copy(renamed.id, renamed.encoded_bytes.unwrap(), STORED_BYTES)
+        .unwrap();
+    let mut partial = pending(Uuid::new_v4());
+    partial.encoded_bytes = renamed.encoded_bytes;
+    store.write(&partial).unwrap();
+    fs::write(store.path(partial.id, "mp4.part"), &STORED_BYTES[..12]).unwrap();
+    drop((published, store));
+    let (store, records) = open(&directory);
+    let completed = records.iter().find(|r| r.id == renamed.id).unwrap();
+    assert_eq!(completed.status, Status::Completed);
+    assert_eq!(completed.encoded_bytes, Some(STORED_BYTES.len() as u64));
+    let mut bytes = Vec::new();
+    store
+        .restore_artifact(completed)
+        .unwrap()
+        .open()
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, STORED_BYTES);
+    let interrupted = records.iter().find(|r| r.id == partial.id).unwrap();
+    assert_eq!(interrupted.status, Status::Failed);
+    assert_eq!(interrupted.encoded_bytes, None);
 }
 
 #[test]

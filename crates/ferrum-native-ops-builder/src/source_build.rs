@@ -2285,12 +2285,19 @@ fn validate_common(
     archive_file: &str,
 ) -> Result<()> {
     symbol_slug(operator)?;
-    if CudaNativeBuildUnit::from_artifact_operator(operator).is_none() {
+    if CudaNativeBuildUnit::from_artifact_operator(operator).is_none()
+        && operator != ferrum_native_ops::layer_norm_f32_affine_bf16_io::OPERATOR
+        && operator != ferrum_native_ops::cutlass_spatial_bf16::OPERATOR
+        && operator != ferrum_native_ops::sage_dense::OPERATOR
+    {
         return Err(NativeOperatorBuilderError::Invalid(format!(
             "source build operator is not a registered CUDA build unit: {operator}"
         )));
     }
-    if upstream_sources.is_empty() {
+    // The LayerNorm archive contains only the two Ferrum source files pinned by the build plan.
+    if upstream_sources.is_empty()
+        && operator != ferrum_native_ops::layer_norm_f32_affine_bf16_io::OPERATOR
+    {
         return Err(NativeOperatorBuilderError::Invalid(
             "upstream_sources must be non-empty".to_string(),
         ));

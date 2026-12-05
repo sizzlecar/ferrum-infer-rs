@@ -10,6 +10,8 @@ pub mod conditioning;
 pub mod cuda;
 pub mod decode;
 pub mod denoising;
+#[cfg(any(feature = "cuda-fast-h3", test))]
+mod output_spec;
 #[cfg(feature = "cuda-fast-h3")]
 mod worker;
 
@@ -20,4 +22,13 @@ pub const REFERENCE_LIMITS: super::VideoReferenceLimits = super::VideoReferenceL
     maximum_videos: 3,
     maximum_audio: 3,
     maximum_total: 12,
+};
+
+/// Released Ref2VA product defaults.
+pub const GEOMETRY_DEFAULTS: super::VideoGeometryDefaults = super::VideoGeometryDefaults {
+    duration: super::VideoDurationGeometry::Frames,
+    width: 832,
+    height: 480,
+    num_frames: 124,
+    fps: 24,
 };

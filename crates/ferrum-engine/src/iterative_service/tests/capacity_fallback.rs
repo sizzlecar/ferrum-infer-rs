@@ -4,11 +4,18 @@ use super::*;
 use ferrum_runtime::{HostMemoryClassLimits, HostMemoryLimits};
 use std::sync::atomic::AtomicUsize;
 
+#[derive(Clone, Copy, PartialEq)]
+enum HostPressureStage {
+    Initialization,
+    BatchPreparation,
+}
 enum Refusal {
     Plan,
     RolledBackDynamic,
     Fatal,
+    RetirementFence,
     Host {
+        stage: HostPressureStage,
         account: HostMemoryAccount,
         attempted: mpsc::Sender<()>,
     },
@@ -17,6 +24,29 @@ struct CapacityWorker {
     timeline: TimelineWorker,
     refusal: Refusal,
     attempts: Arc<AtomicUsize>,
+}
+impl CapacityWorker {
+    fn try_host_reservation(&self, boundary: HostPressureStage) -> Result<(), BatchError> {
+        if let Refusal::Host {
+            account,
+            attempted,
+            stage,
+        } = &self.refusal
+        {
+            if *stage == boundary {
+                if let Err(pressure) = account.reserve_scope(&[(HostMemoryClass::Output, 128)]) {
+                    assert!(pressure.is_temporary_capacity());
+                    self.attempts.fetch_add(1, Ordering::Relaxed);
+                    attempted.send(()).unwrap();
+                    return Err(BatchError::AwaitHostCapacity {
+                        account: account.clone(),
+                        pressure,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 }
 impl BatchWorker for CapacityWorker {
     type Request = TimelineRequest;
@@ -46,6 +76,12 @@ impl BatchWorker for CapacityWorker {
 impl DenoisingGenerator for CapacityWorker {
     type Request = TimelineRequest;
     type Output = TimelineOutput;
+    fn retire_request(&mut self, _: &mut DenoisingRequest) -> Result<(), GeneratorError> {
+        if matches!(self.refusal, Refusal::RetirementFence) {
+            return Err(Box::new(OriginalFailure));
+        }
+        Ok(())
+    }
     fn supports_request(&mut self, _: &Self::Request) -> bool {
         true
     }
@@ -64,6 +100,7 @@ impl DenoisingGenerator for CapacityWorker {
         p: BatchPreparation,
         r: &Self::Request,
     ) -> Result<DenoisingRequest, BatchError> {
+        self.try_host_reservation(HostPressureStage::Initialization)?;
         self.timeline.start_request(p, r)
     }
     fn try_prepare_batch(
@@ -71,20 +108,9 @@ impl DenoisingGenerator for CapacityWorker {
         r: &mut [&mut DenoisingRequest],
         previous: Option<&mut DenoisingBatch>,
     ) -> Result<Option<DenoisingBatch>, BatchError> {
-        if let Refusal::Host { account, attempted } = &self.refusal {
-            match account.reserve_scope(&[(HostMemoryClass::Output, 128)]) {
-                Ok(scope) => drop(scope),
-                Err(pressure) => {
-                    assert!(pressure.is_temporary_capacity());
-                    self.attempts.fetch_add(1, Ordering::Relaxed);
-                    attempted.send(()).unwrap();
-                    return Err(BatchError::AwaitHostCapacity {
-                        account: account.clone(),
-                        pressure,
-                    });
-                }
-            }
-        } else if r.len() == 2 {
+        if matches!(self.refusal, Refusal::Host { .. }) {
+            self.try_host_reservation(HostPressureStage::BatchPreparation)?;
+        } else if r.len() == 2 && !matches!(self.refusal, Refusal::RetirementFence) {
             self.attempts.fetch_add(1, Ordering::Relaxed);
             // A candidate must keep both its unadvanced continuation and the
             // previous exact B1 owner. The worker may only advance that B1.
@@ -113,7 +139,7 @@ impl DenoisingGenerator for CapacityWorker {
                 }
                 Refusal::RolledBackDynamic => Ok(None),
                 Refusal::Fatal => Err(BatchError::Fatal(Box::new(OriginalFailure))),
-                Refusal::Host { .. } => unreachable!(),
+                Refusal::Host { .. } | Refusal::RetirementFence => unreachable!(),
             };
         }
         self.timeline.try_prepare_batch(r, previous)
@@ -161,6 +187,7 @@ fn config() -> ServiceConfig {
 }
 fn request(id: u64) -> TimelineRequest {
     TimelineRequest {
+        admissions: None,
         id,
         frames: vec![id * 10],
         transitions: 3,
@@ -241,6 +268,15 @@ async fn accepted_b2_capacity_refusals_serialize_both_jobs_without_error_or_lost
 
 #[tokio::test]
 async fn accepted_ready_request_waits_for_real_host_refund_without_a_running_batch() {
+    assert_host_refund(HostPressureStage::BatchPreparation).await;
+}
+
+#[tokio::test]
+async fn retried_initialization_records_the_original_worker_start_once() {
+    assert_host_refund(HostPressureStage::Initialization).await;
+}
+
+async fn assert_host_refund(stage: HostPressureStage) {
     let host = HostMemoryAccount::new(
         HostMemoryLimits::new(
             1 << 20,
@@ -262,6 +298,7 @@ async fn accepted_ready_request_waits_for_real_host_refund_without_a_running_bat
     let (_, released) = mpsc::channel();
     let worker = worker(
         Refusal::Host {
+            stage,
             account: host.clone(),
             attempted,
         },
@@ -270,10 +307,15 @@ async fn accepted_ready_request_waits_for_real_host_refund_without_a_running_bat
     );
     let service =
         ServiceCore::start_with_host(Box::new(worker), config(), Some(host.clone())).unwrap();
-    let job = service.try_submit(request(3)).unwrap();
+    let admissions = Arc::new(Mutex::new(Vec::new()));
+    let mut input = request(3);
+    input.admissions = Some(admissions.clone());
+    let job = service.try_submit(input).unwrap();
+    let id = job.correlation.request_id;
     waiting.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(service.snapshot().active_requests, 0);
     assert_eq!(service.snapshot().preparing_requests, 1);
+    assert_eq!(admissions.lock().unwrap()[0].correlation.request_id, id);
     drop(output); // Original Host subscription is the only capacity wake.
     let result = tokio::time::timeout(Duration::from_secs(10), job.wait())
         .await
@@ -287,6 +329,7 @@ async fn accepted_ready_request_waits_for_real_host_refund_without_a_running_bat
         }
     );
     assert!(service.shutdown().await.unwrap().failure.is_none());
+    assert_eq!(admissions.lock().unwrap().len(), 1);
     drop(service);
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }
@@ -320,5 +363,29 @@ async fn capacity_fallback_does_not_downgrade_original_fatal_owners() {
     assert_eq!(owners._requests.len(), 2);
     // This synthetic failure submitted no native work. Explicitly consume its
     // original owners here; production recovery obligations are unchanged.
+    drop((owners, retired.worker.take()));
+}
+
+#[tokio::test]
+async fn failed_retirement_fence_retains_the_completed_lane_before_decode() {
+    let (_, released) = mpsc::channel();
+    let service = ServiceCore::start(
+        Box::new(worker(Refusal::RetirementFence, None, released)),
+        config(),
+    )
+    .unwrap();
+    let job = service.try_submit(request(1)).unwrap();
+    assert_eq!(
+        job.wait().await.unwrap_err().kind(),
+        ServiceErrorKind::Generation
+    );
+    let mut retired = service.shutdown().await.unwrap();
+    let Some(WorkerFailure::Generation(error)) = retired.failure.take() else {
+        panic!("missing retirement error")
+    };
+    let owners = error.downcast::<steps::FailedOwners>().unwrap();
+    assert!(owners.source.downcast_ref::<OriginalFailure>().is_some());
+    let lane = owners._requests[0].get::<Lane>().unwrap();
+    assert_eq!(lane.cursor, lane.transitions);
     drop((owners, retired.worker.take()));
 }

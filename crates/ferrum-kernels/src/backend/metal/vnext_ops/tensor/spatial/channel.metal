@@ -1,6 +1,6 @@
 struct ChannelParams {
     ulong spatial, pixels, grid_groups;
-    uint channels, padded, threads, reserved;
+    uint channels, padded, threads, bf16_denominator;
     float epsilon, scale;
 };
 kernel void ferrum_tensor_channel_l2_bf16(
@@ -23,7 +23,12 @@ kernel void ferrum_tensor_channel_l2_bf16(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         float length = sqrt(sums[0]);
-        float denominator = isnan(length) ? length : max(length, p.epsilon);
+        float epsilon = p.epsilon;
+        if (p.bf16_denominator) {
+            length = rounded_bf16(length);
+            epsilon = rounded_bf16(epsilon);
+        }
+        float denominator = isnan(length) ? length : max(length, epsilon);
         for (uint c = tid; c < p.channels; c += p.threads) {
             ulong i = base + ulong(c) * p.spatial;
             float value = rounded_bf16(decode_bf16(input[i]) / denominator);

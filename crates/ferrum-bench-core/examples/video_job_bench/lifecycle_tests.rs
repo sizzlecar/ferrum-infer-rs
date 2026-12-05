@@ -24,6 +24,7 @@ fn report(directory: &Path, plan: Value) -> Report {
         client_executable_sha256: String::new(),
         arguments,
         input: input::Inputs {
+            warmup_request: None,
             provenance: Value::Null,
             provenance_sha256: String::new(),
             configurations: vec![],

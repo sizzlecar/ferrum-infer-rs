@@ -48,6 +48,8 @@ pub(super) enum ReferenceRowTransportKind {
     SplitLeadingBatch,
     MergeLeadingBatchView,
     SplitLeadingBatchView,
+    NchwToPlaneRows,
+    PlaneRowsToNchw,
 }
 impl ReferenceRowTransportKind {
     fn operation_id(self) -> &'static str {
@@ -56,6 +58,8 @@ impl ReferenceRowTransportKind {
             Self::MergeLeadingBatchView => LeadingBatchBf16Kind::Merge.view_operation_id(),
             Self::SplitLeadingBatch => LeadingBatchBf16Kind::Split.operation_id(),
             Self::SplitLeadingBatchView => LeadingBatchBf16Kind::Split.view_operation_id(),
+            Self::NchwToPlaneRows => ferrum_runtime::NCHW_TO_PLANE_ROWS_BF16_OPERATION_ID,
+            Self::PlaneRowsToNchw => ferrum_runtime::PLANE_ROWS_TO_NCHW_BF16_OPERATION_ID,
             Self::Gather => ROW_GATHER_BF16_OPERATION_ID,
             Self::RowWrite => ROW_WRITE_BF16_OPERATION_ID,
             Self::Concat => BATCHED_ROW_CONCAT_BF16_OPERATION_ID,
@@ -68,6 +72,8 @@ impl ReferenceRowTransportKind {
             | Self::MergeLeadingBatch
             | Self::SplitLeadingBatch
             | Self::MergeLeadingBatchView
+            | Self::NchwToPlaneRows
+            | Self::PlaneRowsToNchw
             | Self::SplitLeadingBatchView => 1,
             Self::Concat | Self::IndexGather | Self::RowWrite => 2,
         }
@@ -110,6 +116,20 @@ impl ReferenceRowTransportProvider {
                 "provider.reference.view.split_leading_batch.bf16",
                 "resource-estimator.reference.view.split_leading_batch.bf16",
                 "reference.view.bitcopy.split_leading_batch.bf16.v1",
+            ),
+            ReferenceRowTransportKind::NchwToPlaneRows => (
+                ferrum_runtime::nchw_to_plane_rows_bf16_contract(),
+                ferrum_runtime::NCHW_TO_PLANE_ROWS_BF16_CAPABILITY_ID,
+                "provider.reference.view.nchw_to_plane_rows.bf16",
+                "resource-estimator.reference.view.nchw_to_plane_rows.bf16",
+                "reference.view.bitcopy.nchw_to_plane_rows.bf16.v1",
+            ),
+            ReferenceRowTransportKind::PlaneRowsToNchw => (
+                ferrum_runtime::plane_rows_to_nchw_bf16_contract(),
+                ferrum_runtime::PLANE_ROWS_TO_NCHW_BF16_CAPABILITY_ID,
+                "provider.reference.view.plane_rows_to_nchw.bf16",
+                "resource-estimator.reference.view.plane_rows_to_nchw.bf16",
+                "reference.view.bitcopy.plane_rows_to_nchw.bf16.v1",
             ),
             ReferenceRowTransportKind::IndexGather => (
                 row_index_gather_or_zero_bf16_contract(),
@@ -233,6 +253,8 @@ impl OperationProvider<ReferenceDeviceRuntime> for ReferenceRowTransportProvider
             self.kind,
             ReferenceRowTransportKind::MergeLeadingBatchView
                 | ReferenceRowTransportKind::SplitLeadingBatchView
+                | ReferenceRowTransportKind::NchwToPlaneRows
+                | ReferenceRowTransportKind::PlaneRowsToNchw
         ) {
             return EncodedDeviceOperation::read_only_view(invocation.participants()[0].bindings())
                 .map(Some)
@@ -245,6 +267,7 @@ impl OperationProvider<ReferenceDeviceRuntime> for ReferenceRowTransportProvider
     }
 }
 enum Geometry {
+    PlaneView,
     RowWrite(RowWriteBf16Geometry),
     IndexGather(RowIndexGatherBf16Geometry),
     Gather(RowGatherBf16Geometry),
@@ -271,6 +294,14 @@ fn geometry(
     let input = binding(values, ResolvedValueRole::Input, 0)?.tensor();
     let output = binding(values, ResolvedValueRole::Output, 0)?.tensor();
     match kind {
+        ReferenceRowTransportKind::NchwToPlaneRows => ferrum_runtime::PlaneRowsBf16View::ToRows
+            .checked_elements(input, output, attributes)
+            .map(|_| Geometry::PlaneView)
+            .map_err(|e| e.to_string()),
+        ReferenceRowTransportKind::PlaneRowsToNchw => ferrum_runtime::PlaneRowsBf16View::ToNchw
+            .checked_elements(input, output, attributes)
+            .map(|_| Geometry::PlaneView)
+            .map_err(|e| e.to_string()),
         ReferenceRowTransportKind::MergeLeadingBatch
         | ReferenceRowTransportKind::SplitLeadingBatch
         | ReferenceRowTransportKind::MergeLeadingBatchView
@@ -404,6 +435,7 @@ fn encode(
         )
     };
     match g {
+        Geometry::PlaneView => return Err("a read-only plane view submits no command".into()),
         Geometry::RowWrite(geometry) => {
             ReferenceDeviceCommand::row_write_tensor(ReferenceRowWriteLaunch {
                 base: region(ResolvedValueRole::Input, 0)?,

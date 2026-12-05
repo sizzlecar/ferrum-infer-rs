@@ -12,6 +12,41 @@ use std::{
 };
 
 impl CudaDeviceRuntime {
+    /// Physical bytes currently registered in the runtime's single bounded
+    /// CUDA Host registry, including owners retained by unfinished commands.
+    pub fn pinned_host_registered_bytes(&self) -> Option<usize> {
+        self.pinned_weight_upload.as_ref().map(|(registry, _)| {
+            registry.0.registered_bytes.load(Ordering::Acquire)
+                + registry.0.input_registered_bytes.load(Ordering::Acquire)
+        })
+    }
+
+    /// Pin an existing managed activation for asynchronous H2D. It shares the
+    /// process-configured registration ceiling with uploads. Each command must
+    /// retain its original immutable owner through the checked device fence.
+    pub fn pin_tensor_input(
+        &self,
+        source: &ManagedHostBytes,
+    ) -> Result<(), CudaDeviceRuntimeError> {
+        let (registry, policy) = self.pinned_weight_upload.as_ref().ok_or_else(|| {
+            CudaDeviceRuntimeError::contract(
+                "tensor input pinning requires a bounded pinned upload policy",
+            )
+        })?;
+        if source.class() != HostMemoryClass::InputPreprocess
+            || source.backing_bytes()
+                > registry
+                    .0
+                    .input_limit
+                    .unwrap_or(policy.maximum_allocation_bytes)
+                    .get()
+        {
+            return Err(CudaDeviceRuntimeError::contract(
+                "tensor input class or backing extent exceeds pinned upload policy",
+            ));
+        }
+        registry.register(source)
+    }
     /// Register existing charged immutable metadata through the runtime's one
     /// bounded Host registration policy. No new backing or quota is created.
     /// Commands retain original allocations through completion/quarantine.
@@ -77,6 +112,8 @@ struct Registry {
     context: Arc<CudaContext>,
     maximum_bytes: usize,
     registered_bytes: AtomicUsize,
+    input_limit: Option<std::num::NonZeroUsize>,
+    input_registered_bytes: AtomicUsize,
     page_size: usize,
 }
 
@@ -84,16 +121,23 @@ impl CudaPinnedHostRegistry {
     pub(super) fn new(
         context: Arc<CudaContext>,
         maximum_bytes: usize,
+        input_limit: Option<std::num::NonZeroUsize>,
     ) -> Result<Self, CudaDeviceRuntimeError> {
-        if maximum_bytes == 0 {
+        if maximum_bytes == 0
+            || maximum_bytes
+                .checked_add(input_limit.map_or(0, |n| n.get()))
+                .is_none_or(|n| n > isize::MAX as usize)
+        {
             return Err(CudaDeviceRuntimeError::contract(
-                "CUDA pinned Host capacity must be positive",
+                "CUDA pinned Host capacities must be positive and jointly addressable",
             ));
         }
         Ok(Self(Arc::new(Registry {
             context,
             maximum_bytes,
             registered_bytes: AtomicUsize::new(0),
+            input_limit,
+            input_registered_bytes: AtomicUsize::new(0),
             page_size: Self::required_alignment()?,
         })))
     }
@@ -117,10 +161,12 @@ impl CudaPinnedHostRegistry {
     pub(super) fn register(&self, source: &ManagedHostBytes) -> Result<(), CudaDeviceRuntimeError> {
         if !matches!(
             source.class(),
-            HostMemoryClass::WeightBacking | HostMemoryClass::TransferStaging
+            HostMemoryClass::WeightBacking
+                | HostMemoryClass::TransferStaging
+                | HostMemoryClass::InputPreprocess
         ) {
             return Err(CudaDeviceRuntimeError::contract(
-                "CUDA bounded pinned upload requires accounted weight or transfer staging storage",
+                "CUDA bounded pinned upload requires accounted input, weight or transfer staging storage",
             ));
         }
         // This Arc is retained by every successful attachment. Its address
@@ -135,7 +181,10 @@ impl CudaPinnedHostRegistry {
                 logical,
                 self.0.page_size,
             )?;
-            self.0.reserve(owner.len())?;
+            let input =
+                source.class() == HostMemoryClass::InputPreprocess && self.0.input_limit.is_some();
+            let (used, limit) = self.0.class_budget(input);
+            reserve_capacity(used, limit, owner.len())?;
             let registration = (|| {
                 let bind_started = started.map(|_| std::time::Instant::now());
                 self.0.context.bind_to_thread().map_err(|error| {
@@ -171,6 +220,7 @@ impl CudaPinnedHostRegistry {
                 }
                 Ok(CudaHostRegistration {
                     registry: Arc::clone(&self.0),
+                    input,
                     pointer: range.start,
                     physical_bytes: owner.len(),
                     registered_bytes: range.len(),
@@ -178,9 +228,7 @@ impl CudaPinnedHostRegistry {
                 })
             })();
             if registration.is_err() {
-                self.0
-                    .registered_bytes
-                    .fetch_sub(owner.len(), Ordering::AcqRel);
+                used.fetch_sub(owner.len(), Ordering::AcqRel);
             }
             registration
         })
@@ -188,8 +236,11 @@ impl CudaPinnedHostRegistry {
 }
 
 impl Registry {
-    fn reserve(&self, bytes: usize) -> Result<(), CudaDeviceRuntimeError> {
-        reserve_capacity(&self.registered_bytes, self.maximum_bytes, bytes)
+    fn class_budget(&self, input: bool) -> (&AtomicUsize, usize) {
+        match (input, self.input_limit) {
+            (true, Some(cap)) => (&self.input_registered_bytes, cap.get()),
+            _ => (&self.registered_bytes, self.maximum_bytes),
+        }
     }
 }
 
@@ -203,14 +254,15 @@ fn reserve_capacity(
             current.checked_add(bytes).filter(|next| *next <= maximum)
         })
         .map(|_| ())
-        .map_err(|current| {
-            CudaDeviceRuntimeError::contract(format!(
-                "CUDA pinned Host capacity exceeded: owner={bytes}, retained={current}, limit={maximum}"
-            ))
+        .map_err(|retained| CudaDeviceRuntimeError::PinnedHostCapacity {
+            requested: bytes,
+            retained,
+            limit: maximum,
         })
 }
 
 struct CudaHostRegistration {
+    input: bool,
     registry: Arc<Registry>,
     pointer: usize,
     physical_bytes: usize,
@@ -245,7 +297,8 @@ unsafe impl NativeHostMemoryRegistration for CudaHostRegistration {
         }
         self.registered = false;
         self.registry
-            .registered_bytes
+            .class_budget(self.input)
+            .0
             .fetch_sub(self.physical_bytes, Ordering::AcqRel);
         true
     }
@@ -376,7 +429,7 @@ mod tests {
         )
         .unwrap();
         let physical = host.backing_bytes(logical).unwrap();
-        let registry = CudaPinnedHostRegistry::new(context, physical).unwrap();
+        let registry = CudaPinnedHostRegistry::new(context, physical, None).unwrap();
         let mut backing = host
             .allocate_zeroed(HostMemoryClass::WeightBacking, logical)
             .unwrap();
@@ -449,7 +502,14 @@ mod tests {
     fn physical_owner_capacity_is_shared_and_rejection_does_not_consume_credit() {
         let registered = AtomicUsize::new(0);
         reserve_capacity(&registered, 8192, 4097).unwrap();
-        assert!(reserve_capacity(&registered, 8192, 4096).is_err());
+        assert!(matches!(
+            reserve_capacity(&registered, 8192, 4096),
+            Err(CudaDeviceRuntimeError::PinnedHostCapacity {
+                requested: 4096,
+                retained: 4097,
+                limit: 8192
+            })
+        ));
         assert_eq!(registered.load(Ordering::Acquire), 4097);
         reserve_capacity(&registered, 8192, 4095).unwrap();
         assert!(reserve_capacity(&registered, 8192, 1).is_err());

@@ -54,6 +54,18 @@ enum Command {
     Build(Box<Build>),
     /// Resolve bytes/ABI/evidence and require complete architecture-specific coverage.
     Verify {
+        /// Require both SM120 dense SageAttention entrypoint pairs in this release.
+        #[arg(long)]
+        require_dense_sage: bool,
+        /// Require the optional C384 BF16 spatial attention package.
+        #[arg(long)]
+        require_spatial_bf16: bool,
+        /// Require the independently packaged BF16 I/O F32 affine LayerNorm.
+        #[arg(long)]
+        require_layer_norm_bf16_io: bool,
+        /// Compare the resolved release with a provider catalog exported from the candidate source.
+        #[arg(long)]
+        expected_catalog: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "sm120")]
         architecture: Architecture,
         #[arg(long)]
@@ -176,8 +188,57 @@ fn main() -> Result<()> {
             write_new(&catalog_output, &catalog.canonical_json_bytes()?)?;
         }
         Command::Build(arguments) => build(&arguments)?,
-        Command::Verify { lock, architecture } => {
+        Command::Verify {
+            lock,
+            architecture,
+            require_dense_sage,
+            require_spatial_bf16,
+            require_layer_norm_bf16_io,
+            expected_catalog,
+        } => {
             let set = resolve(&lock, architecture, true)?;
+            if let Some(path) = expected_catalog {
+                let expected: NativeOperatorProviderCatalog = read_json(&path)?;
+                let expected_digest = expected.canonical_sha256()?;
+                if set.g03_catalog_sha256 != expected_digest {
+                    return Err(format!(
+                        "locked catalog {} differs from candidate provider catalog {expected_digest}",
+                        set.g03_catalog_sha256
+                    )
+                    .into());
+                }
+            }
+            if require_layer_norm_bf16_io
+                && (!matches!(architecture, Architecture::Sm120)
+                    || !set.artifacts.iter().any(|a| {
+                        a.lock.operator
+                            == ferrum_native_ops::layer_norm_f32_affine_bf16_io::OPERATOR
+                    }))
+            {
+                return Err(
+                    "this profile requires the SM120 BF16 I/O affine LayerNorm artifact".into(),
+                );
+            }
+            if require_spatial_bf16
+                && (!matches!(architecture, Architecture::Sm120)
+                    || !set.artifacts.iter().any(|a| {
+                        a.lock.operator == ferrum_native_ops::cutlass_spatial_bf16::OPERATOR
+                    }))
+            {
+                return Err(
+                    "this profile requires the SM120 CUTLASS spatial BF16 attention artifact"
+                        .into(),
+                );
+            }
+            if require_dense_sage
+                && (!matches!(architecture, Architecture::Sm120)
+                    || !set
+                        .artifacts
+                        .iter()
+                        .any(|a| a.lock.operator == ferrum_native_ops::sage_dense::OPERATOR))
+            {
+                return Err("this profile requires the SM120 dense SageAttention artifact".into());
+            }
             println!(
                 "verified {} native artifacts; complete architecture-specific release coverage",
                 set.artifacts.len()
@@ -343,10 +404,25 @@ fn validate_catalog_extension(
             "provider.cuda.comfy_convrot_w8a8.bf16.cutlass_int8_fused_output",
         ),
         (
+            "operation.comfy_convrot_w8a8.bias.bf16",
+            "provider.cuda.comfy_convrot_w8a8.bias.bf16.cutlass_int8_fused_output",
+        ),
+        (
             "operation.comfy_convrot_w8a8.swiglu_f32.bf16",
             "provider.cuda.comfy_convrot_w8a8.swiglu_f32.bf16.cutlass_int8_fused_output",
         ),
     ];
+    let gelu = (
+        "operation.comfy_convrot_w8a8.gelu_tanh.bias.bf16",
+        "provider.cuda.comfy_convrot_w8a8.gelu_tanh.bias.bf16.cutlass_int8_fused_output",
+    );
+    if combined
+        .providers
+        .iter()
+        .any(|row| row.provider_id == gelu.1)
+    {
+        additions.push(gelu);
+    }
     if matches!(architecture, Architecture::Sm120) {
         additions.extend_from_slice(fast_h3::PROVIDERS);
     }

@@ -63,6 +63,7 @@ pub enum Kind {
     UnitHeadRmsPartialRopeF32,
     ComfyW4A8,
     ComfyW8A8,
+    ComfyW8A8Bias,
     ComfySwiGluF32W4A8,
     ComfySwiGluF32W8A8,
     GeluTanhF32,
@@ -76,6 +77,12 @@ pub enum Kind {
     LeadingBatchSplit,
     LeadingBatchMergeView,
     LeadingBatchSplitView,
+    NchwToPlaneRows {
+        height: u64,
+    },
+    PlaneRowsToNchw {
+        height: u64,
+    },
     RowIndexGather {
         output_rows: u64,
     },
@@ -86,6 +93,8 @@ impl Kind {
             Self::RowIndexGather { .. } => ROW_INDEX_GATHER_OR_ZERO_BF16_OPERATION_ID,
             Self::LeadingBatchMerge => MERGE_LEADING_BATCH_BF16_OPERATION_ID,
             Self::LeadingBatchMergeView => MERGE_LEADING_BATCH_BF16_VIEW_OPERATION_ID,
+            Self::NchwToPlaneRows { .. } => NCHW_TO_PLANE_ROWS_BF16_OPERATION_ID,
+            Self::PlaneRowsToNchw { .. } => PLANE_ROWS_TO_NCHW_BF16_OPERATION_ID,
             Self::LeadingBatchSplit => SPLIT_LEADING_BATCH_BF16_OPERATION_ID,
             Self::LeadingBatchSplitView => SPLIT_LEADING_BATCH_BF16_VIEW_OPERATION_ID,
             Self::Nvfp4Matmul => NVFP4_MATMUL_BF16_OPERATION_ID,
@@ -110,6 +119,7 @@ impl Kind {
             Self::UnitHeadRmsPartialRopeF32 => UNIT_HEAD_RMS_PARTIAL_ROPE_F32_OPERATION_ID,
             Self::ComfyW4A8 => COMFY_CONVROT_W4A8_BF16_OPERATION_ID,
             Self::ComfyW8A8 => COMFY_CONVROT_W8A8_BF16_OPERATION_ID,
+            Self::ComfyW8A8Bias => COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID,
             Self::ComfySwiGluF32W4A8 => COMFY_CONVROT_SWIGLU_F32_W4A8_BF16_OPERATION_ID,
             Self::ComfySwiGluF32W8A8 => COMFY_CONVROT_SWIGLU_F32_W8A8_BF16_OPERATION_ID,
         }
@@ -140,9 +150,12 @@ impl Kind {
             | Self::LeadingBatchMerge
             | Self::LeadingBatchSplit
             | Self::LeadingBatchMergeView
+            | Self::NchwToPlaneRows { .. }
+            | Self::PlaneRowsToNchw { .. }
             | Self::LeadingBatchSplitView
             | Self::F32ToBf16
             | Self::ComfyW8A8
+            | Self::ComfyW8A8Bias
             | Self::ComfySwiGluF32W4A8
             | Self::ComfySwiGluF32W8A8 => ElementType::Bf16,
         }
@@ -152,6 +165,8 @@ impl Kind {
             Self::RowIndexGather { .. } => "test.tensor_component.row_index_gather",
             Self::LeadingBatchMerge => "test.tensor_component.leading_batch_merge",
             Self::LeadingBatchMergeView => "test.tensor_component.leading_batch_merge_view",
+            Self::NchwToPlaneRows { .. } => "test.tensor_component.nchw_to_plane_rows",
+            Self::PlaneRowsToNchw { .. } => "test.tensor_component.plane_rows_to_nchw",
             Self::LeadingBatchSplit => "test.tensor_component.leading_batch_split",
             Self::LeadingBatchSplitView => "test.tensor_component.leading_batch_split_view",
             Self::Nvfp4Matmul => "test.tensor_component.nvfp4_matmul",
@@ -178,6 +193,7 @@ impl Kind {
             }
             Self::ComfyW4A8 => "test.tensor_component.comfy_w4a8",
             Self::ComfyW8A8 => "test.tensor_component.comfy_w8a8",
+            Self::ComfyW8A8Bias => "test.tensor_component.comfy_w8a8_bias",
             Self::ComfySwiGluF32W4A8 => "test.tensor_component.comfy_swiglu_f32_w4a8",
             Self::ComfySwiGluF32W8A8 => "test.tensor_component.comfy_swiglu_f32_w8a8",
         }
@@ -192,6 +208,21 @@ pub struct Config {
     pub kind: Kind,
 }
 impl Config {
+    fn plane_shapes(self) -> Option<(Vec<u64>, Vec<u64>)> {
+        let (height, flatten) = match self.kind {
+            Kind::NchwToPlaneRows { height } => (height, true),
+            Kind::PlaneRowsToNchw { height } => (height, false),
+            _ => return None,
+        };
+        assert_eq!(self.outputs % height, 0);
+        let image = vec![self.rows, self.inputs, height, self.outputs / height];
+        let rows = vec![1, self.rows * self.inputs, self.outputs];
+        Some(if flatten {
+            (image, rows)
+        } else {
+            (rows, image)
+        })
+    }
     pub fn input_specs(self) -> BTreeMap<ProgramValueId, ProgramTensorSpec> {
         if let Kind::RowIndexGather { output_rows } = self.kind {
             return BTreeMap::from([
@@ -201,6 +232,9 @@ impl Config {
                 ),
                 (id(RELATIVE), spec(&[output_rows], ElementType::I32)),
             ]);
+        }
+        if let Some((input, _)) = self.plane_shapes() {
+            return BTreeMap::from([(id(INPUT), spec(&input, ElementType::Bf16))]);
         }
         // For the rank bridge, the three explicit fixture axes are B, S, C.
         if matches!(
@@ -253,6 +287,8 @@ impl Config {
             Kind::LeadingBatchMerge
             | Kind::LeadingBatchSplit
             | Kind::LeadingBatchMergeView
+            | Kind::NchwToPlaneRows { .. }
+            | Kind::PlaneRowsToNchw { .. }
             | Kind::LeadingBatchSplitView => unreachable!("handled above"),
             Kind::ChannelBiasAddBf16 => {
                 result.insert(id(BIAS), spec(&[self.inputs], ElementType::Bf16));
@@ -332,7 +368,10 @@ impl Config {
                     (id(CODEBOOK), spec(&[16], ElementType::F32)),
                 ]);
             }
-            Kind::ComfyW8A8 | Kind::ComfySwiGluF32W8A8 => {
+            Kind::ComfyW8A8 | Kind::ComfyW8A8Bias | Kind::ComfySwiGluF32W8A8 => {
+                if matches!(self.kind, Kind::ComfyW8A8Bias) {
+                    result.insert(id(BIAS), spec(&[self.outputs], ElementType::Bf16));
+                }
                 result.extend([
                     (
                         id(WEIGHT),
@@ -413,6 +452,9 @@ impl Config {
                 vec![self.rows, self.inputs, self.outputs]
             };
             geometry.insert(id(OUTPUT), spec(&shape, ElementType::Bf16));
+        }
+        if let Some((_, output)) = self.plane_shapes() {
+            geometry.insert(id(OUTPUT), spec(&output, ElementType::Bf16));
         }
         CompiledTensorComponent::compile(
             family,
@@ -525,6 +567,8 @@ impl ModelFamilyProvider for Family {
                         Kind::LeadingBatchMerge
                         | Kind::LeadingBatchSplit
                         | Kind::LeadingBatchMergeView
+                        | Kind::NchwToPlaneRows { .. }
+                        | Kind::PlaneRowsToNchw { .. }
                         | Kind::LeadingBatchSplitView => None,
                         Kind::ChannelBiasAddBf16 | Kind::Nvfp4Matmul | Kind::AddcmulFmaBf16 => None,
                         Kind::F32Dense
@@ -548,6 +592,9 @@ impl ModelFamilyProvider for Family {
                         }
                         Kind::ComfyW8A8 => {
                             Some(StagedNumericalArithmetic::comfy_convrot_w8a8_bf16())
+                        }
+                        Kind::ComfyW8A8Bias => {
+                            Some(StagedNumericalArithmetic::comfy_convrot_w8a8_bias_bf16())
                         }
                         Kind::ComfySwiGluF32W4A8 => {
                             Some(StagedNumericalArithmetic::comfy_convrot_swiglu_f32_w4a8_bf16())
@@ -573,6 +620,8 @@ impl ModelFamilyProvider for Family {
             Kind::LeadingBatchMerge
             | Kind::LeadingBatchSplit
             | Kind::LeadingBatchMergeView
+            | Kind::NchwToPlaneRows { .. }
+            | Kind::PlaneRowsToNchw { .. }
             | Kind::LeadingBatchSplitView => vec![id(INPUT)],
             Kind::ChannelBiasAddBf16 => vec![id(INPUT), id(BIAS)],
             Kind::AddcmulFmaBf16 => vec![id(INPUT), id(WEIGHT), id(RELATIVE)],
@@ -603,6 +652,7 @@ impl ModelFamilyProvider for Family {
                     .map(id)
                     .collect()
             }
+            Kind::ComfyW8A8Bias => [INPUT, WEIGHT, CHANNEL, BIAS].into_iter().map(id).collect(),
             Kind::ComfyW8A8 | Kind::ComfySwiGluF32W8A8 => {
                 [INPUT, WEIGHT, CHANNEL].into_iter().map(id).collect()
             }
@@ -619,7 +669,19 @@ impl ModelFamilyProvider for Family {
                     work: ProgramNodeWorkSpec::Fixed,
                     inputs: ports,
                     outputs: vec![id(OUTPUT)],
-                    attributes: if matches!(config.kind, Kind::AddcmulFmaBf16) {
+                    attributes: if let Kind::PlaneRowsToNchw { height } = config.kind {
+                        [
+                            ("batch", config.rows),
+                            ("channels", config.inputs),
+                            ("height", height),
+                            ("width", config.outputs / height),
+                        ]
+                        .into_iter()
+                        .map(|(name, value)| (id(name), SemanticValue::Unsigned(value)))
+                        .collect()
+                    } else if matches!(config.kind, Kind::NchwToPlaneRows { .. }) {
+                        BTreeMap::new()
+                    } else if matches!(config.kind, Kind::AddcmulFmaBf16) {
                         BTreeMap::from([(
                             id("broadcast"),
                             SemanticValue::Text("elementwise".into()),

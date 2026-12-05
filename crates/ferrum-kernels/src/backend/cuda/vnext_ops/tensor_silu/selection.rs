@@ -24,6 +24,7 @@ pub enum CudaTensorOperation {
     LayerNorm,
     HeadRmsNorm,
     AdjacentRope,
+    AxialAdjacentRope,
     StructuredAttention,
     ZeroCenteredRmsNorm,
     GeluTanh,
@@ -35,6 +36,8 @@ pub enum CudaTensorOperation {
     SplitLeadingBatch,
     MergeLeadingBatchView,
     SplitLeadingBatchView,
+    NchwToPlaneRows,
+    PlaneRowsToNchw,
     PlainResidualAdd,
     HalfSplitRope,
     PartialHalfSplitRope,
@@ -61,6 +64,9 @@ pub enum CudaTensorOperation {
     ComfyConvRotW4A8,
     /// Already-rotated signed INT8 weights and per-output [N,1] scales.
     ComfyConvRotW8A8,
+    ComfyConvRotW8A8Bias,
+    ComfyConvRotW8A8F32InputBias,
+    ComfyConvRotGeluTanhW8A8Bias,
     FusedHeadRmsPartialRope,
     HeadRmsPartialRopeSingleRound,
     RowRmsNormSingleRound,
@@ -78,6 +84,8 @@ pub enum CudaTensorOperation {
     PackHeadAxisF32ToBf16,
     ChannelBiasAddBf16,
     RowCenterBf16,
+    ComfyPackRows,
+    ComfyUnpackRows,
     HeadFp8RoundtripBf16,
     IndexedHeadFp8RoundtripBf16,
     MaskedTileMean,
@@ -89,6 +97,7 @@ pub enum CudaTensorOperation {
     ComfyConvRotW8A8F32,
     ComfyConvRotInt8EmbeddingF32,
     StructuredGqaAttentionF32,
+    RelativeBiasGqaF32,
     /// Explicit external CUTLASS module; requires its independently admitted factory.
     StructuredGqaAttentionFusedF32,
     HeadRmsNormF32,
@@ -116,6 +125,7 @@ pub enum CudaTensorOperation {
     PhiloxNormalF32,
     GeluTanhF32,
     GeluErfF32,
+    ByteLookupF32,
     ReshapeCopyF32,
     RowScatterReplaceF32,
     RowScatterAddF32,
@@ -152,7 +162,7 @@ impl CudaTensorOperation {
 
     // Legacy factories select the original leading operation subsets.
     // Append new capabilities so those callers never acquire a new dependency.
-    pub const ALL: [Self; 105] = [
+    pub const ALL: [Self; 115] = [
         Self::Silu,
         Self::SiluMul,
         Self::Tanh,
@@ -190,6 +200,8 @@ impl CudaTensorOperation {
         Self::ComfyConvRotW4A8,
         Self::PartialHalfSplitRope,
         Self::ComfyConvRotW8A8,
+        Self::ComfyConvRotW8A8Bias,
+        Self::ComfyConvRotW8A8F32InputBias,
         Self::FusedHeadRmsPartialRope,
         Self::RowRmsNormSingleRound,
         Self::Addcmul,
@@ -224,6 +236,7 @@ impl CudaTensorOperation {
         Self::PhiloxNormalF32,
         Self::GeluTanhF32,
         Self::GeluErfF32,
+        Self::ByteLookupF32,
         Self::ReshapeCopyF32,
         Self::RowScatterReplaceF32,
         Self::RowScatterAddF32,
@@ -258,6 +271,13 @@ impl CudaTensorOperation {
         Self::SplitLeadingBatchView,
         Self::AffineLinearF32ToBf16,
         Self::IndexedHeadFp8RoundtripBf16,
+        Self::RelativeBiasGqaF32,
+        Self::NchwToPlaneRows,
+        Self::PlaneRowsToNchw,
+        Self::ComfyPackRows,
+        Self::ComfyUnpackRows,
+        Self::ComfyConvRotGeluTanhW8A8Bias,
+        Self::AxialAdjacentRope,
     ];
 
     fn primitive(self) -> Option<TensorPrimitiveBf16> {
@@ -321,6 +341,7 @@ impl CudaTensorOperation {
             }
             Self::GeluTanhF32 => gelu_f32::descriptor(device, ferrum_runtime::GeluF32Variant::Tanh),
             Self::GeluErfF32 => gelu_f32::descriptor(device, ferrum_runtime::GeluF32Variant::Erf),
+            Self::ByteLookupF32 => byte_lookup_f32::descriptor(device),
             Self::ReshapeCopyF32 => reshape_copy_f32::descriptor(device),
             Self::AffineLinearF32ToBf16 => dense::rounded_descriptor(device),
             Self::AffineLinearF32 => dense::row_bias_descriptor(device, RowBiasProjection::Affine),
@@ -335,7 +356,14 @@ impl CudaTensorOperation {
             }
             Self::BlockLinear => block_linear::descriptor(device),
             Self::ComfyConvRotW4A8 => comfy_convrot::descriptor(device),
-            Self::ComfyConvRotW8A8 => comfy_convrot::int8_descriptor(device),
+            Self::ComfyConvRotW8A8 => comfy_convrot::int8_descriptor(device, false),
+            Self::ComfyConvRotW8A8Bias => comfy_convrot::int8_descriptor(device, true),
+            Self::ComfyConvRotW8A8F32InputBias => {
+                comfy_convrot::f32_input_biased_w8_descriptor(device)
+            }
+            Self::ComfyConvRotGeluTanhW8A8Bias => {
+                comfy_convrot::gelu_tanh_biased_w8_descriptor(device)
+            }
             Self::ComfyConvRotSwiGluF32W4A8 => comfy_convrot::swiglu_w4_descriptor(device),
             Self::ComfyConvRotSwiGluF32W8A8 => comfy_convrot::swiglu_w8_descriptor(device),
             Self::CastF32ToBf16 => {
@@ -361,6 +389,14 @@ impl CudaTensorOperation {
             }
             Self::ChannelBiasAddBf16 => channel_bias_add_bf16::descriptor(device),
             Self::RowCenterBf16 => row_center_bf16::descriptor(device),
+            Self::ComfyPackRows => comfy_convrot_rows::descriptor(
+                device,
+                ferrum_runtime::ComfyConvRotRowOperation::Pack,
+            ),
+            Self::ComfyUnpackRows => comfy_convrot_rows::descriptor(
+                device,
+                ferrum_runtime::ComfyConvRotRowOperation::Unpack,
+            ),
             Self::HeadFp8RoundtripBf16 => head_fp8_roundtrip_bf16::descriptor(device),
             Self::IndexedHeadFp8RoundtripBf16 => {
                 head_fp8_roundtrip_bf16::descriptor_for(device, true)
@@ -418,12 +454,15 @@ impl CudaTensorOperation {
             Self::PlainResidualAddNchw => {
                 spatial::descriptor(device, spatial::SpatialKind::ResidualAdd)
             }
-            Self::AdjacentRope => rope::descriptor(device),
+            Self::AdjacentRope => rope::descriptor(device, rope::Layout::PerToken),
+            Self::AxialAdjacentRope => rope::descriptor(device, rope::Layout::PerAxis),
             Self::StructuredAttention => attention::descriptor(device),
             Self::HalfSplitRope => half_split_rope::descriptor(device),
             Self::PartialHalfSplitRope => half_split_rope::partial_descriptor(device),
             Self::StructuredGqaAttention => gqa::descriptor(device),
-            Self::StructuredGqaAttentionF32 => gqa_f32::descriptor(device),
+            Self::StructuredGqaAttentionF32 | Self::RelativeBiasGqaF32 => {
+                gqa_f32::descriptor(device, self == Self::RelativeBiasGqaF32)
+            }
             Self::StructuredGqaAttentionFusedF32 => gqa_fused_f32::descriptor(device),
             Self::GroupedColumnSliceF32 => channelwise_f32::descriptor(
                 device,
@@ -502,6 +541,12 @@ impl CudaTensorOperation {
             Self::SplitLeadingBatchView => {
                 transport::descriptor(device, transport::Kind::SplitLeadingBatchView)
             }
+            Self::NchwToPlaneRows => {
+                transport::descriptor(device, transport::Kind::NchwToPlaneRows)
+            }
+            Self::PlaneRowsToNchw => {
+                transport::descriptor(device, transport::Kind::PlaneRowsToNchw)
+            }
             Self::BatchedRowConcat => {
                 transport::descriptor(device, transport::Kind::BatchedRowConcat)
             }
@@ -549,6 +594,7 @@ impl CudaTensorOperation {
             Self::GeluErfF32 => {
                 gelu_f32::provider(descriptor, kernels, ferrum_runtime::GeluF32Variant::Erf)
             }
+            Self::ByteLookupF32 => byte_lookup_f32::provider(descriptor, kernels),
             Self::ReshapeCopyF32 => reshape_copy_f32::provider(descriptor, kernels),
             Self::AffineLinearF32ToBf16 => {
                 dense::rounded_provider(descriptor, RetainedF32RowBias::new(kernels))
@@ -573,7 +619,14 @@ impl CudaTensorOperation {
             }
             Self::BlockLinear => block_linear::provider(descriptor, kernels),
             Self::ComfyConvRotW4A8 => comfy_convrot::provider(descriptor, kernels),
-            Self::ComfyConvRotW8A8 => comfy_convrot::int8_provider(descriptor, kernels),
+            Self::ComfyConvRotW8A8 => comfy_convrot::int8_provider(descriptor, kernels, false),
+            Self::ComfyConvRotW8A8Bias => comfy_convrot::int8_provider(descriptor, kernels, true),
+            Self::ComfyConvRotW8A8F32InputBias => {
+                comfy_convrot::f32_input_biased_w8_provider(descriptor, kernels)
+            }
+            Self::ComfyConvRotGeluTanhW8A8Bias => {
+                comfy_convrot::gelu_tanh_biased_w8_provider(descriptor, kernels)
+            }
             Self::ComfyConvRotSwiGluF32W4A8 => {
                 comfy_convrot::swiglu_w4_provider(descriptor, kernels)
             }
@@ -607,6 +660,16 @@ impl CudaTensorOperation {
             ),
             Self::ChannelBiasAddBf16 => channel_bias_add_bf16::provider(descriptor, kernels),
             Self::RowCenterBf16 => row_center_bf16::provider(descriptor, kernels),
+            Self::ComfyPackRows => comfy_convrot_rows::provider(
+                descriptor,
+                kernels,
+                ferrum_runtime::ComfyConvRotRowOperation::Pack,
+            ),
+            Self::ComfyUnpackRows => comfy_convrot_rows::provider(
+                descriptor,
+                kernels,
+                ferrum_runtime::ComfyConvRotRowOperation::Unpack,
+            ),
             Self::HeadFp8RoundtripBf16 | Self::IndexedHeadFp8RoundtripBf16 => {
                 head_fp8_roundtrip_bf16::provider(descriptor, kernels)
             }
@@ -675,12 +738,15 @@ impl CudaTensorOperation {
             Self::PlainResidualAddNchw => {
                 spatial::provider(spatial::SpatialKind::ResidualAdd, descriptor, kernels)
             }
-            Self::AdjacentRope => rope::provider(descriptor, kernels),
+            Self::AdjacentRope => rope::provider(descriptor, kernels, rope::Layout::PerToken),
+            Self::AxialAdjacentRope => rope::provider(descriptor, kernels, rope::Layout::PerAxis),
             Self::StructuredAttention => attention::provider(descriptor, kernels),
             Self::HalfSplitRope => half_split_rope::provider(descriptor, kernels),
             Self::PartialHalfSplitRope => half_split_rope::provider(descriptor, kernels),
             Self::StructuredGqaAttention => gqa::provider(descriptor, kernels),
-            Self::StructuredGqaAttentionF32 => gqa_f32::provider(descriptor, kernels),
+            Self::StructuredGqaAttentionF32 | Self::RelativeBiasGqaF32 => {
+                gqa_f32::provider(descriptor, kernels)
+            }
             Self::GroupedColumnSliceF32 => channelwise_f32::provider(
                 descriptor,
                 kernels,
@@ -786,6 +852,12 @@ impl CudaTensorOperation {
             }
             Self::SplitLeadingBatchView => {
                 transport::provider(transport::Kind::SplitLeadingBatchView, descriptor, kernels)
+            }
+            Self::NchwToPlaneRows => {
+                transport::provider(transport::Kind::NchwToPlaneRows, descriptor, kernels)
+            }
+            Self::PlaneRowsToNchw => {
+                transport::provider(transport::Kind::PlaneRowsToNchw, descriptor, kernels)
             }
             Self::BatchedRowConcat => {
                 transport::provider(transport::Kind::BatchedRowConcat, descriptor, kernels)

@@ -16,7 +16,7 @@ pub const COMFY_CONVROT_CANONICAL_WEIGHT_FORMAT_ID: &str =
 /// No large weight is expanded, decoded or copied when constructing this source.
 pub struct ComfyCanonicalWeightSource {
     archive: Arc<SafetensorsArchive>,
-    modules: BTreeMap<String, ComfyQuantizationMetadata>,
+    modules: Arc<BTreeMap<String, ComfyQuantizationMetadata>>,
 }
 impl ComfyCanonicalWeightSource {
     pub fn new(archive: SafetensorsArchive) -> Result<Self> {
@@ -59,7 +59,18 @@ impl ComfyCanonicalWeightSource {
             }
             modules.insert(name, matrix.metadata().clone());
         }
-        Ok(Self { archive, modules })
+        Ok(Self {
+            archive,
+            modules: Arc::new(modules),
+        })
+    }
+    /// Reuse the validated module table while borrowing payload bytes from a
+    /// scope-owned mapping. Shared-mode sources keep their original behavior.
+    pub fn materialization_view(&self) -> Result<Option<Self>> {
+        Ok(self.archive.materialization_view()?.map(|archive| Self {
+            archive: Arc::new(archive),
+            modules: self.modules.clone(),
+        }))
     }
     pub fn archive(&self) -> &SafetensorsArchive {
         &self.archive

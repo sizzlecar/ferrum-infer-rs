@@ -590,6 +590,45 @@ impl<R: DeviceRuntime> TensorComponentSession<R> {
             .begin_request(run_id, request_id, initial_inputs)
     }
 
+    /// Reserve readonly fixed state using this component's compiled input shape.
+    pub fn begin_request_from_compiled_shape(
+        &self,
+        run_id: RunId,
+        request_id: RequestIdentity,
+    ) -> Result<crate::TensorRequestSession<R>, TensorExecutionError<R>> {
+        self.executor
+            .as_ref()
+            .expect("live session owns executor")
+            .begin_request_from_compiled_shape(run_id, request_id)
+    }
+
+    /// Admit a fixed request whose distinct device state inputs may arrive
+    /// from successive producer fences. A partially initialized request may
+    /// be retired but cannot execute.
+    pub fn begin_partitioned_request(
+        &self,
+        run_id: RunId,
+        request_id: RequestIdentity,
+        initial_inputs: Vec<ManagedHostTensor>,
+    ) -> Result<crate::TensorRequestSession<R>, TensorExecutionError<R>> {
+        self.executor
+            .as_ref()
+            .expect("live session owns executor")
+            .begin_partitioned_request(run_id, request_id, initial_inputs)
+    }
+
+    /// Admit the compiled fixed shape for separate, fenced device producers.
+    pub fn begin_partitioned_request_from_compiled_shape(
+        &self,
+        run_id: RunId,
+        request_id: RequestIdentity,
+    ) -> Result<crate::TensorRequestSession<R>, TensorExecutionError<R>> {
+        self.executor
+            .as_ref()
+            .expect("live session owns executor")
+            .begin_partitioned_request_from_compiled_shape(run_id, request_id)
+    }
+
     pub fn execute_initializing_request(
         &mut self,
         run_id: RunId,
@@ -638,6 +677,30 @@ impl<R: DeviceRuntime> TensorComponentSession<R> {
             .as_mut()
             .expect("live session owns executor")
             .execute_initializing_requests_on_actor(actor, run_id, request_id, inputs, destinations)
+    }
+
+    /// Synchronously fill caller-owned Host ranges alongside any device
+    /// successor initializations and return the remaining Host outputs.
+    pub fn execute_with_readback_target_on_actor(
+        &mut self,
+        actor: &mut crate::TensorSerialActor<R>,
+        run_id: RunId,
+        request_id: RequestIdentity,
+        inputs: Vec<ManagedHostTensor>,
+        destinations: &mut [crate::TensorRequestInitialization<'_, R>],
+        target: crate::TensorHostReadbackTarget<'_>,
+    ) -> Result<Vec<TensorExecutionOutput>, TensorExecutionError<R>> {
+        self.executor
+            .as_mut()
+            .expect("live session owns executor")
+            .execute_with_readback_target_on_actor(
+                actor,
+                run_id,
+                request_id,
+                inputs,
+                destinations,
+                target,
+            )
     }
 
     pub fn executable(&self) -> &ExecutablePlan {
@@ -694,6 +757,15 @@ impl<R: DeviceRuntime> TensorComponentSession<R> {
             .execute_on_actor(actor, run_id, request_id, inputs)
     }
 
+    /// Observe the component's actual native pool grants and their profiled
+    /// minima without installing, maintaining or releasing any backing.
+    pub fn dynamic_pool_status(&self) -> Result<DynamicPoolMaintenanceStatus, VNextError> {
+        self.resources
+            .as_ref()
+            .expect("live session owns resource root")
+            .dynamic_pool_status()
+    }
+
     /// Return idle activation/workspace backing while retaining initialized
     /// static weights and the exact compiled plan. Busy preserves all owners;
     /// successful release does not close the session. Subsequent execution
@@ -705,6 +777,17 @@ impl<R: DeviceRuntime> TensorComponentSession<R> {
             .as_ref()
             .expect("live session owns resource root")
             .try_release_idle_dynamic_backing()
+    }
+
+    /// Release idle activation and scratch backing after a fixed request's
+    /// frame completes, retaining the native request state for later frames.
+    pub fn try_release_idle_frame_workspace(
+        &mut self,
+    ) -> Result<IdleDynamicReleaseOutcome, VNextError> {
+        self.resources
+            .as_ref()
+            .expect("live session owns resource root")
+            .try_release_idle_frame_workspace()
     }
 
     /// Perform original request/step/wave admission without submitting any

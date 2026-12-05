@@ -58,20 +58,37 @@ impl VideoServiceConfig {
     }
 }
 
+/// A server-generated job identity that can be returned during media preparation
+/// and consumed once when the resolved request enters the worker queue.
+#[derive(Debug)]
+pub struct VideoSubmissionIdentity(RequestCorrelation);
+
+impl VideoSubmissionIdentity {
+    pub fn new(client_attempt_id: Option<Uuid>) -> Self {
+        Self(RequestCorrelation::new(client_attempt_id))
+    }
+
+    pub fn request_id(&self) -> Uuid {
+        self.0.request_id
+    }
+}
+
 pub struct VideoService {
+    memory: Option<super::memory::VideoDeviceMemoryProbe>,
     core: Core,
     config: VideoServiceConfig,
     host: HostMemoryAccount,
 }
 impl VideoService {
     /// Only an actual engine adapter supplies the existing worker protocol.
-    #[cfg(any(test, feature = "cuda-fast-h3"))]
     pub(crate) fn start_worker(
         worker: Box<Worker>,
         config: VideoServiceConfig,
         host: HostMemoryAccount,
+        memory: Option<super::memory::VideoDeviceMemoryProbe>,
     ) -> Result<Self, ServiceError> {
         Ok(Self {
+            memory,
             core: Core::start_with_host(worker, config.service, Some(host.clone()))?,
             config,
             host,
@@ -79,6 +96,19 @@ impl VideoService {
     }
     pub fn host_account(&self) -> &HostMemoryAccount {
         &self.host
+    }
+    /// Independent read-only samples. Callers request driver counters after
+    /// active jobs and encoders have retired; unsupported device probes return None.
+    pub fn memory_observation(
+        &self,
+        physical: bool,
+    ) -> anyhow::Result<super::VideoMemoryObservation> {
+        super::VideoMemoryObservation::sample(
+            &self.host,
+            self.core.queue_backing_bytes(),
+            self.memory.as_ref(),
+            physical,
+        )
     }
     pub fn snapshot(&self) -> ServiceSnapshot {
         self.core.snapshot()
@@ -96,7 +126,15 @@ impl VideoService {
         output: VideoOutputPlan,
         attempt: Option<Uuid>,
     ) -> Result<VideoJob, ServiceError> {
-        let correlation = RequestCorrelation::new(attempt);
+        self.try_submit_with_identity(VideoSubmissionIdentity::new(attempt), request, output)
+    }
+    pub fn try_submit_with_identity(
+        &self,
+        identity: VideoSubmissionIdentity,
+        request: VideoGenerationRequest,
+        output: VideoOutputPlan,
+    ) -> Result<VideoJob, ServiceError> {
+        let correlation = identity.0;
         request
             .validate(self.config.ingress, &self.host, output.spec())
             .map_err(|e| self.core.submission_error(correlation, e))?;
@@ -137,16 +175,21 @@ impl VideoService {
     }
     /// A finite run seals and drains the same core, then waits for the same
     /// encoded result. Even rejected requests retire the supplied real worker.
-    #[cfg(any(test, feature = "cuda-fast-h3"))]
     pub(crate) async fn run_with_worker(
         worker: Box<Worker>,
         config: VideoServiceConfig,
         host: HostMemoryAccount,
+        memory: Option<super::memory::VideoDeviceMemoryProbe>,
         request: VideoGenerationRequest,
         output: VideoOutputPlan,
     ) -> VideoServiceRun {
         let core = Core::unstarted(worker.as_ref(), config.service, Some(host.clone()));
-        let service = Self { core, config, host };
+        let service = Self {
+            core,
+            config,
+            host,
+            memory,
+        };
         let job = service.try_submit(request, output);
         let shutdown = VideoServiceShutdown {
             inner: service.core.run_to_completion(worker),
@@ -155,6 +198,9 @@ impl VideoService {
             Ok(job) => job.wait().await,
             Err(error) => Err(VideoJobError::Generation(error)),
         };
+        if tracing::enabled!(target:"ferrum_engine::video_memory",tracing::Level::DEBUG) {
+            tracing::debug!(target:"ferrum_engine::video_memory", observation=?service.memory_observation(true), "finite video run reached terminal waiter");
+        }
         VideoServiceRun { result, shutdown }
     }
 }

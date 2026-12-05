@@ -18,7 +18,7 @@ pub const SILU_PROFILE_ID: &str = "cuda.libdevice.precise.silu.nchw.bf16.v1";
 pub const ADD_PROFILE_ID: &str = "cuda.ieee.plain_residual_add.nchw.bf16.v1";
 pub const NUMERICAL_IDENTITY:&str=concat!(
     "NCHW;C=1..4096;L2=zero-padded-next-power-of-two-adjacent-FP32-square-sum-tree;",
-    "RN32-sqrt;NaN-propagating-clamp-min-epsilon;B(div_rn)->B(scale_mul)->B(gamma_mul)->B(add_positive_zero);",
+    "RN32-sqrt;optional-BF16-norm-and-clamp-scalar;NaN-propagating-clamp-min-epsilon;B(div_rn)->B(scale_mul)->B(gamma_mul)->B(add_positive_zero);",
     "scale-and-epsilon=(rational-as-f64)-as-f32;gamma-actual[C,1,1,1]-or-independent-image-contract[C,1,1];",
     "silu=existing-precise-FP32-expf-div-profile;add=B(RN32(x+u));",
     "logical-work-L2=6/elements;Silu=4/elements;Add=1/elements;",
@@ -272,7 +272,8 @@ impl SpatialProvider {
                     .arg(&s.spatial)
                     .arg(&s.tree_width)
                     .arg(&s.epsilon)
-                    .arg(&s.scale);
+                    .arg(&s.scale)
+                    .arg(&s.bf16_denominator);
                 unsafe { launch.launch(s.channel_norm_launch()) }
                     .map(|_| ())
                     .map_err(|e| CudaDeviceRuntimeError::driver("BF16 channel L2 normalization", e))
@@ -317,6 +318,7 @@ struct Shape {
     bytes: u64,
     operations: u64,
     tree_width: u32,
+    bf16_denominator: u32,
     epsilon: f32,
     scale: f32,
 }
@@ -368,7 +370,7 @@ fn geometry(
         .ok_or("CUDA NCHW byte extent exceeds address space")?;
     let spatial = g.height() * g.width();
     let positions = g.batch() * spatial;
-    let (epsilon, scale, tree_width, work) =
+    let (epsilon, scale, tree_width, bf16_denominator, work) =
         if matches!(kind, SpatialKind::ChannelL2 | SpatialKind::ChannelL2Image) {
             let gamma = binding(values, ResolvedValueRole::Input, 1)?;
             let n = if kind == SpatialKind::ChannelL2Image {
@@ -386,6 +388,7 @@ fn geometry(
                 n.effective_epsilon(),
                 n.effective_scale(),
                 g.channels().next_power_of_two() as u32,
+                u32::from(n.bf16_denominator()),
                 6,
             )
         } else {
@@ -399,7 +402,13 @@ fn geometry(
                     "CUDA NCHW residual requires an exact second input shape/dtype/layout".into(),
                 );
             }
-            (0.0, 0.0, 0, if kind == SpatialKind::Silu { 4 } else { 1 })
+            (
+                0.0,
+                0.0,
+                0,
+                0,
+                if kind == SpatialKind::Silu { 4 } else { 1 },
+            )
         };
     let operations = elements
         .checked_mul(work)
@@ -412,6 +421,7 @@ fn geometry(
         bytes,
         operations,
         tree_width,
+        bf16_denominator,
         epsilon,
         scale,
     })

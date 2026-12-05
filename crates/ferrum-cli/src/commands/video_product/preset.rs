@@ -12,6 +12,8 @@ enum Preset {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PresetConfig {
+    #[serde(default, rename = "architecture")]
+    _architecture: super::document::FastH3Architecture,
     preset: Preset,
     pub model_directory: PathBuf,
     pub output_directory: PathBuf,

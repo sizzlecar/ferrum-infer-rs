@@ -3,6 +3,14 @@
 use super::super::{tensor_dense_bf16 as dense, tensor_storage};
 use super::*;
 use ferrum_runtime::{
+    comfy_convrot_gelu_tanh_w8a8_bias_bf16_contract,
+    comfy_convrot_w8a8_f32_input_bias_bf16_contract,
+    COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_CAPABILITY_ID,
+    COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID,
+    COMFY_CONVROT_W8A8_F32_INPUT_BIAS_BF16_CAPABILITY_ID,
+    COMFY_CONVROT_W8A8_F32_INPUT_BIAS_BF16_OPERATION_ID,
+};
+use ferrum_runtime::{
     comfy_convrot_swiglu_f32_w4a8_bf16_contract, comfy_convrot_swiglu_f32_w8a8_bf16_contract,
     comfy_convrot_w4a8_bf16_contract, comfy_convrot_w4a8_f32_contract,
     comfy_convrot_w8a8_bf16_contract, comfy_convrot_w8a8_f32_contract, ComfyConvRotW4A8Geometry,
@@ -18,6 +26,11 @@ use ferrum_runtime::{
     COMFY_CONVROT_W8A8_F32_OPERATION_ID,
 };
 
+use ferrum_runtime::{
+    comfy_convrot_w8a8_bias_bf16_contract, COMFY_CONVROT_W8A8_BIAS_BF16_CAPABILITY_ID,
+    COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID,
+};
+
 mod fused_native;
 mod launch;
 pub(crate) use fused_native::source_fingerprint as fused_output_source_fingerprint;
@@ -30,6 +43,16 @@ fn fused_storage(operation: CudaTensorOperation) -> Option<Storage> {
     match operation {
         CudaTensorOperation::ComfyConvRotW4A8 => Some(Storage::CodebookW4),
         CudaTensorOperation::ComfyConvRotW8A8 => Some(Storage::RotatedI8),
+        #[cfg(ferrum_native_int8_output_bias)]
+        CudaTensorOperation::ComfyConvRotW8A8Bias => Some(Storage::BiasedRotatedI8),
+        #[cfg(ferrum_native_int8_output_bias)]
+        CudaTensorOperation::ComfyConvRotGeluTanhW8A8Bias
+            if crate::native_ops::cutlass_int8_fused_output::compiled_binding_matches(
+                COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID,
+            ) =>
+        {
+            Some(Storage::GeluTanhBiasedRotatedI8)
+        }
         CudaTensorOperation::ComfyConvRotSwiGluF32W4A8 => Some(Storage::SwiGluCodebookW4),
         CudaTensorOperation::ComfyConvRotSwiGluF32W8A8 => Some(Storage::SwiGluRotatedI8),
         _ => None,
@@ -93,12 +116,23 @@ const FORMAT: &str = "weight-format.comfy.convrot.canonical.v1";
 enum Storage {
     CodebookW4,
     RotatedI8,
+    BiasedRotatedI8,
+    F32InputBiasedRotatedI8,
+    GeluTanhBiasedRotatedI8,
     SwiGluCodebookW4,
     SwiGluRotatedI8,
     F32CodebookW4,
     F32RotatedI8,
 }
 impl Storage {
+    fn fused_activation(self, width: u64) -> bool {
+        width <= 16_384
+            && matches!(
+                self,
+                Self::RotatedI8 | Self::BiasedRotatedI8 | Self::GeluTanhBiasedRotatedI8
+            )
+    }
+
     fn codebook(self) -> bool {
         matches!(
             self,
@@ -111,17 +145,26 @@ impl Storage {
     fn swiglu(self) -> bool {
         matches!(self, Self::SwiGluCodebookW4 | Self::SwiGluRotatedI8)
     }
+    fn uses_bias(self) -> bool {
+        matches!(
+            self,
+            Self::BiasedRotatedI8 | Self::F32InputBiasedRotatedI8 | Self::GeluTanhBiasedRotatedI8
+        )
+    }
     fn inputs(self) -> usize {
         if self.codebook() {
             5
         } else {
-            3
+            3 + usize::from(self.uses_bias())
         }
     }
     fn operation(self) -> &'static str {
         match self {
             Self::CodebookW4 => COMFY_CONVROT_W4A8_BF16_OPERATION_ID,
             Self::RotatedI8 => COMFY_CONVROT_W8A8_BF16_OPERATION_ID,
+            Self::BiasedRotatedI8 => COMFY_CONVROT_W8A8_BIAS_BF16_OPERATION_ID,
+            Self::F32InputBiasedRotatedI8 => COMFY_CONVROT_W8A8_F32_INPUT_BIAS_BF16_OPERATION_ID,
+            Self::GeluTanhBiasedRotatedI8 => COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_OPERATION_ID,
             Self::SwiGluCodebookW4 => COMFY_CONVROT_SWIGLU_F32_W4A8_BF16_OPERATION_ID,
             Self::SwiGluRotatedI8 => COMFY_CONVROT_SWIGLU_F32_W8A8_BF16_OPERATION_ID,
             Self::F32CodebookW4 => COMFY_CONVROT_W4A8_F32_OPERATION_ID,
@@ -132,6 +175,15 @@ impl Storage {
         match self {
             Self::CodebookW4 => NUMERICAL_PROFILE,
             Self::RotatedI8 => INT8_NUMERICAL_PROFILE,
+            Self::F32InputBiasedRotatedI8 => {
+                "cuda.comfy.regular_h256_f32.w8a8.bf16_quant.bf16_int32.f32_bias.v1"
+            }
+            Self::GeluTanhBiasedRotatedI8 => {
+                "cuda.comfy.gelu_tanh_fma_approx.regular_h256.w8a8.bf16_quant.int32.f32_bias.v1"
+            }
+            Self::BiasedRotatedI8 => {
+                "cuda.comfy.regular_h256.w8a8.bf16_int32.per_output_scale.f32_bias.v1"
+            }
             Self::SwiGluCodebookW4 => SWIGLU_W4_NUMERICAL_PROFILE,
             Self::SwiGluRotatedI8 => SWIGLU_W8_NUMERICAL_PROFILE,
             Self::F32CodebookW4 => F32_W4_NUMERICAL_PROFILE,
@@ -142,6 +194,9 @@ impl Storage {
         match self {
             Self::CodebookW4 => COMFY_CONVROT_W4A8_BF16_CAPABILITY_ID,
             Self::RotatedI8 => COMFY_CONVROT_W8A8_BF16_CAPABILITY_ID,
+            Self::BiasedRotatedI8 => COMFY_CONVROT_W8A8_BIAS_BF16_CAPABILITY_ID,
+            Self::F32InputBiasedRotatedI8 => COMFY_CONVROT_W8A8_F32_INPUT_BIAS_BF16_CAPABILITY_ID,
+            Self::GeluTanhBiasedRotatedI8 => COMFY_CONVROT_GELU_TANH_W8A8_BIAS_BF16_CAPABILITY_ID,
             Self::SwiGluCodebookW4 => COMFY_CONVROT_SWIGLU_F32_W4A8_BF16_CAPABILITY_ID,
             Self::SwiGluRotatedI8 => COMFY_CONVROT_SWIGLU_F32_W8A8_BF16_CAPABILITY_ID,
             Self::F32CodebookW4 => COMFY_CONVROT_W4A8_F32_CAPABILITY_ID,
@@ -152,6 +207,13 @@ impl Storage {
         match self {
             Self::CodebookW4 => PROVIDER,
             Self::RotatedI8 => "provider.cuda.comfy_convrot_w8a8.bf16.cublas_int32",
+            Self::F32InputBiasedRotatedI8 => {
+                "provider.cuda.comfy_convrot_w8a8.f32_input.bias.bf16.cublas_int32"
+            }
+            Self::GeluTanhBiasedRotatedI8 => {
+                "provider.cuda.comfy_convrot_w8a8.gelu_tanh.bias.bf16.cublas_int32"
+            }
+            Self::BiasedRotatedI8 => "provider.cuda.comfy_convrot_w8a8.bias.bf16.cublas_int32",
             Self::SwiGluCodebookW4 => {
                 "provider.cuda.comfy_convrot_w4a8.swiglu_f32.bf16.cublas_int32"
             }
@@ -166,6 +228,13 @@ impl Storage {
         match self {
             Self::CodebookW4 => ESTIMATOR,
             Self::RotatedI8 => "resource-estimator.cuda.comfy_convrot_w8a8.bf16",
+            Self::F32InputBiasedRotatedI8 => {
+                "resource-estimator.cuda.comfy_convrot_w8a8.f32_input.bias.bf16.cublas_int32"
+            }
+            Self::GeluTanhBiasedRotatedI8 => {
+                "resource-estimator.cuda.comfy_convrot_w8a8.gelu_tanh.bias.bf16.cublas_int32"
+            }
+            Self::BiasedRotatedI8 => "resource-estimator.cuda.comfy_convrot_w8a8.bias.bf16",
             Self::SwiGluCodebookW4 => "resource-estimator.cuda.comfy_convrot_w4a8.swiglu_f32.bf16",
             Self::SwiGluRotatedI8 => "resource-estimator.cuda.comfy_convrot_w8a8.swiglu_f32.bf16",
             Self::F32CodebookW4 => "resource-estimator.cuda.comfy_convrot_codebook_w4a8.f32",
@@ -176,6 +245,9 @@ impl Storage {
         match self {
             Self::CodebookW4 => "vnext_comfy_convrot_w4a8_bf16",
             Self::RotatedI8 => "vnext_comfy_convrot_w8a8_bf16",
+            Self::BiasedRotatedI8 => "vnext_comfy_convrot_w8a8_bias_bf16",
+            Self::F32InputBiasedRotatedI8 => "vnext_comfy_convrot_w8a8_f32_input_bias_bf16",
+            Self::GeluTanhBiasedRotatedI8 => "vnext_comfy_convrot_w8a8_gelu_tanh_bias_bf16",
             Self::SwiGluCodebookW4 => "vnext_comfy_swiglu_f32_convrot_w4a8_bf16",
             Self::SwiGluRotatedI8 => "vnext_comfy_swiglu_f32_convrot_w8a8_bf16",
             Self::F32CodebookW4 => "vnext_comfy_convrot_w4a8_f32",
@@ -188,6 +260,7 @@ impl Storage {
 #[derive(Clone, Copy)]
 struct Shape {
     rows: u64,
+    launch_rows: u64,
     inputs: u64,
     outputs: u64,
     rotated_activation: u64,
@@ -219,8 +292,16 @@ pub(super) fn descriptor(
 }
 pub(super) fn int8_descriptor(
     device: &DeviceDescriptor,
+    bias: bool,
 ) -> Result<OperationProviderDescriptor, CudaDeviceRuntimeError> {
-    descriptor_for(device, Storage::RotatedI8)
+    descriptor_for(
+        device,
+        if bias {
+            Storage::BiasedRotatedI8
+        } else {
+            Storage::RotatedI8
+        },
+    )
 }
 pub(super) fn swiglu_w4_descriptor(
     device: &DeviceDescriptor,
@@ -236,6 +317,38 @@ pub(super) fn f32_w4_descriptor(
     device: &DeviceDescriptor,
 ) -> Result<OperationProviderDescriptor, CudaDeviceRuntimeError> {
     descriptor_for(device, Storage::F32CodebookW4)
+}
+pub(super) fn f32_input_biased_w8_descriptor(
+    device: &DeviceDescriptor,
+) -> Result<OperationProviderDescriptor, CudaDeviceRuntimeError> {
+    descriptor_for(device, Storage::F32InputBiasedRotatedI8)
+}
+pub(super) fn f32_input_biased_w8_provider(
+    descriptor: OperationProviderDescriptor,
+    kernels: &Arc<RetainedFunctions>,
+) -> Box<dyn OperationProvider<CudaDeviceRuntime>> {
+    Box::new(Provider {
+        descriptor,
+        kernels: Arc::clone(kernels),
+        storage: Storage::F32InputBiasedRotatedI8,
+        native: None,
+    })
+}
+pub(super) fn gelu_tanh_biased_w8_descriptor(
+    device: &DeviceDescriptor,
+) -> Result<OperationProviderDescriptor, CudaDeviceRuntimeError> {
+    descriptor_for(device, Storage::GeluTanhBiasedRotatedI8)
+}
+pub(super) fn gelu_tanh_biased_w8_provider(
+    descriptor: OperationProviderDescriptor,
+    kernels: &Arc<RetainedFunctions>,
+) -> Box<dyn OperationProvider<CudaDeviceRuntime>> {
+    Box::new(Provider {
+        descriptor,
+        kernels: Arc::clone(kernels),
+        storage: Storage::GeluTanhBiasedRotatedI8,
+        native: None,
+    })
 }
 pub(super) fn f32_w8_descriptor(
     device: &DeviceDescriptor,
@@ -255,6 +368,9 @@ fn descriptor_for(
     let contract = match storage {
         Storage::CodebookW4 => comfy_convrot_w4a8_bf16_contract(),
         Storage::RotatedI8 => comfy_convrot_w8a8_bf16_contract(),
+        Storage::BiasedRotatedI8 => comfy_convrot_w8a8_bias_bf16_contract(),
+        Storage::F32InputBiasedRotatedI8 => comfy_convrot_w8a8_f32_input_bias_bf16_contract(),
+        Storage::GeluTanhBiasedRotatedI8 => comfy_convrot_gelu_tanh_w8a8_bias_bf16_contract(),
         Storage::SwiGluCodebookW4 => comfy_convrot_swiglu_f32_w4a8_bf16_contract(),
         Storage::SwiGluRotatedI8 => comfy_convrot_swiglu_f32_w8a8_bf16_contract(),
         Storage::F32CodebookW4 => comfy_convrot_w4a8_f32_contract(),
@@ -316,11 +432,16 @@ pub(super) fn provider(
 pub(super) fn int8_provider(
     descriptor: OperationProviderDescriptor,
     kernels: &Arc<RetainedFunctions>,
+    bias: bool,
 ) -> Box<dyn OperationProvider<CudaDeviceRuntime>> {
     Box::new(Provider {
         descriptor,
         kernels: Arc::clone(kernels),
-        storage: Storage::RotatedI8,
+        storage: if bias {
+            Storage::BiasedRotatedI8
+        } else {
+            Storage::RotatedI8
+        },
         native: None,
     })
 }
@@ -554,7 +675,10 @@ impl Provider {
             command.with_tensor_work(
                 shape.output_elements(),
                 shape.arithmetic(),
-                (if storage.codebook() { 5 } else { 4 }) - u64::from(fused),
+                ((if storage.codebook() { 5 } else { 4 })
+                    - u64::from(fused)
+                    - u64::from(storage.fused_activation(shape.inputs)))
+                    * shape.rows.div_ceil(shape.launch_rows),
                 0,
             )
         })
@@ -602,6 +726,7 @@ fn geometry(
             let scratch = geometry.scratch();
             Ok(Shape {
                 rows: geometry.rows(),
+                launch_rows: geometry.rows(),
                 inputs: k,
                 outputs: n,
                 rotated_activation: scratch.rotated_activation,
@@ -614,8 +739,15 @@ fn geometry(
                 arithmetic: geometry.logical_arithmetic_operations(),
             })
         }
-        Storage::RotatedI8 | Storage::SwiGluRotatedI8 | Storage::F32RotatedI8 => {
-            let geometry = if storage.f32() {
+        Storage::RotatedI8
+        | Storage::BiasedRotatedI8
+        | Storage::F32InputBiasedRotatedI8
+        | Storage::GeluTanhBiasedRotatedI8
+        | Storage::SwiGluRotatedI8
+        | Storage::F32RotatedI8 => {
+            let geometry = if matches!(storage, Storage::F32InputBiasedRotatedI8) {
+                ComfyConvRotW8A8Geometry::new_f32_input_with_bias(&inputs, output, k, n)
+            } else if storage.f32() {
                 ComfyConvRotW8A8Geometry::new_f32(&inputs, output, k, n)
             } else if storage.swiglu() {
                 ComfyConvRotW8A8Geometry::new_swiglu_f32(&inputs, output, k, n)
@@ -623,19 +755,50 @@ fn geometry(
                 ComfyConvRotW8A8Geometry::new(&inputs, output, k, n)
             }
             .map_err(|error| error.to_string())?;
-            let scratch = geometry.scratch();
+            let arithmetic = geometry.logical_arithmetic_operations();
+            let arithmetic = if matches!(storage, Storage::GeluTanhBiasedRotatedI8) {
+                geometry
+                    .rows()
+                    .checked_mul(k)
+                    .and_then(|n| n.checked_mul(9))
+                    .and_then(|gelu| arithmetic.checked_add(gelu))
+                    .ok_or("GELU projection work overflow")?
+            } else {
+                arithmetic
+            };
+            // These BF16 projections consume complete rows independently. Reuse the
+            // admitted scratch on the same CUDA stream without adding graph values.
+            let launch_rows = if matches!(
+                storage,
+                Storage::BiasedRotatedI8 | Storage::GeluTanhBiasedRotatedI8
+            ) {
+                geometry.rows().min(4096)
+            } else {
+                geometry.rows()
+            };
+            let limit = std::num::NonZeroU64::new(launch_rows).ok_or("empty W8 launch")?;
+            let scratch = geometry
+                .scratch_for_row_limit(limit)
+                .map_err(|e| e.to_string())?;
+            // A fused row never materializes the leading F32 rotation buffer.
+            let skipped = if storage.fused_activation(k) {
+                scratch.quantized_activation
+            } else {
+                0
+            };
             Ok(Shape {
                 rows: geometry.rows(),
+                launch_rows,
                 inputs: k,
                 outputs: n,
                 rotated_activation: scratch.rotated_activation,
-                quantized_activation: scratch.quantized_activation,
-                row_scales: scratch.row_scales,
+                quantized_activation: scratch.quantized_activation - skipped,
+                row_scales: scratch.row_scales - skipped,
                 decoded_weight: None,
-                accumulator: scratch.accumulator,
-                fused_scratch_bytes: geometry.scratch_without_accumulator_bytes(),
-                scratch_bytes: scratch.total_bytes,
-                arithmetic: geometry.logical_arithmetic_operations(),
+                accumulator: scratch.accumulator - skipped,
+                fused_scratch_bytes: scratch.accumulator - skipped,
+                scratch_bytes: scratch.total_bytes - skipped,
+                arithmetic,
             })
         }
     }

@@ -224,7 +224,7 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
         Err(error @ BatchError::Fatal(_)) => return Err(error),
         Err(error) => {
             let (kind, message) = rejection(error)?;
-            reject_pending_step(worker, pending.pop_front().unwrap(), shared, kind, &message);
+            publish_pending_rejection(worker, pending.pop_front().unwrap(), shared, kind, &message);
             return Ok(true);
         }
     };
@@ -262,7 +262,7 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
         let closing = shared.lock().closing;
         if closing || candidate.job.cancelled.load(Ordering::Acquire) {
             withdrew_member = true;
-            reject_pending_step(
+            publish_pending_rejection(
                 worker,
                 candidate,
                 shared,
@@ -309,7 +309,7 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
                 match classification {
                     Ok((kind, message)) => {
                         withdrew_member = true;
-                        reject_pending_step(worker, candidate, shared, kind, &message)
+                        publish_pending_rejection(worker, candidate, shared, kind, &message)
                     }
                     Err(error) => {
                         pending.push_front(candidate);
@@ -435,7 +435,7 @@ fn reject_before_begin<R: ServiceRequest, O: Send + 'static>(
     if let Some(group) = cohort.take() {
         drop(group.prepared);
         for member in group.members {
-            reject_pending_step(worker, member.pending, shared, kind, message);
+            publish_pending_rejection(worker, member.pending, shared, kind, message);
         }
     }
     Ok(())
@@ -554,7 +554,11 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
             members,
             ..
         } = group;
-        let views = snapshot(members, closing);
+        let now = Instant::now();
+        let size = members.len();
+        let views = snapshot(members, closing, |index, pending| {
+            pending.record_first_admission(now, index, size)
+        });
         let begun =
             generator(worker)?.begin_initialization_cohort(prepared.as_mut().unwrap(), &views);
         match begun {
@@ -589,7 +593,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
         })
         .collect::<Vec<_>>();
     let Cohort { owner, members, .. } = group;
-    let views = snapshot(members, closing);
+    let views = snapshot(members, closing, |_, _| {});
     let result = generator(worker)?.advance_initialization_cohort(
         owner.as_mut().unwrap(),
         &views,
@@ -633,16 +637,27 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
             false,
         ));
     }
+    let closing = shared.lock().closing;
+    for member in &mut group.members {
+        member.cancelled |= closing || member.pending.job.cancelled.load(Ordering::Acquire);
+        if member.cancelled {
+            if let Some(InitializationCohortOutcome::Ready(request)) = &mut member.completion {
+                worker
+                    .denoising_generator()
+                    .unwrap()
+                    .retire_request(request)
+                    .map_err(BatchError::Fatal)?;
+            }
+        }
+    }
     let mut group = cohort.take().unwrap();
     // finished is the explicit quiescent ownership boundary, not member EOS.
     drop(group.owner.take());
     drop(group.prepared.take());
-    let closing = shared.lock().closing;
     let mut ready = VecDeque::new();
     for mut member in group.members {
         let outcome = member.completion.take().unwrap();
-        let cancelled =
-            member.cancelled || closing || member.pending.job.cancelled.load(Ordering::Acquire);
+        let cancelled = member.cancelled;
         let trace_outcome = match &outcome {
             InitializationCohortOutcome::Pending(_) => observations::PhaseOutcome::Completed,
             InitializationCohortOutcome::Ready(_) if !cancelled => {
@@ -670,7 +685,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
             InitializationCohortOutcome::Ready(request) => {
                 member.pending.state = Some(request);
                 if cancelled {
-                    reject_pending_step(
+                    publish_pending_rejection(
                         worker,
                         member.pending,
                         shared,
@@ -685,7 +700,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
                     ready.push_back(member.pending);
                 }
             }
-            InitializationCohortOutcome::Cancelled => reject_pending_step(
+            InitializationCohortOutcome::Cancelled => publish_pending_rejection(
                 worker,
                 member.pending,
                 shared,
@@ -696,7 +711,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
                 },
                 "image initialization cancelled at its terminal boundary",
             ),
-            InitializationCohortOutcome::Rejected { diagnostic } => reject_pending_step(
+            InitializationCohortOutcome::Rejected { diagnostic } => publish_pending_rejection(
                 worker,
                 member.pending,
                 shared,
@@ -719,11 +734,16 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
 fn snapshot<R: ServiceRequest, O>(
     members: &mut [Member<R, O>],
     closing: bool,
+    mut on_participant: impl FnMut(usize, &mut Pending<R, O>),
 ) -> Vec<InitializationCohortRequest<'_, R>> {
     members
         .iter_mut()
-        .map(|member| {
+        .enumerate()
+        .map(|(index, member)| {
             member.cancelled |= closing || member.pending.job.cancelled.load(Ordering::Acquire);
+            if !member.cancelled {
+                on_participant(index, &mut member.pending);
+            }
             InitializationCohortRequest {
                 request_id: member.pending.job.trace.correlation.request_id,
                 request: &member.pending.job.request,

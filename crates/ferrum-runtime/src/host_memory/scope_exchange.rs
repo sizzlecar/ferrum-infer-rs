@@ -77,81 +77,79 @@ impl HostMemoryAccount {
                 .1
                 .as_ref()
                 .ok_or(HostMemoryError::InvalidReservation)?;
-            let mut state = self.0.state.lock().map_err(|_| HostMemoryError::Poisoned)?;
-            if state.fail_closed {
-                return Err(HostMemoryError::Poisoned);
-            }
-            let old = state
-                .scopes
-                .get(&old_authority.id)
-                .ok_or(HostMemoryError::ScopeClosed)?;
-            let used = old
-                .capacity
-                .subtract(old.remaining)
-                .ok_or(HostMemoryError::Poisoned)?;
-            let direct_used = used
-                .subtract(old.inherited)
-                .ok_or(HostMemoryError::Poisoned)?;
-            let classes = std::array::from_fn(|i| old_authority.classes[i] || requested_classes[i]);
-            let free_classes =
-                std::array::from_fn(|i| old.remaining.classes[i].max(requested.classes[i]));
-            let free = Counters {
-                total: free_classes
-                    .iter()
-                    .try_fold(0usize, |sum, n| sum.checked_add(*n))
-                    .ok_or(HostMemoryError::ArithmeticOverflow)?,
-                classes: free_classes,
-            };
-            let capacity = used.add(free).ok_or(HostMemoryError::ArithmeticOverflow)?;
-            let baseline = state
-                .committed
-                .subtract(old.remaining)
-                .ok_or(HostMemoryError::Poisoned)?;
-            let committed = self.check_admission_at(baseline, free)?;
-            let next_id = state
-                .next_scope
-                .checked_add(1)
-                .ok_or(HostMemoryError::ArithmeticOverflow)?;
-            let new_id = state.next_scope;
-            let authority = Arc::new(ScopeAuthority {
-                id: new_id,
-                classes,
-            });
-            // All fallible checks are complete. Existing refund origins stay
-            // distinct, so chained exchanges cannot count inherited bytes twice.
-            for refund in state.scope_refunds.values_mut() {
-                if refund.target == old_authority.id {
-                    refund.target = new_id;
+            self.with_admission(reclaimable::Admission::Required, |state| {
+                let old = state
+                    .scopes
+                    .get(&old_authority.id)
+                    .ok_or(HostMemoryError::ScopeClosed)?;
+                let used = old
+                    .capacity
+                    .subtract(old.remaining)
+                    .ok_or(HostMemoryError::Poisoned)?;
+                let direct_used = used
+                    .subtract(old.inherited)
+                    .ok_or(HostMemoryError::Poisoned)?;
+                let classes =
+                    std::array::from_fn(|i| old_authority.classes[i] || requested_classes[i]);
+                let free_classes =
+                    std::array::from_fn(|i| old.remaining.classes[i].max(requested.classes[i]));
+                let free = Counters {
+                    total: free_classes
+                        .iter()
+                        .try_fold(0usize, |sum, n| sum.checked_add(*n))
+                        .ok_or(HostMemoryError::ArithmeticOverflow)?,
+                    classes: free_classes,
+                };
+                let capacity = used.add(free).ok_or(HostMemoryError::ArithmeticOverflow)?;
+                let baseline = state
+                    .committed
+                    .subtract(old.remaining)
+                    .ok_or(HostMemoryError::Poisoned)?;
+                let committed = self.check_admission_at(baseline, free)?;
+                let next_id = state
+                    .next_scope
+                    .checked_add(1)
+                    .ok_or(HostMemoryError::ArithmeticOverflow)?;
+                let new_id = state.next_scope;
+                let authority = Arc::new(ScopeAuthority {
+                    id: new_id,
+                    classes,
+                });
+                // All fallible checks are complete. Existing refund origins stay
+                // distinct, so chained exchanges cannot count inherited bytes twice.
+                for refund in state.scope_refunds.values_mut() {
+                    if refund.target == old_authority.id {
+                        refund.target = new_id;
+                    }
                 }
-            }
-            if direct_used.total != 0 {
-                state.scope_refunds.insert(
-                    old_authority.id,
-                    ScopeRefund {
-                        target: new_id,
-                        remaining: direct_used,
+                if direct_used.total != 0 {
+                    state.scope_refunds.insert(
+                        old_authority.id,
+                        ScopeRefund {
+                            target: new_id,
+                            remaining: direct_used,
+                        },
+                    );
+                }
+                state.scopes.remove(&old_authority.id);
+                state.scopes.insert(
+                    new_id,
+                    ScopeCredit {
+                        capacity,
+                        remaining: free,
+                        inherited: used,
                     },
                 );
-            }
-            state.scopes.remove(&old_authority.id);
-            state.scopes.insert(
-                new_id,
-                ScopeCredit {
-                    capacity,
-                    remaining: free,
-                    inherited: used,
-                },
-            );
-            state.next_scope = next_id;
-            state.committed = committed;
-            drop(state);
-            self.0.capacity_changed.notify();
-            Ok(HostMemoryScope {
-                account: HostMemoryAccount(self.0.clone(), Some(authority)),
+                state.next_scope = next_id;
+                state.committed = committed;
+                Ok(HostMemoryScope {
+                    account: HostMemoryAccount(self.0.clone(), Some(authority)),
+                })
             })
         })();
         match exchanged {
             Ok(new) => {
+                self.0.capacity_changed.notify();
                 drop(scope);
                 Ok(new)
             }

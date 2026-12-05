@@ -12,6 +12,9 @@ pub struct CudaTensorRuntimeOptions {
     /// Its single bound is shared by static weights and explicit checked Host
     /// metadata providers; both retain their original charged allocations.
     pub pinned_weight_upload: Option<CudaPinnedWeightUploadConfig>,
+    /// Additional, separately bounded InputPreprocess bytes in the same
+    /// registry. Omission keeps explicit inputs under the existing upload cap.
+    pub pinned_tensor_input_bytes: Option<NonZeroUsize>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 
 const X: &str = "value.request.x";
 const CACHE: &str = "value.request.cache";
+const SECOND: &str = "value.request.second";
+const MID: &str = "value.request.mid";
 const Y: &str = "value.request.y";
 const PROFILE: &str = "profile.request.d2d.bf16";
 
@@ -15,6 +17,7 @@ const PROFILE: &str = "profile.request.d2d.bf16";
 struct Config {
     producer: bool,
     rows: u64,
+    two_states: bool,
 }
 struct Family;
 fn spec_with_rows(rows: u64) -> ProgramTensorSpec {
@@ -28,15 +31,20 @@ fn states(config: &Config) -> Vec<StateSpec> {
     if config.producer {
         vec![]
     } else {
-        vec![StateSpec {
-            id: id("state.request.cache"),
-            value_id: id(CACHE),
+        let state = |name, value| StateSpec {
+            id: id(name),
+            value_id: id(value),
             tensor: spec_with_rows(config.rows),
             lifetime: StateLifetime::Request,
             capacity_demand: StateCapacityDemand::FixedPerScope,
             initialization: StateInitialization::None,
             checkpoint: StateCheckpointCapability::Unsupported,
-        }]
+        };
+        let mut ports = vec![state("state.request.cache", CACHE)];
+        if config.two_states {
+            ports.push(state("state.request.second", SECOND));
+        }
+        ports
     }
 }
 impl ModelFamilyProvider for Family {
@@ -75,6 +83,9 @@ impl ModelFamilyProvider for Family {
     fn numerical_profiles(&self, config: &Config) -> Result<FamilyNumericalProfiles, VNextError> {
         let profile = NumericalProfileId::new(PROFILE).unwrap();
         let mut boundaries = BTreeMap::from([(id(Y), ElementType::Bf16)]);
+        if config.two_states {
+            boundaries.insert(id(MID), ElementType::Bf16);
+        }
         if config.producer {
             // CACHE is a node output only in the producer. The consumer's
             // identical tensor is described by its readonly StateSpec instead.
@@ -121,7 +132,12 @@ impl ModelFamilyProvider for Family {
         if config.producer {
             nodes.push(add("node.request.cache", X, X, CACHE));
         }
-        nodes.push(add("node.request.output", X, CACHE, Y));
+        if config.two_states {
+            nodes.push(add("node.request.combine", X, CACHE, MID));
+            nodes.push(add("node.request.output", MID, SECOND, Y));
+        } else {
+            nodes.push(add("node.request.output", X, CACHE, Y));
+        }
         ModelProgram::new(
             self.family_id().clone(),
             vec![id(X)],
@@ -188,9 +204,25 @@ fn component_with_rows(
     producer: bool,
     rows: u64,
 ) -> TensorComponentSession<ReferenceDeviceRuntime> {
+    component_config(
+        c,
+        host,
+        Config {
+            producer,
+            rows,
+            two_states: false,
+        },
+    )
+}
+fn component_config(
+    c: &ReferenceVNextComposition,
+    host: &HostMemoryAccount,
+    config: Config,
+) -> TensorComponentSession<ReferenceDeviceRuntime> {
+    let Config { producer, rows, .. } = config;
     let family = TypedFamilyRegistration::new(Family)
         .prepare_with_profile(
-            &serde_json::to_value(Config { producer, rows }).unwrap(),
+            &serde_json::to_value(config).unwrap(),
             &NumericalProfileId::new(PROFILE).unwrap(),
         )
         .unwrap();
@@ -238,6 +270,121 @@ fn mappings() -> Vec<TensorRequestStateMapping> {
         selection: TensorOutputSelection::Whole,
     }]
 }
+
+#[test]
+fn recurrent_fixed_request_publishes_each_new_state_after_its_own_frame() {
+    let c = ReferenceVNextComposition::create_with_capacity(id("device.recurrent"), 4096).unwrap();
+    let host = host();
+    let mut producer = component(&c, &host, true);
+    let consumer = component(&c, &host, false);
+    let mut actor = TensorSerialActor::new(c.runtime().clone()).unwrap();
+    let run: RunId = id("run.recurrent");
+    let request_id: RequestIdentity = id("request.recurrent");
+    let mut request = consumer
+        .begin_request_from_compiled_shape(run.clone(), request_id.clone())
+        .unwrap();
+    producer
+        .execute_initializing_request_on_actor(
+            &mut actor,
+            run,
+            request_id,
+            vec![input(&host, [1., 2., 3., 4.])],
+            &mut request,
+            &mappings(),
+        )
+        .unwrap();
+    close(producer);
+    let recurrence = [TensorRequestStateMapping {
+        source_output: id(Y),
+        destination_state: id(CACHE),
+        selection: TensorOutputSelection::Whole,
+    }];
+    let before = c.runtime().snapshot().readback_bytes;
+    for value in [1., 2., 3.] {
+        let outputs = request
+            .execute_recurrent_on_actor(&mut actor, vec![input(&host, [value; 4])], &recurrence)
+            .unwrap();
+        assert!(outputs.is_empty());
+    }
+    assert_eq!(c.runtime().snapshot().readback_bytes, before);
+    let last = request
+        .execute_on_actor(&mut actor, vec![input(&host, [-1.; 4])])
+        .unwrap();
+    assert_eq!(last[0].bytes().bytes(), bytes(&[7., 9., 11., 13.]));
+    let invalid = [TensorRequestStateMapping {
+        source_output: id(X),
+        ..recurrence[0].clone()
+    }];
+    let before_refusal = c.runtime().snapshot().readback_bytes;
+    assert!(request
+        .execute_recurrent_on_actor(&mut actor, vec![input(&host, [9.; 4])], &invalid)
+        .is_err());
+    assert!(request.execute(vec![input(&host, [9.; 4])]).is_err());
+    assert_eq!(c.runtime().snapshot().readback_bytes, before_refusal);
+    assert_eq!(
+        request.close_or_confirm_abort().unwrap().disposition(),
+        SequenceSessionTerminalDisposition::Aborted
+    );
+    close(consumer);
+    assert_eq!(c.runtime().snapshot().live_allocations, 0);
+}
+
+#[test]
+fn fixed_request_forwards_to_independent_consumer_without_host_readback() {
+    let c = ReferenceVNextComposition::create_with_capacity(id("device.successor"), 4096).unwrap();
+    let host = host();
+    let mut producer = component(&c, &host, true);
+    let first = component(&c, &host, false);
+    let second = component(&c, &host, false);
+    let mut actor = TensorSerialActor::new(c.runtime().clone()).unwrap();
+    let run: RunId = id("run.successor");
+    let id: RequestIdentity = id("request.successor");
+    let mut current = first
+        .begin_request(run.clone(), id.clone(), vec![input(&host, [0.; 4])])
+        .unwrap();
+    let mut next = second
+        .begin_request(run.clone(), id.clone(), vec![input(&host, [0.; 4])])
+        .unwrap();
+    producer
+        .execute_initializing_request_on_actor(
+            &mut actor,
+            run,
+            id,
+            vec![input(&host, [1., 2., 3., 4.])],
+            &mut current,
+            &mappings(),
+        )
+        .unwrap();
+    close(producer);
+    let before = c.runtime().snapshot().readback_bytes;
+    let map = TensorRequestStateMapping {
+        source_output: super::id(Y),
+        destination_state: super::id(CACHE),
+        selection: TensorOutputSelection::Whole,
+    };
+    assert!(current
+        .execute_initializing_request_on_actor(
+            &mut actor,
+            vec![input(&host, [2.; 4])],
+            &mut next,
+            &[map]
+        )
+        .unwrap()
+        .is_empty());
+    assert_eq!(c.runtime().snapshot().readback_bytes, before);
+    current.close().unwrap();
+    close(first);
+    let last = next
+        .execute_on_actor(&mut actor, vec![input(&host, [-1.; 4])])
+        .unwrap();
+    assert_eq!(last[0].bytes().bytes(), bytes(&[3., 5., 7., 9.]));
+    next.close().unwrap();
+    close(second);
+    assert_eq!(c.runtime().snapshot().live_allocations, 0);
+}
+
+#[path = "request_state/partial.rs"]
+mod partial;
 
 #[path = "request_state/partition.rs"]
 mod partition;
@@ -302,6 +449,38 @@ fn fixed_request_inherits_output_scope_and_can_rebind_after_scope_close() {
 }
 
 #[test]
+fn initialized_request_can_retire_before_its_first_consumer_frame() {
+    let c =
+        ReferenceVNextComposition::create_with_capacity(id("device.request.cancel-prefetch"), 4096)
+            .unwrap();
+    let host = host();
+    let mut producer = component(&c, &host, true);
+    let consumer = component(&c, &host, false);
+    let mut request = consumer
+        .begin_request(
+            id("run.prefetched"),
+            id("request.prefetched"),
+            vec![input(&host, [0.; 4])],
+        )
+        .unwrap();
+    let result = producer
+        .execute_initializing_request(
+            id("run.prefetched"),
+            id("request.prefetched"),
+            vec![input(&host, [1.; 4])],
+            &mut request,
+            &mappings(),
+        )
+        .unwrap();
+    drop(result);
+    request.close().unwrap();
+    close(producer);
+    close(consumer);
+    assert_eq!(c.runtime().snapshot().live_allocations, 0);
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
 fn request_d2d_initialization_rebinds_inputs_without_host_cache_and_retires() {
     let c =
         ReferenceVNextComposition::create_with_capacity(id("device.request.d2d"), 4096).unwrap();
@@ -350,6 +529,14 @@ fn request_d2d_initialization_rebinds_inputs_without_host_cache_and_retires() {
         .execute(vec![input(&host, [10., 20., 30., 40.])])
         .unwrap();
     assert_eq!(one[0].bytes().bytes(), bytes(&[12., 16., 36., 48.]));
+    let before_trim = c.runtime().snapshot();
+    let IdleDynamicReleaseOutcome::Released(receipt) =
+        consumer.try_release_idle_frame_workspace().unwrap()
+    else {
+        panic!("completed frame retained activation authority");
+    };
+    assert!(receipt.reclaimed_bytes() > 0);
+    assert!(c.runtime().snapshot().live_allocations < before_trim.live_allocations);
     drop(initial);
     let two = request
         .execute(vec![input(&host, [-2., 4., -6., -8.])])
@@ -586,3 +773,6 @@ fn request_wrong_mapping_and_foreign_runtime_reject_before_submission() {
         assert_eq!(other.runtime().snapshot().live_allocations, 0);
     }
 }
+
+#[path = "request_state/host_target.rs"]
+mod host_target;

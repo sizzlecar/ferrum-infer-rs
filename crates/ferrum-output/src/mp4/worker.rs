@@ -16,7 +16,7 @@ struct Stderr {
 struct Work<R, P> {
     permit: Option<Mp4EncodingPermit>,
     rgb: R,
-    pcm: P,
+    pcm: Option<P>,
     control: Arc<Control>,
     started: Instant,
     child: Option<Child>,
@@ -29,7 +29,7 @@ struct Work<R, P> {
 pub(super) fn encode<R, P>(
     permit: Mp4EncodingPermit,
     rgb: R,
-    pcm: P,
+    pcm: Option<P>,
     control: Arc<Control>,
 ) -> Result<Mp4Artifact, Mp4Error>
 where
@@ -133,7 +133,11 @@ where
     }
     let receipt = Mp4Receipt {
         spec: permit.spec,
-        container_profile: "h264-aac-fragmented-v1",
+        container_profile: if permit.spec.audio.is_some() {
+            "h264-aac-fragmented-v1"
+        } else {
+            "h264-fragmented-v1"
+        },
         preset: permit.config.preset,
         ffmpeg: permit.config.ffmpeg.clone(),
         arguments: std::mem::take(&mut work.arguments),
@@ -199,7 +203,9 @@ impl<R: AsRef<[u8]>, P: AsRef<[u8]>> Work<R, P> {
     fn run(&mut self) -> Result<(), Mp4Error> {
         self.check()?;
         self.stage("rgb.raw", self.rgb.as_ref(), false)?;
-        self.stage("audio.f32le", self.pcm.as_ref(), true)?;
+        if let Some(pcm) = &self.pcm {
+            self.stage("audio.f32le", pcm.as_ref(), true)?;
+        }
         self.check()?;
         let permit = self.permit.as_ref().unwrap();
         let config = &permit.config;
@@ -224,20 +230,26 @@ impl<R: AsRef<[u8]>, P: AsRef<[u8]>> Work<R, P> {
             config.threads.to_string().into(),
             "-i".into(),
             permit.entry.path("rgb.raw").into_os_string(),
-            "-f".into(),
-            "f32le".into(),
-            "-ar".into(),
-            spec.audio_sample_rate.to_string().into(),
-            "-ac".into(),
-            "2".into(),
-            "-threads".into(),
-            config.threads.to_string().into(),
-            "-i".into(),
-            permit.entry.path("audio.f32le").into_os_string(),
-            "-map".into(),
-            "0:v:0".into(),
-            "-map".into(),
-            "1:a:0".into(),
+        ]);
+        if let Some(track) = spec.audio {
+            args.extend([
+                "-f".into(),
+                "f32le".into(),
+                "-ar".into(),
+                track.sample_rate.to_string().into(),
+                "-ac".into(),
+                "2".into(),
+                "-threads".into(),
+                config.threads.to_string().into(),
+                "-i".into(),
+                permit.entry.path("audio.f32le").into_os_string(),
+            ]);
+        }
+        args.extend(["-map".into(), "0:v:0".into()]);
+        if spec.audio.is_some() {
+            args.extend(["-map".into(), "1:a:0".into()]);
+        }
+        args.extend([
             "-c:v".into(),
             "libx264".into(),
             "-preset".into(),
@@ -252,12 +264,20 @@ impl<R: AsRef<[u8]>, P: AsRef<[u8]>> Work<R, P> {
             config.threads.to_string().into(),
             "-filter_complex_threads".into(),
             config.threads.to_string().into(),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            config.preset.audio_bitrate.to_string().into(),
-            "-threads:a".into(),
-            config.threads.to_string().into(),
+        ]);
+        if let Some(track) = spec.audio {
+            args.extend([
+                "-ar:a".into(),
+                track.sample_rate.to_string().into(),
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                config.preset.audio_bitrate.to_string().into(),
+                "-threads:a".into(),
+                config.threads.to_string().into(),
+            ]);
+        }
+        args.extend([
             "-movflags".into(),
             // Wait for the first fragment's actual codec timestamps so AAC
             // priming and H.264 reordering can be represented by edit lists.

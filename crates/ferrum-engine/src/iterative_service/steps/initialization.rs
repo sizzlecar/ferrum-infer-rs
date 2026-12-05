@@ -79,7 +79,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
         if cancelled(&pending[index]) && pending[index].initialization.is_none() {
             let p = pending.remove(index).unwrap();
             let (kind, message) = cancellation(closing);
-            reject_pending_step(worker, p, shared, kind, message);
+            reject_pending_step(worker, p, shared, kind, message)?;
         } else {
             index += 1;
         }
@@ -159,7 +159,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
                 shared.lock().closing || candidate.job.cancelled.load(Ordering::Acquire);
             if withdrawn {
                 let (kind, message) = cancellation(shared.lock().closing);
-                reject_pending_step(worker, candidate, shared, kind, message);
+                reject_pending_step(worker, candidate, shared, kind, message)?;
             } else {
                 pending.insert(index, candidate);
             }
@@ -178,7 +178,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
             );
             drop(candidate.initialization.take());
             let (kind, message) = cancellation(shared.lock().closing);
-            reject_pending_step(worker, candidate, shared, kind, message);
+            reject_pending_step(worker, candidate, shared, kind, message)?;
             Ok(Tick {
                 advanced: true,
                 made_progress: true,
@@ -196,7 +196,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
                 shared,
                 ServiceErrorKind::Generation,
                 &diagnostic,
-            );
+            )?;
             Ok(Tick {
                 advanced: true,
                 made_progress: true,

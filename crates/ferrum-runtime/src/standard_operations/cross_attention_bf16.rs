@@ -86,6 +86,27 @@ pub fn cross_attention_fused_bf16_contract() -> Result<StandardOperationContract
     Ok(StandardOperationContract { descriptor })
 }
 
+pub const SAGE_DENSE_ATTENTION_BF16_OPERATION_ID: &str = "operation.sage_dense_attention.bf16";
+pub const SAGE_DENSE_ATTENTION_BF16_CAPABILITY_ID: &str =
+    "capability.operation.sage_dense_attention.bf16";
+
+/// Explicit SageAttention 1.0.6 numerical profile for all-visible, finite
+/// BF16 Q/K/V and a 128-wide head. Per-head Q128/K64 INT8 quantization
+/// precedes FP32 exp2 softmax and an FP16 P/V product per 64 keys. The
+/// running accumulator is F32 and the external result is BF16. The provider
+/// rejects masked keys; no fallback or alias to BF16 SDPA is implied.
+pub fn sage_dense_attention_bf16_contract() -> Result<StandardOperationContract, VNextError> {
+    let mut descriptor = cross_attention_bf16_contract()?.descriptor;
+    descriptor.id = OperationId::new(SAGE_DENSE_ATTENTION_BF16_OPERATION_ID)?;
+    descriptor.provider = provider_requirement(
+        SAGE_DENSE_ATTENTION_BF16_CAPABILITY_ID,
+        ContractVersion::new(1, 0),
+    )?;
+    descriptor.resources.scratch = ResourcePresenceRequirement::Required;
+    descriptor.validate()?;
+    Ok(StandardOperationContract { descriptor })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrossAttentionBf16Geometry {
     batch: u64,

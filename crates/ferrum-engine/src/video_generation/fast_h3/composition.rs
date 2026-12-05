@@ -1,9 +1,13 @@
 //! Original FastH3 stages on one Core runtime and serial actor. The existing
 //! iterative service owns membership, cancellation, completion and shutdown.
+pub use super::output_spec::FastH3OutputSpecResolver;
 use super::{
     assets::FastH3Assets,
     cuda::{FastH3CudaComposition, FastH3CudaConfig},
-    worker::*,
+    denoising::DenoisingStage,
+};
+use crate::video_generation::worker::{
+    ConditioningOutcome, IterativeVideoWorker, ReadyVideoRequest, VideoWorkerStages,
 };
 use crate::{
     iterative_service::{BatchError, BatchWorker, ServiceError},
@@ -12,7 +16,6 @@ use crate::{
         VideoServiceConfig, VideoServiceRun,
     },
 };
-use anyhow::{ensure, Context};
 use ferrum_execution::{
     component::ComponentInitializationConfig, TensorExecutorConfig, TensorSerialActor,
 };
@@ -42,57 +45,6 @@ type Worker = dyn BatchWorker<
     Request = VideoGenerationRequest,
     Output = crate::video_generation::RawVideoOutput,
 >;
-
-/// Pure output geometry survives transfer of the pipeline into its service.
-/// It owns no runtime, weight installation, native plan or request payload.
-#[derive(Clone)]
-pub struct FastH3OutputSpecResolver {
-    width: u32,
-    height: u32,
-    frames: u32,
-    audio_sample_rate: u32,
-    audio_hop: u64,
-}
-impl FastH3OutputSpecResolver {
-    pub fn resolve(
-        &self,
-        parameters: &VideoGenerationParameters,
-    ) -> anyhow::Result<VideoAudioSpec> {
-        let geometry = self.geometry(parameters)?;
-        let spec = VideoAudioSpec {
-            width: parameters.width,
-            height: parameters.height,
-            frames: geometry.aligned_frames() as u64,
-            fps_numerator: 24,
-            fps_denominator: 1,
-            audio_sample_rate: self.audio_sample_rate,
-            audio_sample_frames: (geometry.audio_latents_per_channel() as u64)
-                .checked_mul(self.audio_hop)
-                .context("audio output extent overflow")?,
-        };
-        spec.rgb_bytes()
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        spec.pcm_bytes()
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        Ok(spec)
-    }
-    fn geometry(&self, p: &VideoGenerationParameters) -> anyhow::Result<FastH3VideoGeometry> {
-        ensure!(
-            p.width <= self.width && p.height <= self.height && p.num_frames <= self.frames,
-            "video exceeds the declared pipeline geometry limits"
-        );
-        ensure!(
-            p.frame_rate.denominator > 0
-                && u64::from(p.frame_rate.numerator) == 24 * u64::from(p.frame_rate.denominator),
-            "original FastH3 pipeline requires 24 fps"
-        );
-        let geometry =
-            FastH3VideoGeometry::new(p.width as usize, p.height as usize, p.num_frames as usize)?;
-        ensure!(geometry.aligned_frames() == p.num_frames as usize,
-            "FastH3 frame count must already follow 5 + 17*n; resolve the requested duration explicitly");
-        Ok(geometry)
-    }
-}
 
 /// Construction may already have submitted cold Time work. Retained variants
 /// preserve the original failure together with its actor and runtime owner.
@@ -134,6 +86,7 @@ impl fmt::Debug for FastH3PipelineError {
 impl std::error::Error for FastH3PipelineError {}
 
 pub struct FastH3Pipeline {
+    memory: super::super::memory::VideoDeviceMemoryProbe,
     worker: Box<Worker>,
     host: HostMemoryAccount,
     resolver: FastH3OutputSpecResolver,
@@ -145,6 +98,11 @@ impl FastH3Pipeline {
         limits: FastH3PipelineLimits,
         video_input: ferrum_models::video_input::VideoInputCodec,
     ) -> Result<Self, FastH3PipelineError> {
+        if assets.audio_vae.sampling_rate() != 32_000 {
+            return Err(FastH3PipelineError::preparation(anyhow::anyhow!(
+                "FastH3 output requires the released 32 kHz audio decoder"
+            )));
+        }
         let resolver = FastH3OutputSpecResolver {
             width: limits.maximum_width,
             height: limits.maximum_height,
@@ -225,10 +183,22 @@ impl FastH3Pipeline {
         }));
         let stages = stages(state, resolver.clone());
         Ok(Self {
-            worker: Box::new(FastH3Worker::new(actor, stages)),
+            worker: Box::new(IterativeVideoWorker::new(actor, stages)),
             host: cuda.host.clone(),
+            memory: crate::video_generation::cuda::VideoCudaRuntime::memory_probe(&cuda, |c| c),
             resolver,
         })
+    }
+    pub fn into_video_pipeline(self) -> crate::video_generation::VideoPipeline {
+        let resolver = self.resolver;
+        let preflight = resolver.clone();
+        crate::video_generation::VideoPipeline {
+            worker: self.worker,
+            memory: self.memory,
+            host: self.host,
+            preflight: Arc::new(move |p, motion, kinds| preflight.preflight(p, motion, kinds)),
+            resolver: Arc::new(move |request| resolver.resolve(&request.parameters)),
+        }
     }
     pub fn host_account(&self) -> &HostMemoryAccount {
         &self.host
@@ -243,7 +213,7 @@ impl FastH3Pipeline {
         self.resolver.clone()
     }
     pub fn into_service(self, config: VideoServiceConfig) -> Result<VideoService, ServiceError> {
-        VideoService::start_worker(self.worker, config, self.host)
+        self.into_video_pipeline().into_service(config)
     }
     pub async fn run(
         self,
@@ -251,7 +221,9 @@ impl FastH3Pipeline {
         request: VideoGenerationRequest,
         output: VideoOutputPlan,
     ) -> VideoServiceRun {
-        VideoService::run_with_worker(self.worker, config, self.host, request, output).await
+        self.into_video_pipeline()
+            .run(config, request, output)
+            .await
     }
 }
 
@@ -332,7 +304,7 @@ struct State {
 fn stages(
     state: Arc<Mutex<State>>,
     resolver: FastH3OutputSpecResolver,
-) -> FastH3WorkerStages<Device, PreparedRequest, RequestContext> {
+) -> VideoWorkerStages<Device, PreparedRequest, RequestContext, DenoisingStage<Device>> {
     let prepare_state = state.clone();
     let admit_state = state.clone();
     let condition_state = state.clone();
@@ -341,7 +313,10 @@ fn stages(
     let advance_state = state.clone();
     let preflight_state = state.clone();
     let residency_state = state.clone();
-    FastH3WorkerStages {
+    VideoWorkerStages {
+        maximum_batch_size: std::num::NonZeroUsize::new(2).unwrap(),
+        references: super::REFERENCE_LIMITS,
+        compatible: super::worker::compatible,
         prepare: Box::new(move |request| {
             let mut state = lock(&prepare_state)?;
             if request
@@ -632,9 +607,8 @@ fn stages(
             .map_err(rejected_error)?;
             tracing::debug!(later_input_bytes, usage=?state.cuda.host.usage(),
                 "FastH3 retired conditioning input credit at the completed phase");
-            Ok(ConditioningOutcome::Ready(ReadyFastH3Request {
+            Ok(ConditioningOutcome::Ready(ReadyVideoRequest {
                 continuation,
-                parameters: request.parameters.clone(),
                 host,
                 context: RequestContext {
                     domain,

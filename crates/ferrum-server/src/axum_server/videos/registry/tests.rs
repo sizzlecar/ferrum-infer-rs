@@ -1,4 +1,6 @@
 use super::*;
+mod preparation;
+mod publication;
 
 pub(super) struct Directory(pub(super) std::path::PathBuf);
 impl Directory {
@@ -16,16 +18,34 @@ impl Drop for Directory {
 }
 pub(super) fn pending(id: Uuid) -> Snapshot {
     Snapshot {
+        object: None,
         id,
         status: Status::InProgress,
         created_at: chrono::Utc::now().timestamp(),
         finished_at: None,
         seed: 42,
+        presentation: None,
         cancel_requested: false,
         delete_requested: false,
         error: None,
         encoded_bytes: None,
+        url: None,
     }
+}
+pub(super) fn sdk_metadata() -> super::super::sdk::Presentation {
+    super::super::sdk::Presentation::new(
+        "wan",
+        ferrum_output::mp4::VideoAudioSpec {
+            width: 1024,
+            height: 576,
+            frames: 121,
+            fps_numerator: 24,
+            fps_denominator: 1,
+            audio: None,
+        },
+        true,
+        ferrum_engine::video_generation::VideoDurationGeometry::InclusiveEndpoints,
+    )
 }
 fn install_pending(registry: &Registry, id: Uuid, slot: Arc<OwnedSemaphorePermit>) {
     let snapshot = pending(id);
@@ -33,7 +53,9 @@ fn install_pending(registry: &Registry, id: Uuid, slot: Arc<OwnedSemaphorePermit
     registry.state().entries.insert(
         id,
         Entry {
+            publication: Default::default(),
             snapshot,
+            timing: Default::default(),
             cancel: None,
             outcome: None,
             _slot: Some(slot),
@@ -83,7 +105,7 @@ async fn delete_and_shutdown_keep_pending_waiter_and_slot_until_real_terminal() 
 }
 
 #[test]
-fn ingress_reservations_and_readers_share_atomic_shutdown_boundary() {
+fn draining_closes_submissions_before_retiring_download_readers() {
     let directory = Directory::new();
     let registry = directory.registry(1);
     let first = registry.reserve().unwrap();
@@ -94,7 +116,13 @@ fn ingress_reservations_and_readers_share_atomic_shutdown_boundary() {
     let reader = registry.admit_reader(&readers).unwrap();
     assert!(registry.admit_reader(&readers).is_err());
     assert!(registry.close().is_empty());
+    assert!(matches!(
+        registry.reserve(),
+        Err(ServerError::ServiceUnavailable(_))
+    ));
     drop(reader);
+    assert!(registry.admit_reader(&readers).is_ok());
+    registry.close_readers();
     assert_eq!(readers.available_permits(), 1);
     assert!(registry.admit_reader(&readers).is_err());
 }
@@ -147,7 +175,10 @@ fn capacity_and_ttl_evict_only_safe_terminal_records_from_completion_time() {
     assert!(registry.get(long_job).is_some());
     let active = Uuid::new_v4();
     install_pending(&registry, active, registry.reserve().unwrap());
-    registry.prune(&mut registry.state(), finished + 31);
+    {
+        let _writer = registry.persistence();
+        registry.prune(finished + 31);
+    }
     assert!(registry.get(long_job).is_none());
     assert!(registry.get(active).is_some());
     let next = Uuid::new_v4();
@@ -174,7 +205,10 @@ fn panic_owner_stays_charged_through_delete_and_ttl() {
         },
     );
     registry.delete(id).unwrap();
-    registry.prune(&mut registry.state(), i64::MAX);
+    {
+        let _writer = registry.persistence();
+        registry.prune(i64::MAX);
+    }
     assert!(registry.get(id).is_some());
     assert!(registry.reserve().is_err());
     assert_eq!(host.usage().unwrap().allocated_bytes(), 128);
@@ -309,8 +343,8 @@ fn concurrent_completed_outputs_reserve_bytes_and_evict_before_copying() {
 async fn real_mp4_completion_releases_encoder_budget_and_survives_restart() {
     use ferrum_output::{
         mp4::{
-            H264AacFragmentedV1, H264SpeedPreset, Mp4Encoder, Mp4EncoderConfig, Mp4Spool,
-            Mp4SpoolLimits, VideoAudioSpec,
+            AudioTrackSpec, H264AacFragmentedV1, H264SpeedPreset, Mp4Encoder, Mp4EncoderConfig,
+            Mp4Spool, Mp4SpoolLimits, VideoAudioSpec,
         },
         OutputBudget,
     };
@@ -326,8 +360,10 @@ async fn real_mp4_completion_releases_encoder_budget_and_survives_restart() {
         frames: 4,
         fps_numerator: 24,
         fps_denominator: 1,
-        audio_sample_rate: 32000,
-        audio_sample_frames: 5400,
+        audio: Some(AudioTrackSpec {
+            sample_rate: 32000,
+            sample_frames: 5400,
+        }),
     };
     let rgb = host
         .allocate_zeroed(
@@ -378,7 +414,7 @@ async fn real_mp4_completion_releases_encoder_budget_and_survives_restart() {
         .try_admit(output.try_open_session().unwrap(), spec)
         .unwrap()
         .unwrap()
-        .start(rgb, pcm)
+        .start(rgb, Some(pcm))
         .unwrap()
         .wait()
         .await
@@ -392,19 +428,26 @@ async fn real_mp4_completion_releases_encoder_budget_and_survives_restart() {
     let correlation = ferrum_types::RequestCorrelation::new(None);
     let id = correlation.request_id;
     install_pending(&registry, id, registry.reserve().unwrap());
-    let completing = registry.clone();
-    tokio::task::spawn_blocking(move || {
-        completing.complete(
+    let bucket = publication::Bucket::new().await;
+    bucket.hold_put();
+    registry
+        .finish_and_publish(
             id,
             Outcome::Finished(Ok(VideoGenerationResult {
                 correlation,
                 seed: 42,
                 artifact,
             })),
-        );
-    })
-    .await
-    .unwrap();
+            Some(&bucket.storage),
+        )
+        .await;
+    // Completion itself attempted PUT, before any status poll or content read.
+    bucket.wait_for_first_put().await;
+    assert!(registry.publication_slot.try_acquire().is_err());
+    assert!(
+        registry.reserve().is_ok(),
+        "an offline PUT cannot hold the last inference permit"
+    );
     assert_eq!(registry.get(id).unwrap().status, Status::Completed);
     assert_eq!(output.usage().sessions, 0);
     assert_eq!(spool.usage().reserved_bytes, 0);
@@ -412,7 +455,10 @@ async fn real_mp4_completion_releases_encoder_budget_and_survives_restart() {
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
     assert_eq!(registry.slots.available_permits(), 1);
     assert_eq!(registry.retained_bytes(), expected.len() as u64);
-    registry.close();
+    bucket.release_put();
+    for task in registry.close() {
+        task.await.unwrap();
+    }
     registry.clear_retired();
     drop(registry);
     let registry = directory.registry(1);
@@ -424,4 +470,89 @@ async fn real_mp4_completion_releases_encoder_budget_and_survives_restart() {
     assert_eq!(downloaded, expected);
     drop(reader);
     assert_eq!(registry.retained_bytes(), 0);
+}
+
+#[test]
+fn delete_after_an_already_finished_waiter_has_no_cancellation_interval() {
+    let at = Instant::now();
+    let after = at + std::time::Duration::from_millis(9);
+    let mut timing = CancellationTiming {
+        first_delete: Some(after),
+        cancelled_waiter: None,
+    };
+    assert_eq!(timing.elapsed(), None);
+    timing.cancelled_waiter = Some(at);
+    assert_eq!(timing.elapsed(), None);
+    timing.first_delete = Some(at);
+    timing.cancelled_waiter = Some(after);
+    assert_eq!(timing.elapsed(), Some(after.duration_since(at)));
+}
+
+#[test]
+fn cursor_orders_jobs_with_equal_creation_times_in_both_directions() {
+    let directory = Directory::new();
+    let registry = Arc::new(directory.registry(3));
+    let ids = [Uuid::from_u128(3), Uuid::from_u128(1), Uuid::from_u128(2)];
+    for id in ids {
+        install_pending(&registry, id, registry.reserve().unwrap());
+        registry
+            .state()
+            .entries
+            .get_mut(&id)
+            .unwrap()
+            .snapshot
+            .created_at = 1234;
+    }
+    let (page, more) = registry.list(None, false, 2).unwrap();
+    assert!(more);
+    assert_eq!(
+        page.iter().map(|j| j.id).collect::<Vec<_>>(),
+        [ids[0], ids[2]]
+    );
+    let (next, more) = registry.list(Some(ids[2]), false, 2).unwrap();
+    assert!(!more);
+    assert_eq!(next[0].id, ids[1]);
+    let (next, more) = registry.list(Some(ids[2]), true, 2).unwrap();
+    assert!(!more);
+    assert_eq!(next[0].id, ids[0]);
+    assert!(registry.list(Some(Uuid::new_v4()), true, 2).is_err());
+}
+
+#[test]
+fn sdk_presentation_survives_restart_and_legacy_json_keeps_string_error() {
+    use crate::axum_server::videos::sdk::{view, Presentation};
+    use ferrum_engine::video_generation::VideoDurationGeometry;
+    use ferrum_output::mp4::VideoAudioSpec;
+    let directory = Directory::new();
+    let registry = directory.registry(1);
+    let mut job = pending(Uuid::new_v4());
+    job.status = Status::Failed;
+    job.finished_at = Some(job.created_at);
+    job.error = Some("decoder exited".into());
+    job.presentation = Some(Presentation::new(
+        "wan",
+        VideoAudioSpec {
+            width: 1024,
+            height: 576,
+            frames: 121,
+            fps_numerator: 24,
+            fps_denominator: 1,
+            audio: None,
+        },
+        true,
+        VideoDurationGeometry::InclusiveEndpoints,
+    ));
+    registry.store.write(&job).unwrap();
+    drop(registry);
+    let restored = directory.registry(1).get(job.id).unwrap();
+    let wire = view(restored.clone(), true).unwrap();
+    assert_eq!(wire["object"], "video");
+    assert_eq!(wire["status"], "failed");
+    assert_eq!(wire["error"]["message"], "decoder exited");
+    assert_eq!(wire["size"], "1024x576");
+    assert_eq!(wire["seconds"], "5");
+    assert_eq!(wire["model"], "wan");
+    let legacy = view(restored, false).unwrap();
+    assert_eq!(legacy["error"], "decoder exited");
+    assert!(legacy.get("presentation").is_none());
 }

@@ -104,6 +104,13 @@ pub(crate) trait DenoisingGenerator: Send {
         _cancelled: Arc<AtomicBool>,
     ) {
     }
+    /// Retire request-local denoising resources at the final step fence,
+    /// including a Ready request withdrawn before it joined any batch.
+    /// Decode may still use the continuation's final latent. A failed fence
+    /// stops the worker with its original request and native error owners.
+    fn retire_request(&mut self, _request: &mut DenoisingRequest) -> Result<(), GeneratorError> {
+        Ok(())
+    }
     /// Observation only, after the worker has fenced and chosen an actual
     /// exit from denoising. A Ready request may exit with zero committed steps
     /// before joining its first cohort. Opaque pending initialization is not a
@@ -244,6 +251,7 @@ pub(crate) struct Running<R: ServiceRequest, O> {
     pub(crate) complete: bool,
 }
 pub(crate) struct Pending<R: ServiceRequest, O> {
+    admission_recorded: bool,
     pub(crate) job: Queued<R, O>,
     pub(crate) prepared: Option<BatchPreparation>,
     pub(crate) state: Option<DenoisingRequest>,
@@ -253,11 +261,19 @@ pub(crate) struct Pending<R: ServiceRequest, O> {
 impl<R: ServiceRequest, O> Pending<R, O> {
     pub(crate) fn new(job: Queued<R, O>) -> Self {
         Self {
+            admission_recorded: false,
             job,
             prepared: None,
             state: None,
             initialization: None,
             initialization_trace: None,
+        }
+    }
+    fn record_first_admission(&mut self, at: Instant, batch_index: usize, batch_size: usize) {
+        // A temporary capacity failure may return this original owner to the pending queue.
+        if !self.admission_recorded {
+            self.admission_recorded = true;
+            self.job.record_admission(at, batch_index, batch_size);
         }
     }
 }
@@ -299,6 +315,36 @@ fn pending_removed<R: ServiceRequest, O>(shared: &Shared<R, O>, job: &Queued<R, 
     s.preparing_bytes -= job.pending_bytes();
 }
 fn reject_pending_step<R: ServiceRequest, O: Send + 'static>(
+    worker: &mut dyn BatchWorker<Request = R, Output = O>,
+    mut pending: Pending<R, O>,
+    shared: &Shared<R, O>,
+    kind: ServiceErrorKind,
+    message: &str,
+) -> Result<(), BatchError> {
+    if let Some(request) = &mut pending.state {
+        let generator = worker
+            .denoising_generator()
+            .expect("initialized step generator");
+        if let Err(source) = generator.retire_request(request) {
+            pending_removed(shared, &pending.job);
+            reject_job(
+                pending.job,
+                ServiceErrorKind::Generation,
+                "denoising request retirement failed",
+            );
+            return Err(BatchError::Fatal(Box::new(FailedOwners {
+                source,
+                _batch: None,
+                _requests: pending.state.into_iter().collect(),
+                _initializations: pending.initialization.into_iter().collect(),
+            })));
+        }
+    }
+    publish_pending_rejection(worker, pending, shared, kind, message);
+    Ok(())
+}
+
+fn publish_pending_rejection<R: ServiceRequest, O: Send + 'static>(
     worker: &mut dyn BatchWorker<Request = R, Output = O>,
     pending: Pending<R, O>,
     shared: &Shared<R, O>,
@@ -825,6 +871,8 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                         {
                             return Ok(None);
                         }
+                        // Conditioning may run synchronously inside begin_initialization.
+                        candidate.record_first_admission(Instant::now(), 0, 1);
                         candidate.job.trace.initialization_started();
                         let span = candidate
                             .job
@@ -875,7 +923,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                         .unwrap()
                         .try_prepare_batch(&mut members, batch.as_mut())
                 })();
-                match attempt {
+                let rejection = match attempt {
                     Ok(Some(next)) => {
                         // Fresh compiled/device/work grants succeeded; now the
                         // queue entry and exact membership become active together.
@@ -902,6 +950,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                                 .unwrap()
                                 .initialization_cohort_generator()
                                 .is_some();
+                        Ok(())
                     }
                     Ok(None)
                         if candidate.initialization.is_none()
@@ -923,7 +972,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                             } else {
                                 "image request cancelled before joining a step"
                             },
-                        );
+                        )
                     }
                     Ok(None) if running.is_empty() && candidate.state.is_some() => {
                         // There is no runnable cohort to restore, and no generic
@@ -936,7 +985,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                             shared,
                             ServiceErrorKind::QueueFull,
                             "initial denoising cohort cannot obtain native/work capacity",
-                        );
+                        )
                     }
                     Ok(None) => {
                         pending.push_front(candidate);
@@ -985,7 +1034,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                             shared,
                             ServiceErrorKind::QueueFull,
                             &diagnostic,
-                        );
+                        )
                     }
                     Err(BatchError::Fatal(e)) => {
                         pending.push_front(candidate);
@@ -999,8 +1048,17 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                     }
                     Err(e) => {
                         let (kind, message) = super::scheduler::rejection(e)?;
-                        reject_pending_step(worker, candidate, shared, kind, &message);
+                        reject_pending_step(worker, candidate, shared, kind, &message)
                     }
+                };
+                if let Err(error) = rejection {
+                    return Err(fatal(
+                        source(error),
+                        batch,
+                        completion::failure_owners(running, finishing),
+                        pending,
+                        shared,
+                    ));
                 }
             }
             match restore_at_boundary(worker, &mut batch, &mut running, &pending, cohort.as_ref()) {
@@ -1048,12 +1106,24 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                 survivor_forward_due = true;
                 continue;
             }
+            if tracing::enabled!(target: "ferrum_engine::request_retirement", tracing::Level::DEBUG)
+            {
+                for r in &running {
+                    tracing::debug!(target: "ferrum_engine::request_retirement", job_id = %r.job.trace.correlation.request_id, "denoising step entered");
+                }
+            }
             let result = worker.denoising_generator().unwrap().advance_batch(
                 batch.as_mut().unwrap(),
                 &mut running.iter_mut().map(|r| &mut r.state).collect::<Vec<_>>(),
             );
             match result {
                 Ok(flags) if flags.len() == running.len() => {
+                    if tracing::enabled!(target: "ferrum_engine::request_retirement", tracing::Level::DEBUG)
+                    {
+                        for r in &running {
+                            tracing::debug!(target: "ferrum_engine::request_retirement", job_id = %r.job.trace.correlation.request_id, "denoising step returned");
+                        }
+                    }
                     survivor_forward_due = false;
                     auxiliary_survivor_forward_due = false;
                     for (r, complete) in running.iter_mut().zip(flags) {

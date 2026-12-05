@@ -41,14 +41,21 @@ thiserror = { workspace = true }
 
 # HTTP abstractions
 http = "1.0"
+httpdate = "1.0"
 http-body = "1.0"
+reqsign-aws-v4 = "3.3.1"
+reqsign-core = "3.3.2"
 mime = "0.3"
+reqwest = { workspace = true }
+multer = "3"
 
 # Web framework for MVP server implementation
 axum = { version = "0.7", features = ["ws", "multipart"] }
 tower = { version = "0.4", features = ["util"] }
 tower-http = { version = "0.5", features = ["cors", "trace"] }
 hyper = "1.0"
+hyper-util = { version = "0.1", features = ["server", "service", "tokio"] }
+tokio-util = { version = "0.7", features = ["io"] }
 tokio-stream = "0.1"
 
 # Logging and metrics
@@ -69,6 +76,7 @@ uuid = { workspace = true }
 config = { workspace = true }
 
 [dev-dependencies]
+image = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 ferrum-kernels = { workspace = true }
 png = "=0.18.1"
@@ -78,7 +86,6 @@ ferrum-tokenizer = { workspace = true }
 tokenizers = { workspace = true }
 tokio-test = "0.4"
 hyper = "1.0"
-reqwest = { workspace = true }
 tokio-tungstenite = { version = "=0.24.0", default-features = false, features = ["connect"] }
 
 [features]

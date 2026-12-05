@@ -28,6 +28,8 @@ fn leading_batch_managed_gpu_copy_preserves_axes_bits_and_owners() {
     );
     let registry = OperationRuntimeRegistry::new(
         vec![
+            Box::new(nchw_to_plane_rows_bf16_contract().unwrap()),
+            Box::new(plane_rows_to_nchw_bf16_contract().unwrap()),
             Box::new(LeadingBatchBf16Kind::Merge.contract().unwrap()),
             Box::new(LeadingBatchBf16Kind::Split.contract().unwrap()),
             Box::new(LeadingBatchBf16Kind::Merge.view_contract().unwrap()),
@@ -36,6 +38,8 @@ fn leading_batch_managed_gpu_copy_preserves_axes_bits_and_owners() {
         cuda_vnext_tensor_providers(
             &runtime,
             &[
+                CudaTensorOperation::NchwToPlaneRows,
+                CudaTensorOperation::PlaneRowsToNchw,
                 CudaTensorOperation::MergeLeadingBatch,
                 CudaTensorOperation::SplitLeadingBatch,
                 CudaTensorOperation::MergeLeadingBatchView,

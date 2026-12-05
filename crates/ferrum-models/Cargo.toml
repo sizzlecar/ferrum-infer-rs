@@ -11,6 +11,10 @@ readme = "../../README.md"
 name = "w3_qwen35_s1_dump"
 required-features = ["test-support"]
 
+[[example]]
+name = "verify_umt5_hidden"
+required-features = ["cuda"]
+
 [dependencies]
 # Core dependencies - New architecture
 ferrum-types = { workspace = true }
@@ -34,6 +38,7 @@ sha2 = "0.10"
 
 # Tokenization (framework-agnostic)
 tokenizers = { workspace = true }
+sentencepiece-rs = "0.2.2"
 minijinja = { version = "2.20", features = ["json", "preserve_order", "fuel"] }
 minijinja-contrib = { version = "2.20", features = ["pycompat"] }
 
@@ -48,10 +53,16 @@ memmap2 = "0.9"
 ferrum-kernels = { workspace = true }
 ferrum-quantization = { workspace = true }
 half = { workspace = true }
+float8 = { workspace = true }
+rayon = { workspace = true }
 # Deterministic CPU conditioning arithmetic; same small pin as ferrum-kernels.
 libm = "=0.2.15"
 # Bounded managed input-image decoding shared by CLI and HTTP editing.
 png = "=0.18.1"
+image = { workspace = true }
+image-webp = "0.2.4"
+zune-core = "0.5.3"
+zune-jpeg = "0.5.15"
 # CUDA ownership tests inspect the same device allocations as ferrum-kernels.
 cudarc = { version = "0.19", default-features = false, features = ["driver"], optional = true }
 
@@ -92,7 +103,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio-test = "0.4"
 tempfile = "3.8"
 ferrum-testkit = { workspace = true }
-float8 = { workspace = true }
 
 [features]
 default = []
@@ -101,9 +111,12 @@ default = []
 accelerate = ["candle-core/accelerate", "candle-nn/accelerate"]
 metal = ["ferrum-kernels/metal"]
 cuda = ["ferrum-kernels/cuda", "dep:cudarc"]
+cuda-cutlass-spatial-bf16-attention = ["cuda", "ferrum-kernels/cuda-cutlass-spatial-bf16-attention"]
+cuda-layer-norm-f32-affine-bf16-io = ["cuda", "ferrum-kernels/cuda-layer-norm-f32-affine-bf16-io"]
 cuda-cutlass-fp8 = ["cuda", "ferrum-kernels/cuda-cutlass-fp8"]
 cuda-cutlass-nvfp4 = ["cuda", "ferrum-kernels/cuda-cutlass-nvfp4"]
 cuda-sage-vsa-fp4 = ["cuda", "ferrum-kernels/cuda-sage-vsa-fp4"]
+cuda-sage-dense-attention = ["cuda", "ferrum-kernels/cuda-sage-dense-attention"]
 cuda-indexed-causal-attention = ["cuda", "ferrum-kernels/cuda-indexed-causal-attention"]
 cuda-causal-gqa2 = ["cuda-indexed-causal-attention", "ferrum-kernels/cuda-causal-gqa2"]
 cuda-q4-shared-weight-decode = ["cuda", "ferrum-kernels/cuda-q4-shared-weight-decode"]

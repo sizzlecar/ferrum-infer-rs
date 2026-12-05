@@ -7,7 +7,10 @@ use crate::video_generation::{
     VideoFrameRate, VideoGenerationParameters, VideoReference, VideoReferenceLimits,
 };
 use ferrum_output::{
-    mp4::{H264AacFragmentedV1, H264SpeedPreset, Mp4EncoderConfig, Mp4Spool, Mp4SpoolLimits},
+    mp4::{
+        AudioTrackSpec, H264AacFragmentedV1, H264SpeedPreset, Mp4EncoderConfig, Mp4Spool,
+        Mp4SpoolLimits,
+    },
     OutputBudget,
 };
 use ferrum_runtime::{HostMemoryClass, HostMemoryClassLimits, HostMemoryLimits};
@@ -41,12 +44,15 @@ fn spec() -> VideoAudioSpec {
         frames: 1,
         fps_numerator: 24,
         fps_denominator: 1,
-        audio_sample_rate: 32000,
-        audio_sample_frames: 7,
+        audio: Some(AudioTrackSpec {
+            sample_rate: 32000,
+            sample_frames: 7,
+        }),
     }
 }
 fn request(host: &HostMemoryAccount, seed: u64) -> VideoGenerationRequest {
     VideoGenerationRequest {
+        motion_control: None,
         parameters: VideoGenerationParameters {
             prompt: "reference".into(),
             width: 2,
@@ -75,6 +81,7 @@ fn config() -> VideoServiceConfig {
             request_batch_max_wait_ms: 0,
         },
         VideoRequestLimits {
+            supports_motion_control: false,
             maximum_prompt_bytes: 128,
             references: VideoReferenceLimits {
                 minimum_visual: 1,
@@ -88,6 +95,48 @@ fn config() -> VideoServiceConfig {
     )
     .unwrap()
 }
+#[test]
+fn continuation_admission_checks_the_frames_delivered_after_the_overlap() {
+    use crate::video_generation::VideoMotionControl;
+    let host = host();
+    let mut input = request(&host, 3);
+    let mut limits = config().ingress();
+    limits.supports_motion_control = true;
+    input.parameters.num_frames = 9;
+    let eight = VideoAudioSpec {
+        frames: 8,
+        ..spec()
+    };
+    let nine = VideoAudioSpec {
+        frames: 9,
+        ..spec()
+    };
+    input.validate(limits, &host, nine).unwrap();
+    assert!(input.validate(limits, &host, eight).is_err());
+    let control: VideoMotionControl<String> =
+        serde_json::from_str(r#"{"continue_motion":"previous.png","video_frame_offset":81}"#)
+            .unwrap();
+    input.motion_control = Some(
+        control
+            .try_map_anchor(|_| Ok::<_, ()>(input.references[0].bytes().clone()))
+            .unwrap(),
+    );
+    input.validate(limits, &host, eight).unwrap();
+    assert!(input.validate(limits, &host, nine).is_err());
+    assert!(input.validate(config().ingress(), &host, eight).is_err());
+    input.parameters.num_frames = 1;
+    assert!(input
+        .validate(
+            limits,
+            &host,
+            VideoAudioSpec {
+                frames: 0,
+                ..spec()
+            }
+        )
+        .is_err());
+}
+
 fn output_fixture() -> (tempfile::TempDir, Mp4Spool, OutputBudget) {
     let directory = tempfile::tempdir().unwrap();
     let spool = Mp4Spool::create(
@@ -185,10 +234,15 @@ impl BatchWorker for WorkerFixture {
                             .allocate_zeroed(HostMemoryClass::Output, spec().rgb_bytes().unwrap())
                             .unwrap()
                             .freeze(),
-                        self.host
-                            .allocate_zeroed(HostMemoryClass::Output, spec().pcm_bytes().unwrap())
-                            .unwrap()
-                            .freeze(),
+                        Some(
+                            self.host
+                                .allocate_zeroed(
+                                    HostMemoryClass::Output,
+                                    spec().pcm_bytes().unwrap(),
+                                )
+                                .unwrap()
+                                .freeze(),
+                        ),
                         &self.host,
                     )
                     .unwrap()
@@ -250,21 +304,53 @@ async fn video_queue_cancellation_refunds_original_ingress_and_output_admission(
     worker.entered = Some(entered);
     worker.release = Some(released);
     let visits = worker.visits.clone();
-    let service = VideoService::start_worker(Box::new(worker), config(), host.clone()).unwrap();
+    let service =
+        VideoService::start_worker(Box::new(worker), config(), host.clone(), None).unwrap();
+    let attempt = Uuid::new_v4();
+    let invalid_identity = VideoSubmissionIdentity::new(Some(attempt));
+    let invalid_id = invalid_identity.request_id();
+    let mut invalid = request(&host, 0);
+    invalid.parameters.width = 0;
+    let rejected = service
+        .try_submit_with_identity(invalid_identity, invalid, output(&spool, &budget))
+        .err()
+        .expect("invalid input rejected before enqueue");
+    let rejected = rejected.correlation().unwrap();
+    assert_eq!(rejected.request_id, invalid_id);
+    assert_eq!(rejected.client_attempt_id, Some(attempt));
     let active = service
         .try_submit(request(&host, 1), output(&spool, &budget))
         .unwrap();
     boundary.recv_timeout(Duration::from_secs(10)).unwrap();
+    let identity = VideoSubmissionIdentity::new(Some(attempt));
+    let expected_id = identity.request_id();
     let queued = service
-        .try_submit(request(&host, 2), output(&spool, &budget))
+        .try_submit_with_identity(identity, request(&host, 2), output(&spool, &budget))
         .unwrap();
+    assert_eq!(queued.correlation().request_id, expected_id);
+    assert_eq!(queued.correlation().client_attempt_id, Some(attempt));
     let cancel = queued.cancellation_handle();
     let waiter = tokio::spawn(queued.wait());
     cancel.cancel();
+    assert_eq!(service.snapshot().pending_requests, 0);
+    let cancelled = waiter.await.unwrap().unwrap_err();
+    assert!(cancelled.is_cancelled());
+    assert!(matches!(cancelled, VideoJobError::Generation(e)
+        if e.correlation().is_some_and(|c| c.request_id == expected_id)));
+    let observed = service.memory_observation(false).unwrap();
+    assert!(observed.device.is_none());
+    assert_eq!(
+        observed.host.committed_bytes,
+        host.usage().unwrap().committed_bytes()
+    );
+    assert!(observed.host.queue_backing_reserved_bytes > 0);
+    assert!(
+        observed.host.queue_backing_reserved_bytes
+            <= observed.host.input_preprocess.committed_bytes
+    );
     let replacement = service
         .try_submit(request(&host, 3), output(&spool, &budget))
         .unwrap();
-    assert!(waiter.await.unwrap().unwrap_err().is_cancelled());
     release.send(()).unwrap();
     assert!(matches!(
         active.wait().await,
@@ -289,7 +375,8 @@ async fn cancellation_after_raw_publication_prevents_codec_start_and_releases_ra
     let (finished, published) = mpsc::channel();
     let mut worker = worker(&host);
     worker.completed = Some(Arc::new(Completed(finished)));
-    let service = VideoService::start_worker(Box::new(worker), config(), host.clone()).unwrap();
+    let service =
+        VideoService::start_worker(Box::new(worker), config(), host.clone(), None).unwrap();
     let job = service
         .try_submit(request(&host, 1), output(&spool, &budget))
         .unwrap();
@@ -320,6 +407,7 @@ async fn finite_video_run_uses_original_worker_and_retains_original_failure() {
         Box::new(worker),
         config(),
         host.clone(),
+        None,
         request(&host, 11),
         output(&spool, &budget),
     )
@@ -352,13 +440,20 @@ fn raw_result_rejects_foreign_host_wrong_class_and_same_extent_wrong_geometry() 
         .allocate_zeroed(HostMemoryClass::Output, spec().pcm_bytes().unwrap())
         .unwrap()
         .freeze();
-    assert!(RawVideoOutput::new(spec(), rgb.clone(), pcm.clone(), &other).is_err());
+    assert!(RawVideoOutput::new(spec(), rgb.clone(), Some(pcm.clone()), &other).is_err());
     let input_class = host
         .allocate_zeroed(HostMemoryClass::InputPreprocess, rgb.len())
         .unwrap()
         .freeze();
-    assert!(RawVideoOutput::new(spec(), input_class, pcm.clone(), &host).is_err());
-    let raw = RawVideoOutput::new(spec(), rgb, pcm, &host).unwrap();
+    assert!(RawVideoOutput::new(spec(), input_class, Some(pcm.clone()), &host).is_err());
+    let silent = VideoAudioSpec {
+        audio: None,
+        ..spec()
+    };
+    assert!(RawVideoOutput::new(silent, rgb.clone(), Some(pcm.clone()), &host).is_err());
+    assert!(RawVideoOutput::new(spec(), rgb.clone(), None, &host).is_err());
+    RawVideoOutput::new(silent, rgb.clone(), None, &host).unwrap();
+    let raw = RawVideoOutput::new(spec(), rgb, Some(pcm), &host).unwrap();
     let mut mismatched = spec();
     mismatched.fps_numerator = 25;
     assert!(raw.validate(&host, mismatched).is_err());

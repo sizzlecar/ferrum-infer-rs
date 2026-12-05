@@ -11,6 +11,25 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn resident_bytes(status: &str, pid: u32, root_pid: u32) -> io::Result<u64> {
+    if let Some(rss) = proc_memory_bytes(status, "VmRSS:")? {
+        return Ok(rss);
+    }
+    let field = |name: &str| status.lines().find_map(|line| line.strip_prefix(name));
+    let state = field("State:")
+        .and_then(|value| value.split_whitespace().next())
+        .unwrap_or("unknown");
+    let threads = field("Threads:").map(str::trim).unwrap_or("unknown");
+    // A single-threaded zombie has dropped its address space. A zombie
+    // group leader can still have live threads sharing an address space.
+    if pid != root_pid && state == "Z" && threads == "1" {
+        return Ok(0);
+    }
+    Err(invalid(&format!(
+        "VmRSS is unavailable for PID {pid} (state {state}, threads {threads})"
+    )))
+}
+
 struct Budget {
     bytes: usize,
     nodes: usize,
@@ -147,8 +166,7 @@ impl ProcessSampler {
                     return Err(invalid("PID changed before RSS read"));
                 }
                 let status = budget.read(&self.root.join(pid.to_string()).join("status"))?;
-                let rss = proc_memory_bytes(&status, "VmRSS:")?
-                    .ok_or_else(|| invalid("VmRSS is unavailable"))?;
+                let rss = resident_bytes(&status, pid, self.pid)?;
                 if self.identity_at(pid, &mut budget)?.0 != *identity {
                     return Err(invalid("PID changed during RSS read"));
                 }
@@ -236,5 +254,30 @@ mod tests {
         config.maximum_processes = 16;
         config.maximum_proc_input_bytes = 1;
         assert!(sampler.sample(&config).is_err());
+    }
+
+    #[test]
+    fn tree_accounts_for_an_exited_child_that_is_waiting_to_be_reaped() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        process(root, 42, 1, 100, 3, "43");
+        process(root, 43, 42, 200, 5, "");
+        let config = ProcessSamplingConfig::default();
+        let mut sampler = ProcessSampler::new(root.into(), 42);
+        let child = root.join("43/status");
+        let zombie = "State:\tZ (zombie)\nThreads:\t1\n";
+        fs::write(&child, zombie).unwrap();
+        assert_eq!(sampler.sample(&config).unwrap(), 3 * 1024);
+        for status in [
+            "State:\tZ (zombie)\nThreads:\t2\n",
+            "State:\tZ (zombie)\n",
+            "State:\tR (running)\nThreads:\t1\n",
+        ] {
+            fs::write(&child, status).unwrap();
+            assert!(sampler.sample(&config).unwrap_err().contains("PID 43"));
+        }
+        fs::write(&child, zombie).unwrap();
+        fs::write(root.join("42/status"), zombie).unwrap();
+        assert!(sampler.sample(&config).unwrap_err().contains("PID 42"));
     }
 }
