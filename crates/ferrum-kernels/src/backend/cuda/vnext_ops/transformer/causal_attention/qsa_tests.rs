@@ -29,6 +29,32 @@ fn qsa_admits_only_complete_history_within_the_indexer_budget() {
 }
 
 #[test]
+fn indexed_qsa_dispatches_the_mask_reader_for_prefill_and_decode() {
+    let mut attrs = attributes(4096, 2048);
+    for (name, value) in [("indexer_compress_ratio", 4), ("indexer_mask_words", 32)] {
+        attrs.insert(
+            AttributeId::new(name).unwrap(),
+            SemanticValue::Unsigned(value),
+        );
+    }
+    let shape =
+        CausalAttentionShape::from_attributes_for(&attrs, CausalAttentionSemantics::QsaIndexed)
+            .unwrap();
+    for active in [1, 12] {
+        assert_eq!(
+            CausalAttentionKernelPath::select(
+                AttentionExecutionPolicy::Portable,
+                shape,
+                active,
+                2500
+            )
+            .unwrap(),
+            CausalAttentionKernelPath::VllmAddressedFallback
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires an actual CUDA device"]
 fn qsa_bf16_prepare_uses_unit_offset_norm_and_preserves_gate_head_stride() {
     check_qsa_prepare(None);
