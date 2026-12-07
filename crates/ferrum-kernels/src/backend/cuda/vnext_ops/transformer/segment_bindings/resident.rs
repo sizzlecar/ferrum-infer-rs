@@ -34,8 +34,8 @@ pub(crate) fn compile(
         }
         match &recipe.dynamic {
             DynamicRecipe::PlanDependencies => (),
-            DynamicRecipe::GatedDelta(recipe) => {
-                super::super::attention::segment_bindings::write_physical_program(
+            DynamicRecipe::StateAddresses(recipe) => {
+                super::state_addresses::write_physical_program(
                     &node,
                     recipe,
                     &mut owners,

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 mod physical;
 mod resident;
+pub(super) mod state_addresses;
 pub(crate) use physical::encode_program as encode_physical_program;
 pub(in crate::backend::cuda::vnext_ops) use physical::{
     resident_sequence_capacity_window as resident_capacity_program_window,
@@ -33,7 +34,7 @@ pub(in crate::backend::cuda::vnext_ops) struct ValidationRecipe {
 #[derive(Clone)]
 pub(in crate::backend::cuda::vnext_ops) enum DynamicRecipe {
     PlanDependencies,
-    GatedDelta(super::attention::segment_bindings::GatedDeltaRecipe),
+    StateAddresses(state_addresses::StateAddressRecipe),
     Causal(super::causal_attention::segment_bindings::CausalRecipe),
 }
 
@@ -75,7 +76,7 @@ pub(crate) fn compile_program(
         }
         match &recipe.dynamic {
             DynamicRecipe::PlanDependencies => (),
-            DynamicRecipe::GatedDelta(_) => has_bindings = true,
+            DynamicRecipe::StateAddresses(_) => has_bindings = true,
             DynamicRecipe::Causal(recipe) if recipe.supports_program() => has_bindings = true,
             DynamicRecipe::Causal(_) => return Ok(None),
         }
@@ -123,12 +124,9 @@ pub(crate) fn encode_program(
         }
         match &recipe.dynamic {
             DynamicRecipe::PlanDependencies => Ok(()),
-            DynamicRecipe::GatedDelta(recipe) => super::attention::segment_bindings::write_program(
-                &node,
-                recipe,
-                &mut owners,
-                &mut sink,
-            ),
+            DynamicRecipe::StateAddresses(recipe) => {
+                state_addresses::write_program(&node, recipe, &mut owners, &mut sink)
+            }
             DynamicRecipe::Causal(recipe) => {
                 super::causal_attention::segment_bindings::write_program(
                     &node,
@@ -388,9 +386,8 @@ pub(crate) fn encode(
             .ok_or_else(|| CudaDeviceRuntimeError::contract("CUDA segment recipe disappeared"))?;
         let pending = match &recipe.dynamic {
             DynamicRecipe::PlanDependencies => Ok(None),
-            DynamicRecipe::GatedDelta(recipe) => {
-                super::attention::segment_bindings::prepare_indexed(&node, recipe, &mut owners)
-                    .map(Some)
+            DynamicRecipe::StateAddresses(recipe) => {
+                state_addresses::prepare_indexed(&node, recipe, &mut owners).map(Some)
             }
             DynamicRecipe::Causal(recipe) => {
                 super::causal_attention::segment_bindings::prepare_indexed(
@@ -449,9 +446,7 @@ fn encode_legacy(
             .expect("all CUDA segment declaration types were checked");
         let mut bindings = match &recipe.dynamic {
             DynamicRecipe::PlanDependencies => Ok(EncodedReusableExecutionBindings::empty()),
-            DynamicRecipe::GatedDelta(recipe) => {
-                super::attention::segment_bindings::encode(&node, recipe)
-            }
+            DynamicRecipe::StateAddresses(recipe) => state_addresses::encode(&node, recipe),
             DynamicRecipe::Causal(recipe) => {
                 super::causal_attention::segment_bindings::encode(&node, recipe)
             }

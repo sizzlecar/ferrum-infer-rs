@@ -92,33 +92,57 @@ impl OperationResourceEstimator for CudaVisualRowSelectF16Provider {
 impl OperationProvider<CudaDeviceRuntime> for CudaVisualRowSelectF16Provider {
     fn reusable_execution_topology(
         &self,
-        _: ReusableExecutionTopologyRequest<'_>,
+        request: ReusableExecutionTopologyRequest<'_>,
     ) -> Result<ReusableExecutionTopology, VNextError> {
-        Ok(ReusableExecutionTopology::EagerBoundary)
+        if request
+            .work_shape()
+            .participant_token_ranges()
+            .iter()
+            .any(|span| span.immediate_tokens() != 1)
+        {
+            return Ok(ReusableExecutionTopology::EagerBoundary);
+        }
+        for (role, ordinal) in PORTS {
+            if !request.binding_uses_packed_batch_coordinates(role, ordinal)? {
+                return Ok(ReusableExecutionTopology::EagerBoundary);
+            }
+        }
+        static_contiguous_reusable_topology(&request, 3, &[])
     }
     fn encode_selected(
         &self,
         invocation: BatchedOperationInvocation<'_, CudaDeviceBuffer>,
     ) -> Result<EncodedDeviceOperation<CudaDeviceCommand>, OperationFailure> {
         let identity = invocation.participants()[0].identity().clone();
-        encode(&self.function, &invocation, self.element_type)
-            .map(EncodedDeviceOperation::compute)
-            .map_err(|e| provider_failure(identity, "cuda.row_select.f16.encode", e))
+        encode(
+            &self.function,
+            &invocation,
+            self.element_type,
+            &self.descriptor,
+        )
+        .map(EncodedDeviceOperation::compute)
+        .map_err(|e| provider_failure(identity, "cuda.row_select.f16.encode", e))
     }
 }
+const PORTS: [(ResolvedValueRole, u32); 4] = [
+    (ResolvedValueRole::Input, 0),
+    (ResolvedValueRole::Input, 1),
+    (ResolvedValueRole::Input, 2),
+    (ResolvedValueRole::Output, 0),
+];
+
 fn encode(
     function: &CudaFunction,
     invocation: &BatchedOperationInvocation<'_, CudaDeviceBuffer>,
     element_type: ElementType,
+    descriptor: &OperationProviderDescriptor,
 ) -> Result<CudaDeviceCommand, String> {
-    ensure_invocation(
-        invocation,
-        if element_type == ElementType::Bf16 {
-            ferrum_runtime::ROW_SELECT_BF16_OPERATION_ID
-        } else {
-            OP
-        },
-    )?;
+    let operation = if element_type == ElementType::Bf16 {
+        ferrum_runtime::ROW_SELECT_BF16_OPERATION_ID
+    } else {
+        OP
+    };
+    ensure_invocation(invocation, operation)?;
     let mut regions = Vec::new();
     let mut launches = Vec::new();
     let first = &invocation.participants()[0];
@@ -126,91 +150,119 @@ fn encode(
     if columns == 0 {
         return Err("visual row selection requires a positive hidden width".into());
     }
+    let packed = PORTS.map(|(role, ordinal)| token_binding_is_packed(invocation, role, ordinal));
+    let [p0, p1, p2, p3] = packed;
+    let packed = [p0?, p1?, p2?, p3?];
+    let batched = packed.iter().all(|&v| v);
+    let mut key = CudaCommandReplayKeyBuilder::new(
+        descriptor.provider_implementation_fingerprint(),
+        operation,
+    )
+    .u64(columns)
+    .boolean(batched);
+    let rows = invocation.work_shape().immediate_tokens();
     for (index, participant) in invocation.participants().iter().enumerate() {
         if participant.attributes() != first.attributes() {
             return Err("visual row-selection attributes differ".into());
         }
-        let range = invocation
-            .participant_token_ranges()
-            .get(index)
-            .ok_or("visual row selection lacks actual token spans")?;
-        let source = range.source_token_range();
-        let tokens = range.immediate_tokens();
-        let bytes = tokens
+        if batched && index != 0 {
+            continue;
+        }
+        let range = &invocation.participant_token_ranges()[index];
+        let tokens = if batched {
+            rows
+        } else {
+            range.immediate_tokens()
+        };
+        let elements = tokens
             .checked_mul(columns)
-            .and_then(|n| n.checked_mul(2))
+            .ok_or("visual row-selection size overflows")?;
+        let bytes = elements
+            .checked_mul(2)
             .ok_or("visual row-selection extent overflows")?;
         let base = regions.len();
-        for (role, ordinal, dtype, expected) in [
-            (ResolvedValueRole::Input, 0, element_type, bytes),
-            (ResolvedValueRole::Input, 1, element_type, bytes),
-            (ResolvedValueRole::Input, 2, ElementType::U8, tokens),
-            (ResolvedValueRole::Output, 0, element_type, bytes),
-        ] {
-            let packed = super::token_binding_is_packed(invocation, role, ordinal)?;
-            let start = if packed {
-                range.immediate_token_range().start
+        for (port, &(role, ordinal)) in PORTS.iter().enumerate() {
+            let (dtype, expected) = if port == 2 {
+                (ElementType::U8, tokens)
             } else {
-                source.start
+                (element_type, bytes)
             };
-            let region = contiguous_token_region(
-                participant,
-                binding(participant.bindings(), role, ordinal)?,
-                dtype,
-                start,
-                tokens,
-            )?;
+            let region = if batched {
+                shared_token_region(invocation, role, ordinal, dtype, tokens)?
+            } else {
+                let start = if packed[port] {
+                    range.immediate_token_range().start
+                } else {
+                    range.source_token_range().start
+                };
+                contiguous_token_region(
+                    participant,
+                    binding(participant.bindings(), role, ordinal)?,
+                    dtype,
+                    start,
+                    tokens,
+                )?
+            };
             if region.length_bytes() != expected {
                 return Err("visual row-selection physical extent differs from token work".into());
             }
             regions.push(region);
         }
-        let elements = tokens
-            .checked_mul(columns)
-            .ok_or("visual row-selection size overflows")?;
         let grid = checked_u32(
             elements.div_ceil(u64::from(THREADS_PER_BLOCK)),
             "visual row-selection grid",
         )?;
         launches.push((base, elements, grid));
+        key = key.u64(elements);
     }
     let function = function.clone();
-    let participants = checked_u32(launches.len() as u64, "visual row-selection participants")?;
+    let participants = checked_u32(
+        invocation.participants().len() as u64,
+        "visual row-selection participants",
+    )?;
     let tokens = invocation.work_shape().immediate_tokens();
-    CudaDeviceCommand::operation(KERNEL, regions, move |stream, regions| {
-        for &(base, elements, grid) in &launches {
-            let pointers = [
-                regions[base].device_ptr(),
-                regions[base + 1].device_ptr(),
-                regions[base + 2].device_ptr(),
-                regions[base + 3].device_ptr(),
-            ];
-            let mut launch = stream.launch_builder(&function);
-            for p in &pointers {
-                launch.arg(p);
+    let dispatches = launches.len() as u64;
+    CudaDeviceCommand::replayable_operation(
+        operation,
+        regions,
+        key.finish(),
+        move |stream, regions| {
+            for &(base, elements, grid) in &launches {
+                let pointers = [
+                    regions[base].device_ptr(),
+                    regions[base + 1].device_ptr(),
+                    regions[base + 2].device_ptr(),
+                    regions[base + 3].device_ptr(),
+                ];
+                let mut launch = stream.launch_builder(&function);
+                for p in &pointers {
+                    launch.arg(p);
+                }
+                launch.arg(&elements).arg(&columns);
+                unsafe {
+                    launch.launch(LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (THREADS_PER_BLOCK, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(|e| CudaDeviceRuntimeError::driver("visual row-selection launch", e))?;
             }
-            launch.arg(&elements).arg(&columns);
-            unsafe {
-                launch.launch(LaunchConfig {
-                    grid_dim: (grid, 1, 1),
-                    block_dim: (THREADS_PER_BLOCK, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map_err(|e| CudaDeviceRuntimeError::driver("visual row-selection launch", e))?;
-        }
-        Ok(())
-    })
+            Ok(())
+        },
+    )
     .and_then(|command| {
         command.with_work_attribution(
             if participants == 1 {
                 DeviceBatchingForm::Scalar
+            } else if batched {
+                DeviceBatchingForm::Packed
             } else {
                 DeviceBatchingForm::ParticipantLoop
             },
             participants,
             tokens,
-            u64::from(participants),
+            dispatches,
             0,
         )
     })

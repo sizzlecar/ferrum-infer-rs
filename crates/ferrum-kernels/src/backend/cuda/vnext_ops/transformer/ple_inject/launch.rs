@@ -110,6 +110,7 @@ pub(super) fn batch(
     g: Geometry,
     total: i32,
     packed: bool,
+    indirect: bool,
     seqs: &[Sequence],
 ) -> Result<(), CudaDeviceRuntimeError> {
     let scratch = Scratch::new(&b[6], total, g)?;
@@ -127,6 +128,28 @@ pub(super) fn batch(
         )?;
     }
     let weight = b[5].device_ptr();
+    if indirect {
+        let residual = b[7].device_ptr();
+        let output = b[9].device_ptr();
+        let states = b[10].device_ptr();
+        let count = total as u64 * g.hyper as u64;
+        let mut decode = stream.launch_builder(&k.decode);
+        decode
+            .arg(&residual)
+            .arg(&scratch.keys)
+            .arg(&scratch.normed)
+            .arg(&weight)
+            .arg(&states)
+            .arg(&output)
+            .arg(&g.hyper)
+            .arg(&g.taps)
+            .arg(&g.dilation)
+            .arg(&g.history)
+            .arg(&count);
+        unsafe { decode.launch(grid(count.div_ceil(u64::from(THREADS)))?) }
+            .map_err(|e| CudaDeviceRuntimeError::driver("PLE packed decode history", e))?;
+        return Ok(());
+    }
     for seq in seqs {
         let s = scratch.at(seq.offset, g);
         let x = b[seq.region].device_ptr();

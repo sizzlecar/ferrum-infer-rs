@@ -41,8 +41,8 @@ pub(crate) fn encode_program(
         }
         match &recipe.dynamic {
             DynamicRecipe::PlanDependencies => Ok(()),
-            DynamicRecipe::GatedDelta(recipe) => {
-                super::super::attention::segment_bindings::write_physical_program(
+            DynamicRecipe::StateAddresses(recipe) => {
+                super::state_addresses::write_physical_program(
                     &node,
                     recipe,
                     &mut owners,

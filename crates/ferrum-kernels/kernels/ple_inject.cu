@@ -94,3 +94,27 @@ extern "C" __global__ void ple_commit(const bf16* normalized, bf16* state, int h
         channel[j] = position < 0 ? channel[history + position] : normalized[(uint64_t)position * hyper+c];
     }
 }
+
+// Each row belongs to a different sequence. One lane reads, then advances,
+// one channel of that sequence's history. The binding table is renewed per wave.
+extern "C" __global__ void ple_decode(const bf16* residual, const bf16* gated,
+                                      const bf16* normalized, const bf16* weight,
+                                      bf16* const* histories, bf16* output, int hyper,
+                                      int taps, int dilation, int history, uint64_t count) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const uint64_t c = i % hyper;
+    bf16* channel = histories[i / hyper] + c * history;
+    const bf16 current = normalized[i];
+    float sum = 0;
+    for (int k = 0; k < taps; ++k) {
+        const bf16 x = k == taps - 1 ? current : channel[(uint64_t)k * dilation];
+        sum += read_bf16(x) * read_bf16(weight[c * taps + k]);
+    }
+    sum = rn_bf16(sum);
+    const float activation = rn_bf16(sum / (1.f + expf(-sum)));
+    const float update = rn_bf16(activation + read_bf16(gated[i]));
+    output[i] = __float2bfloat16_rn(read_bf16(residual[i]) + update);
+    for (int j = 1; j < history; ++j) channel[j - 1] = channel[j];
+    channel[history - 1] = current;
+}

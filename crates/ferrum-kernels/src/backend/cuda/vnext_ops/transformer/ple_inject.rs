@@ -1,13 +1,25 @@
 //! BF16 lexical projection and stateful per-sequence residual injection.
 use super::*;
+use ferrum_runtime::{
+    DeviceReusableExecutionTopologyFingerprint, EncodedReusableExecutionBindings,
+    SegmentBindingDeclaration,
+};
 use ferrum_runtime::{PLE_INJECT_BF16_CAPABILITY_ID, PLE_INJECT_BF16_OPERATION_ID};
+use sha2::{Digest, Sha256};
 mod launch;
+#[cfg(test)]
+mod tests;
+
+const STATE_PORT: u32 = 8;
+const STATE_BINDINGS: &str = "vnext_ple_history_bindings";
+const ADDRESS_BYTES: u64 = size_of::<u64>() as u64;
 
 #[derive(Clone)]
 struct Kernels {
     gate: CudaFunction,
     convolve: CudaFunction,
     commit: CudaFunction,
+    decode: CudaFunction,
 }
 
 pub(in crate::backend::cuda::vnext_ops) struct Provider {
@@ -106,6 +118,7 @@ impl Provider {
             implementation_fingerprint(&[
                 include_bytes!("ple_inject.rs"),
                 include_bytes!("ple_inject/launch.rs"),
+                include_bytes!("segment_bindings/state_addresses.rs"),
                 crate::ptx::PLE_INJECT.as_bytes(),
             ]),
         )?;
@@ -124,16 +137,24 @@ impl Provider {
                 gate: fun("ple_gate")?,
                 convolve: fun("ple_convolve")?,
                 commit: fun("ple_commit")?,
+                decode: fun("ple_decode")?,
             },
         })
     }
 
     fn encode(
         &self,
-        invocation: BatchedOperationInvocation<'_, CudaDeviceBuffer>,
-    ) -> Result<CudaDeviceCommand, String> {
+        invocation: &BatchedOperationInvocation<'_, CudaDeviceBuffer>,
+        declare: bool,
+    ) -> Result<
+        (
+            EncodedDeviceOperation<CudaDeviceCommand>,
+            Option<SegmentBindingDeclaration>,
+        ),
+        String,
+    > {
         use ResolvedValueRole::{Input, Output};
-        ensure_invocation(&invocation, PLE_INJECT_BF16_OPERATION_ID)?;
+        ensure_invocation(invocation, PLE_INJECT_BF16_OPERATION_ID)?;
         let first = &invocation.participants()[0];
         let g = Geometry::resolve(first.attributes(), first.bindings())?;
         let tokens = invocation.work_shape().immediate_tokens();
@@ -147,12 +168,12 @@ impl Provider {
             .checked_mul(tokens)
             .ok_or("PLE scratch overflows")?;
         let mut regions = (2..=7)
-            .map(|i| shared_full_region(&invocation, Input, i, ElementType::Bf16))
+            .map(|i| shared_full_region(invocation, Input, i, ElementType::Bf16))
             .collect::<Result<Vec<_>, _>>()?;
-        regions.push(shared_scratch_region(&invocation, bytes)?);
+        regions.push(shared_scratch_region(invocation, bytes)?);
         let coordinates = [(Input, 0), (Input, 1), (Output, 0)];
         let packed =
-            coordinates.map(|(role, ordinal)| token_binding_is_packed(&invocation, role, ordinal));
+            coordinates.map(|(role, ordinal)| token_binding_is_packed(invocation, role, ordinal));
         let [pr, pe, po] = packed;
         let packed = [pr?, pe?, po?];
         // Both GEMMs can operate on the whole batch whenever their operands
@@ -161,7 +182,7 @@ impl Provider {
         if batched {
             for i in 0..=1 {
                 regions.push(shared_token_region(
-                    &invocation,
+                    invocation,
                     Input,
                     i,
                     ElementType::Bf16,
@@ -169,6 +190,33 @@ impl Provider {
                 )?);
             }
         }
+        // Every row has one owner. Only this decode form captures a pointer table;
+        // chunked convolution below keeps its original per-sequence commit order.
+        let indirect = packed.iter().all(|&v| v)
+            && invocation.program_binding().is_some()
+            && invocation
+                .participant_token_ranges()
+                .iter()
+                .all(|r| r.immediate_tokens() == 1);
+        if indirect {
+            regions.push(shared_token_region(
+                invocation,
+                Output,
+                0,
+                ElementType::Bf16,
+                tokens,
+            )?);
+            regions.push(shared_binding_region(
+                invocation,
+                u64::from(count) * ADDRESS_BYTES,
+            )?);
+        }
+        // A compiled slot always has exactly one patch, including eager mixed
+        // prefills that run the sequence-local convolution and commit kernels.
+        let patch = invocation
+            .program_binding()
+            .map(|_| state_patch(invocation))
+            .transpose()?;
         let mut seqs = Vec::with_capacity(count as usize);
         let mut key = CudaCommandReplayKeyBuilder::new(
             self.descriptor.provider_implementation_fingerprint(),
@@ -182,7 +230,8 @@ impl Provider {
         .i32(g.history)
         .i32(g.dilation)
         .f32(g.eps)
-        .boolean(batched);
+        .boolean(batched)
+        .boolean(indirect);
         let mut cursor = 0;
         for (p, range) in invocation
             .participants()
@@ -197,25 +246,27 @@ impl Provider {
                 return Err("PLE received a noncanonical immediate token range".into());
             }
             let start = regions.len();
-            for (i, &(role, ordinal)) in coordinates.iter().enumerate() {
-                let offset = if packed[i] {
-                    cursor
-                } else {
-                    range.source_token_range().start
-                };
-                regions.push(contiguous_token_region(
+            if !indirect {
+                for (i, &(role, ordinal)) in coordinates.iter().enumerate() {
+                    let offset = if packed[i] {
+                        cursor
+                    } else {
+                        range.source_token_range().start
+                    };
+                    regions.push(contiguous_token_region(
+                        p,
+                        binding(p.bindings(), role, ordinal)?,
+                        ElementType::Bf16,
+                        offset,
+                        rows,
+                    )?);
+                }
+                regions.push(contiguous_region(
                     p,
-                    binding(p.bindings(), role, ordinal)?,
+                    binding(p.bindings(), Input, 8)?,
                     ElementType::Bf16,
-                    offset,
-                    rows,
                 )?);
             }
-            regions.push(contiguous_region(
-                p,
-                binding(p.bindings(), Input, 8)?,
-                ElementType::Bf16,
-            )?);
             seqs.push(Sequence {
                 region: start,
                 offset: cursor,
@@ -230,17 +281,31 @@ impl Provider {
             return Err("PLE participant token ranges incomplete".into());
         }
         let kernels = self.kernels.clone();
-        let dispatches = if batched {
+        let dispatches = if indirect {
+            4
+        } else if batched {
             3 + 2 * u64::from(count)
         } else {
             5 * u64::from(count)
+        };
+        let declaration = if indirect && declare {
+            segment_bindings::state_addresses::declare(
+                invocation,
+                STATE_BINDINGS,
+                &[(STATE_PORT, ElementType::Bf16, 2)],
+                vec![],
+            )?
+        } else {
+            None
         };
         CudaDeviceCommand::replayable_operation_with_blas(
             PLE_INJECT_BF16_OPERATION_ID,
             regions,
             key.finish(),
             move |stream, blas, buffers| {
-                launch::batch(&kernels, stream, blas, buffers, g, total, batched, &seqs)
+                launch::batch(
+                    &kernels, stream, blas, buffers, g, total, batched, indirect, &seqs,
+                )
             },
         )
         .and_then(|c| {
@@ -256,8 +321,58 @@ impl Provider {
                 0,
             )
         })
+        .map(|compute| {
+            let operation = EncodedDeviceOperation::compute(compute);
+            let operation = match patch {
+                Some(command) => operation.with_program_binding(command),
+                None => operation,
+            };
+            (operation, declaration)
+        })
         .map_err(|e| e.to_string())
     }
+}
+
+fn state_patch(
+    invocation: &BatchedOperationInvocation<'_, CudaDeviceBuffer>,
+) -> Result<CudaDeviceCommand, String> {
+    let slot = invocation
+        .program_binding()
+        .ok_or("PLE history requires a compiled binding slot")?
+        .clone();
+    let count = checked_u32(
+        invocation.participants().len() as u64,
+        "PLE history participants",
+    )?;
+    let destination = shared_binding_region(invocation, u64::from(count) * ADDRESS_BYTES)?;
+    let mut states = Vec::with_capacity(count as usize);
+    let mut writes = Vec::with_capacity(count as usize);
+    for (index, p) in invocation.participants().iter().enumerate() {
+        let state = contiguous_region(
+            p,
+            binding(p.bindings(), ResolvedValueRole::Input, STATE_PORT)?,
+            ElementType::Bf16,
+        )?;
+        writes.push(
+            CudaProgramBindingWrite::new(
+                index as u64 * ADDRESS_BYTES,
+                state.device_ptr().to_le_bytes().into(),
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        states.push(state);
+    }
+    CudaDeviceCommand::program_binding_patch(STATE_BINDINGS, slot, destination, writes, states)
+        .and_then(|c| {
+            c.with_work_attribution(
+                DeviceBatchingForm::ParticipantLoop,
+                count,
+                invocation.work_shape().immediate_tokens(),
+                0,
+                u64::from(count),
+            )
+        })
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Copy)]
@@ -284,11 +399,17 @@ impl OperationResourceEstimator for Provider {
             ProviderWorkspaceReusePolicy::OverwriteBeforeRead,
             DynamicStorageRequirement::contiguous(),
         )?;
-        Ok(estimate(
-            &self.descriptor,
-            r.input_fingerprint(),
-            Some(scratch),
-        ))
+        let state_addresses = ProviderWorkspaceRequirement::from_formula(
+            ProviderWorkspaceSizeFormula::actual_sequences(ADDRESS_BYTES)?,
+            VALUE_ALIGNMENT_BYTES,
+            ProviderWorkspaceScope::Invocation,
+            ProviderWorkspaceReusePolicy::OverwriteBeforeRead,
+            DynamicStorageRequirement::contiguous(),
+        )?;
+        Ok(
+            estimate(&self.descriptor, r.input_fingerprint(), Some(scratch))
+                .with_binding(state_addresses),
+        )
     }
 }
 
@@ -297,28 +418,83 @@ impl OperationProvider<CudaDeviceRuntime> for Provider {
         &self,
         r: ReusableExecutionTopologyRequest<'_>,
     ) -> Result<ReusableExecutionTopology, VNextError> {
+        use ResolvedValueRole::{Input, Output};
+        for (role, ordinal) in [(Input, 0), (Input, 1), (Output, 0)] {
+            if !r.binding_uses_packed_batch_coordinates(role, ordinal)? {
+                return Ok(ReusableExecutionTopology::EagerBoundary);
+            }
+        }
+        let spans = r.work_shape().participant_token_ranges();
+        if spans.iter().any(|r| r.immediate_tokens() != 1) {
+            return Ok(ReusableExecutionTopology::EagerBoundary);
+        }
         let addresses = r
             .bindings()
             .iter()
-            .map(|v| ReusableExecutionValueAddress::captured(v.role(), v.ordinal()))
+            .map(|v| {
+                if (v.role(), v.ordinal()) == (Input, STATE_PORT) {
+                    ReusableExecutionValueAddress::program_binding(Input, STATE_PORT)
+                } else {
+                    ReusableExecutionValueAddress::captured(v.role(), v.ordinal())
+                }
+            })
             .collect::<Vec<_>>();
-        Ok(
-            if r.reusable_address_scope(&addresses, &[ReusableExecutionWorkspaceAddress::Scratch])?
-                .is_some()
-            {
-                ReusableExecutionTopology::Static
-            } else {
-                ReusableExecutionTopology::EagerBoundary
-            },
-        )
+        if r.reusable_address_scope(
+            &addresses,
+            &[
+                ReusableExecutionWorkspaceAddress::Scratch,
+                ReusableExecutionWorkspaceAddress::Binding,
+            ],
+        )?
+        .is_none()
+        {
+            return Ok(ReusableExecutionTopology::EagerBoundary);
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"ferrum.cuda.ple.single-token-history.v1");
+        hash.update((spans.len() as u64).to_le_bytes());
+        Ok(ReusableExecutionTopology::Dynamic(
+            DeviceReusableExecutionTopologyFingerprint::from_sha256(hash.finalize().into()),
+        ))
+    }
+    fn reusable_binding_resources(&self) -> ferrum_runtime::ReusableBindingResources {
+        ferrum_runtime::ReusableBindingResources::RequestStateAndBinding
+    }
+    fn encode_reusable_execution_bindings(
+        &self,
+        invocation: BatchedOperationInvocation<'_, CudaDeviceBuffer>,
+    ) -> Result<EncodedReusableExecutionBindings<CudaDeviceCommand>, OperationFailure> {
+        state_patch(&invocation)
+            .map(|p| EncodedReusableExecutionBindings::empty().with_program_binding(p))
+            .map_err(|e| {
+                provider_failure(
+                    invocation.participants()[0].identity().clone(),
+                    "cuda.ple.history",
+                    e,
+                )
+            })
+    }
+    fn encode_selected_with_segment_declaration(
+        &self,
+        invocation: BatchedOperationInvocation<'_, CudaDeviceBuffer>,
+    ) -> Result<
+        (
+            EncodedDeviceOperation<CudaDeviceCommand>,
+            Option<SegmentBindingDeclaration>,
+        ),
+        OperationFailure,
+    > {
+        let identity = invocation.participants()[0].identity().clone();
+        self.encode(&invocation, true)
+            .map_err(|e| provider_failure(identity, "cuda.ple.inject", e))
     }
     fn encode_selected(
         &self,
         i: BatchedOperationInvocation<'_, CudaDeviceBuffer>,
     ) -> Result<EncodedDeviceOperation<CudaDeviceCommand>, OperationFailure> {
         let identity = i.participants()[0].identity().clone();
-        self.encode(i)
-            .map(EncodedDeviceOperation::compute)
+        self.encode(&i, false)
+            .map(|(op, _)| op)
             .map_err(|e| provider_failure(identity, "cuda.ple.inject", e))
     }
 }

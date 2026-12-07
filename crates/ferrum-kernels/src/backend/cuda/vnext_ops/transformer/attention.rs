@@ -301,6 +301,7 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             include_bytes!("attention/native_projection.rs"),
             include_bytes!("native_matrix.rs"),
             include_bytes!("attention/segment_bindings.rs"),
+            include_bytes!("segment_bindings/state_addresses.rs"),
             include_bytes!("segment_bindings.rs"),
             include_bytes!("../native_blocks.rs"),
             include_bytes!("../native_blocks/linear.rs"),
