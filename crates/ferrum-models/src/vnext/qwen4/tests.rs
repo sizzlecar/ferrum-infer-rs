@@ -414,3 +414,17 @@ fn modelopt_decoder_bindings_match_checkpoint_headers() {
         execution.facts().layer_count(), execution.family().program().blocks().iter().map(|block| block.nodes.len()).sum::<usize>(),
         execution.family().stored_weight_schema().unwrap().components.len(), execution.token_history_inputs().len(), execution.facts().maximum_sequence_tokens());
 }
+
+#[test]
+fn vision_qsa_profiles_cover_both_dense_and_indexed_kv_consumers() {
+    let config =
+        Qwen4DecoderConfig::from_hf_config(&serde_json::to_vec(&hf_config()).unwrap()).unwrap();
+    for tokens in [config.indexer_budget(), config.indexer_budget() + 1] {
+        let graph = config
+            .decoder_with_vision(tokens, Qwen4MoeWeights::ModelOptNvfp4)
+            .unwrap();
+        for profile in graph.numerical_profiles().unwrap().profiles() {
+            profile.validate_program(&graph.program).unwrap();
+        }
+    }
+}
