@@ -84,7 +84,7 @@ ferrum serve "$model" --backend cuda --served-model-name Qwen/Qwen4-35B-A3B \
   --runtime-memory-budget-bytes 34359738368 --no-enable-prefix-caching --port 8000
 ```
 
-在 Spark 的 32 并发 ShareGPT 对照中，Ferrum 构建 `e82c6b562` 两轮共完成全部 128 个请求。两轮有效输出吞吐分别为 254.5、272.8 token/s，vLLM 为 258.8、284.7 token/s。Ferrum 两轮的 P95 单个输出 token 耗时均高于 vLLM，性能打平目标仍待达成。[Spark 实测与验收标准](docs/goal-qwen4-35b-a3b-spark.zh.md)
+Spark 上的 C32 ShareGPT 两轮对照中，Ferrum 构建 `c2f19dc07` 的有效请求为 128/128，vLLM 为 118/128。Ferrum 两轮有效输出吞吐为 264.4、286.2 tok/s，vLLM 为 258.8、284.7 tok/s。Ferrum 每输出 token 的 P95 耗时为 110.3、106.5 毫秒，vLLM 为 98.1、96.4 毫秒。流式间隔和端到端延迟也仍高于验收门槛。[Spark 实测与测量口径](docs/goal-qwen4-35b-a3b-spark.zh.md)
 
 ### 图像生成与编辑
 
