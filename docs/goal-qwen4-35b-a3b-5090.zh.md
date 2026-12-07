@@ -77,7 +77,9 @@ Qwen4 的 35B 主体每 token 激活约 3B，另有约 20B 的 N-gram 嵌入表�
 | vLLM | 从官方 `vllm/vllm-openai:qwen4` 起步，锁定镜像索引 `sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286`，TP=1。先取得一条正确回答，再试推荐的 MTP、prefix cache 和合适的并发/批 token 上限。按独立预跑选出这张卡上可持续的生产配置后冻结。 [官方配方](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B) · [镜像身份](https://hub.docker.com/v2/repositories/vllm/vllm-openai/tags/qwen4) |
 | 容量与备选 | 量 GPU 空闲/峰值、主存 RSS、PLE、KV/索引、Gated DeltaNet 每序列状态与 workspace，在相同上下文和资源上限下逐步加并发。若首选在 SM120 上有算子或容量阻塞，记录具体失败，转试同一份 W4A16 routed experts + FP8 PLE 权重，再做两端基线。若采用额外 CPU offload，冻结双方可用核心、RAM 和放置策略并单列结果。vLLM 无合格基线时，性能结论为待测。 [W4A16 候选快照](https://huggingface.co/Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE/blob/ee8dacf40c7a45f43a4ede1843499e99cbfb09b1/README.md) |
 
-按本次已装配的图和固定 NVFP4 文件头计算，GPU 常驻权重为 **22.11 GiB**，包含 130 个 MXFP8 矩阵展开为 BF16 的空间。每条序列的 GDN 和 PLE 卷积状态分别为 64,389,120 B 和 147,456 B，另有每 token 20,480 B 的 BF16 KV。32 条序列均占满 2048 token 时，权重加这些状态合计 **25.29 GiB**。另需为激活、工作区、分页对齐以及 CUDA 运行时留显存。实际峰值和可同时解码的序列数由 5090 实测确定。
+在固定 NVFP4 快照上，早期文本布局把 130 个 MXFP8 矩阵展开为 BF16，按文件头估算 GPU 权重为 22.11 GiB。当前 CUDA 路径将 GDN 的 QKVZ 和输出投影、QSA 的 Q/K/V 和输出投影保留为块量化权重。GDN 的 B/A 尾部继续使用 BF16 输入；QSA 的 Q/K/V 共享同一次激活量化。路由专家在同一物理 NVFP4 布局上计算 gate/up/down，满足校准条件时 gate/up 共享激活。Spark 构建 `3166ca43e` 启动时实际申请的三块 GPU 权重内存合计 **22,504,849,965 B（20.96 GiB）**。主机另保留 19.07 GiB 的 PLE 表。
+
+每条序列的 GDN 状态和 PLE 卷积状态分别为 64,389,120 B 和 147,456 B，另有每 token 20,480 B 的 BF16 KV。若 32 条序列各占满 2048 token，仅这三类状态加上述三块权重约 **24.13 GiB**。整机峰值还包括激活、分页、工作区、图回放和 CUDA 运行时，需要在 5090 上实测。
 
 运维沿用 `ssh -F ~/ferrum-handoffs/20261111-fastvideo-h3-5090/ssh-config fastvideo-5090`。用户已将 5090 专用于本目标，可在测量前记录并暂停竞争 GPU、CPU 或主存的既有服务，保存原状态与恢复命令，保留 SSH 链路。Ferrum、vLLM 在同卡交替运行，客户端在目标机访问 loopback，跳板只用于运维。本次只读核对已连到跳板，目标 SSH 握手超时，目标上的空闲显存、驱动、服务占用与镜像安装情况留到首次连通时实读。
 
