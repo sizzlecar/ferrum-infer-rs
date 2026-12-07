@@ -306,6 +306,7 @@ pub(super) async fn open_chat_events(
                                         index: 0,
                                         message: None,
                                         delta: Some(ChatMessage {
+                                            content_parts: Vec::new(),
                                             role: MessageRole::Assistant,
                                             content: content_delta,
                                             reasoning: (!reasoning_delta.is_empty())
@@ -573,6 +574,7 @@ pub(super) async fn open_chat_events(
                                         index: 0,
                                         message: None,
                                         delta: Some(ChatMessage {
+                                            content_parts: Vec::new(),
                                             role: MessageRole::Assistant,
                                             content: content_delta,
                                             reasoning: (!reasoning_delta.is_empty())
@@ -614,6 +616,7 @@ pub(super) async fn open_chat_events(
                                 index: 0,
                                 message: None,
                                 delta: Some(ChatMessage {
+                                    content_parts: Vec::new(),
                                     role: MessageRole::Assistant,
                                     content: String::new(),
                                     reasoning: None,

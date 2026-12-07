@@ -186,7 +186,8 @@ pub struct ImageRunArgs {
     /// PNG or MP4 destination, created exclusively. Required for media generation.
     #[arg(long, value_name = "FILE")]
     pub output: Option<PathBuf>,
-    /// Ordered reference images. Video accepts PNG, JPEG or WebP.
+    /// Ordered input images for the first chat turn or media generation.
+    /// Vision chat and video accept PNG, JPEG or WebP.
     /// Image editing accepts 8-bit RGB/RGBA PNG.
     #[arg(long, value_name = "FILE")]
     pub image: Vec<PathBuf>,

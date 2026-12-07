@@ -10,7 +10,7 @@ readme = "../../README.md"
 
 [dependencies]
 # Serialization
-serde = { workspace = true, features = ["rc"] }
+serde = { workspace = true }
 serde_json = "1.0"
 sha2 = "0.10"
 

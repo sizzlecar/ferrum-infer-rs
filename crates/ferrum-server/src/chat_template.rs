@@ -20,6 +20,7 @@ pub use ferrum_types::{ModelReasoningProtocol, ReasoningEffort, ReasoningEffortS
 #[derive(Clone, Debug)]
 pub struct ModelChatTemplate {
     native_qwen4: bool,
+    pub supports_image_input: bool,
     pub template: String,
     pub source: String,
     pub bos_token: Option<String>,
@@ -37,6 +38,7 @@ impl ModelChatTemplate {
         let template = template.into();
         let mut model_template = Self {
             native_qwen4: false,
+            supports_image_input: false,
             tool_call_protocol: tool_call_protocol_for_template(&template),
             output_protocol: ModelOutputProtocol::Text,
             template,
@@ -65,6 +67,7 @@ impl ModelChatTemplate {
             template: ferrum_types::QWEN4_NATIVE_TEMPLATE.into(),
             source,
             native_qwen4: true,
+            supports_image_input: false,
             bos_token: None,
             eos_token: Some("<|im_end|>".into()),
             tool_call_protocol: ApiToolCallProtocol::FunctionParameterXml,
@@ -263,6 +266,7 @@ pub struct ChatTemplateOptions {
 /// opened the model's reasoning envelope.
 #[derive(Clone, Debug)]
 pub struct RenderedPrompt {
+    pub media: Vec<ferrum_types::PromptMedia>,
     pub segments: Vec<ferrum_types::PromptTokenSegment>,
     pub text: String,
     pub reasoning_prefill: bool,
@@ -272,6 +276,7 @@ impl RenderedPrompt {
     fn without_reasoning_prefill(text: String) -> Self {
         Self {
             text,
+            media: Vec::new(),
             segments: Vec::new(),
             reasoning_prefill: false,
         }
@@ -289,6 +294,7 @@ impl ChatTemplateOptions {
 /// Common prompt-message shape used by both CLI `run` and OpenAI `serve`.
 #[derive(Clone, Debug)]
 pub struct PromptMessage {
+    pub content_parts: Vec<crate::chat_media::PromptContentPart>,
     pub role: String,
     pub content: String,
     pub reasoning_content: Option<String>,
@@ -388,6 +394,7 @@ impl PromptMessage {
         Self {
             role: role.into(),
             content: content.into(),
+            content_parts: Vec::new(),
             reasoning_content: None,
             name: None,
             tool_calls: None,
@@ -401,6 +408,7 @@ impl PromptMessage {
         if matches!(message.role, MessageRole::Assistant) && message.reasoning.is_some() {
             prompt.reasoning_content = message.reasoning.clone();
         }
+        prompt.content_parts = message.content_parts.clone();
         prompt.name = message.name.clone();
         prompt.tool_calls = message
             .tool_calls
@@ -456,6 +464,10 @@ pub fn render_prompt_for_inference(
     model_template: Option<&ModelChatTemplate>,
     options: &ChatTemplateOptions,
 ) -> ferrum_types::Result<RenderedPrompt> {
+    crate::chat_media::validate_parts(
+        messages.iter().flat_map(|message| &message.content_parts),
+        model_template,
+    )?;
     if let Some(template) = model_template.filter(|t| t.native_qwen4) {
         return validate_rendered_prompt(template, qwen4::render(messages, options, None, None));
     }
@@ -665,6 +677,7 @@ fn render_model_template_with_prefill(
             false
         };
         Ok(RenderedPrompt {
+            media: Vec::new(),
             segments: Vec::new(),
             text,
             reasoning_prefill,
@@ -913,6 +926,7 @@ fn render_reasoning_probe(
     enable_thinking: Option<bool>,
 ) -> Option<String> {
     let messages = [PromptMessage {
+        content_parts: Vec::new(),
         role: "user".to_string(),
         content: "reasoning protocol probe".to_string(),
         reasoning_content: None,
@@ -1497,6 +1511,7 @@ mod tests {
 
     fn msg(role: MessageRole, content: &str) -> ChatMessage {
         ChatMessage {
+            content_parts: Vec::new(),
             role,
             content: content.to_string(),
             reasoning: None,
@@ -1959,6 +1974,7 @@ mod tests {
         );
         let out = render_prompt_messages(
             &[PromptMessage {
+                content_parts: Vec::new(),
                 role: "assistant".to_string(),
                 content: "<think>\nreason\n</think>\n\nanswer".to_string(),
                 reasoning_content: None,
@@ -1982,6 +1998,7 @@ mod tests {
         );
         let out = render_prompt_messages(
             &[PromptMessage {
+                content_parts: Vec::new(),
                 role: "assistant".to_string(),
                 content: "<think>\nreason\n</think>\n\nanswer".to_string(),
                 reasoning_content: None,
@@ -2115,6 +2132,7 @@ mod tests {
         );
         let out = render_prompt_messages(
             &[PromptMessage {
+                content_parts: Vec::new(),
                 role: "assistant".to_string(),
                 content: "<think>\nreason\n</think>\n\nanswer".to_string(),
                 reasoning_content: None,

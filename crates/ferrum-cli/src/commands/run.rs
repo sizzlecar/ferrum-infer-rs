@@ -232,6 +232,7 @@ fn run_request_metadata(
 
 #[derive(Debug, Clone)]
 struct RunPromptPlan {
+    media: Vec<ferrum_types::PromptMedia>,
     segments: Vec<ferrum_types::PromptTokenSegment>,
     prompt: String,
     sampling_params: SamplingParams,
@@ -761,7 +762,7 @@ pub struct RunCliCommand {
 }
 
 pub async fn execute_cli(
-    cmd: RunCliCommand,
+    mut cmd: RunCliCommand,
     config: CliConfig,
 ) -> std::result::Result<(), super::image_product::CommandError> {
     if let Some(path) = cmd.video.product.video_config {
@@ -835,12 +836,31 @@ pub async fn execute_cli(
         )?;
         Ok(())
     } else {
+        use std::io::Read;
+        let limit = ferrum_server::chat_media::image_byte_limit();
+        for path in cmd.image.image {
+            let file = std::fs::File::open(&path).map_err(|e| {
+                FerrumError::invalid_request(format!("image {}: {e}", path.display()))
+            })?;
+            let mut bytes = Vec::new();
+            file.take(limit as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| {
+                    FerrumError::invalid_request(format!("image {}: {e}", path.display()))
+                })?;
+            cmd.command
+                .prompt_media
+                .push(ferrum_server::chat_media::image_from_bytes(bytes)?);
+        }
         execute(cmd.command, config).await.map_err(Into::into)
     }
 }
 
 #[derive(Args)]
 pub struct RunCommand {
+    /// Image inputs of the first user turn, shared by subsequent history entries.
+    #[arg(skip)]
+    pub prompt_media: Vec<ferrum_types::PromptMedia>,
     /// Model name (alias, owner/repository[:QUANT], local text/image pipeline directory, or `.gguf` file).
     #[arg(value_name = "MODEL")]
     pub model: Option<String>,
@@ -1167,7 +1187,7 @@ pub struct RunCommand {
 }
 
 pub async fn execute(
-    cmd: RunCommand,
+    mut cmd: RunCommand,
     config: CliConfig,
 ) -> ferrum_execution::ExecutorBuildResult<()> {
     config.profile_journal.validate()?;
@@ -1322,6 +1342,15 @@ pub async fn execute(
         &model_id,
         model_chat_template.as_ref(),
     )?;
+    if !cmd.prompt_media.is_empty()
+        && !model_chat_template
+            .as_ref()
+            .is_some_and(|t| t.supports_image_input && t.uses_native_qwen4())
+    {
+        return Err(
+            FerrumError::invalid_request("the selected model has no image input encoder").into(),
+        );
+    }
     let chat_template_options = build_chat_template_options(&cmd, model_chat_template.as_ref());
     eprintln!("{}", format!("Loading {}...", model_id).dimmed());
 
@@ -1630,7 +1659,7 @@ pub async fn execute(
             session_id: None,
             created_at: Utc::now(),
             ingress: None,
-            prompt_media: Vec::new(),
+            prompt_media: plan.media.clone(),
             api_request: None,
             evidence_request: ferrum_types::InferenceEvidenceRequest {
                 capture_engine_token_timing: product_observability
@@ -1983,7 +2012,7 @@ pub async fn execute(
                     session_id: None,
                     created_at: Utc::now(),
                     ingress: None,
-                    prompt_media: Vec::new(),
+                    prompt_media: plan.media.clone(),
                     api_request: None,
                     evidence_request: ferrum_types::InferenceEvidenceRequest {
                         capture_engine_token_timing: product_observability
@@ -2212,7 +2241,12 @@ pub async fn execute(
                 }
 
                 // Add to history
-                history.push(RunHistoryMessage::new("user", input));
+                let mut user_message = RunHistoryMessage::new("user", input);
+                if !cmd.prompt_media.is_empty() {
+                    user_message.prompt = user_prompt_with_media(input, &cmd.prompt_media);
+                    cmd.prompt_media.clear();
+                }
+                history.push(user_message);
                 if let Some(message) = assistant_history {
                     history.push(message);
                 }
@@ -2636,6 +2670,7 @@ fn build_run_prompt_plan(
         let rendered = build_chat_prompt_details(
             history,
             user_input,
+            &cmd.prompt_media,
             system,
             model_id,
             model_template,
@@ -2655,6 +2690,7 @@ fn build_run_prompt_plan(
 
         let sampling_params = sampling_params_for_prompt(base_sampling, &prompt);
         return Ok(RunPromptPlan {
+            media: rendered.media,
             segments: rendered.segments,
             prompt,
             sampling_params,
@@ -2672,6 +2708,7 @@ fn build_run_prompt_plan(
         let rendered = build_chat_prompt_details(
             &history[history_start..],
             user_input,
+            &cmd.prompt_media,
             system,
             model_id,
             model_template,
@@ -2684,6 +2721,7 @@ fn build_run_prompt_plan(
         let Some(kv_capacity) = budget.kv_capacity else {
             let sampling_params = sampling_params_for_prompt(base_sampling, &prompt);
             return Ok(RunPromptPlan {
+                media: rendered.media,
                 segments: rendered.segments,
                 prompt,
                 sampling_params,
@@ -2698,6 +2736,7 @@ fn build_run_prompt_plan(
         let Some(prompt_tokens) = prompt_tokens else {
             let sampling_params = sampling_params_for_prompt(base_sampling, &prompt);
             return Ok(RunPromptPlan {
+                media: rendered.media,
                 segments: rendered.segments,
                 prompt,
                 sampling_params,
@@ -2722,6 +2761,7 @@ fn build_run_prompt_plan(
             };
             let sampling_params = sampling_params_for_prompt(sampling_params, &prompt);
             return Ok(RunPromptPlan {
+                media: rendered.media,
                 segments: rendered.segments,
                 prompt,
                 sampling_params,
@@ -2843,6 +2883,7 @@ fn build_chat_prompt(
     build_chat_prompt_details(
         history,
         user_input,
+        &[],
         system,
         model_id,
         model_template,
@@ -2851,9 +2892,24 @@ fn build_chat_prompt(
     .map(|prompt| prompt.text)
 }
 
+fn user_prompt_with_media(text: &str, media: &[ferrum_types::PromptMedia]) -> PromptMessage {
+    use ferrum_server::chat_media::PromptContentPart;
+    let mut message = PromptMessage::new("user", text);
+    if !media.is_empty() {
+        message
+            .content_parts
+            .extend(media.iter().cloned().map(PromptContentPart::Media));
+        message
+            .content_parts
+            .push(PromptContentPart::Text(text.into()));
+    }
+    message
+}
+
 fn build_chat_prompt_details(
     history: &[RunHistoryMessage],
     user_input: &str,
+    media: &[ferrum_types::PromptMedia],
     system: Option<&str>,
     model_id: &str,
     model_template: Option<&ModelChatTemplate>,
@@ -2868,7 +2924,7 @@ fn build_chat_prompt_details(
         prompt_copy_leases.push(message.reserve_prompt_copy()?);
         messages.push(message.prompt.clone());
     }
-    messages.push(PromptMessage::new("user", user_input));
+    messages.push(user_prompt_with_media(user_input, media));
     ferrum_server::chat_template::render_prompt_for_inference(
         &messages,
         model_id,
@@ -3532,8 +3588,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn run_renders_first_turn_images_before_text_and_keeps_them_in_history() {
+        let image = ferrum_types::PromptMedia {
+            kind: ferrum_types::PromptMediaKind::Image,
+            mime_type: "image/png".into(),
+            bytes: vec![1, 2, 3].into(),
+        };
+        let mut template = ModelChatTemplate::qwen4("tokenizer_config.json".into());
+        template.supports_image_input = true;
+        let options = ChatTemplateOptions::default();
+        let render =
+            |history: &[RunHistoryMessage], text: &str, media: &[ferrum_types::PromptMedia]| {
+                build_chat_prompt_details(
+                    history,
+                    text,
+                    media,
+                    None,
+                    "registered",
+                    Some(&template),
+                    &options,
+                )
+                .unwrap()
+            };
+        let first = render(&[], "describe", std::slice::from_ref(&image));
+        let marker = "<|vision_start|><|image_pad|><|vision_end|>";
+        assert!(first.text.contains(&format!("{marker}describe")));
+        assert_eq!(first.media, [image.clone()]);
+        let mut previous = RunHistoryMessage::new("user", "describe");
+        previous.prompt = user_prompt_with_media("describe", std::slice::from_ref(&image));
+        let next = render(&[previous], "again", &[]);
+        assert_eq!(next.text.matches(marker).count(), 1);
+        assert_eq!(next.media, [image]);
+    }
+
     fn test_run_cmd() -> RunCommand {
         RunCommand {
+            prompt_media: Vec::new(),
             model: Some("tinyllama".to_string()),
             product_sources: crate::source_resolver::ProductSourceArgs::default(),
             system: None,

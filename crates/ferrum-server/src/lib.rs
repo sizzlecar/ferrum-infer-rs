@@ -17,6 +17,7 @@
 
 pub mod api_key;
 pub mod axum_server;
+pub mod chat_media;
 pub mod chat_template;
 pub mod middleware;
 pub mod model_registry;

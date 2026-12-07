@@ -210,6 +210,7 @@ fn cached_chat(session: &OutputSession) -> ChatSyncOutput {
             choices: vec![ChatChoice {
                 index: 0,
                 message: Some(ChatMessage {
+                    content_parts: Vec::new(),
                     role: MessageRole::Assistant,
                     content: "cached generated answer".into(),
                     reasoning: None,
