@@ -269,6 +269,7 @@ struct CausalAttentionFunctions {
     gather_decode_lengths_unified_v2: CudaFunction,
     attention: CudaFunction,
     grouped_attention: CudaFunction,
+    decode_256_bf16: CudaFunction,
     varlen_addressed: CudaFunction,
     varlen_tiled_addressed: CudaFunction,
     attention_gate: CudaFunction,
@@ -1076,6 +1077,11 @@ impl CudaCausalPagedAttentionProvider {
                 },
                 "causal grouped-query attention",
             )?,
+            decode_256_bf16: load_function(
+                &varlen_module,
+                "vnext_paged_decode_256_addressed_bf16",
+                "BF16 addressed decode with 256-wide heads",
+            )?,
             varlen_addressed: load_function(
                 &varlen_module,
                 if precision == CausalPrecision::Bf16 {
@@ -1597,6 +1603,7 @@ enum CausalKvLayout {
 enum CausalAttentionKernelPath {
     TokenMajorFallback,
     VllmAddressedFallback,
+    QsaDecode256,
     VllmAddressedVarlen,
     VllmAddressedVarlenTiled,
     VllmAddressedDecodeV1,
@@ -1618,6 +1625,15 @@ impl CausalAttentionKernelPath {
         }
         if shape.group_mask.is_some() {
             return Ok(Self::VllmAddressedFallback);
+        }
+        if attention_policy == AttentionExecutionPolicy::Portable
+            && shape.qsa
+            && shape.head_dim == 256
+            && shape.sliding_window_tokens == 0
+            && active_tokens == 1
+            && sequence_tokens <= 2048
+        {
+            return Ok(Self::QsaDecode256);
         }
         if active_tokens == 1 && shape.tiled_vllm_supported()? {
             return match attention_policy {
@@ -1679,6 +1695,7 @@ impl CausalAttentionKernelPath {
         match self {
             Self::TokenMajorFallback => COMPUTE_TOKEN_MAJOR_OPERATION,
             Self::VllmAddressedFallback => COMPUTE_VLLM_FALLBACK_OPERATION,
+            Self::QsaDecode256 => "vnext.qsa.decode_256_addressed",
             Self::VllmAddressedVarlen => COMPUTE_VLLM_VARLEN_OPERATION,
             Self::VllmAddressedVarlenTiled => COMPUTE_VLLM_VARLEN_TILED_OPERATION,
             Self::VllmAddressedDecodeV1 => COMPUTE_VLLM_DECODE_V1_OPERATION,
@@ -1690,6 +1707,7 @@ impl CausalAttentionKernelPath {
         match self {
             Self::TokenMajorFallback => "ferrum.vnext_causal_attention.token_major",
             Self::VllmAddressedFallback => "ferrum.vnext_causal_attention.vllm_addressed",
+            Self::QsaDecode256 => "ferrum.paged_decode_256_addressed.bf16",
             Self::VllmAddressedVarlen => "ferrum.paged_varlen_attention.vllm_addressed",
             Self::VllmAddressedVarlenTiled => "ferrum.paged_varlen_attention.vllm_q4_addressed",
             Self::VllmAddressedDecodeV1 => "vllm.paged_attention_v1.addressed",
@@ -1701,6 +1719,7 @@ impl CausalAttentionKernelPath {
         match self {
             Self::TokenMajorFallback => 0,
             Self::VllmAddressedFallback => 1,
+            Self::QsaDecode256 => 6,
             Self::VllmAddressedVarlen => 2,
             Self::VllmAddressedVarlenTiled => 3,
             Self::VllmAddressedDecodeV1 => 4,
@@ -1717,6 +1736,10 @@ impl CausalAttentionKernelPath {
 
     fn uses_vllm_layout(self) -> bool {
         !matches!(self, Self::TokenMajorFallback)
+    }
+
+    fn supports_packed_portable(self) -> bool {
+        self.is_fallback() || self == Self::QsaDecode256
     }
 
     fn is_fallback(self) -> bool {
@@ -1747,7 +1770,8 @@ impl CausalAttentionReplayEnvelope {
                 .ok_or_else(|| "causal attention replay sequence capacity overflows".to_owned())?,
             CausalAttentionKernelPath::TokenMajorFallback
             | CausalAttentionKernelPath::VllmAddressedFallback => shape.maximum_context_tokens,
-            CausalAttentionKernelPath::VllmAddressedVarlen
+            CausalAttentionKernelPath::QsaDecode256
+            | CausalAttentionKernelPath::VllmAddressedVarlen
             | CausalAttentionKernelPath::VllmAddressedVarlenTiled => sequence_tokens,
         };
         if sequence_tokens == 0
@@ -1784,7 +1808,8 @@ impl CausalAttentionReplayTopology {
             | CausalAttentionKernelPath::VllmAddressedFallback
             | CausalAttentionKernelPath::VllmAddressedDecodeV1
             | CausalAttentionKernelPath::VllmAddressedDecodeV2 => Self::PartitionStable(envelope),
-            CausalAttentionKernelPath::VllmAddressedVarlen
+            CausalAttentionKernelPath::QsaDecode256
+            | CausalAttentionKernelPath::VllmAddressedVarlen
             | CausalAttentionKernelPath::VllmAddressedVarlenTiled => {
                 Self::ExactShapeEager(envelope)
             }
@@ -3008,7 +3033,8 @@ fn packed_fallback_geometry(
         return Err("packed causal attention has no participants".to_owned());
     };
     if launches.len() <= 1
-        || !first.path.is_fallback()
+        || launches.len() > 65_535
+        || !first.path.supports_packed_portable()
         || launches.iter().any(|launch| launch.path != first.path)
     {
         return Ok(None);
@@ -3356,7 +3382,15 @@ fn encode_attention(
         let sequence_tokens_i32 = checked_i32(source.end, "causal attention sequence token count")?;
         let table_entries_i32 =
             checked_i32(table_entries, "causal attention address-table entry count")?;
-        let path = CausalAttentionKernelPath::select(attention_policy, shape, tokens, source.end)?;
+        let mut path =
+            CausalAttentionKernelPath::select(attention_policy, shape, tokens, source.end)?;
+        if path == CausalAttentionKernelPath::QsaDecode256
+            && packed.is_some()
+            && !state_is_sequence_owned(participant, state)
+        {
+            // A preparation launch may only update independently owned sequences in parallel.
+            path = CausalAttentionKernelPath::VllmAddressedVarlen;
+        }
         let replay_topology = CausalAttentionReplayTopology::new(shape, path, source.end)?;
         let host_binding = host_storage.len();
         host_storage.push(binding_payload(
@@ -4052,12 +4086,21 @@ fn physical_dispatch_count(
     }
     let packed_fallback = packed
         && paths.len() > 1
-        && paths.first().is_some_and(|path| path.is_fallback())
+        && paths.len() <= 65_535
+        && paths
+            .first()
+            .is_some_and(|path| path.supports_packed_portable())
         && paths.iter().all(|path| Some(path) == paths.first());
     if packed_fallback {
         return (6 + u64::from(post_attention_norm))
             .saturating_add(2)
-            .saturating_add(if output_gate { paths.len() as u64 } else { 0 });
+            .saturating_add(if !output_gate {
+                0
+            } else if paths[0] == CausalAttentionKernelPath::QsaDecode256 {
+                1
+            } else {
+                paths.len() as u64
+            });
     }
     sequence_local_dispatch_count(paths, output_gate, post_attention_norm, packed)
 }
@@ -4489,29 +4532,59 @@ fn enqueue_packed_attention(
             Some(packed_fallback.prepare_geometry()),
             None,
         )?;
-        launch_fallback_attention(
-            stream,
-            functions,
-            scratch_pointer(scratch_base, layout.query)?,
-            query_raw,
-            control,
-            page_table,
-            context,
-            launch,
-            cuda,
-            i32::from(packed_fallback.path.uses_vllm_layout()),
-            Some(packed_fallback),
-        )?;
-        if logical.output_gate {
-            for launch in launches {
+        if packed_fallback.path == CausalAttentionKernelPath::QsaDecode256 {
+            let maximum = launches
+                .iter()
+                .map(|l| l.sequence_tokens_i32)
+                .max()
+                .unwrap_or(0);
+            launch_qsa_decode_256(
+                stream,
+                functions,
+                scratch_pointer(scratch_base, layout.query)?,
+                control,
+                page_table,
+                context,
+                cuda,
+                maximum,
+                packed_fallback.participant_grid,
+                packed_fallback.binding_slot_bytes,
+            )?;
+            if logical.output_gate {
                 launch_attention_gate(
                     stream,
                     &functions.attention_gate,
-                    scratch_pointer(scratch_base, launch.packed_context)?,
-                    scratch_pointer(scratch_base, launch.packed_query_raw)?,
-                    launch.tokens,
+                    context,
+                    query_raw,
+                    packed.tokens,
                     cuda,
                 )?;
+            }
+        } else {
+            launch_fallback_attention(
+                stream,
+                functions,
+                scratch_pointer(scratch_base, layout.query)?,
+                query_raw,
+                control,
+                page_table,
+                context,
+                launch,
+                cuda,
+                i32::from(packed_fallback.path.uses_vllm_layout()),
+                Some(packed_fallback),
+            )?;
+            if logical.output_gate {
+                for launch in launches {
+                    launch_attention_gate(
+                        stream,
+                        &functions.attention_gate,
+                        scratch_pointer(scratch_base, launch.packed_context)?,
+                        scratch_pointer(scratch_base, launch.packed_query_raw)?,
+                        launch.tokens,
+                        cuda,
+                    )?;
+                }
             }
         }
     } else {
@@ -5274,6 +5347,18 @@ fn launch_selected_attention(
         ));
     }
     match launch.path {
+        CausalAttentionKernelPath::QsaDecode256 => launch_qsa_decode_256(
+            stream,
+            functions,
+            query,
+            control,
+            page_table,
+            output,
+            shape,
+            launch.sequence_tokens_i32,
+            1,
+            0,
+        ),
         CausalAttentionKernelPath::TokenMajorFallback => launch_attention_scan(
             stream, functions, query, query_raw, control, page_table, output, launch, shape, 0,
             None, selection,
@@ -5364,6 +5449,42 @@ fn launch_selected_attention(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_qsa_decode_256(
+    stream: &CudaStream,
+    functions: &CausalAttentionFunctions,
+    query: u64,
+    control: u64,
+    pages: u64,
+    output: u64,
+    shape: CudaCausalAttentionShape,
+    maximum: i32,
+    rows: u32,
+    slot_bytes: u64,
+) -> Result<(), CudaDeviceRuntimeError> {
+    let maximum = u32::try_from(maximum)
+        .map_err(|_| CudaDeviceRuntimeError::contract("invalid QSA decode prefix"))?;
+    let mut builder = stream.launch_builder(&functions.decode_256_bf16);
+    builder
+        .arg(&query)
+        .arg(&control)
+        .arg(&pages)
+        .arg(&output)
+        .arg(&shape.query_heads)
+        .arg(&shape.key_value_heads)
+        .arg(&shape.attention_scale)
+        .arg(&slot_bytes);
+    unsafe {
+        builder.launch(LaunchConfig {
+            grid_dim: (shape.query_heads as u32, 1, rows),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: maximum.next_multiple_of(VLLM_BLOCK_TOKENS as u32) * 4,
+        })
+    }
+    .map(|_| ())
+    .map_err(|e| CudaDeviceRuntimeError::driver("BF16 addressed decode", e))
 }
 
 #[allow(clippy::too_many_arguments)]
