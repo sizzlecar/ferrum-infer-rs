@@ -3,7 +3,7 @@ use super::*;
 
 const CHUNK_TOKENS: u32 = 32;
 const HEAD_WIDTH: u64 = 128;
-const MIN_PREFILL_TOKENS: u64 = 8 * CHUNK_TOKENS as u64;
+pub(super) const MIN_PREFILL_TOKENS: u64 = 8 * CHUNK_TOKENS as u64;
 // Inverse triangular system, causal QK products, incoming/tail decay and beta.
 const COEFFICIENT_FLOATS: u64 = 2 * 32 * 32 + 3 * 32;
 const MATRIX_ALIGNMENT: u64 = 32;
@@ -12,12 +12,14 @@ const MATRIX_ALIGNMENT: u64 = 32;
 pub(super) struct Functions {
     coefficients: CudaFunction,
     scan: CudaFunction,
+    short_scan: CudaFunction,
 }
 
 impl Functions {
     pub(super) fn load(
         runtime: &CudaDeviceRuntime,
         precision: AttentionPrecision,
+        recurrent: &Arc<cudarc::driver::CudaModule>,
     ) -> Result<Option<Self>, CudaDeviceRuntimeError> {
         if !precision.sigmoid_block() {
             return Ok(None);
@@ -38,6 +40,11 @@ impl Functions {
             .load_module(Ptx::from_src(crate::ptx::GATED_DELTA_CHUNK32.to_owned()))
             .map_err(|err| CudaDeviceRuntimeError::driver("load chunked GDN", err))?;
         Ok(Some(Self {
+            short_scan: load_function(
+                recurrent,
+                "gated_delta_short_warp128_f32_indirect",
+                "mixed-wave short GDN",
+            )?,
             coefficients: load_function(
                 &module,
                 "gated_delta_chunk32_coefficients",
@@ -73,6 +80,7 @@ impl Functions {
         qkvzba_features: u64,
         batch: i32,
         max_tokens: u64,
+        mixed: bool,
         shape: CudaAttentionShape,
     ) -> Result<(), CudaDeviceRuntimeError> {
         // All QKVZBA reads (including convolution state commit) have finished.
@@ -86,6 +94,7 @@ impl Functions {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
+        let cutoff = MIN_PREFILL_TOKENS as i32;
         let mut coefficients = stream.launch_builder(&self.coefficients);
         coefficients
             .arg(&query)
@@ -97,7 +106,8 @@ impl Functions {
             .arg(&scratch_stride)
             .arg(&shape.key_heads)
             .arg(&shape.value_heads)
-            .arg(&shape.scale);
+            .arg(&shape.scale)
+            .arg(&cutoff);
         unsafe { coefficients.launch(config(max_chunks)) }
             .map_err(|err| CudaDeviceRuntimeError::driver("GDN chunk coefficients", err))?;
         let mut scan = stream.launch_builder(&self.scan);
@@ -111,9 +121,28 @@ impl Functions {
             .arg(&scratch_stride)
             .arg(&shape.key_heads)
             .arg(&shape.value_heads)
-            .arg(&shape.scale);
+            .arg(&shape.scale)
+            .arg(&cutoff);
         unsafe { scan.launch(config(HEAD_WIDTH as u32 / 16)) }
             .map_err(|err| CudaDeviceRuntimeError::driver("GDN chunked scan", err))?;
+        if mixed {
+            let mut short = stream.launch_builder(&self.short_scan);
+            short
+                .arg(&query)
+                .arg(&key)
+                .arg(&value)
+                .arg(&g)
+                .arg(&beta)
+                .arg(&state_bindings)
+                .arg(&cu_seqlens)
+                .arg(&output)
+                .arg(&shape.key_heads)
+                .arg(&shape.value_heads)
+                .arg(&shape.scale)
+                .arg(&cutoff);
+            unsafe { short.launch(config(HEAD_WIDTH as u32 / 16)) }
+                .map_err(|err| CudaDeviceRuntimeError::driver("GDN mixed-wave short scan", err))?;
+        }
         Ok(())
     }
 }
@@ -136,22 +165,26 @@ pub(super) fn select(
     }
     let mut maximum = 0;
     for len in tokens {
+        if len < MIN_PREFILL_TOKENS {
+            continue;
+        }
         let available = bytes_per_token.and_then(|stride| len.checked_mul(stride));
         let needed = len
             .div_ceil(u64::from(CHUNK_TOKENS))
             .checked_mul(shape.value_heads)
             .and_then(|n| n.checked_mul(COEFFICIENT_FLOATS * 4))
             .and_then(|n| n.checked_add(MATRIX_ALIGNMENT - 1));
-        // The whole wave falls back when one participant is short. Each
-        // participant's private coefficient slice fits its own QKVZBA rows.
-        if len < MIN_PREFILL_TOKENS
-            || !needed
-                .zip(available)
-                .is_some_and(|(required, reserved)| required <= reserved)
+        // Long participants borrow only their own QKVZBA rows.
+        if !needed
+            .zip(available)
+            .is_some_and(|(required, reserved)| required <= reserved)
         {
             return Ok(GatedDeltaExecutionForm::RecurrentScan);
         }
         maximum = maximum.max(len);
+    }
+    if maximum == 0 {
+        return Ok(GatedDeltaExecutionForm::RecurrentScan);
     }
     capabilities
         .select(maximum, GatedDeltaExecutionPreference::ChunkedScan)
@@ -163,7 +196,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ragged_prefill_selection_requires_every_sequence_to_fit_its_workspace() {
+    fn ragged_prefill_selects_long_sequences_within_their_local_workspace() {
         let shape = AttentionShape {
             key_heads: 16,
             value_heads: 32,
@@ -184,8 +217,12 @@ mod tests {
             ragged[1].div_ceil(u64::from(CHUNK_TOKENS))
         );
 
+        assert!(matches!(
+            select(enabled, shape, [ragged[0], 1].into_iter()).unwrap(),
+            GatedDeltaExecutionForm::ChunkedScan(_)
+        ));
         for (capabilities, shape, lengths) in [
-            (enabled, shape, [ragged[0], 1]),
+            (enabled, shape, [12, 1]),
             (
                 enabled,
                 AttentionShape {

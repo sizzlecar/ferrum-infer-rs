@@ -266,7 +266,11 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
         weight_support: ProjectionWeightSupport,
     ) -> Result<Self, CudaDeviceRuntimeError> {
         let contract = precision.contract().map_err(contract_error)?;
-        let chunked_scan = chunked_scan::Functions::load(runtime, precision)?;
+        let delta_module = runtime
+            .context()
+            .load_module(Ptx::from_src(crate::ptx::GATED_DELTA_RULE.to_owned()))
+            .map_err(|error| CudaDeviceRuntimeError::driver("gated delta module", error))?;
+        let chunked_scan = chunked_scan::Functions::load(runtime, precision, &delta_module)?;
         let execution_capabilities = chunked_scan::Functions::capabilities(chunked_scan.is_some())?;
         let capability = CapabilityId::new(precision.capability()).map_err(contract_error)?;
         if !runtime.descriptor().capabilities.contains(&capability) {
@@ -533,10 +537,6 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             .context()
             .load_module(Ptx::from_src(crate::ptx::LINEAR_ATTENTION.to_owned()))
             .map_err(|error| CudaDeviceRuntimeError::driver("linear attention module", error))?;
-        let delta_module = runtime
-            .context()
-            .load_module(Ptx::from_src(crate::ptx::GATED_DELTA_RULE.to_owned()))
-            .map_err(|error| CudaDeviceRuntimeError::driver("gated delta module", error))?;
         let sandwich_module = runtime
             .context()
             .load_module(Ptx::from_src(crate::ptx::SANDWICH_NORM.to_owned()))
@@ -1712,6 +1712,7 @@ struct AttentionLaunch {
     host_control: usize,
     host_token_seq_indices: Option<usize>,
     execution_form: GatedDeltaExecutionForm,
+    mixed_chunked: bool,
     batch_i32: i32,
     tokens: u64,
     tokens_i32: i32,
@@ -2320,7 +2321,12 @@ fn encode_attention(
                 },
                 host_control,
                 host_token_seq_indices: None,
-                execution_form,
+                execution_form: if tokens < chunked_scan::MIN_PREFILL_TOKENS {
+                    GatedDeltaExecutionForm::RecurrentScan
+                } else {
+                    execution_form
+                },
+                mixed_chunked: false,
                 batch_i32: 1,
                 tokens,
                 tokens_i32,
@@ -2354,6 +2360,10 @@ fn encode_attention(
             host_control,
             host_token_seq_indices: Some(host_token_seq_indices),
             execution_form,
+            mixed_chunked: matches!(execution_form, GatedDeltaExecutionForm::ChunkedScan(_))
+                && participant_token_counts
+                    .iter()
+                    .any(|&tokens| tokens < chunked_scan::MIN_PREFILL_TOKENS),
             batch_i32: checked_i32(participant_count_u64, "attention packed participant count")?,
             tokens: total_tokens,
             tokens_i32: checked_i32(total_tokens, "attention packed token count")?,
@@ -2587,6 +2597,7 @@ fn encode_attention(
                     .map_or(u64::MAX, |index| index as u64),
             )
             .bytes(launch.execution_form.as_str().as_bytes())
+            .boolean(launch.mixed_chunked)
             .i32(launch.batch_i32)
             .u64(launch.tokens)
             .i32(launch.tokens_i32);
@@ -2605,7 +2616,8 @@ fn encode_attention(
             u64::from(matches!(
                 launch.execution_form,
                 GatedDeltaExecutionForm::ChunkedScan(_)
-            )) + 3 * u64::from(shape.mxfp8),
+            )) + u64::from(launch.mixed_chunked)
+                + 3 * u64::from(shape.mxfp8),
         )
         .ok_or("GDN dispatch count overflow")?
         .checked_add(
@@ -3200,6 +3212,7 @@ fn enqueue_attention(
                 shape.qkvzba_features,
                 launch.batch_i32,
                 plan.token_count().min(launch.tokens),
+                launch.mixed_chunked,
                 cuda,
             )?;
     } else {

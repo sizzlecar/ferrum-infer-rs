@@ -65,14 +65,14 @@ __device__ void compensated_gemm(const float *a, const int lda, const float *b,
 extern "C" __global__ void gated_delta_chunk32_coefficients(
     const float *q, const float *k, const float *g, const float *beta,
     float *workspace, const unsigned int *cu_seqlens, int scratch_stride,
-    int key_heads, int value_heads, float query_scale) {
+    int key_heads, int value_heads, float query_scale, int min_chunked_tokens) {
   __shared__ float qtile[C][Width + 1], ktile[C][Width + 1];
   __shared__ float gates[C], betas[C], lower[C][C + 1], inverse[C][C + 1];
   const int h = blockIdx.y, kh = h / (value_heads / key_heads);
   const int seq = blockIdx.z, start = cu_seqlens[seq],
             end = cu_seqlens[seq + 1];
   const int begin = start + blockIdx.x * C;
-  if (begin >= end)
+  if (end - start < min_chunked_tokens || begin >= end)
     return;
   const int active = min(C, end - begin);
   const int tid = threadIdx.x;
@@ -136,12 +136,11 @@ extern "C" __global__ void gated_delta_chunk32_coefficients(
 // grid=(value_width/16,value_heads,sequences); block=256. Each CTA carries one
 // 16-column tile of one head's FP32 state across all chunks of one participant.
 // Padded tail tokens have zero Q/K/beta and leave the final state intact.
-extern "C" __global__ void
-gated_delta_chunk32_scan(const float *q, const float *k, const float *v,
-                         const unsigned long long *state_bindings,
-                         const float *workspace, const unsigned int *cu_seqlens,
-                         float *out, int scratch_stride, int key_heads,
-                         int value_heads, float query_scale) {
+extern "C" __global__ void gated_delta_chunk32_scan(
+    const float *q, const float *k, const float *v,
+    const unsigned long long *state_bindings, const float *workspace,
+    const unsigned int *cu_seqlens, float *out, int scratch_stride,
+    int key_heads, int value_heads, float query_scale, int min_chunked_tokens) {
   __shared__ __align__(32) float query[C * Width], key[C * Width],
       state[Width * Tile];
   __shared__ __align__(32) float predicted[C * Tile], output[C * Tile],
@@ -151,6 +150,8 @@ gated_delta_chunk32_scan(const float *q, const float *k, const float *v,
   const int tid = threadIdx.x, warp = tid / 32;
   const int seq = blockIdx.z, start = cu_seqlens[seq],
             end = cu_seqlens[seq + 1];
+  if (end - start < min_chunked_tokens)
+    return;
   float *durable_state = reinterpret_cast<float *>(state_bindings[seq * 2 + 1]);
   const float *coefficients =
       workspace + static_cast<size_t>(start) * scratch_stride;

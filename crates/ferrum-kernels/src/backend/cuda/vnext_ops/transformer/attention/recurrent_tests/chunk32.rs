@@ -20,7 +20,7 @@ fn addressed_chunked_scan_matches_recurrence_for_ragged_sequences() {
         .as_ref()
         .expect("Blackwell chunk kernels");
     let stream = runtime.context().default_stream();
-    let lengths = [259, 337];
+    let lengths = [37, 337];
     let tokens = lengths.iter().sum::<usize>();
     let shape = AttentionShape {
         key_heads: 1,
@@ -80,6 +80,7 @@ fn addressed_chunked_scan_matches_recurrence_for_ragged_sequences() {
                     shape.qkvzba_features,
                     2,
                     lengths[1] as u64,
+                    true,
                     cuda,
                 )
                 .unwrap();
@@ -108,6 +109,13 @@ fn addressed_chunked_scan_matches_recurrence_for_ragged_sequences() {
         versions.push(values);
         bindings.assert_unchanged(&stream);
     }
+    // The short sequence used the very same FP32 warp kernel.
+    assert_eq!(
+        versions[0][..lengths[0] * features],
+        versions[1][..lengths[0] * features]
+    );
+    let short_state = tokens * features + width * features;
+    assert_eq!(versions[0][short_state..], versions[1][short_state..]);
     borders.assert_unchanged(&stream);
     workspace.read(&stream); // Checks both guards around the borrowed QKVZBA storage.
     let reference = versions[0]

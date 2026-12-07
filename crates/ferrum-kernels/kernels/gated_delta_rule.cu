@@ -1325,6 +1325,22 @@ extern "C" __global__ void recurrent_gated_delta_rule_varlen_tiled16_f32_indirec
       scale);
 }
 
+// Short participants of a mixed wave retain the ordinary warp scan and its
+// original math flags. Long participants are committed by the chunked scan.
+extern "C" __global__ void gated_delta_short_warp128_f32_indirect(
+    const float* query, const float* key, const float* value, const float* g,
+    const float* beta, const unsigned long long* state_bindings,
+    const unsigned int* cu_seqlens, float* output, int key_heads,
+    int value_heads, float scale, int min_chunked_tokens) {
+  const int seq = blockIdx.z;
+  const int begin = cu_seqlens[seq], end = cu_seqlens[seq + 1];
+  if (end - begin >= min_chunked_tokens) return;
+  float* state = reinterpret_cast<float*>(state_bindings[seq * 2 + 1]);
+  recurrent_gated_delta_rule_varlen_warp128_f32<false>(
+      query, key, value, g, beta, state, state, output,
+      begin, end, key_heads, value_heads, 128, scale);
+}
+
 extern "C" __global__ void vnext_gated_delta_varlen_tiled16_interleaved_f32_indirect(
     const float* __restrict__ query,
     const float* __restrict__ key,
