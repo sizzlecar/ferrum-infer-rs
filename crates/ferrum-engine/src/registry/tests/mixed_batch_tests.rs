@@ -266,8 +266,24 @@ async fn real_cpu_mixed_prefill_decode_matches_split_through_final_and_intermedi
     assert_eq!(mixed.submissions() - before, 1);
     assert_eq!(first.len(), 3);
     assert_eq!(first[2].next_frontier().consumed_tokens(), 3);
+    let product_bytes = || {
+        split.executor.cache_metrics_snapshot().unwrap()["counters"]["product_readback"]
+            ["product_bytes"]
+            .as_u64()
+            .unwrap()
+    };
+    let before_intermediate = product_bytes();
+    let intermediate = split.prefill(&split_prefills[0], chunks[0]).await;
+    assert!(matches!(
+        intermediate.product(),
+        ExecutionProduct::Intermediate
+    ));
+    assert_eq!(
+        product_bytes() - before_intermediate,
+        std::mem::size_of::<u32>() as u64
+    );
     let expected_prefills = [
-        split.prefill(&split_prefills[0], chunks[0]).await,
+        intermediate,
         split.prefill(&split_prefills[1], chunks[1]).await,
     ];
     let expected_decodes = split

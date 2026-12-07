@@ -363,6 +363,6 @@ fn mixed_managed_output_demand_uses_the_original_finality_rule() {
     );
     assert_eq!(
         managed_product_mode(VNextExecutionWaveKind::Prefill, &[intermediate]),
-        VNextProductOutputMode::FullLogits
+        VNextProductOutputMode::GreedyToken
     );
 }

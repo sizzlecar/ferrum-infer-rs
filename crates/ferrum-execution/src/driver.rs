@@ -8232,17 +8232,30 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 .map_err(|error| guard.fail(error))?,
             _ => None,
         };
-        let output_modes = ProductReadbackModes::resolve(
-            self.sampling_readback_mode,
-            kind,
-            self.io.output_layout.element_type(),
-            self.io.output_elements,
-            self.checkpoint_capture.is_some(),
-            teacher_forced_decision.is_some(),
-            participants
-                .iter()
-                .map(|participant| participant.output_role),
-        );
+        let roles = participants
+            .iter()
+            .map(|participant| participant.output_role);
+        // Managed output buffers are reserved before a capacity retry can narrow
+        // a final prompt chunk. Honor the already-bound full output in that case.
+        let preserve_logits = self.checkpoint_capture.is_some()
+            || self.retained_output_capture.is_some()
+            || managed_wave
+                .as_ref()
+                .is_some_and(|wave| wave.output_mode == VNextProductOutputMode::FullLogits);
+        let intermediate_readback =
+            ProductReadbackModes::intermediate_prefill(kind, roles.clone(), preserve_logits);
+        let completion_only = intermediate_readback.is_some();
+        let output_modes = intermediate_readback.unwrap_or_else(|| {
+            ProductReadbackModes::resolve(
+                self.sampling_readback_mode,
+                kind,
+                self.io.output_layout.element_type(),
+                self.io.output_elements,
+                self.checkpoint_capture.is_some(),
+                teacher_forced_decision.is_some(),
+                roles,
+            )
+        });
         let readbacks = self
             .prepare_terminal_readbacks(participants, capture_claim, &output_modes)
             .map_err(|error| guard.fail(error))?;
@@ -8755,13 +8768,12 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                             "vNext terminal readback returned duplicate participant output",
                         ));
                     }
-                    *slot = Some(if output_modes.uniform().is_none()
+                    *slot = Some(if (completion_only || output_modes.uniform().is_none())
                         && output_mode == VNextProductOutputMode::GreedyToken
                         && output.bytes() == u32::MAX.to_le_bytes()
                     {
-                        // The scalar sentinel describes this request's sampling
-                        // result. Preserve the previous mixed host path's error
-                        // isolation instead of aborting other completed rows.
+                        // The no-finite-logit sentinel cannot fail a non-sampling
+                        // intermediate chunk, or abort a different sampling row.
                         ExecutorSamplingOutput::NoSelectableFiniteLogit
                     } else {
                         self.decode_product_output(output.bytes(), output_mode)?
@@ -8871,7 +8883,8 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 logits
                     .iter()
                     .filter(|output| {
-                        matches!(output, ExecutorSamplingOutput::NoSelectableFiniteLogit)
+                        !completion_only
+                            && matches!(output, ExecutorSamplingOutput::NoSelectableFiniteLogit)
                     })
                     .count() as u64,
                 Ordering::Relaxed,

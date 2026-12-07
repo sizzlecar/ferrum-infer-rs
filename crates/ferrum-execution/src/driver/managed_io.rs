@@ -79,6 +79,7 @@ struct ManagedRowInputs {
 /// Actual allocations, not a nested scope or a second reservation ledger.
 /// The caller's account may itself be a previously admitted phase-scope view.
 pub(super) struct ManagedWaveIo {
+    pub(super) output_mode: VNextProductOutputMode,
     rows: Vec<ManagedRowInputs>,
     outputs: Option<Vec<(CompletionReadbackRequest, ManagedHostBuffer)>>,
 }
@@ -314,7 +315,9 @@ fn managed_product_mode(
         .collect::<Vec<_>>();
     // Use the ordinary driver's exact role rule: an intermediate prefill does
     // not force full logits on a simultaneous greedy decode; a final one does.
-    product_output_mode_for_roles(kind, roles.iter())
+    ProductReadbackModes::intermediate_prefill(kind, roles.iter(), false)
+        .and_then(|modes| modes.uniform())
+        .unwrap_or_else(|| product_output_mode_for_roles(kind, roles.iter()))
 }
 
 impl<R: DeviceRuntime> ProgramExecutor<R> {
@@ -477,6 +480,7 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
             outputs.push((request.clone(), output));
         }
         Ok(Some(ManagedWaveIo {
+            output_mode,
             rows,
             outputs: Some(outputs),
         }))
