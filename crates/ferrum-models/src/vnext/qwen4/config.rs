@@ -80,6 +80,7 @@ pub(super) struct TextConfig {
 
 #[derive(Debug)]
 pub struct Qwen4DecoderConfig {
+    pub(super) bf16_gdn_prefill: bool,
     pub(super) shared_gate_up:
         std::collections::BTreeMap<usize, ferrum_runtime::Nvfp4GateUpCalibration>,
     pub(super) text: TextConfig,
@@ -203,6 +204,7 @@ impl Qwen4DecoderConfig {
             CanonicalRational::from_decimal_str(&rope.rope_theta.to_string()).map_err(invalid)?;
         Ok(Self {
             shared_gate_up: Default::default(),
+            bf16_gdn_prefill: false,
             rope_theta,
             text: t,
             epsilon,

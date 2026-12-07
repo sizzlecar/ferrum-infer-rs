@@ -2206,3 +2206,29 @@ extern "C" __global__ void f32_to_activation_bf16(
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index < elements) output[index] = __float2bfloat16_rn(input[index]);
 }
+
+// Stage BF16 operands for the explicitly selected single-sequence GDN prefill.
+// The published state layout is value-major with the key dimension contiguous.
+extern "C" __global__ void gated_delta_pack_bf16_prefill(
+    const float* q, const float* k, const float* v, const float* log_gate,
+    const unsigned long long* state_bindings, __nv_bfloat16* qkv,
+    float* alpha, float* initial, int rows) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t keys = (size_t)rows * 2048, values = (size_t)rows * 4096;
+  if (i < keys) {
+    qkv[i] = __float2bfloat16_rn(q[i]);
+    qkv[keys + i] = __float2bfloat16_rn(k[i]);
+  }
+  if (i < values) qkv[2 * keys + i] = __float2bfloat16_rn(v[i]);
+  if (i < (size_t)rows * 32) alpha[i] = expf(log_gate[i]);
+  if (i < 32 * 128 * 128)
+    initial[i] = reinterpret_cast<const float*>(state_bindings[1])[i];
+}
+
+extern "C" __global__ void gated_delta_unpack_bf16_prefill(
+    const __nv_bfloat16* values, const float* state,
+    const unsigned long long* state_bindings, float* out, int rows) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < (size_t)rows * 4096) out[i] = __bfloat162float(values[i]);
+  if (i < 32 * 128 * 128) reinterpret_cast<float*>(state_bindings[1])[i] = state[i];
+}

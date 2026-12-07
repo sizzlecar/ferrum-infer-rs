@@ -129,7 +129,11 @@ impl EdgeBuilder {
         let block = id("attention.block")?;
         self.nodes.push(node(
             &format!("layer.{layer}.gated_delta"),
-            GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID,
+            if config.bf16_gdn_prefill {
+                GATED_DELTA_SIGMOID_BLOCK_BF16_PREFILL_OPERATION_ID
+            } else {
+                GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID
+            },
             inputs,
             vec![block.clone()],
             attrs,

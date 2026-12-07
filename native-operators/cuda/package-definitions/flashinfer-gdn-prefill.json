@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "operator": "ferrum.cuda.flashinfer_gdn_prefill",
+  "operator_abi_version": "1",
+  "backend": "cuda",
+  "compute_capabilities": [
+    "sm_121"
+  ],
+  "provider_bindings": [
+    {
+      "operation_id": "operation.gated_delta.sigmoid_block.bf16_prefill",
+      "provider_id": "provider.cuda.gated_delta.sigmoid_block.bf16_prefill",
+      "entrypoints": [
+        "ferrum_flashinfer_gdn_sm121a_cubin_v1"
+      ]
+    }
+  ],
+  "required_exports": [
+    "ferrum_flashinfer_gdn_sm121a_cubin_v1"
+  ],
+  "license_files": [
+    {
+      "source_path": "LICENSE",
+      "output_path": "licenses/Ferrum-MIT.txt"
+    },
+    {
+      "source_path": "native-operators/licenses/Apache-2.0.txt",
+      "output_path": "licenses/FlashInfer-Apache-2.0.txt"
+    }
+  ],
+  "cuda_toolkit": "13.0",
+  "cuda_runtime_min": "13.0",
+  "system_libraries": [
+    "cuda_driver"
+  ]
+}

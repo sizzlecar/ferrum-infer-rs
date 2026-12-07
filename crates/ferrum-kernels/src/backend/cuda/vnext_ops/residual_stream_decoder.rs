@@ -20,6 +20,8 @@ pub(in crate::backend::cuda) fn capabilities() -> impl Iterator<Item = &'static 
         LAST_TOKEN_DENSE_LINEAR_BF16_CAPABILITY_ID,
         LAST_TOKEN_MASKED_ARGMAX_BF16_CAPABILITY_ID,
         GATED_DELTA_SIGMOID_BLOCK_BF16_CAPABILITY_ID,
+        #[cfg(ferrum_native_flashinfer_gdn)]
+        ferrum_runtime::GATED_DELTA_SIGMOID_BLOCK_BF16_PREFILL_CAPABILITY_ID,
         QSA_WITHIN_BUDGET_BF16_CAPABILITY_ID,
         QSA_INDEXED_BF16_CAPABILITY_ID,
         QSA_INDEX_SELECT_BF16_CAPABILITY_ID,
@@ -39,9 +41,13 @@ pub(in crate::backend::cuda) fn capabilities() -> impl Iterator<Item = &'static 
 }
 
 pub(in crate::backend::cuda) fn enabled(capabilities: &BTreeSet<CapabilityId>) -> bool {
-    capabilities
-        .iter()
-        .any(|id| id.as_str() == GATED_DELTA_SIGMOID_BLOCK_BF16_CAPABILITY_ID)
+    capabilities.iter().any(|id| {
+        matches!(
+            id.as_str(),
+            GATED_DELTA_SIGMOID_BLOCK_BF16_CAPABILITY_ID
+                | ferrum_runtime::GATED_DELTA_SIGMOID_BLOCK_BF16_PREFILL_CAPABILITY_ID
+        )
+    })
 }
 
 pub(super) fn install(
@@ -55,6 +61,8 @@ pub(super) fn install(
         last_token_dense_linear_bf16_contract(),
         last_token_masked_argmax_bf16_contract(),
         gated_delta_sigmoid_block_bf16_contract(),
+        #[cfg(ferrum_native_flashinfer_gdn)]
+        ferrum_runtime::gated_delta_sigmoid_block_bf16_prefill_contract(),
         qsa_within_budget_bf16_contract(),
         qsa_indexed_bf16_contract(),
         qsa_index_select_bf16_contract(),
@@ -88,6 +96,17 @@ pub(super) fn install(
     providers.push(Box::new(
         transformer::CudaGatedDeltaRecurrentAttentionProvider::new_sigmoid_block_bf16(runtime)?,
     ));
+    #[cfg(ferrum_native_flashinfer_gdn)]
+    if runtime
+        .context()
+        .compute_capability()
+        .map_err(|e| CudaDeviceRuntimeError::driver("query fused GDN architecture", e))?
+        == (12, 1)
+    {
+        providers.push(Box::new(
+            transformer::CudaGatedDeltaRecurrentAttentionProvider::new_bf16_gdn_prefill(runtime)?,
+        ));
+    }
     for indexed in [false, true] {
         providers.push(Box::new(
             transformer::CudaCausalPagedAttentionProvider::new_qsa_mrope_bf16(runtime, indexed)?,

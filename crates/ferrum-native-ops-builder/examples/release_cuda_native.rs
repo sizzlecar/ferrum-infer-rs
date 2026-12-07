@@ -847,6 +847,9 @@ fn materialize_source(
         CudaNativeBuildUnit::CutlassInt8FusedOutput => {
             return Err("fused INT8 output uses its observed source closure".into())
         }
+        CudaNativeBuildUnit::FlashinferGdnPrefill => {
+            return Err("GDN prefill uses its CuTe AOT source package".into())
+        }
         CudaNativeBuildUnit::FlashinferXqa => {
             return Err("XQA uses its observed source closure".into())
         }

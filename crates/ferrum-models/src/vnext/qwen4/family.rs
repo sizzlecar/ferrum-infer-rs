@@ -42,15 +42,26 @@ struct FamilyConfig {
     metadata: CausalLanguageMetadata,
     #[serde(skip)]
     graph: Arc<OnceLock<Result<Qwen4EdgeProgram, VNextError>>>,
+    #[serde(skip)]
+    bf16_gdn_graph: Arc<OnceLock<Result<Qwen4EdgeProgram, VNextError>>>,
 }
 
 impl FamilyConfig {
     fn graph(&self) -> Result<&Qwen4EdgeProgram, VNextError> {
-        self.graph
+        self.graph_for_gdn(false)
+    }
+    fn graph_for_gdn(&self, bf16_prefill: bool) -> Result<&Qwen4EdgeProgram, VNextError> {
+        let cache = if bf16_prefill {
+            &self.bf16_gdn_graph
+        } else {
+            &self.graph
+        };
+        cache
             .get_or_init(|| {
                 let mut cfg = Qwen4DecoderConfig::from_source(self.semantic.clone())
                     .map_err(invalid_config)?;
                 cfg.shared_gate_up.clone_from(&self.shared_gate_up);
+                cfg.bf16_gdn_prefill = bf16_prefill;
                 if self.visual_prompt {
                     cfg.decoder_with_vision(self.maximum_tokens, self.format)
                 } else {
@@ -109,8 +120,9 @@ impl ModelFamilyProvider for Provider {
         c: &Self::Config,
         profile: &NumericalExecutionProfile,
     ) -> Result<ModelProgram, VNextError> {
-        let graph = c.graph()?;
-        graph.numerical_profiles()?.resolve(&profile.id)?;
+        c.graph()?.numerical_profiles()?.resolve(&profile.id)?;
+        let graph = c.graph_for_gdn(profile.id.as_str() == c.format.bf16_gdn_profile_id())?;
+        profile.validate_program(&graph.program)?;
         Ok(graph.program.clone())
     }
     fn semantic_metadata(&self, c: &Self::Config) -> Result<ModelSemanticMetadata, VNextError> {
@@ -249,6 +261,7 @@ pub(crate) fn define_from_sources_with_context(
         format,
         metadata: semantic_metadata(&sources, &model)?,
         graph: Default::default(),
+        bf16_gdn_graph: Default::default(),
     };
     let graph = config.graph().map_err(invalid)?;
     graph.validate_archive(&archive)?;

@@ -3,6 +3,13 @@ use ferrum_runtime::*;
 use std::collections::BTreeMap;
 
 impl Qwen4MoeWeights {
+    pub(super) fn bf16_gdn_profile_id(self) -> &'static str {
+        match self {
+            Self::Bf16 => "qwen4.bf16.gdn-prefill-bf16",
+            Self::ModelOptNvfp4 => "qwen4.modelopt-nvfp4.bf16.gdn-prefill-bf16",
+        }
+    }
+
     pub fn numerical_profile_id(self) -> &'static str {
         match self {
             Self::Bf16 => "qwen4.bf16",
@@ -94,6 +101,24 @@ impl Qwen4EdgeProgram {
             operations: operations.into_values().collect(),
         };
         profile.validate_program(&self.program)?;
-        FamilyNumericalProfiles::new(family, version, vec![profile], vec![id])
+        let mut bf16_gdn = profile.clone();
+        if let Some(gdn) = bf16_gdn
+            .operations
+            .iter_mut()
+            .find(|op| op.operation_id.as_str() == GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID)
+        {
+            bf16_gdn.id =
+                NumericalProfileId::new(weights.bf16_gdn_profile_id()).map_err(|reason| {
+                    VNextError::InvalidExecutionPlan {
+                        reason: reason.to_string(),
+                    }
+                })?;
+            gdn.operation_id =
+                OperationId::new(GATED_DELTA_SIGMOID_BLOCK_BF16_PREFILL_OPERATION_ID)?;
+            gdn.multiplication_type = Some(ElementType::Bf16);
+            FamilyNumericalProfiles::new(family, version, vec![profile, bf16_gdn], vec![id])
+        } else {
+            FamilyNumericalProfiles::new(family, version, vec![profile], vec![id])
+        }
     }
 }

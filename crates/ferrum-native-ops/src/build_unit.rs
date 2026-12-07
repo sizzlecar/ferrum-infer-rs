@@ -15,6 +15,7 @@ pub enum CudaNativeBuildUnit {
     CutlassFusedF32Attention,
     CutlassInt8FusedOutput,
     FlashinferXqa,
+    FlashinferGdnPrefill,
     Marlin,
     VllmMarlin,
     VllmMoeMarlin,
@@ -26,13 +27,14 @@ pub enum CudaNativeBuildUnit {
 }
 
 impl CudaNativeBuildUnit {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::CutlassFp8ScaledMm,
         Self::CutlassNvfp4Matmul,
         Self::SageVsaFp4CpuLists,
         Self::CutlassFusedF32Attention,
         Self::CutlassInt8FusedOutput,
         Self::FlashinferXqa,
+        Self::FlashinferGdnPrefill,
         Self::Marlin,
         Self::VllmMarlin,
         Self::VllmMoeMarlin,
@@ -51,6 +53,7 @@ impl CudaNativeBuildUnit {
             Self::CutlassFusedF32Attention => "cutlass_fused_f32_attention",
             Self::CutlassInt8FusedOutput => "cutlass_int8_fused_output",
             Self::FlashinferXqa => "flashinfer_xqa",
+            Self::FlashinferGdnPrefill => "flashinfer_gdn_prefill",
             Self::Marlin => "marlin",
             Self::VllmMarlin => "vllm_marlin",
             Self::VllmMoeMarlin => "vllm_moe_marlin",
@@ -74,6 +77,7 @@ impl CudaNativeBuildUnit {
                 crate::cutlass_int8_fused_output::CUTLASS_INT8_FUSED_OUTPUT_OPERATOR
             }
             Self::FlashinferXqa => "ferrum.cuda.flashinfer_xqa_decode",
+            Self::FlashinferGdnPrefill => "ferrum.cuda.flashinfer_gdn_prefill",
             Self::Marlin => "ferrum.cuda.marlin",
             Self::VllmMarlin => "ferrum.cuda.vllm_marlin",
             Self::VllmMoeMarlin => "ferrum.cuda.vllm_moe_marlin",
@@ -103,7 +107,8 @@ impl CudaNativeBuildUnit {
             | Self::SageVsaFp4CpuLists
             | Self::CutlassFusedF32Attention
             | Self::CutlassInt8FusedOutput
-            | Self::FlashinferXqa => Some("1"),
+            | Self::FlashinferXqa
+            | Self::FlashinferGdnPrefill => Some("1"),
             Self::Marlin => Some("2"),
             Self::VllmMoeMarlin => Some("3"),
             _ => None,
@@ -175,6 +180,7 @@ impl CudaNativeBuildUnit {
             Self::CutlassInt8FusedOutput => {
                 &crate::cutlass_int8_fused_output::CUTLASS_INT8_FUSED_OUTPUT_EXPORTS
             }
+            Self::FlashinferGdnPrefill => &["ferrum_flashinfer_gdn_sm121a_cubin_v1"],
             Self::FlashinferXqa => &[
                 "ferrum_flashinfer_xqa_plan_v1",
                 "ferrum_flashinfer_xqa_run_v1",

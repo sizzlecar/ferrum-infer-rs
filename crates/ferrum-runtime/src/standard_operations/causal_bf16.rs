@@ -155,6 +155,21 @@ bf16_operation!(
     causal_paged_attention_contract,
     "causal_paged_attention"
 );
+/// BF16 normalized Q/K/V and output for long Blackwell prefill, with FP32
+/// recurrent state. Short, decode and candidate waves retain the scalar FP32 rule.
+pub const GATED_DELTA_SIGMOID_BLOCK_BF16_PREFILL_OPERATION_ID: &str =
+    "operation.gated_delta.sigmoid_block.bf16_prefill";
+pub const GATED_DELTA_SIGMOID_BLOCK_BF16_PREFILL_CAPABILITY_ID: &str =
+    "capability.operation.gated_delta.sigmoid_block.bf16_prefill";
+pub fn gated_delta_sigmoid_block_bf16_prefill_contract(
+) -> Result<StandardOperationContract, VNextError> {
+    bf16_boundaries(
+        gated_delta_sigmoid_block_bf16_contract()?,
+        GATED_DELTA_SIGMOID_BLOCK_BF16_PREFILL_OPERATION_ID,
+        GATED_DELTA_SIGMOID_BLOCK_BF16_PREFILL_CAPABILITY_ID,
+    )
+}
+
 /// Qwen sparse attention reduces to ordinary causal attention while every
 /// complete compression group fits the token budget. The residual streams
 /// supply an already mixed hidden input. Q/K norm coefficients are zero-centered.

@@ -731,11 +731,17 @@ fn link_native_operator_artifact_set() -> Option<ResolvedCudaNativeBuildCoverage
     }) {
         required_build_units.push(CudaNativeBuildUnit::FlashinferXqa);
     }
+    if resolved_set.artifacts.iter().any(|artifact| artifact.resolved.manifest.operator == CudaNativeBuildUnit::FlashinferGdnPrefill.artifact_operator()) {
+        required_build_units.push(CudaNativeBuildUnit::FlashinferGdnPrefill);
+    }
     let build_coverage =
         match ResolvedCudaNativeBuildCoverage::resolve(&resolved_set, required_build_units) {
             Ok(coverage) => coverage,
             Err(error) => reject_incomplete_native_artifact_set(&lock_path, &error),
         };
+    if build_coverage.contains(CudaNativeBuildUnit::FlashinferGdnPrefill) {
+        println!("cargo:rustc-cfg=ferrum_native_flashinfer_gdn");
+    }
     if build_coverage.contains(CudaNativeBuildUnit::FlashinferXqa) {
         println!("cargo:rustc-cfg=ferrum_native_flashinfer_xqa");
     }
@@ -906,6 +912,7 @@ fn emit_native_artifact_build_unit(unit: CudaNativeBuildUnit) {
         CudaNativeBuildUnit::CutlassFusedF32Attention => "cutlass_fused_f32_attention",
         CudaNativeBuildUnit::CutlassInt8FusedOutput => "cutlass_int8_fused_output",
         CudaNativeBuildUnit::FlashinferXqa => "flashinfer_xqa",
+        CudaNativeBuildUnit::FlashinferGdnPrefill => "flashinfer_gdn_prefill",
         CudaNativeBuildUnit::Marlin => "marlin",
         CudaNativeBuildUnit::VllmMarlin => "vllm_marlin",
         CudaNativeBuildUnit::VllmMoeMarlin => "vllm_moe_marlin",
@@ -1328,6 +1335,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(ferrum_native_mmvq_pdl)");
     println!("cargo:rustc-check-cfg=cfg(ferrum_native_int8_output_bias)");
     println!("cargo:rustc-check-cfg=cfg(ferrum_native_flashinfer_xqa)");
+    println!("cargo:rustc-check-cfg=cfg(ferrum_native_flashinfer_gdn)");
     initialize_cuda_build_summary_receipt();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support/host.rs");

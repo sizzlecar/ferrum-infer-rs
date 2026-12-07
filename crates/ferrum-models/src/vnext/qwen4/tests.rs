@@ -423,8 +423,29 @@ fn vision_qsa_profiles_cover_both_dense_and_indexed_kv_consumers() {
         let graph = config
             .decoder_with_vision(tokens, Qwen4MoeWeights::Bf16)
             .unwrap();
-        for profile in graph.numerical_profiles().unwrap().profiles() {
-            profile.validate_program(&graph.program).unwrap();
-        }
+        let profiles = graph.numerical_profiles().unwrap();
+        assert_eq!(profiles.auto_preference().len(), 1);
+        let normal = profiles.resolve(&profiles.auto_preference()[0]).unwrap();
+        normal.validate_program(&graph.program).unwrap();
+        assert_eq!(
+            normal.id.as_str(),
+            Qwen4MoeWeights::Bf16.numerical_profile_id()
+        );
+        let explicit = profiles
+            .resolve(
+                &ferrum_runtime::NumericalProfileId::new(
+                    Qwen4MoeWeights::Bf16.bf16_gdn_profile_id(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut alternate = prepare(&hf_config()).unwrap();
+        alternate.bf16_gdn_prefill = true;
+        let alternate = alternate
+            .decoder_with_vision(tokens, Qwen4MoeWeights::Bf16)
+            .unwrap();
+        explicit.validate_program(&alternate.program).unwrap();
+        assert!(explicit.validate_program(&graph.program).is_err());
+        assert!(normal.validate_program(&alternate.program).is_err());
     }
 }

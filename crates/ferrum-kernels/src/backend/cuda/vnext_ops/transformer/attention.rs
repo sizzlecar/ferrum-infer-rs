@@ -66,6 +66,8 @@ use crate::marlin_fp8_materializer::{
 
 mod candidate_scan;
 mod chunked_scan;
+#[cfg(ferrum_native_flashinfer_gdn)]
+mod fused_prefill;
 mod mxfp8_qkvzba;
 mod native_projection;
 mod precision;
@@ -122,6 +124,8 @@ struct AttentionFunctions {
     conv_state_commit: CudaFunction,
     qk_norm: CudaFunction,
     chunked_scan: Option<chunked_scan::Functions>,
+    #[cfg(ferrum_native_flashinfer_gdn)]
+    bf16_prefill: Option<fused_prefill::Functions>,
     delta: CudaFunction,
     delta_tiled: CudaFunction,
     delta_decode128: Option<CudaFunction>,
@@ -218,6 +222,17 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
         Self::with_precision_and_weights(
             runtime,
             AttentionPrecision::Bf16SigmoidBlock,
+            ProjectionWeightSupport::DenseBf16,
+        )
+    }
+
+    #[cfg(ferrum_native_flashinfer_gdn)]
+    pub(in crate::backend::cuda::vnext_ops) fn new_bf16_gdn_prefill(
+        runtime: &CudaDeviceRuntime,
+    ) -> Result<Self, CudaDeviceRuntimeError> {
+        Self::with_precision_and_weights(
+            runtime,
+            AttentionPrecision::Bf16GdnPrefill,
             ProjectionWeightSupport::DenseBf16,
         )
     }
@@ -370,7 +385,11 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
                     .as_bytes(),
             );
         }
-        let provider_fingerprint = implementation_fingerprint(&provider_fingerprint_parts);
+        let provider_fingerprint = if matches!(precision, AttentionPrecision::Bf16GdnPrefill) {
+            crate::native_ops::flashinfer_gdn::provider_source_fingerprint()
+        } else {
+            implementation_fingerprint(&provider_fingerprint_parts)
+        };
         let estimator_fingerprint = implementation_fingerprint(&[
             runtime
                 .q8_projection_weight_preparation()
@@ -616,6 +635,10 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             )?,
             qk_norm: load_function(&linear_module, QK_NORM_FUNCTION, "attention QK norm")?,
             chunked_scan,
+            #[cfg(ferrum_native_flashinfer_gdn)]
+            bf16_prefill: matches!(precision, AttentionPrecision::Bf16GdnPrefill)
+                .then(|| fused_prefill::Functions::new(runtime, &linear_module))
+                .transpose()?,
             delta: load_function(&delta_module, DELTA_FUNCTION, "attention delta")?,
             delta_tiled: load_function(
                 &delta_module,
@@ -2615,6 +2638,14 @@ fn encode_attention(
         replay_key = replay_key.boolean(launch.fused_gated_norm);
     }
     let logical_compute_dispatches = launches.iter().try_fold(0_u64, |total, launch| {
+        // The BF16 recurrent scan packs inputs and commits outputs around one
+        // native dispatch. The F32 chunked path launches coefficients and scan.
+        #[cfg(ferrum_native_flashinfer_gdn)]
+        let bf16_extra = u64::from(
+            functions.bf16_prefill.is_some() && fused_prefill::supports(*launch, cuda_shape),
+        );
+        #[cfg(not(ferrum_native_flashinfer_gdn))]
+        let bf16_extra = 0;
         let count = attention_dispatches_per_launch(
             &shared.qkvzba,
             &shared.output,
@@ -2628,7 +2659,8 @@ fn encode_attention(
                 launch.execution_form,
                 GatedDeltaExecutionForm::ChunkedScan(_)
             )) + u64::from(launch.mixed_chunked)
-                + 3 * u64::from(shape.mxfp8),
+                + 3 * u64::from(shape.mxfp8)
+                + bf16_extra,
         )
         .ok_or("GDN dispatch count overflow")?
         .checked_add(
@@ -3202,15 +3234,49 @@ fn enqueue_attention(
         launch.tokens_i32,
         cuda,
     )?;
-    if let GatedDeltaExecutionForm::ChunkedScan(plan) = launch.execution_form {
-        functions
-            .chunked_scan
-            .as_ref()
-            .ok_or_else(|| {
-                CudaDeviceRuntimeError::contract("chunked GDN functions are unavailable")
-            })?
-            .launch(
+    match launch.execution_form {
+        #[cfg(ferrum_native_flashinfer_gdn)]
+        _ if functions.bf16_prefill.is_some() && fused_prefill::supports(launch, cuda) => {
+            functions.bf16_prefill.as_ref().unwrap().launch(
                 stream,
+                launch,
+                cuda,
+                [query, key, value, g, beta],
+                state_binding,
+                cu_seqlens,
+                core,
+                qkvzba,
+            )?;
+        }
+        GatedDeltaExecutionForm::ChunkedScan(plan) => {
+            functions
+                .chunked_scan
+                .as_ref()
+                .ok_or_else(|| {
+                    CudaDeviceRuntimeError::contract("chunked GDN functions are unavailable")
+                })?
+                .launch(
+                    stream,
+                    query,
+                    key,
+                    value,
+                    g,
+                    beta,
+                    state_binding,
+                    cu_seqlens,
+                    core,
+                    qkvzba,
+                    shape.qkvzba_features,
+                    launch.batch_i32,
+                    plan.token_count().min(launch.tokens),
+                    launch.mixed_chunked,
+                    cuda,
+                )?;
+        }
+        _ => {
+            launch_delta_with_candidates(
+                stream,
+                functions,
                 query,
                 key,
                 value,
@@ -3219,30 +3285,12 @@ fn enqueue_attention(
                 state_binding,
                 cu_seqlens,
                 core,
-                qkvzba,
-                shape.qkvzba_features,
                 launch.batch_i32,
-                plan.token_count().min(launch.tokens),
-                launch.mixed_chunked,
+                launch.tokens_i32,
                 cuda,
+                candidate_binding,
             )?;
-    } else {
-        launch_delta_with_candidates(
-            stream,
-            functions,
-            query,
-            key,
-            value,
-            g,
-            beta,
-            state_binding,
-            cu_seqlens,
-            core,
-            launch.batch_i32,
-            launch.tokens_i32,
-            cuda,
-            candidate_binding,
-        )?;
+        }
     }
     let projection_input = launch_gated_norm_epilogue(
         stream,
