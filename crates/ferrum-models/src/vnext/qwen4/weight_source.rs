@@ -37,6 +37,39 @@ impl WeightComponentSource for Qwen4WeightSource {
         {
             return self.mxfp8_projection(component);
         }
+        if let [name] = component.external_names.as_slice() {
+            let is_mxfp8_values = matches!(&component.encoding, WeightEncoding::Quantized(spec)
+                if spec.format_id.as_str() == "quantization.mxfp8.e4m3.ue8m0.group32");
+            let is_scale = component.role == ferrum_runtime::WeightComponentRole::Scales
+                && component.encoding
+                    == (WeightEncoding::Dense {
+                        element_type: ElementType::U8,
+                    });
+            if is_mxfp8_values || is_scale {
+                let tensor =
+                    self.archive
+                        .tensor(name)
+                        .map_err(|e| VNextError::InvalidExecutionPlan {
+                            reason: e.to_string(),
+                        })?;
+                if is_mxfp8_values && tensor.dtype() != Dtype::F8_E4M3 {
+                    return Err(VNextError::InvalidExecutionPlan {
+                        reason: format!("{name} requires E4M3 values"),
+                    });
+                }
+                // Routed NVFP4 scales are E4M3; their existing stacking adapter remains authoritative.
+                if is_mxfp8_values || tensor.dtype() == Dtype::U8 {
+                    return WeightComponentPayload::from_ordered_sources(
+                        component,
+                        vec![name.clone()],
+                        vec![tensor.source_file().to_owned()],
+                        tensor.shape().to_vec(),
+                        ElementType::U8,
+                        tensor.bytes(),
+                    );
+                }
+            }
+        }
         let scale_stack = component.encoding
             == (WeightEncoding::Dense {
                 element_type: ElementType::U8,

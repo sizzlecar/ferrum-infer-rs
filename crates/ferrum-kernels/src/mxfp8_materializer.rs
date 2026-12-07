@@ -1,0 +1,211 @@
+//! Exact execution-weight materialization for group-32 MXFP8 GDN projections.
+//! Only a matrix explicitly declared by the operation as group-32 is eligible.
+use ferrum_runtime::*;
+use std::collections::BTreeMap;
+pub const FORMAT: &str = "quantization.mxfp8.e4m3.ue8m0.group32";
+const SCALE_SUFFIX: &str = ".mxfp8_ue8m0_tiles";
+
+fn invalid(reason: impl Into<String>) -> VNextError {
+    VNextError::InvalidExecutionPlan {
+        reason: reason.into(),
+    }
+}
+fn candidates(family: &PreparedModelFamily) -> Result<BTreeMap<WeightId, WeightId>, VNextError> {
+    let schema = family.stored_weight_schema()?;
+    let precision = AttributeId::new("projection_precision")?;
+    let mut candidates = BTreeMap::new();
+    for node in family
+        .program()
+        .blocks()
+        .iter()
+        .flat_map(|block| &block.nodes)
+    {
+        if node.operation_id.as_str() != GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID
+            || !matches!(node.attributes.get(&precision),Some(SemanticValue::Text(s)) if s=="mxfp8_group32")
+        {
+            continue;
+        }
+        let Some(output) = node.inputs.get(6) else {
+            continue;
+        };
+        let Some(reference) = family
+            .program()
+            .weights()
+            .iter()
+            .find(|w| &w.value_id == output)
+        else {
+            continue;
+        };
+        let tensor = schema
+            .tensor(&reference.weight_id)
+            .ok_or_else(|| invalid("missing GDN output weight"))?;
+        let PhysicalWeightLayout::Dense { component_id } = &tensor.physical_layout else {
+            continue;
+        };
+        let Some(component) = schema.components.iter().find(|c| &c.id == component_id) else {
+            continue;
+        };
+        let [n, k] = component.dimensions.as_slice() else {
+            continue;
+        };
+        if *n == 0
+            || *k == 0
+            || n % 128 != 0
+            || k % 128 != 0
+            || tensor.logical_element_type != ElementType::Bf16
+            || component.encoding
+                != (WeightEncoding::Dense {
+                    element_type: ElementType::Bf16,
+                })
+        {
+            continue;
+        }
+        if !matches!(component.external_names.as_slice(),[value,scale] if scale==&format!("{value}_scale"))
+        {
+            continue;
+        }
+        candidates.insert(tensor.id.clone(), component_id.clone());
+    }
+    Ok(candidates)
+}
+pub fn eligible(family: &PreparedModelFamily) -> Result<bool, VNextError> {
+    Ok(!candidates(family)?.is_empty())
+}
+fn scales_id(id: &WeightId) -> Result<WeightId, VNextError> {
+    WeightId::new(format!("{}{SCALE_SUFFIX}", id.as_str()))
+}
+pub fn scale_index(row: usize, group: usize, groups: usize) -> usize {
+    ((row / 128) * groups.div_ceil(4) + group / 4) * 512
+        + (row % 32) * 16
+        + (row % 128 / 32) * 4
+        + group % 4
+}
+
+pub fn apply_schema(
+    family: &PreparedModelFamily,
+    schema: &mut WeightSchema,
+) -> Result<bool, VNextError> {
+    let weights = candidates(family)?;
+    for tensor in &mut schema.tensors {
+        let Some(source) = weights.get(&tensor.id) else {
+            continue;
+        };
+        let component = schema
+            .components
+            .iter_mut()
+            .find(|c| &c.id == source)
+            .ok_or_else(|| invalid("missing GDN MXFP8 component"))?;
+        let id = scales_id(source)?;
+        let [n, k] = component.dimensions.as_slice() else {
+            return Err(invalid("expected a 2D GDN MXFP8 matrix"));
+        };
+        let (n, k) = (*n, *k);
+        let scale = component
+            .external_names
+            .pop()
+            .ok_or_else(|| invalid("missing GDN MXFP8 scale"))?;
+        component.role = WeightComponentRole::PackedValues;
+        component.encoding = WeightEncoding::Quantized(QuantizationSpec {
+            format_id: QuantizationFormatId::new(FORMAT)?,
+            bits_per_weight: 8,
+            grouping: QuantizationGrouping::fixed(32),
+            packing: QuantizationPacking::Tiled,
+            scale_type: ElementType::U8,
+            zero_point_type: None,
+        });
+        schema.components.push(WeightComponentSpec {
+            id: id.clone(),
+            role: WeightComponentRole::Scales,
+            external_names: vec![scale],
+            dimensions: vec![n, k / 32],
+            encoding: WeightEncoding::Dense {
+                element_type: ElementType::U8,
+            },
+            required: true,
+        });
+        tensor.physical_layout = PhysicalWeightLayout::Quantized {
+            packed_values: PhysicalWeightComponentBinding::exact_contiguous(source.clone()),
+            packed_dimensions: vec![n, k],
+            scales: PhysicalWeightComponentBinding::exact_contiguous(id),
+            zero_points: None,
+            zero_point_packed_dimensions: None,
+            axis_indices: None,
+            permutation: None,
+            codebook: None,
+            group_axis: 1,
+            group_padding: PhysicalWeightPadding::Exact,
+        };
+    }
+    Ok(!weights.is_empty())
+}
+
+pub fn component_source_map(
+    family: &PreparedModelFamily,
+) -> Result<BTreeMap<WeightId, WeightId>, VNextError> {
+    candidates(family)?
+        .into_values()
+        .map(|id| Ok((scales_id(&id)?, id)))
+        .collect()
+}
+
+pub fn is_gdn_component(input: &WeightComponentSpec, output: &WeightComponentSpec) -> bool {
+    matches!(&output.encoding,WeightEncoding::Quantized(q) if q.format_id.as_str()==FORMAT)
+        || (output.id.as_str().strip_suffix(SCALE_SUFFIX) == Some(input.id.as_str()))
+}
+pub fn convert<'a>(
+    source: &'a dyn WeightComponentSource,
+    inputs: &[&WeightComponentSpec],
+    out: &WeightComponentSpec,
+) -> Result<WeightComponentPayload<'a>, VNextError> {
+    let [input] = inputs else {
+        return Err(invalid(
+            "MXFP8 materialization requires one source component",
+        ));
+    };
+    if *input == out {
+        return source.component(input);
+    }
+    let [values, scales] = input.external_names.as_slice() else {
+        return Err(invalid(
+            "MXFP8 materialization requires matrix and scale sources",
+        ));
+    };
+    let is_values =
+        out.id == input.id && out.external_names.as_slice() == std::slice::from_ref(values);
+    let is_scales = out.id == scales_id(&input.id)?
+        && out.external_names.as_slice() == std::slice::from_ref(scales);
+    if !is_values && !is_scales {
+        return Err(invalid("MXFP8 materialization source mismatch"));
+    }
+    let raw = source.component(out)?;
+    if is_values {
+        return Ok(raw);
+    }
+    let [rows, groups] = out.dimensions.as_slice() else {
+        return Err(invalid("MXFP8 scales require two axes"));
+    };
+    let (rows, groups) = (
+        usize::try_from(*rows).map_err(|_| invalid("MXFP8 rows overflow"))?,
+        usize::try_from(*groups).map_err(|_| invalid("MXFP8 groups overflow"))?,
+    );
+    let mut tiled = vec![0u8; raw.bytes().len()];
+    for (row, line) in raw.bytes().chunks_exact(groups).enumerate() {
+        if row >= rows {
+            return Err(invalid("MXFP8 scale row exceeds source"));
+        }
+        for (group, &e) in line.iter().enumerate() {
+            if e == 255 {
+                return Err(invalid("MXFP8 scale uses a nonfinite exponent"));
+            }
+            tiled[scale_index(row, group, groups)] = e;
+        }
+    }
+    WeightComponentPayload::from_ordered_sources(
+        out,
+        out.external_names.clone(),
+        raw.source_files().to_vec(),
+        out.dimensions.clone(),
+        ElementType::U8,
+        tiled,
+    )
+}
