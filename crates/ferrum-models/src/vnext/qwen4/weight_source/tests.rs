@@ -85,3 +85,28 @@ fn routed_block_scale_bytes_follow_expert_order() {
     );
     assert_eq!(source.component(&c).unwrap().bytes(), [4, 8, 12, 16]);
 }
+
+#[test]
+fn zero_expert_input_scale_is_rejected_before_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    let valid = 0.03125f32.to_le_bytes();
+    let zero = 0f32.to_le_bytes();
+    let names = ["experts.0.up.input_scale", "experts.1.up.input_scale"];
+    let tensors = BTreeMap::from([
+        (
+            names[0],
+            TensorView::new(Dtype::F32, vec![], &valid).unwrap(),
+        ),
+        (
+            names[1],
+            TensorView::new(Dtype::F32, vec![], &zero).unwrap(),
+        ),
+    ]);
+    serialize_to_file(tensors, &None, &dir.path().join("model.safetensors")).unwrap();
+    let source = Qwen4WeightSource::new(Arc::new(SafetensorsArchive::open(dir.path()).unwrap()));
+    let error = source
+        .component(&spec(&names, &[2], ElementType::F32))
+        .err()
+        .expect("zero expert scale must fail during materialization");
+    assert!(error.to_string().contains(names[1]), "{error}");
+}

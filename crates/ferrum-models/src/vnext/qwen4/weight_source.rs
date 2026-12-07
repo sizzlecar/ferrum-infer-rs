@@ -46,7 +46,28 @@ impl WeightComponentSource for Qwen4WeightSource {
                 .first()
                 .is_some_and(|name| name.ends_with(".weight_scale"));
         if !scale_stack {
-            return self.archive.component(component);
+            let payload = self.archive.component(component)?;
+            // ModelOpt stores one global factor per expert. A zero input
+            // factor makes activation quantization divide by zero on device.
+            if payload.element_type() == ElementType::F32
+                && component.external_names.first().is_some_and(|name| {
+                    name.ends_with(".input_scale") || name.ends_with(".weight_scale_2")
+                })
+            {
+                for (name, bytes) in component
+                    .external_names
+                    .iter()
+                    .zip(payload.bytes().chunks_exact(4))
+                {
+                    let scale = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    if !scale.is_finite() || scale <= 0.0 {
+                        return Err(VNextError::InvalidExecutionPlan {
+                            reason: format!("NVFP4 global scale `{name}` must be finite and positive; found {scale}"),
+                        });
+                    }
+                }
+            }
+            return Ok(payload);
         }
         let invalid = |reason: &str| VNextError::InvalidExecutionPlan {
             reason: format!("{}: {reason}", component.id),
