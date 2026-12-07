@@ -17,8 +17,6 @@ use super::{
 pub struct DefinedProductionModel {
     history_inputs: Vec<ferrum_execution::TokenHistoryInput>,
     vision: Option<Arc<super::qwen4::Qwen4VisionSource>>,
-    }
-
     host_weight_ranges: super::source::HostWeightRanges,
     definition: ModelFamilyDefinition,
     registration: Arc<dyn ModelFamilyRegistration>,
@@ -56,8 +54,6 @@ impl DefinedProductionModel {
         Ok(Self {
             history_inputs: Vec::new(),
             vision: None,
-    }
-
             host_weight_ranges: Default::default(),
             definition,
             registration: Arc::new(registration),
