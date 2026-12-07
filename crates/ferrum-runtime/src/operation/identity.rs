@@ -9,7 +9,7 @@ use super::super::{
     OperationId, ParticipantNodeKey, PlanHash, PlanId, ProviderId, VNextError,
 };
 use super::compiled_identity::{
-    CompiledSubmissionWaveIdentity, SubmissionWaveParticipantIdentitySeed,
+    CompiledNodeProjection, CompiledSubmissionWaveIdentity, SubmissionWaveParticipantIdentitySeed,
 };
 use super::foundation::{canonical_operation_fingerprint, canonical_sha256, invalid_operation};
 use super::ProviderExecutionSemantics;
@@ -687,22 +687,19 @@ impl BatchOperationIdentity {
                 "resident identity lacks projected participants",
             ));
         };
-        let seed = seeds
-            .get(participant)
-            .ok_or_else(|| invalid_operation("resident identity participant is absent"))?;
         let counts = recipe
             .projection_counts
             .as_ref()
             .expect("resident projected counters");
-        let identity = seed
-            .projected_identity(
-                seeds,
-                participant,
-                &recipe.topology,
-                node_index,
-                &counts.materializations,
-            )
-            .ok_or_else(|| invalid_operation("resident identity node is absent"))?;
+        let projection = CompiledNodeProjection::new(
+            seeds,
+            &recipe.topology,
+            node_index,
+            &counts.materializations,
+            Some(participant),
+        )
+        .ok_or_else(|| invalid_operation("resident identity node or participant is absent"))?;
+        let identity = projection.identity(participant);
         counts.projected_identities.fetch_add(1, Ordering::Relaxed);
         Ok(identity)
     }
@@ -968,6 +965,25 @@ impl DeferredBatchOperationIdentityRecipe {
             .ok_or_else(|| {
                 invalid_operation("compiled wave participant index space exceeds u32")
             })?;
+        let projection = match &self.participant_seeds {
+            ParticipantIdentitySeeds::Full(_) => None,
+            ParticipantIdentitySeeds::Projected(seeds) => Some(
+                CompiledNodeProjection::new(
+                    seeds,
+                    &self.topology,
+                    node_index,
+                    &self
+                        .projection_counts
+                        .as_ref()
+                        .expect("projected seeds have counters")
+                        .materializations,
+                    None,
+                )
+                .ok_or_else(|| {
+                    invalid_operation("compiled wave participant event range is invalid")
+                })?,
+            ),
+        };
         let participants = self
             .participant_seeds
             .as_slice()
@@ -977,23 +993,14 @@ impl DeferredBatchOperationIdentityRecipe {
                 let local_index = u32::try_from(local_index)
                     .expect("compiled wave participant count was validated");
                 let frame = seed.frame();
-                let identity = match &self.participant_seeds {
-                    ParticipantIdentitySeeds::Full(_) => {
-                        seed.operation_identity(&self.topology, node_index)
-                    }
-                    ParticipantIdentitySeeds::Projected(seeds) => seed.projected_identity(
-                        seeds,
-                        local_index as usize,
-                        &self.topology,
-                        node_index,
-                        &self
-                            .projection_counts
-                            .as_ref()
-                            .expect("projected seeds have counters")
-                            .materializations,
-                    ),
-                }
-                .ok_or_else(|| invalid_operation("compiled wave node identity disappeared"))?;
+                let identity = match &projection {
+                    Some(node) => node.identity(local_index as usize),
+                    None => seed
+                        .operation_identity(&self.topology, node_index)
+                        .ok_or_else(|| {
+                            invalid_operation("compiled wave node identity disappeared")
+                        })?,
+                };
                 Ok(BatchOperationParticipantIdentity::new(
                     participant_start
                         .checked_add(local_index)

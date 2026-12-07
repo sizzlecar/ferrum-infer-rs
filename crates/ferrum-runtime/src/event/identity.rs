@@ -123,7 +123,7 @@ pub struct ExecutionIdentityEnvelope {
 #[derive(Clone)]
 enum ExecutionIdentityRepresentation {
     Owned(Arc<ExecutionIdentityParts>),
-    Compiled(Arc<CompiledOperationIdentity>),
+    Compiled(CompiledOperationIdentity),
 }
 
 impl std::fmt::Debug for ExecutionIdentityEnvelope {
@@ -143,7 +143,7 @@ impl PartialEq for ExecutionIdentityEnvelope {
             (
                 ExecutionIdentityRepresentation::Compiled(left),
                 ExecutionIdentityRepresentation::Compiled(right),
-            ) => Arc::ptr_eq(left, right),
+            ) => left.same_handle(right),
             _ => false,
         };
         same_owner || self.parts() == other.parts()
@@ -289,7 +289,7 @@ impl ExecutionIdentityEnvelope {
 
     pub(crate) fn from_compiled(identity: CompiledOperationIdentity) -> Self {
         Self {
-            representation: ExecutionIdentityRepresentation::Compiled(Arc::new(identity)),
+            representation: ExecutionIdentityRepresentation::Compiled(identity),
         }
     }
 
@@ -307,8 +307,7 @@ impl ExecutionIdentityEnvelope {
         match &self.representation {
             ExecutionIdentityRepresentation::Owned(_) => None,
             ExecutionIdentityRepresentation::Compiled(identity) => {
-                let weak = Arc::downgrade(identity);
-                Some(Box::new(move || weak.strong_count() != 0))
+                Some(identity.owner_alive_probe())
             }
         }
     }

@@ -10,76 +10,105 @@ use super::super::{
 use super::foundation::invalid_operation;
 use super::{DynamicStorageView, ResolvedStorageComponent, ResolvedValueBinding};
 
+/// Immutable operand requirements. All logical offsets and projection axes come
+/// from the bound node; size, type, and alignment still come from each live view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ValueBindingPhysicalCoverage {
-    CanonicalComponent,
-    RuntimeTokenView,
+pub(super) struct PreparedOperandCoverage {
+    usage: BufferUsage,
+    element_type: super::ElementType,
+    alignment_bytes: u64,
+    minimum_bytes: u64,
 }
 
-pub(super) fn validate_value_binding_physical_coverage(
-    work: &NodeWorkContract,
-    binding: &ResolvedValueBinding,
-    component: &ResolvedStorageComponent,
-    descriptor: &BufferDescriptor,
-    dynamic_demand: Option<&DynamicResourceDemand>,
-    value_alignment_bytes: u64,
-) -> Result<ValueBindingPhysicalCoverage, VNextError> {
-    let required_end = component
-        .offset_bytes()
-        .checked_add(component.length_bytes())
-        .ok_or_else(|| invalid_operation("bound component range overflows u64"))?;
-    if descriptor.usage != binding.usage()
-        || descriptor.element_type != component.element_type()
-        || descriptor.alignment_bytes < value_alignment_bytes
-        || descriptor.alignment_bytes % value_alignment_bytes != 0
-        || component.offset_bytes() % value_alignment_bytes != 0
-    {
-        return Err(invalid_operation(format!(
-            "resource `{}` differs from its value binding",
-            component.resource_id()
-        )));
-    }
-
-    let Some(projection) = work.token_projection(binding.role(), binding.ordinal()) else {
-        if required_end > descriptor.size_bytes {
-            return Err(invalid_operation(format!(
+impl PreparedOperandCoverage {
+    pub(super) fn compile(
+        work: &NodeWorkContract,
+        binding: &ResolvedValueBinding,
+        component: &ResolvedStorageComponent,
+        demand: Option<&DynamicResourceDemand>,
+        alignment_bytes: u64,
+    ) -> Result<Self, VNextError> {
+        let invalid = || {
+            invalid_operation(format!(
                 "resource `{}` differs from its value binding",
                 component.resource_id()
-            )));
+            ))
+        };
+        let end = component
+            .offset_bytes()
+            .checked_add(component.length_bytes())
+            .ok_or_else(|| invalid_operation("bound component range overflows u64"))?;
+        if component.length_bytes() == 0
+            || alignment_bytes == 0
+            || component.offset_bytes() % alignment_bytes != 0
+        {
+            return Err(invalid());
         }
-        return Ok(ValueBindingPhysicalCoverage::CanonicalComponent);
-    };
-
-    let axis = usize::try_from(projection.axis())
-        .map_err(|_| invalid_operation("token projection axis exceeds usize"))?;
-    let canonical_extent = projection.canonical_extent();
-    let bytes_per_token = component
-        .length_bytes()
-        .checked_div(canonical_extent)
-        .filter(|bytes| *bytes > 0)
-        .ok_or_else(|| invalid_operation("token projection has zero canonical extent"))?;
-    let demand_matches = matches!(
-        dynamic_demand,
-        Some(DynamicResourceDemand::Tokens {
-            bytes_per_token: planned_bytes_per_token,
-            ..
-        }) if *planned_bytes_per_token == bytes_per_token
-    );
-    if binding.usage() != BufferUsage::Activations
-        || component.offset_bytes() != 0
-        || component.length_bytes() % canonical_extent != 0
-        || usize::try_from(projection.rank()).ok() != Some(binding.tensor().dimensions().len())
-        || binding.tensor().dimensions().get(axis) != Some(&canonical_extent)
-        || !demand_matches
-        || descriptor.size_bytes < bytes_per_token
-    {
-        return Err(invalid_operation(format!(
-            "resource `{}` differs from its token-projected value binding",
-            component.resource_id()
-        )));
+        let minimum_bytes = match work.token_projection(binding.role(), binding.ordinal()) {
+            None => end,
+            Some(projection) => {
+                let axis = usize::try_from(projection.axis())
+                    .map_err(|_| invalid_operation("token projection axis exceeds usize"))?;
+                let extent = projection.canonical_extent();
+                let stride = component
+                    .length_bytes()
+                    .checked_div(extent)
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| {
+                        invalid_operation("token projection has zero canonical extent")
+                    })?;
+                if binding.usage() != BufferUsage::Activations
+                    || component.offset_bytes() != 0
+                    || component.length_bytes() % extent != 0
+                    || usize::try_from(projection.rank()).ok()
+                        != Some(binding.tensor().dimensions().len())
+                    || binding.tensor().dimensions().get(axis) != Some(&extent)
+                    || !matches!(demand, Some(DynamicResourceDemand::Tokens { bytes_per_token, .. }) if *bytes_per_token == stride)
+                {
+                    return Err(invalid());
+                }
+                stride
+            }
+        };
+        Ok(Self {
+            usage: binding.usage(),
+            element_type: component.element_type(),
+            alignment_bytes,
+            minimum_bytes,
+        })
     }
 
-    Ok(ValueBindingPhysicalCoverage::RuntimeTokenView)
+    pub(super) fn include(&mut self, other: Self) -> Result<(), VNextError> {
+        if self.usage != other.usage
+            || self.element_type != other.element_type
+            || self.alignment_bytes != other.alignment_bytes
+        {
+            return Err(invalid_operation(
+                "aliased value components disagree on their physical resource contract",
+            ));
+        }
+        self.minimum_bytes = self.minimum_bytes.max(other.minimum_bytes);
+        Ok(())
+    }
+
+    pub(super) fn validate(&self, descriptor: &BufferDescriptor) -> Result<(), VNextError> {
+        if descriptor.usage != self.usage
+            || descriptor.element_type != self.element_type
+            || descriptor.alignment_bytes < self.alignment_bytes
+            || descriptor.alignment_bytes % self.alignment_bytes != 0
+            || descriptor.size_bytes < self.minimum_bytes
+        {
+            return Err(invalid_operation(format!(
+                "resource `{}` differs from its value binding",
+                descriptor.resource_id
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn minimum_bytes(self) -> u64 {
+        self.minimum_bytes
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1022,8 +1051,8 @@ mod operation_buffer_region_tests {
         packed_step_token_range_to_participant_local_readback, sequence_execution_shape,
         translate_paged_segment, translate_step_participant_readback_range,
         translate_step_participant_upload_range, validate_dynamic_binding_layout,
-        validate_value_binding_physical_coverage, OperationBufferCoverage, OperationBufferRegions,
-        OperationBufferStorageKind, OperationRegionSource, ValueBindingPhysicalCoverage,
+        OperationBufferCoverage, OperationBufferRegions, OperationBufferStorageKind,
+        OperationRegionSource, PreparedOperandCoverage,
     };
     use crate::{
         AliasPolicy, BatchWorkShape, BufferDescriptor, BufferUsage, DeviceBufferRetention,
@@ -1085,34 +1114,41 @@ mod operation_buffer_region_tests {
         let component = &binding.storage().components()[0];
         let demand = DynamicResourceDemand::tokens(4, 128).unwrap();
 
-        assert_eq!(
-            validate_value_binding_physical_coverage(
-                &work,
-                &binding,
-                component,
-                &descriptor,
-                Some(&demand),
-                16,
-            )
-            .unwrap(),
-            ValueBindingPhysicalCoverage::RuntimeTokenView
-        );
-        assert!(validate_value_binding_physical_coverage(
+        let projected =
+            PreparedOperandCoverage::compile(&work, &binding, component, Some(&demand), 16)
+                .unwrap();
+        assert_eq!(projected.minimum_bytes(), 4);
+        assert!(projected.validate(&descriptor).is_ok());
+        let unprojected = PreparedOperandCoverage::compile(
             &NodeWorkContract::Fixed,
             &binding,
             component,
-            &descriptor,
             Some(&demand),
             16,
         )
-        .is_err());
-        assert!(validate_value_binding_physical_coverage(
+        .unwrap();
+        assert!(unprojected.validate(&descriptor).is_err());
+        let mut shared = projected;
+        shared.include(unprojected).unwrap();
+        assert_eq!(shared.minimum_bytes(), 512);
+        assert!(shared.validate(&descriptor).is_err());
+        let mut larger = descriptor.clone();
+        larger.size_bytes = 512;
+        assert!(shared.validate(&larger).is_ok());
+        larger.alignment_bytes = 8;
+        assert!(shared.validate(&larger).is_err());
+        assert!(shared
+            .include(PreparedOperandCoverage {
+                element_type: ElementType::F32,
+                ..projected
+            })
+            .is_err());
+        assert!(PreparedOperandCoverage::compile(
             &work,
             &binding,
             component,
-            &descriptor,
             Some(&DynamicResourceDemand::tokens(8, 128).unwrap()),
-            16,
+            16
         )
         .is_err());
     }

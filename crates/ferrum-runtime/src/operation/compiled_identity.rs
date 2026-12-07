@@ -315,44 +315,152 @@ impl SubmissionWaveParticipantIdentitySeed {
     }
 }
 
-/// Independent leaf ownership only: no recipe, wave, session or device resources.
-pub(crate) struct CompiledOperationIdentity {
+/// Shared by the participant handles of exactly one materialized node. The
+/// immutable seeds and topology do not refer back to the recipe or its wave.
+pub(super) struct CompiledNodeProjection {
     seeds: Arc<[SubmissionWaveParticipantIdentitySeed]>,
-    participant_index: usize,
     topology: CompiledSubmissionWaveIdentity,
     node_index: usize,
-    node_invocation_id: NodeInvocationId,
-    parts: OnceLock<ExecutionIdentityParts>,
+    entries: NodeParticipants,
     materializations: Arc<AtomicU64>,
 }
 
+enum NodeParticipants {
+    One {
+        index: usize,
+        entry: ParticipantProjection,
+    },
+    Batch(Vec<ParticipantProjection>),
+}
+
+impl NodeParticipants {
+    fn get(&self, index: usize) -> &ParticipantProjection {
+        match self {
+            Self::One {
+                index: selected,
+                entry,
+            } => {
+                debug_assert_eq!(*selected, index);
+                entry
+            }
+            Self::Batch(entries) => &entries[index],
+        }
+    }
+}
+
+struct ParticipantProjection {
+    node_invocation_id: NodeInvocationId,
+    parts: OnceLock<Box<ExecutionIdentityParts>>,
+}
+
+impl CompiledNodeProjection {
+    pub(super) fn new(
+        seeds: &Arc<[SubmissionWaveParticipantIdentitySeed]>,
+        topology: &CompiledSubmissionWaveIdentity,
+        node_index: usize,
+        materializations: &Arc<AtomicU64>,
+        only_participant: Option<usize>,
+    ) -> Option<Arc<Self>> {
+        let node = topology.node_at(node_index)?;
+        let node_count = u64::try_from(topology.node_count()).ok()?;
+        let index = u64::from(node.node_index());
+        let events_per_frame = node_count.checked_mul(3)?.checked_add(2)?;
+        let event_offset = index.checked_mul(3)?.checked_add(5)?;
+        let entry = |seed: &SubmissionWaveParticipantIdentitySeed| {
+            let completed = seed.frame.frame_id().get().checked_sub(1)?;
+            let invocation = completed
+                .checked_mul(node_count)?
+                .checked_add(index)?
+                .checked_add(1)?;
+            // Validate the event sequence even when no wire observer needs the parts.
+            completed
+                .checked_mul(events_per_frame)?
+                .checked_add(event_offset)?;
+            Some(ParticipantProjection {
+                node_invocation_id: NodeInvocationId::try_from(invocation).ok()?,
+                parts: OnceLock::new(),
+            })
+        };
+        let entries = match only_participant.or_else(|| (seeds.len() == 1).then_some(0)) {
+            Some(index) => NodeParticipants::One {
+                index,
+                entry: entry(seeds.get(index)?)?,
+            },
+            None => {
+                let mut entries = Vec::with_capacity(seeds.len());
+                for seed in seeds.iter() {
+                    entries.push(entry(seed)?);
+                }
+                NodeParticipants::Batch(entries)
+            }
+        };
+        Some(Arc::new(Self {
+            seeds: Arc::clone(seeds),
+            topology: topology.clone(),
+            node_index,
+            entries,
+            materializations: Arc::clone(materializations),
+        }))
+    }
+
+    pub(super) fn identity(
+        self: &Arc<Self>,
+        participant_index: usize,
+    ) -> ExecutionIdentityEnvelope {
+        ExecutionIdentityEnvelope::from_compiled(CompiledOperationIdentity {
+            node: Arc::clone(self),
+            participant_index,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct CompiledOperationIdentity {
+    node: Arc<CompiledNodeProjection>,
+    participant_index: usize,
+}
+
 impl CompiledOperationIdentity {
+    fn entry(&self) -> &ParticipantProjection {
+        self.node.entries.get(self.participant_index)
+    }
+
+    pub(crate) fn same_handle(&self, other: &Self) -> bool {
+        self.participant_index == other.participant_index && Arc::ptr_eq(&self.node, &other.node)
+    }
+
     pub(crate) fn parts(&self) -> &ExecutionIdentityParts {
-        self.parts.get_or_init(|| {
-            let parts = self.seeds[self.participant_index]
-                .operation_parts(&self.topology, self.node_index)
+        self.entry().parts.get_or_init(|| {
+            let parts = self.node.seeds[self.participant_index]
+                .operation_parts(&self.node.topology, self.node.node_index)
                 .expect("validated compiled node remains in its immutable topology");
-            self.materializations.fetch_add(1, Ordering::Relaxed);
-            parts
+            self.node.materializations.fetch_add(1, Ordering::Relaxed);
+            Box::new(parts)
         })
     }
 
     #[cfg(test)]
     pub(crate) fn is_materialized(&self) -> bool {
-        self.parts.get().is_some()
+        self.entry().parts.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_alive_probe(&self) -> Box<dyn Fn() -> bool> {
+        let weak = Arc::downgrade(&self.node);
+        Box::new(move || weak.strong_count() != 0)
     }
 
     pub(crate) fn projection(&self) -> super::super::event::ExecutionIdentityProjection<'_> {
-        let seed = &self.seeds[self.participant_index];
-        let topology = self.topology.data.as_ref();
-        let node = &topology.nodes[self.node_index];
+        let seed = &self.node.seeds[self.participant_index];
+        let topology = self.node.topology.data.as_ref();
+        let node = &topology.nodes[self.node.node_index];
         super::super::event::ExecutionIdentityProjection {
             run_id: &seed.run_id,
             request_id: &seed.request_id,
             plan_id: Some(&topology.plan_id),
             plan_hash: Some(&topology.plan_hash),
             frame_id: Some(seed.frame.frame_id()),
-            node_invocation_id: Some(self.node_invocation_id),
+            node_invocation_id: Some(self.entry().node_invocation_id),
             node_id: Some(&node.node_id),
             operation_id: Some(&node.operation_id),
             provider_id: Some(&node.provider_id),
@@ -373,42 +481,5 @@ impl CompiledOperationIdentity {
             resource_generation: None,
             resource_batch_fingerprint: None,
         }
-    }
-}
-
-impl SubmissionWaveParticipantIdentitySeed {
-    pub(super) fn projected_identity(
-        &self,
-        seeds: &Arc<[SubmissionWaveParticipantIdentitySeed]>,
-        participant_index: usize,
-        topology: &CompiledSubmissionWaveIdentity,
-        node_index: usize,
-        materializations: &Arc<AtomicU64>,
-    ) -> Option<ExecutionIdentityEnvelope> {
-        let node = topology.data.nodes.get(node_index)?;
-        let node_count = u64::try_from(topology.node_count()).ok()?;
-        let completed_frames = self.frame.frame_id().get().checked_sub(1)?;
-        let node_invocation = completed_frames
-            .checked_mul(node_count)?
-            .checked_add(u64::from(node.node_index))?
-            .checked_add(1)?;
-        let events_per_frame = node_count.checked_mul(3)?.checked_add(2)?;
-        // Validate the event sequence before admitting a lazy identity. The
-        // complete wire identity materializes this value in operation_parts.
-        completed_frames
-            .checked_mul(events_per_frame)?
-            .checked_add(u64::from(node.node_index).checked_mul(3)?)?
-            .checked_add(5)?;
-        Some(ExecutionIdentityEnvelope::from_compiled(
-            CompiledOperationIdentity {
-                seeds: Arc::clone(seeds),
-                participant_index,
-                topology: topology.clone(),
-                node_index,
-                node_invocation_id: NodeInvocationId::try_from(node_invocation).ok()?,
-                parts: OnceLock::new(),
-                materializations: Arc::clone(materializations),
-            },
-        ))
     }
 }

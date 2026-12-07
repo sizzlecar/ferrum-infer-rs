@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::buffer_view::{validate_value_binding_physical_coverage, ValueBindingPhysicalCoverage};
+use super::buffer_view::PreparedOperandCoverage;
 use super::foundation::invalid_operation;
 use super::invocation::PreparedOperationDispatchBinding;
 use super::retained_dependency::checked_range;
@@ -230,28 +230,15 @@ impl CompiledSegmentBindingRecipe {
                         usage: meta.usage,
                         element_type: meta.element_type,
                     };
-                    let coverage = validate_value_binding_physical_coverage(
+                    let coverage = PreparedOperandCoverage::compile(
                         node.work(),
                         binding,
                         component,
-                        &descriptor,
                         demand,
                         node.provider_resources().value_alignment_bytes(),
                     )?;
-                    let minimum = match coverage {
-                        ValueBindingPhysicalCoverage::CanonicalComponent => component
-                            .offset_bytes()
-                            .checked_add(component.length_bytes())
-                            .ok_or_else(|| invalid_operation("segment component end overflows"))?,
-                        ValueBindingPhysicalCoverage::RuntimeTokenView => {
-                            component.length_bytes()
-                                / node
-                                    .work()
-                                    .token_projection(binding.role(), binding.ordinal())
-                                    .expect("validated token projection")
-                                    .canonical_extent()
-                        }
-                    };
+                    coverage.validate(&descriptor)?;
+                    let minimum = coverage.minimum_bytes();
                     resources[index].required_minimum_bytes =
                         resources[index].required_minimum_bytes.max(minimum);
                 }
