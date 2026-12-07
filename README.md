@@ -73,7 +73,12 @@ Optional bearer auth: pass `--api-key KEY`, set `FERRUM_API_KEY`, or configure `
 
 `Qwen/Qwen4-35B-A3B` runs on a single GB10 with the 42.5 GiB ModelOpt SafeTensors checkpoint. It uses NVFP4 routed experts and MXFP8 attention projections. Ferrum reads the 19.1 GiB of FP8 per-layer embedding (PLE) tables from host memory. The commands below set a 32 GiB device execution budget. [Tested checkpoint](https://huggingface.co/local-inference-lab/Qwen4-35B-A3B-NVFP4/tree/2dcbb0bfb2aa3144d979d588ed01c97732aa5bee)
 
+The Spark build runs on Linux aarch64. With Rust and CUDA Toolkit 13.0 configured, run these commands from the Ferrum source directory.
+
 ```sh
+CUDA_COMPUTE_CAP=121 cargo build --release --locked -p ferrum-cli --bin ferrum --features cuda
+export PATH="${CARGO_TARGET_DIR:-$PWD/target}/release:$PATH"
+
 model=/path/to/Qwen4-35B-A3B-NVFP4
 ferrum run "$model" --backend cuda --max-model-len 2048 --max-num-seqs 1 \
   --max-num-batched-tokens 512 --runtime-memory-budget-bytes 34359738368 \
@@ -211,7 +216,8 @@ $W$ is the fixed request schedule over window $T$; $N_{\mathrm{out}}$ counts val
 |---|---|
 | Text architectures | Llama, Mistral, Qwen2, Qwen3 dense/MoE, Qwen3.5 hybrid dense/MoE, Qwen4-35B-A3B (CUDA), Gemma 3 text |
 | Weight formats | GGUF (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`), SafeTensors |
-| CUDA quantization | Selected paths: GPTQ INT4, compressed-tensors INT4, block-FP8; Gemma 4 CT W4A16; GPT-OSS MXFP4 |
+| CUDA quantization | Selected paths: GPTQ INT4, compressed-tensors INT4, block-FP8; Gemma 4 CT W4A16; GPT-OSS MXFP4; Qwen4 ModelOpt mixed NVFP4/MXFP8 with host FP8 PLE |
+| Multimodal chat input | Qwen4-35B-A3B on DGX Spark CUDA, validated with ordered images and video color-sequence questions |
 | PQ2_0 | Complete-model validation on Metal; CUDA operator coverage only |
 | Images | Qwen-Image-2.1-Turbo (CUDA & Metal, up to 10 refs); P-H3-Image (Linux CUDA SM89/SM120, up to 8 refs) |
 | Video | FastH3-Omni-NVFP4-QAD (Linux CUDA RTX 5090; image/video/audio refs, H.264/AAC MP4) |
