@@ -116,7 +116,29 @@ impl VideoInputCodec {
         encoded: ManagedHostBytes,
         cancelled: &AtomicBool,
     ) -> Result<VideoContainerPlan> {
-        self.inspect_inner(encoded, None, VideoSegmentTail::RequireSource, cancelled)
+        self.inspect_inner(
+            encoded,
+            None,
+            VideoSegmentTail::RequireSource,
+            false,
+            cancelled,
+        )
+    }
+
+    /// Admit the complete source for processors whose sample positions depend on
+    /// the original duration. Oversized sources are rejected instead of clipped.
+    pub fn inspect_complete(
+        &self,
+        encoded: ManagedHostBytes,
+        cancelled: &AtomicBool,
+    ) -> Result<VideoContainerPlan> {
+        self.inspect_inner(
+            encoded,
+            None,
+            VideoSegmentTail::RequireSource,
+            true,
+            cancelled,
+        )
     }
 
     /// Metadata-only admission for a driving segment. Actual frame and PCM
@@ -136,7 +158,7 @@ impl VideoInputCodec {
         tail: VideoSegmentTail,
         cancelled: &AtomicBool,
     ) -> Result<VideoContainerPlan> {
-        self.inspect_inner(encoded, Some(segment), tail, cancelled)
+        self.inspect_inner(encoded, Some(segment), tail, false, cancelled)
     }
 
     fn inspect_inner(
@@ -144,16 +166,19 @@ impl VideoInputCodec {
         encoded: ManagedHostBytes,
         segment: Option<VideoSegmentRequest>,
         tail: VideoSegmentTail,
+        complete: bool,
         cancelled: &AtomicBool,
     ) -> Result<VideoContainerPlan> {
         let config = self.config();
         let mut args: Vec<OsString> = vec!["-v".into(), "error".into()];
         if segment.is_none() {
-            args.extend([
-                "-count_frames".into(),
-                "-read_intervals".into(),
-                format!("%+{}", config.maximum_duration.as_secs_f64()).into(),
-            ]);
+            args.push("-count_frames".into());
+            if !complete {
+                args.extend([
+                    "-read_intervals".into(),
+                    format!("%+{}", config.maximum_duration.as_secs_f64()).into(),
+                ]);
+            }
         }
         args.extend(["-show_entries", "stream=codec_type,width,height,pix_fmt,chroma_location,avg_frame_rate,r_frame_rate,nb_frames,nb_read_frames,sample_rate,channels,start_pts,time_base:stream_side_data=rotation", "-of", "json"].into_iter().map(OsString::from));
         let raw = process::run(
@@ -214,13 +239,21 @@ impl VideoInputCodec {
         let frames = if let Some(request) = segment {
             request.output_frames as usize
         } else {
-            video
+            let frames = video
                 .nb_read_frames
                 .as_deref()
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|&n| n > 0)
-                .context("video contains no decoded frames")?
-                .min(config.maximum_source_frames)
+                .context("video contains no decoded frames")?;
+            if complete {
+                ensure!(
+                    frames <= config.maximum_source_frames
+                        && frames as f64 * f64::from(d) / f64::from(n)
+                            <= config.maximum_source_duration.as_secs_f64(),
+                    "complete video exceeds source frame or duration capacity"
+                );
+            }
+            frames.min(config.maximum_source_frames)
         };
         let (mut width, mut height) = (
             video.width.context("missing video width")?,

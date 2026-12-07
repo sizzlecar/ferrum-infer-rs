@@ -2,7 +2,7 @@
 //! uploaded visual weights across images. Changing resolution retires that
 //! installation before allocating the replacement.
 use ferrum_execution::{
-    causal_vision::{CausalVisionEncoder, EncodedVisionImage},
+    causal_vision::{CausalVisionEncoder, EncodedVisionImage, EncodedVisionVideo},
     component::{
         ComponentInitializationConfig, ComponentWeightSource, TensorComponentPolicy,
         TensorComponentSession,
@@ -10,10 +10,7 @@ use ferrum_execution::{
     RuntimeComposition, TensorExecutorConfig,
 };
 use ferrum_models::{
-    qwen3_vl_vision::{
-        PreparedQwen3VLVisionCheckpoint, Qwen3VLVisionConfig, Qwen3VLVisionFamily,
-        Qwen3VLVisionImagePlan,
-    },
+    qwen3_vl_vision::{PreparedQwen3VLVisionCheckpoint, Qwen3VLVisionConfig, Qwen3VLVisionFamily},
     qwen_image21::image_input::{ImageInputLimits, ManagedRgba8Image},
     vnext::qwen4::Qwen4VisionSource,
 };
@@ -23,6 +20,7 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 
 mod backend;
+mod video;
 pub(crate) use backend::create;
 
 fn device_error(error: impl std::fmt::Display) -> FerrumError {
@@ -84,11 +82,11 @@ impl<R: DeviceRuntime> Encoder<R> {
         })
     }
 
-    fn install(&self, state: &mut Load<R>, plan: &Qwen3VLVisionImagePlan) -> Result<()> {
+    fn install(&self, state: &mut Load<R>, config: &Qwen3VLVisionConfig) -> Result<()> {
         if state
             .session
             .as_ref()
-            .is_some_and(|(checkpoint, _)| checkpoint.config() == plan.config())
+            .is_some_and(|(checkpoint, _)| checkpoint.config() == config)
         {
             return Ok(());
         }
@@ -114,7 +112,7 @@ impl<R: DeviceRuntime> Encoder<R> {
             .expect("initialized image runtime");
         let checkpoint = self
             .source
-            .prepare_encoder(plan, &self.profile, self.device_bytes)
+            .prepare_encoder(config, &self.profile, self.device_bytes)
             .map_err(device_error)?;
         let policy = TensorComponentPolicy::new(
             self.device_bytes,
@@ -184,7 +182,33 @@ impl<R: DeviceRuntime> CausalVisionEncoder for Encoder<R> {
             .source
             .image_plan(image.width(), image.height())
             .map_err(input_error)?;
-        self.install(&mut state, &plan)?;
+        let patches = plan
+            .managed_patches(&self.host, &image)
+            .map_err(input_error)?;
+        drop(image);
+        self.encode_patches(&mut state, plan.config(), patches)
+    }
+
+    fn encode_video(&self, encoded: &[u8]) -> Result<EncodedVisionVideo> {
+        let mut state = self.state.lock();
+        let (plan, patches, timestamps) = video::decode(&self.source, &self.host, encoded)
+            .map_err(|e| FerrumError::request_validation(format!("video input: {e:#}")))?;
+        let embedding = self.encode_patches(&mut state, plan.config(), patches)?;
+        Ok(EncodedVisionVideo {
+            embedding,
+            timestamps,
+        })
+    }
+}
+
+impl<R: DeviceRuntime> Encoder<R> {
+    fn encode_patches(
+        &self,
+        state: &mut Load<R>,
+        config: &Qwen3VLVisionConfig,
+        patches: ManagedHostTensor,
+    ) -> Result<EncodedVisionImage> {
+        self.install(state, config)?;
         let sequence = state
             .sequence
             .checked_add(1)
@@ -195,11 +219,7 @@ impl<R: DeviceRuntime> CausalVisionEncoder for Encoder<R> {
             .managed_position_inputs(&self.host)
             .map_err(device_error)?
             .to_vec();
-        inputs.push(
-            plan.managed_patches(&self.host, &image)
-                .map_err(input_error)?,
-        );
-        drop(image);
+        inputs.push(patches);
         let outputs = session
             .execute(
                 RunId::new(format!("run.vision.{sequence}")).map_err(device_error)?,
@@ -209,7 +229,6 @@ impl<R: DeviceRuntime> CausalVisionEncoder for Encoder<R> {
             .map_err(device_error)?;
         let [output] = <[_; 1]>::try_from(outputs)
             .map_err(|_| device_error("visual encoder returned multiple merger outputs"))?;
-        let config: &Qwen3VLVisionConfig = plan.config();
         let [grid] = config.grids() else {
             return Err(device_error("image processor returned multiple grids"));
         };

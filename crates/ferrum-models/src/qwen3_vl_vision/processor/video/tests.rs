@@ -92,3 +92,14 @@ fn video_resize_uses_temporal_area_and_patch_capacity_is_checked_after_padding()
         .prepare_video(architecture(), 8, 4, 7, &[0, 3, 6])
         .is_err());
 }
+
+#[test]
+fn frame_sampling_uses_original_rate_and_midpoints_for_odd_tails() {
+    let p = processor();
+    let (indices, seconds) = p.sample_source_frames(32, 8.).unwrap();
+    assert_eq!(indices, [0, 4, 9, 13, 18, 22, 27, 31]);
+    assert_eq!(seconds, [0.25, 1.375, 2.5, 3.625]);
+    let (indices, seconds) = p.sample_source_frames(5, 2.).unwrap();
+    assert_eq!(indices, [0, 1, 2, 3, 4]);
+    assert_eq!(seconds, [0.25, 1.25, 2.]);
+}

@@ -9678,6 +9678,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_video_chat_requires_the_video_encoder_and_preserves_mixed_media_order() {
+        let video = "data:video/mp4;base64,AAAAEGZ0eXBpc29tAAAAAA==";
+        let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAOkpN4YAAAAASUVORK5CYII=";
+        let request = json!({"model":"served-alias","messages":[{"role":"user","content":[
+            {"type":"text","text":"A<|video_pad|>"},{"type":"video_url","video_url":{"url":video}},
+            {"type":"text","text":"B"},{"type":"image_url","image_url":{"url":image}},
+            {"type":"video_url","video_url":{"url":video}}
+        ]}]});
+        let mut template = ModelChatTemplate::qwen4("tokenizer_config.json".into());
+        template.supports_image_input = true;
+        let (router, _) = router_with_capturing_llm_and_template(template.clone());
+        assert_eq!(
+            post_json(router, "/v1/chat/completions", request.clone())
+                .await
+                .status(),
+            AxumStatusCode::BAD_REQUEST
+        );
+        template.supports_video_input = true;
+        let (router, engine) = router_with_capturing_llm_and_template(template);
+        assert_eq!(
+            post_json(router, "/v1/chat/completions", request)
+                .await
+                .status(),
+            AxumStatusCode::OK
+        );
+        let req = engine.last_request();
+        let video_marker = "<|vision_start|><|video_pad|><|vision_end|>";
+        let image_marker = "<|vision_start|><|image_pad|><|vision_end|>";
+        assert!(req.prompt.contains(&format!(
+            "A<|video_pad|>{video_marker}B{image_marker}{video_marker}"
+        )));
+        let kinds = req
+            .prompt_media
+            .iter()
+            .map(|m| (m.kind, m.mime_type.as_str()))
+            .collect::<Vec<_>>();
+        use ferrum_types::PromptMediaKind::{Image, Video};
+        assert_eq!(
+            kinds,
+            [
+                (Video, "video/mp4"),
+                (Image, "image/png"),
+                (Video, "video/mp4")
+            ]
+        );
+        assert_eq!(&req.prompt_media[0].bytes[4..8], b"ftyp");
+    }
+
+    #[tokio::test]
     async fn route_rejects_multimodal_content_with_400() {
         for content in [
             json!([{"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}]),

@@ -41,6 +41,11 @@ impl serde::Serialize for PromptContentPart {
 }
 
 pub fn image_byte_limit() -> usize {
+    input_byte_limit()
+}
+
+/// The image and video codecs share the maximum encoded input size.
+pub fn input_byte_limit() -> usize {
     ImageInputLimits::default().maximum_encoded_bytes()
 }
 
@@ -70,6 +75,28 @@ pub fn image_from_bytes(bytes: Vec<u8>) -> Result<PromptMedia> {
     })
 }
 
+pub fn media_from_bytes(kind: PromptMediaKind, bytes: Vec<u8>) -> Result<PromptMedia> {
+    if kind == PromptMediaKind::Image {
+        return image_from_bytes(bytes);
+    }
+    if bytes.len() > input_byte_limit() {
+        return Err(FerrumError::invalid_request(
+            "encoded video exceeds the video input byte limit",
+        ));
+    }
+    // The codec validates the actual tracks, duration and decodability.
+    if bytes.len() < 16 || bytes.get(4..8) != Some(b"ftyp") {
+        return Err(FerrumError::invalid_request(
+            "video content must contain MP4 bytes",
+        ));
+    }
+    Ok(PromptMedia {
+        kind,
+        mime_type: "video/mp4".into(),
+        bytes: bytes.into(),
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WirePart {
@@ -88,7 +115,7 @@ fn inline_media(url: &str, kind: PromptMediaKind) -> Result<PromptMedia> {
         .strip_prefix("data:")
         .and_then(|url| url.split_once(";base64,"))
         .ok_or_else(|| FerrumError::invalid_request("chat media requires a base64 data URL"))?;
-    let limit = image_byte_limit();
+    let limit = input_byte_limit();
     if payload.len() > limit.div_ceil(3) * 4 {
         return Err(FerrumError::invalid_request(
             "chat media exceeds the encoded input byte limit",
@@ -97,27 +124,13 @@ fn inline_media(url: &str, kind: PromptMediaKind) -> Result<PromptMedia> {
     let bytes = STANDARD
         .decode(payload)
         .map_err(|_| FerrumError::invalid_request("invalid base64 chat media"))?;
-    match kind {
-        PromptMediaKind::Image => {
-            let media = image_from_bytes(bytes)?;
-            if mime != media.mime_type {
-                return Err(FerrumError::invalid_request(
-                    "image data URL MIME type differs from its encoded bytes",
-                ));
-            }
-            Ok(media)
-        }
-        PromptMediaKind::Video
-            if mime.starts_with("video/") && !bytes.is_empty() && bytes.len() <= limit =>
-        {
-            Ok(PromptMedia {
-                kind,
-                mime_type: mime.into(),
-                bytes: bytes.into(),
-            })
-        }
-        PromptMediaKind::Video => Err(FerrumError::invalid_request("invalid video data URL")),
+    let media = media_from_bytes(kind, bytes)?;
+    if mime != media.mime_type {
+        return Err(FerrumError::invalid_request(
+            "media data URL MIME type differs from its encoded bytes",
+        ));
     }
+    Ok(media)
 }
 
 #[derive(Default)]
@@ -176,23 +189,29 @@ pub fn validate_parts<'a>(
     parts: impl Iterator<Item = &'a PromptContentPart>,
     template: Option<&crate::chat_template::ModelChatTemplate>,
 ) -> Result<()> {
-    for part in parts {
-        let PromptContentPart::Media(media) = part else {
-            continue;
+    validate_kinds(
+        parts.filter_map(|part| match part {
+            PromptContentPart::Text(_) => None,
+            PromptContentPart::Media(media) => Some(media.kind),
+        }),
+        template,
+    )
+}
+
+pub fn validate_kinds(
+    kinds: impl Iterator<Item = PromptMediaKind>,
+    template: Option<&crate::chat_template::ModelChatTemplate>,
+) -> Result<()> {
+    let native = template.filter(|t| t.uses_native_qwen4());
+    for kind in kinds {
+        let (supported, label) = match kind {
+            PromptMediaKind::Image => (native.is_some_and(|t| t.supports_image_input), "image"),
+            PromptMediaKind::Video => (native.is_some_and(|t| t.supports_video_input), "video"),
         };
-        match media.kind {
-            PromptMediaKind::Image
-                if template.is_some_and(|t| t.supports_image_input && t.uses_native_qwen4()) => {}
-            PromptMediaKind::Image => {
-                return Err(FerrumError::invalid_request(
-                    "the selected model has no image input encoder",
-                ))
-            }
-            PromptMediaKind::Video => {
-                return Err(FerrumError::invalid_request(
-                    "the selected model has no video input encoder",
-                ))
-            }
+        if !supported {
+            return Err(FerrumError::invalid_request(format!(
+                "the selected model has no {label} input encoder"
+            )));
         }
     }
     Ok(())

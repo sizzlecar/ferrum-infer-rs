@@ -787,7 +787,9 @@ pub async fn execute_cli(
             },
             references: if cmd.video.references.is_empty() {
                 cmd.image
-                    .image
+                    .media
+                    .image_paths()
+                    .map_err(VideoProductError::from)?
                     .into_iter()
                     .map(|path| VideoReferencePath {
                         kind: ferrum_engine::video_generation::VideoReferenceKind::Image,
@@ -832,26 +834,14 @@ pub async fn execute_cli(
             cmd.image.height.unwrap_or(512),
             cmd.command.seed.unwrap_or(0),
             &output,
-            &cmd.image.image,
+            &cmd.image
+                .media
+                .image_paths()
+                .map_err(super::image_product::ImageProductError::from)?,
         )?;
         Ok(())
     } else {
-        use std::io::Read;
-        let limit = ferrum_server::chat_media::image_byte_limit();
-        for path in cmd.image.image {
-            let file = std::fs::File::open(&path).map_err(|e| {
-                FerrumError::invalid_request(format!("image {}: {e}", path.display()))
-            })?;
-            let mut bytes = Vec::new();
-            file.take(limit as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|e| {
-                    FerrumError::invalid_request(format!("image {}: {e}", path.display()))
-                })?;
-            cmd.command
-                .prompt_media
-                .push(ferrum_server::chat_media::image_from_bytes(bytes)?);
-        }
+        cmd.command.prompt_media = cmd.image.media.read_chat_inputs()?;
         execute(cmd.command, config).await.map_err(Into::into)
     }
 }
@@ -1342,15 +1332,10 @@ pub async fn execute(
         &model_id,
         model_chat_template.as_ref(),
     )?;
-    if !cmd.prompt_media.is_empty()
-        && !model_chat_template
-            .as_ref()
-            .is_some_and(|t| t.supports_image_input && t.uses_native_qwen4())
-    {
-        return Err(
-            FerrumError::invalid_request("the selected model has no image input encoder").into(),
-        );
-    }
+    ferrum_server::chat_media::validate_kinds(
+        cmd.prompt_media.iter().map(|media| media.kind),
+        model_chat_template.as_ref(),
+    )?;
     let chat_template_options = build_chat_template_options(&cmd, model_chat_template.as_ref());
     eprintln!("{}", format!("Loading {}...", model_id).dimmed());
 
