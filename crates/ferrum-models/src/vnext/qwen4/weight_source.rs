@@ -1,6 +1,6 @@
 //! Materialize the declared mixed checkpoint components. Routed matrices keep
-//! their packed representation; group-32 MXFP8 projection weights are decoded
-//! at import and the operation separately rounds its activation groups.
+//! their packed representation. Group-32 MXFP8 projections support both their
+//! compact execution representation and an exact BF16 expansion.
 use ferrum_quantization::SafetensorsArchive;
 use ferrum_runtime::{
     ElementType, VNextError, WeightComponentPayload, WeightComponentSource, WeightComponentSpec,
@@ -39,7 +39,7 @@ impl WeightComponentSource for Qwen4WeightSource {
         }
         if let [name] = component.external_names.as_slice() {
             let is_mxfp8_values = matches!(&component.encoding, WeightEncoding::Quantized(spec)
-                if spec.format_id.as_str() == "quantization.mxfp8.e4m3.ue8m0.group32");
+                if spec.format_id.as_str() == ferrum_kernels::mxfp8_materializer::FORMAT);
             let is_scale = component.role == ferrum_runtime::WeightComponentRole::Scales
                 && component.encoding
                     == (WeightEncoding::Dense {
@@ -56,6 +56,29 @@ impl WeightComponentSource for Qwen4WeightSource {
                     return Err(VNextError::InvalidExecutionPlan {
                         reason: format!("{name} requires E4M3 values"),
                     });
+                }
+                if is_mxfp8_values {
+                    let scale_name = format!("{name}_scale");
+                    let scales = self.archive.tensor(&scale_name).map_err(|e| {
+                        VNextError::InvalidExecutionPlan {
+                            reason: e.to_string(),
+                        }
+                    })?;
+                    if scales.dtype() != Dtype::U8
+                        || scales.shape().len() != 2
+                        || tensor.shape().len() != 2
+                        || scales.shape()[0] != tensor.shape()[0]
+                        || scales.shape()[1].checked_mul(32) != Some(tensor.shape()[1])
+                    {
+                        return Err(VNextError::InvalidExecutionPlan {
+                            reason: format!("invalid MXFP8 scales for {name}"),
+                        });
+                    }
+                    mxfp8::validate_compact(tensor.bytes(), scales.bytes()).map_err(|reason| {
+                        VNextError::InvalidExecutionPlan {
+                            reason: format!("{name}: {reason}"),
+                        }
+                    })?;
                 }
                 // Routed NVFP4 scales are E4M3; their existing stacking adapter remains authoritative.
                 if is_mxfp8_values || tensor.dtype() == Dtype::U8 {

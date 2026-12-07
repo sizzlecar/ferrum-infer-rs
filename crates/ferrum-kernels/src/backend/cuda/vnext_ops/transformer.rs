@@ -67,6 +67,8 @@ pub(super) mod bf16_gemv;
 mod causal_attention;
 pub(super) mod hyper_connection;
 mod mxfp8;
+mod mxfp8_lt;
+mod mxfp8_weights;
 pub(super) mod ple_inject;
 pub(super) mod qsa_index;
 pub(super) mod routed_shared_bf16;

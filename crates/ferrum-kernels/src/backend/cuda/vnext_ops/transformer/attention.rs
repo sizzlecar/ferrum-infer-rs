@@ -324,6 +324,8 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
         if precision.sigmoid_block() {
             provider_fingerprint_parts.extend([
                 include_bytes!("mxfp8.rs").as_slice(),
+                include_bytes!("mxfp8_lt.rs").as_slice(),
+                include_bytes!("mxfp8_weights.rs").as_slice(),
                 crate::ptx::MXFP8_ROUND.as_bytes(),
             ]);
         }
@@ -380,6 +382,12 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             } else {
                 BTreeSet::new()
             };
+        if precision.sigmoid_block() && crate::mxfp8_materializer::device_supported(runtime) {
+            accepted_quantization_formats.insert(
+                QuantizationFormatId::new(crate::mxfp8_materializer::FORMAT)
+                    .map_err(contract_error)?,
+            );
+        }
         if weight_support == ProjectionWeightSupport::LegacyFormats {
             accepted_weight_formats.insert(
                 WeightFormatId::new("weight-format.gguf.native-block").map_err(contract_error)?,
@@ -713,6 +721,7 @@ impl OperationResourceEstimator for CudaGatedDeltaRecurrentAttentionProvider {
         let projection = AttentionProjection::from_values(
             request.values(),
             self.precision.inputs().projections(),
+            shape.mxfp8 && self.precision.sigmoid_block(),
             self.functions.weight_support,
             #[cfg(feature = "vllm-marlin")]
             self.projection_runtime,
@@ -962,19 +971,20 @@ impl OperationProvider<CudaDeviceRuntime> for CudaGatedDeltaRecurrentAttentionPr
             });
         }
         for participant in invocation.participants() {
-            self.functions
-                .weight_support
-                .validate_values(
-                    participant.bindings(),
-                    &self.precision.inputs().projections(),
+            validate_projection_weights(
+                self.functions.weight_support,
+                participant.bindings(),
+                self.precision.inputs().projections(),
+                self.precision.sigmoid_block()
+                    && super::mxfp8::requested(participant.attributes()).unwrap_or(false),
+            )
+            .map_err(|message| {
+                provider_failure(
+                    identity.clone(),
+                    "cuda.gated_delta_recurrent_attention.bindings",
+                    message,
                 )
-                .map_err(|message| {
-                    provider_failure(
-                        identity.clone(),
-                        "cuda.gated_delta_recurrent_attention.bindings",
-                        message,
-                    )
-                })?;
+            })?;
         }
         let small_hybrid = self
             .functions
@@ -1335,6 +1345,7 @@ impl AttentionProjection {
     fn from_values(
         values: &[ResolvedValueBinding],
         projections: [u32; 2],
+        allow_mxfp8: bool,
         weight_support: ProjectionWeightSupport,
         #[cfg(feature = "vllm-marlin")] runtime: Option<MarlinProjectionRuntime>,
     ) -> Result<Self, String> {
@@ -1343,7 +1354,7 @@ impl AttentionProjection {
             return Ok(Self::F16);
         }
         if weight_support == ProjectionWeightSupport::DenseBf16 {
-            weight_support.validate_values(values, &projections)?;
+            validate_projection_weights(weight_support, values, projections, allow_mxfp8)?;
             return Ok(Self::Bf16);
         }
         if native_projection::uses_native(values)? {
@@ -1734,6 +1745,10 @@ struct SharedRegions {
 
 #[derive(Debug, Clone)]
 enum SharedProjectionWeight {
+    Mxfp8 {
+        values: usize,
+        scales: usize,
+    },
     Native {
         first_region: usize,
         parts: Arc<[weights::MatrixPart]>,
@@ -1787,6 +1802,7 @@ impl SharedProjectionWeight {
         match *self {
             Self::F16 { .. } => "f16",
             Self::Bf16 { .. } => "bf16",
+            Self::Mxfp8 { .. } => "mxfp8-group32",
             Self::Native { .. } => "native-compressed",
             #[cfg(feature = "vllm-marlin")]
             Self::MarlinFp8 { .. } => "marlin-fp8",
@@ -1799,7 +1815,7 @@ impl SharedProjectionWeight {
 
     fn dispatch_count(&self, rows: u64) -> Result<u64, String> {
         match *self {
-            Self::F16 { .. } | Self::Bf16 { .. } => Ok(1),
+            Self::F16 { .. } | Self::Bf16 { .. } | Self::Mxfp8 { .. } => Ok(1),
             Self::Native { ref parts, .. } => {
                 native_projection::dispatch_count(weights::dispatches(parts) as usize, rows)
             }
@@ -1827,7 +1843,9 @@ impl SharedProjectionWeight {
 
     fn marlin_workspace_zero_count(&self) -> Result<u64, String> {
         match *self {
-            Self::F16 { .. } | Self::Bf16 { .. } | Self::Native { .. } => Ok(0),
+            Self::F16 { .. } | Self::Bf16 { .. } | Self::Mxfp8 { .. } | Self::Native { .. } => {
+                Ok(0)
+            }
             #[cfg(feature = "vllm-marlin")]
             Self::MarlinFp8 { .. } => Ok(1),
             #[cfg(feature = "vllm-marlin")]
@@ -1858,7 +1876,7 @@ impl SharedProjectionWeight {
     ) -> CudaCommandReplayKeyBuilder {
         replay_key = replay_key.bytes(self.replay_tag().as_bytes());
         match *self {
-            Self::F16 { .. } | Self::Bf16 { .. } => replay_key,
+            Self::F16 { .. } | Self::Bf16 { .. } | Self::Mxfp8 { .. } => replay_key,
             Self::Native {
                 first_region,
                 ref parts,
@@ -2003,15 +2021,19 @@ fn encode_attention(
     let projection = AttentionProjection::from_values(
         first.bindings(),
         precision.inputs().projections(),
+        shape.mxfp8 && precision.sigmoid_block(),
         functions.weight_support,
         #[cfg(feature = "vllm-marlin")]
         projection_runtime,
     )?;
     validate_signature(first, shape, precision)?;
     for participant in &invocation.participants()[1..] {
-        functions
-            .weight_support
-            .validate_values(participant.bindings(), &precision.inputs().projections())?;
+        validate_projection_weights(
+            functions.weight_support,
+            participant.bindings(),
+            precision.inputs().projections(),
+            shape.mxfp8 && precision.sigmoid_block(),
+        )?;
         if AttentionShape::from_attributes(participant.attributes())? != shape {
             return Err("CUDA recurrent attention participant attributes disagree".to_owned());
         }
@@ -3137,38 +3159,55 @@ fn enqueue_attention(
         cuda,
         launch.fused_gated_norm,
     )?;
-    if let Some(mx) = mx {
-        mx.round(
+    if let SharedProjectionWeight::Mxfp8 { values, scales } = shared.output {
+        // The recurrence has consumed QKVZBA and F32 value scratch. Their per-token
+        // reservations provide at least K bytes of coefficients and 4*K scale bytes
+        // (one padded 128-row tile at C1), independently of the request count.
+        mx.ok_or_else(|| {
+            CudaDeviceRuntimeError::contract("MXFP8 GDN requires declared group-32 activations")
+        })?
+        .project(
             stream,
             projection_input,
+            [regions[values].device_ptr(), regions[scales].device_ptr()],
+            [qkvzba, value],
+            projected,
+            [launch.tokens_i32, cuda.hidden_size, cuda.value_features],
+        )?;
+    } else {
+        if let Some(mx) = mx {
+            mx.round(
+                stream,
+                projection_input,
+                projection_input,
+                launch.tokens_i32,
+                cuda.value_features,
+            )?;
+        }
+        launch_attention_projection(
+            stream,
+            blas,
+            projection,
+            &shared.output,
+            &functions.bf16_gemv,
+            &functions.native,
+            #[cfg(feature = "vllm-marlin")]
+            &functions.projection_stitch,
             projection_input,
+            projected,
+            scratch,
+            #[cfg(feature = "vllm-marlin")]
+            marlin_workspace.as_ref(),
+            layout,
+            regions,
             launch.tokens_i32,
+            cuda.hidden_size,
             cuda.value_features,
+            "attention output GEMM",
+            q8act.map(|plan| (plan, ProjectionRole::GatedDeltaOutput)),
+            functions.q8act.as_ref(),
         )?;
     }
-    launch_attention_projection(
-        stream,
-        blas,
-        projection,
-        &shared.output,
-        &functions.bf16_gemv,
-        &functions.native,
-        #[cfg(feature = "vllm-marlin")]
-        &functions.projection_stitch,
-        projection_input,
-        projected,
-        scratch,
-        #[cfg(feature = "vllm-marlin")]
-        marlin_workspace.as_ref(),
-        layout,
-        regions,
-        launch.tokens_i32,
-        cuda.hidden_size,
-        cuda.value_features,
-        "attention output GEMM",
-        q8act.map(|plan| (plan, ProjectionRole::GatedDeltaOutput)),
-        functions.q8act.as_ref(),
-    )?;
     if shared.input_norm.is_none() {
         return Ok(());
     }
@@ -3299,6 +3338,9 @@ fn launch_attention_projection(
                 .transpose()?
                 .unwrap_or(0),
         ),
+        SharedProjectionWeight::Mxfp8 { .. } => Err(CudaDeviceRuntimeError::contract(
+            "MXFP8 GDN requires the group-scaled projection launcher",
+        )),
         SharedProjectionWeight::F16 { region } => launch_gemm_f16(
             blas,
             input,
@@ -4631,6 +4673,22 @@ fn push_shared_marlin_fp8_projection(
     })
 }
 
+fn validate_projection_weights(
+    support: ProjectionWeightSupport,
+    values: &[ResolvedValueBinding],
+    ports: [u32; 2],
+    allow: bool,
+) -> Result<(), String> {
+    if allow
+        && support == ProjectionWeightSupport::DenseBf16
+        && super::mxfp8_weights::components(binding(values, ResolvedValueRole::Input, ports[1])?)?
+            .is_some()
+    {
+        return support.validate_values(values, &ports[..1]);
+    }
+    support.validate_values(values, &ports)
+}
+
 fn push_shared_projection_weight(
     regions: &mut Vec<CudaBufferRegion>,
     invocation: &BatchedOperationInvocation<'_, CudaDeviceBuffer>,
@@ -4644,6 +4702,16 @@ fn push_shared_projection_weight(
         ));
     };
     if activation == ElementType::Bf16 {
+        if let Some(pair) =
+            super::mxfp8_weights::shared_regions(invocation, ordinal, logical_dimensions)?
+        {
+            let values = regions.len();
+            regions.extend(pair);
+            return Ok(SharedProjectionWeight::Mxfp8 {
+                values,
+                scales: values + 1,
+            });
+        }
         return Ok(SharedProjectionWeight::Bf16 {
             region: push_shared_weight(regions, invocation, ordinal, ElementType::Bf16)?,
         });

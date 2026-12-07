@@ -110,3 +110,72 @@ fn zero_expert_input_scale_is_rejected_before_upload() {
         .expect("zero expert scale must fail during materialization");
     assert!(error.to_string().contains(names[1]), "{error}");
 }
+
+#[test]
+fn compact_gdn_preserves_e4m3_and_swizzles_group_scales() {
+    use ferrum_kernels::mxfp8_materializer::{convert, FORMAT};
+    use ferrum_runtime::{
+        QuantizationFormatId, QuantizationGrouping, QuantizationPacking, QuantizationSpec,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (n, k) = (256, 256);
+    let raw = (0..n * k).map(|i| (i % 125) as u8).collect::<Vec<_>>();
+    let scales = (0..n * k / 32)
+        .map(|i| (110 + i % 31) as u8)
+        .collect::<Vec<_>>();
+    let tensors = BTreeMap::from([
+        (
+            "out.weight",
+            TensorView::new(Dtype::F8_E4M3, vec![n, k], &raw).unwrap(),
+        ),
+        (
+            "out.weight_scale",
+            TensorView::new(Dtype::U8, vec![n, k / 32], &scales).unwrap(),
+        ),
+    ]);
+    serialize_to_file(tensors, &None, &dir.path().join("model.safetensors")).unwrap();
+    let source = Qwen4WeightSource::new(Arc::new(SafetensorsArchive::open(dir.path()).unwrap()));
+    let input = spec(
+        &["out.weight", "out.weight_scale"],
+        &[n as u64, k as u64],
+        ElementType::Bf16,
+    );
+    let values = WeightComponentSpec {
+        encoding: WeightEncoding::Quantized(QuantizationSpec {
+            format_id: QuantizationFormatId::new(FORMAT).unwrap(),
+            bits_per_weight: 8,
+            grouping: QuantizationGrouping::fixed(32),
+            packing: QuantizationPacking::Tiled,
+            scale_type: ElementType::U8,
+            zero_point_type: None,
+        }),
+        role: WeightComponentRole::PackedValues,
+        external_names: vec!["out.weight".into()],
+        ..input.clone()
+    };
+    let scale = WeightComponentSpec {
+        id: WeightId::new(format!("{}.mxfp8_ue8m0_tiles", input.id)).unwrap(),
+        external_names: vec!["out.weight_scale".into()],
+        dimensions: vec![n as u64, (k / 32) as u64],
+        role: WeightComponentRole::Scales,
+        encoding: WeightEncoding::Dense {
+            element_type: ElementType::U8,
+        },
+        required: true,
+    };
+    assert_eq!(convert(&source, &[&input], &values).unwrap().bytes(), raw);
+    let physical = convert(&source, &[&input], &scale).unwrap();
+    // Tensor-core scale tiles traverse 32 rows, four row quadrants and four K groups.
+    let mut expected = Vec::new();
+    for rt in (0..n).step_by(128) {
+        for gt in (0..k / 32).step_by(4) {
+            for row in 0..32 {
+                for quad in 0..4 {
+                    let i = (rt + quad * 32 + row) * (k / 32) + gt;
+                    expected.extend_from_slice(&scales[i..i + 4]);
+                }
+            }
+        }
+    }
+    assert_eq!(physical.bytes(), expected);
+}

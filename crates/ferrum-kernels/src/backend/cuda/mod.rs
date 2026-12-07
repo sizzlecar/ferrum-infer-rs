@@ -81,6 +81,12 @@ pub mod rope;
 pub mod vnext_ops;
 mod vnext_replay;
 pub mod vnext_runtime;
+
+/// The cuBLASLt GROUP32 scale modes require Blackwell and cuBLASLt 12.8 or later.
+pub fn mxfp8_device_supported(runtime: &vnext_runtime::CudaDeviceRuntime) -> bool {
+    matches!(runtime.context().compute_capability(), Ok((12, 0 | 1)))
+        && unsafe { cudarc::cublaslt::sys::cublasLtGetVersion() } >= 120800
+}
 pub use vnext_runtime::{
     CudaCudnnConfig, CudaDenseCausalProfile, CudaDenseF16CausalProfile, CudaMemoryUtilization,
     CudaTensorAndCausalRuntimeAutoConfig, CudaTensorAndCausalRuntimeConfig,

@@ -1,8 +1,15 @@
 //! Exact execution-weight materialization for group-32 MXFP8 GDN projections.
 //! Only a matrix explicitly declared by the operation as group-32 is eligible.
-use ferrum_runtime::*;
-use std::collections::BTreeMap;
+/// Row-major E4M3 with group-32 UE8M0 scales in 128-row by four-group tiles.
 pub const FORMAT: &str = "quantization.mxfp8.e4m3.ue8m0.group32";
+use ferrum_runtime::{
+    AttributeId, ElementType, PhysicalWeightComponentBinding, PhysicalWeightLayout,
+    PhysicalWeightPadding, PreparedModelFamily, QuantizationFormatId, QuantizationGrouping,
+    QuantizationPacking, QuantizationSpec, SemanticValue, VNextError, WeightComponentPayload,
+    WeightComponentRole, WeightComponentSource, WeightComponentSpec, WeightEncoding, WeightId,
+    WeightSchema, GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID,
+};
+use std::collections::{BTreeMap, BTreeSet};
 const SCALE_SUFFIX: &str = ".mxfp8_ue8m0_tiles";
 
 fn invalid(reason: impl Into<String>) -> VNextError {
@@ -13,32 +20,27 @@ fn invalid(reason: impl Into<String>) -> VNextError {
 fn candidates(family: &PreparedModelFamily) -> Result<BTreeMap<WeightId, WeightId>, VNextError> {
     let schema = family.stored_weight_schema()?;
     let precision = AttributeId::new("projection_precision")?;
-    let mut candidates = BTreeMap::new();
-    for node in family
-        .program()
-        .blocks()
+    let program = family.program();
+    let refs = program
+        .weights()
         .iter()
-        .flat_map(|block| &block.nodes)
-    {
-        if node.operation_id.as_str() != GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID
-            || !matches!(node.attributes.get(&precision),Some(SemanticValue::Text(s)) if s=="mxfp8_group32")
-        {
+        .map(|w| (&w.value_id, &w.weight_id))
+        .collect::<BTreeMap<_, _>>();
+    let mut uses = BTreeMap::new();
+    for node in program.blocks().iter().flat_map(|b| &b.nodes) {
+        let group32 = node.operation_id.as_str() == GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID
+            && matches!(node.attributes.get(&precision), Some(SemanticValue::Text(value)) if value=="mxfp8_group32");
+        for (port, value) in node.inputs.iter().enumerate() {
+            if let Some(&id) = refs.get(value) {
+                *uses.entry(id).or_insert(true) &= group32 && port == 6;
+            }
+        }
+    }
+    let mut candidates = BTreeMap::new();
+    for tensor in &schema.tensors {
+        if uses.get(&tensor.id) != Some(&true) {
             continue;
         }
-        let Some(output) = node.inputs.get(6) else {
-            continue;
-        };
-        let Some(reference) = family
-            .program()
-            .weights()
-            .iter()
-            .find(|w| &w.value_id == output)
-        else {
-            continue;
-        };
-        let tensor = schema
-            .tensor(&reference.weight_id)
-            .ok_or_else(|| invalid("missing GDN output weight"))?;
         let PhysicalWeightLayout::Dense { component_id } = &tensor.physical_layout else {
             continue;
         };
@@ -52,6 +54,7 @@ fn candidates(family: &PreparedModelFamily) -> Result<BTreeMap<WeightId, WeightI
             || *k == 0
             || n % 128 != 0
             || k % 128 != 0
+            || component.dimensions != tensor.dimensions
             || tensor.logical_element_type != ElementType::Bf16
             || component.encoding
                 != (WeightEncoding::Dense {
@@ -65,6 +68,26 @@ fn candidates(family: &PreparedModelFamily) -> Result<BTreeMap<WeightId, WeightI
             continue;
         }
         candidates.insert(tensor.id.clone(), component_id.clone());
+    }
+    // A different logical weight may share this checkpoint component. Its other
+    // consumers must continue seeing the original physical representation.
+    if !candidates.is_empty() {
+        let mut unavailable = BTreeSet::new();
+        for tensor in &schema.tensors {
+            for component in schema.physical_component_refs(&tensor.id)? {
+                if candidates.get(&tensor.id) != Some(&component.id) {
+                    unavailable.insert(&component.id);
+                }
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for id in candidates.values() {
+            if !seen.insert(id) {
+                unavailable.insert(id);
+            }
+        }
+        let unavailable = unavailable.into_iter().cloned().collect::<BTreeSet<_>>();
+        candidates.retain(|_, id| !unavailable.contains(id));
     }
     Ok(candidates)
 }
@@ -209,3 +232,6 @@ pub fn convert<'a>(
         tiled,
     )
 }
+
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::mxfp8_device_supported as device_supported;

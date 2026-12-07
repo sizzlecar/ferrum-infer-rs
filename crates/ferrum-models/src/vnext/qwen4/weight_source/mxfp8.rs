@@ -116,3 +116,39 @@ fn decode(weight: &[u8], scale: &[u8], out: &mut Vec<u8>) -> Result<(), &'static
     }
     Ok(())
 }
+
+/// For common unbiased scale exponents every finite E4M3 value has an exact
+/// BF16 representation. Validate exceptional exponents with the same numerical
+/// rule as the expanded importer, without allocating an expanded matrix.
+pub(super) fn validate_compact(weight: &[u8], scales: &[u8]) -> Result<(), &'static str> {
+    let values = values();
+    if scales.len().checked_mul(32) != Some(weight.len()) {
+        return Err("expected one E8M0 scale per 32 E4M3 codes");
+    }
+    for (&code, group) in scales.iter().zip(weight.chunks_exact(32)) {
+        if code == 255 {
+            return Err("NaN E8M0 scale");
+        }
+        // The minimum E4M3 subnormal is 2^-9; the maximum finite exponent is 8.
+        // Normal BF16 exponents range from -126 through 127.
+        if (10..=246).contains(&code) {
+            if group.iter().any(|&v| v & 0x7f == 0x7f) {
+                return Err("NaN E4M3 weight");
+            }
+        } else {
+            let factor = if code == 0 {
+                f32::from_bits(1 << 22)
+            } else {
+                f32::from_bits(u32::from(code) << 23)
+            };
+            for &v in group {
+                let x = values[v as usize] * factor;
+                let stored = bf16::from_f32(x);
+                if !stored.is_finite() || stored.to_f32() != x {
+                    return Err("weight is nonfinite or outside the exact BF16 representation");
+                }
+            }
+        }
+    }
+    Ok(())
+}
