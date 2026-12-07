@@ -2207,26 +2207,74 @@ extern "C" __global__ void f32_to_activation_bf16(
   if (index < elements) output[index] = __float2bfloat16_rn(input[index]);
 }
 
-// Stage BF16 operands for the explicitly selected single-sequence GDN prefill.
-// The published state layout is value-major with the key dimension contiguous.
-extern "C" __global__ void gated_delta_pack_bf16_prefill(
-    const float* q, const float* k, const float* v, const float* log_gate,
-    const unsigned long long* state_bindings, __nv_bfloat16* qkv,
+// Inputs and state staging shared by both BF16 prefill pack variants.
+// State is value-major with the key dimension contiguous.
+static __device__ __forceinline__ void gated_delta_pack_value_state(
+    size_t i, const float* v, const float* log_gate,
+    const unsigned long long* state_bindings, __nv_bfloat16* packed_v,
     float* alpha, float* initial, int rows, int sequences,
     const unsigned int* bounds, unsigned int* local_bounds, int first_row) {
-  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t keys = (size_t)rows * 2048, values = (size_t)rows * 4096;
-  if (i < keys) {
-    qkv[i] = __float2bfloat16_rn(q[i]);
-    qkv[keys + i] = __float2bfloat16_rn(k[i]);
-  }
-  if (i < values) qkv[2 * keys + i] = __float2bfloat16_rn(v[i]);
+  if (i < (size_t)rows * 4096) packed_v[i] = __float2bfloat16_rn(v[i]);
   if (i < (size_t)rows * 32) alpha[i] = expf(log_gate[i]);
   if (i <= (size_t)sequences) local_bounds[i] = bounds[i] - first_row;
   constexpr size_t state_size = 32 * 128 * 128;
   if (i < (size_t)sequences * state_size) {
     const float* state = reinterpret_cast<const float*>(state_bindings[2 * (i / state_size) + 1]);
     initial[i] = state[i % state_size];
+  }
+}
+
+extern "C" __global__ void gated_delta_pack_bf16_prefill(
+    const float* q, const float* k, const float* v, const float* log_gate,
+    const unsigned long long* state_bindings, __nv_bfloat16* qkv,
+    float* alpha, float* initial, int rows, int sequences,
+    const unsigned int* bounds, unsigned int* local_bounds, int first_row) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t keys = (size_t)rows * 2048;
+  if (i < keys) {
+    qkv[i] = __float2bfloat16_rn(q[i]);
+    qkv[keys + i] = __float2bfloat16_rn(k[i]);
+  }
+  gated_delta_pack_value_state(i, v, log_gate, state_bindings, qkv + 2 * keys,
+                               alpha, initial, rows, sequences, bounds, local_bounds, first_row);
+}
+
+// Each block handles one 128-wide Q/K pair. The reduction follows the same
+// 64,32,...,1 FP32 addition order as linear_attention_qk_l2norm_f32.
+extern "C" __global__ void gated_delta_norm_pack_bf16_prefill(
+    const float* q, const float* k, const float* v, const float* log_gate,
+    const unsigned long long* state_bindings, __nv_bfloat16* qkv,
+    float* alpha, float* initial, int rows, int sequences,
+    const unsigned int* bounds, unsigned int* local_bounds, int first_row, float eps) {
+  constexpr int width = 128;
+  const int lane = threadIdx.x;
+  const size_t index = (size_t)blockIdx.x * width + lane;
+  const float query = q[index], key = k[index];
+  __shared__ float2 sums[width];
+  sums[lane] = make_float2(query * query, key * key);
+  __syncthreads();
+  if (lane < 64) {
+    sums[lane].x += sums[lane + 64].x;
+    sums[lane].y += sums[lane + 64].y;
+  }
+  __syncthreads();
+  if (lane < 32) {
+    float qs = sums[lane].x + sums[lane + 32].x;
+    float ks = sums[lane].y + sums[lane + 32].y;
+    for (int stride = 16; stride > 0; stride >>= 1) {
+      qs += __shfl_down_sync(0xffffffffu, qs, stride);
+      ks += __shfl_down_sync(0xffffffffu, ks, stride);
+    }
+    if (lane == 0) sums[0] = make_float2(rsqrtf(qs + eps), rsqrtf(ks + eps));
+  }
+  __syncthreads();
+  const size_t keys = (size_t)rows * 2048;
+  qkv[index] = __float2bfloat16_rn(query * sums[0].x);
+  qkv[keys + index] = __float2bfloat16_rn(key * sums[0].y);
+  const size_t first_value = (size_t)blockIdx.x * 2 * width + lane;
+  for (int offset = 0; offset < 2 * width; offset += width) {
+    gated_delta_pack_value_state(first_value + offset, v, log_gate, state_bindings, qkv + 2 * keys,
+                                 alpha, initial, rows, sequences, bounds, local_bounds, first_row);
   }
 }
 

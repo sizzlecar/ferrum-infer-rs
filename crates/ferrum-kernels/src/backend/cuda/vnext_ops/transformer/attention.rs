@@ -1755,6 +1755,19 @@ struct AttentionLaunch {
     fused_gated_norm: bool,
 }
 
+impl AttentionLaunch {
+    fn normalizes_in_bf16_pack(&self) -> bool {
+        #[cfg(ferrum_native_flashinfer_gdn)]
+        {
+            !self.mixed_chunked && !self.fused_runs.is_empty()
+        }
+        #[cfg(not(ferrum_native_flashinfer_gdn))]
+        {
+            false
+        }
+    }
+}
+
 fn fused_gated_norm_for(
     precision: AttentionPrecision,
     weights: ProjectionWeightSupport,
@@ -2659,7 +2672,8 @@ fn encode_attention(
         // The BF16 recurrent scan packs inputs and commits outputs around one
         // native dispatch. The F32 chunked path launches coefficients and scan.
         #[cfg(ferrum_native_flashinfer_gdn)]
-        let bf16_extra = (3 * launch.fused_runs.len() as u64).saturating_sub(2);
+        let bf16_extra = (3 * launch.fused_runs.len() as u64)
+            .saturating_sub(2 + u64::from(launch.normalizes_in_bf16_pack()));
         #[cfg(not(ferrum_native_flashinfer_gdn))]
         let bf16_extra = 0;
         let count = attention_dispatches_per_launch(
@@ -3241,15 +3255,18 @@ fn enqueue_attention(
             conv_state_elements,
         )?;
     }
-    launch_qk_norm(
-        stream,
-        &functions.qk_norm,
-        query,
-        key,
-        launch.tokens,
-        launch.tokens_i32,
-        cuda,
-    )?;
+    let normalize_in_pack = launch.normalizes_in_bf16_pack();
+    if !normalize_in_pack {
+        launch_qk_norm(
+            stream,
+            &functions.qk_norm,
+            query,
+            key,
+            launch.tokens,
+            launch.tokens_i32,
+            cuda,
+        )?;
+    }
     match launch.execution_form {
         #[cfg(ferrum_native_flashinfer_gdn)]
         _ if !launch.fused_runs.is_empty() => {
@@ -3285,6 +3302,7 @@ fn enqueue_attention(
                     cu_seqlens,
                     core,
                     qkvzba,
+                    normalize_in_pack,
                 )?;
             }
         }
@@ -4069,6 +4087,8 @@ fn launch_rms_norm(
     .map_err(|error| CudaDeviceRuntimeError::driver("attention RMSNorm launch", error))
 }
 
+const GDN_QK_NORM_EPSILON: f32 = 1.0e-6;
+
 fn launch_qk_norm(
     stream: &CudaStream,
     function: &CudaFunction,
@@ -4078,7 +4098,6 @@ fn launch_qk_norm(
     tokens_i32: i32,
     shape: CudaAttentionShape,
 ) -> Result<(), CudaDeviceRuntimeError> {
-    let epsilon = 1.0e-6_f32;
     let rows = tokens
         .checked_mul(shape.key_heads as u64)
         .ok_or_else(|| CudaDeviceRuntimeError::contract("attention QK rows overflow"))?;
@@ -4088,7 +4107,7 @@ fn launch_qk_norm(
     builder.arg(&tokens_i32);
     builder.arg(&shape.key_heads);
     builder.arg(&shape.key_head_dim);
-    builder.arg(&epsilon);
+    builder.arg(&GDN_QK_NORM_EPSILON);
     unsafe {
         builder.launch(LaunchConfig {
             grid_dim: (checked_u32(rows, "attention QK rows")?, 1, 1),

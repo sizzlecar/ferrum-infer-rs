@@ -17,6 +17,7 @@ const SHARED: u32 = 100_608;
 pub(super) struct Functions {
     scan: CudaFunction,
     pack: CudaFunction,
+    norm_pack: CudaFunction,
     unpack: CudaFunction,
     sms: u32,
 }
@@ -162,6 +163,11 @@ impl Functions {
                 "gated_delta_pack_bf16_prefill",
                 "pack fused GDN inputs",
             )?,
+            norm_pack: load_function(
+                natural,
+                "gated_delta_norm_pack_bf16_prefill",
+                "normalize and pack fused GDN inputs",
+            )?,
             unpack: load_function(
                 natural,
                 "gated_delta_unpack_bf16_prefill",
@@ -181,6 +187,7 @@ impl Functions {
         cu: u64,
         core: u64,
         scratch: u64,
+        normalize_in_pack: bool,
     ) -> Result<(), CudaDeviceRuntimeError> {
         // The enclosing packed wave has already validated its i32 row and batch limits.
         let t = run.rows;
@@ -234,7 +241,12 @@ impl Functions {
             map(packed[2], 32, rows as u32, false)?,
             map(packed[3], 32, rows as u32, true)?,
         ];
-        let mut pack = stream.launch_builder(&self.pack);
+        let pack_function = if normalize_in_pack {
+            &self.norm_pack
+        } else {
+            &self.pack
+        };
+        let mut pack = stream.launch_builder(pack_function);
         pack.arg(&q)
             .arg(&k)
             .arg(&v)
@@ -248,7 +260,12 @@ impl Functions {
             .arg(&cu)
             .arg(&local_bounds)
             .arg(&first_row);
-        unsafe { pack.launch(grid) }
+        let mut pack_grid = grid;
+        if normalize_in_pack {
+            pack.arg(&GDN_QK_NORM_EPSILON);
+            pack_grid.block_dim.0 = 128;
+        }
+        unsafe { pack.launch(pack_grid) }
             .map_err(|e| CudaDeviceRuntimeError::driver("pack GDN prefill inputs", e))?;
         let tensors = [
             Tensor::new(packed[4], words),
