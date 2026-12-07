@@ -44,8 +44,10 @@ impl Weights {
 struct NativeProjection {
     row_major: CudaFunction,
     fragments: CudaFunction,
+    fragments16: CudaFunction,
     token_fragments: CudaFunction,
     gate_up_swiglu: CudaFunction,
+    gate_up16_swiglu: CudaFunction,
 }
 
 struct Kernels {
@@ -95,8 +97,10 @@ pub(in crate::backend::cuda::vnext_ops) fn providers(
         Some(NativeProjection {
             row_major: load("qmoe_nvfp4_grouped")?,
             fragments: load("qmoe_nvfp4_fragments")?,
+            fragments16: load("qmoe_nvfp4_fragments16")?,
             token_fragments: load("qmoe_nvfp4_token_fragments")?,
             gate_up_swiglu: load("qmoe_gate_up_token_swiglu")?,
+            gate_up16_swiglu: load("qmoe_gate_up16_token_swiglu")?,
         })
     } else {
         None
@@ -300,7 +304,7 @@ impl Geometry {
     fn shared_pack(self, group: Option<RouteGroup>) -> Option<Nvfp4GateUpCalibration> {
         match group {
             None => self.shared_gate_up,
-            Some(RouteGroup::Native) if self.fragments => self.shared_gate_up,
+            Some(layout) if layout.is_native() && self.fragments => self.shared_gate_up,
             Some(RouteGroup::Mma16) => self
                 .shared_gate_up
                 .map(|_| Nvfp4GateUpCalibration::PerExpert),
@@ -309,7 +313,7 @@ impl Geometry {
     }
     fn fused_gate_up(self, group: Option<RouteGroup>) -> bool {
         self.fragments
-            && group == Some(RouteGroup::Native)
+            && group.is_some_and(RouteGroup::is_native)
             && self.shared_gate_up == Some(Nvfp4GateUpCalibration::Uniform)
     }
     fn bytes_per_token(self) -> Result<u64, String> {
@@ -329,15 +333,27 @@ impl Geometry {
             if !native || tokens < 8 {
                 return None;
             }
-            RouteGroup::Native
+            // With at least sixteen routes per expert on average, a second
+            // octet amortizes the packed weights loaded by the first one.
+            if self.shared_gate_up == Some(Nvfp4GateUpCalibration::Uniform)
+                && routes >= 16 * experts
+            {
+                RouteGroup::Native16
+            } else {
+                RouteGroup::Native8
+            }
         } else if routes < 4 * experts {
             RouteGroup::Pairs
         } else if native && self.h % 64 == 0 && self.i % 64 == 0 {
-            RouteGroup::Native
+            RouteGroup::Native8
         } else {
             RouteGroup::Mma16
         };
-        let size = layout as i64;
+        let size = match layout {
+            RouteGroup::Pairs => 2,
+            RouteGroup::Native8 => 8,
+            RouteGroup::Native16 | RouteGroup::Mma16 => 16,
+        };
         // Reuse the dead router logits for the directory. Only a nonempty
         // expert adds padding, with at most size-1 slots per expert.
         let slots = routes.checked_add((size - 1) * experts.min(routes))?;
@@ -352,9 +368,16 @@ impl Geometry {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RouteGroup {
-    Pairs = 2,
-    Native = 8,
-    Mma16 = 16,
+    Pairs,
+    Native8,
+    Native16,
+    Mma16,
+}
+
+impl RouteGroup {
+    fn is_native(self) -> bool {
+        matches!(self, Self::Native8 | Self::Native16)
+    }
 }
 
 impl OperationResourceEstimator for Provider {

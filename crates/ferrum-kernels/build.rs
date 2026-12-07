@@ -113,6 +113,7 @@ const CORE_PTX_HEADERS: &[&str] = &[
     "kernels/paged_varlen_attention_vllm_impl.cuh",
     "kernels/paged_decode_bf16_256.cuh",
     "kernels/qsa_indexed_bf16_256.cuh",
+    "kernels/routed_grouped_nvfp4_16.cuh",
     "kernels/vnext_comfy_convrot.cuh",
     "kernels/vnext_comfy_convrot_rows.cuh",
     "kernels/vnext_comfy_convrot_embedding.cuh",

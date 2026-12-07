@@ -203,8 +203,8 @@ impl GroupedRoutes {
             .map_err(|_| CudaDeviceRuntimeError::contract("MoE grouped route count overflow"))?;
         let kernel = match layout {
             RouteGroup::Pairs => &kernels.group_pairs,
-            RouteGroup::Mma16 => &kernels.group_routes,
-            RouteGroup::Native => &kernels.group_native,
+            RouteGroup::Mma16 | RouteGroup::Native16 => &kernels.group_routes,
+            RouteGroup::Native8 => &kernels.group_native,
         };
         let mut l = stream.launch_builder(kernel);
         l.arg(&scratch.ids)
@@ -244,10 +244,12 @@ impl ExpertProjection {
         }
         let groups = groups.filter(|groups| match groups.layout {
             RouteGroup::Pairs => weights.values % 8 == 0,
-            RouteGroup::Native => (weights.values | weights.block_scales) % 4 == 0,
+            RouteGroup::Native8 | RouteGroup::Native16 => {
+                (weights.values | weights.block_scales) % 4 == 0
+            }
             RouteGroup::Mma16 => true,
         });
-        let use_native = groups.is_some_and(|g| g.layout == RouteGroup::Native);
+        let use_native = groups.is_some_and(|g| g.layout.is_native());
         if packed && !activation.reuse {
             let (rows, input_routes) = if activation.per_token {
                 (routes / self.routes_per_input as u64, 1)
@@ -270,12 +272,14 @@ impl ExpertProjection {
             let (kernel, stripes) = match groups.layout {
                 RouteGroup::Pairs => (&k.project_pairs, width.div_ceil(8)),
                 RouteGroup::Mma16 => (&k.project_grouped, width.div_ceil(64)),
-                RouteGroup::Native => (
+                RouteGroup::Native8 | RouteGroup::Native16 => (
                     {
                         let native = k.native.as_ref().ok_or_else(|| {
                             CudaDeviceRuntimeError::contract("native MoE projection unavailable")
                         })?;
-                        if activation.per_token {
+                        if groups.layout == RouteGroup::Native16 {
+                            &native.fragments16
+                        } else if activation.per_token {
                             &native.token_fragments
                         } else if fragments {
                             &native.fragments
@@ -360,7 +364,12 @@ fn gate_up_swiglu(
         1,
         tokens,
     )?;
-    let mut l = stream.launch_builder(&native.gate_up_swiglu);
+    let kernel = if groups.layout == RouteGroup::Native16 {
+        &native.gate_up16_swiglu
+    } else {
+        &native.gate_up_swiglu
+    };
+    let mut l = stream.launch_builder(kernel);
     l.arg(&groups.owners)
         .arg(&groups.routes)
         .arg(&gate.values)

@@ -159,4 +159,5 @@ extern "C" __global__ void qmoe_gate_up_token_swiglu(
     if(b>=0){bf16* dst=output+size_t(b)*out_width+m+row;dst[0]=activate(g.y*sg,u.y*su);dst[8]=activate(g.w*sg,u.w*su);}
 }
 
+#include "routed_grouped_nvfp4_16.cuh"
 #endif
