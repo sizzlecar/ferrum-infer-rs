@@ -4654,6 +4654,7 @@ impl<R: DeviceRuntime> Drop for VNextPrefillExecutionGuard<'_, R> {
 /// Backend-neutral executor over one concrete device runtime and operation
 /// registry. CUDA and Metal factories differ only in composition creation.
 pub struct ProgramExecutor<R: DeviceRuntime> {
+    vision_encoder: Option<Arc<dyn crate::causal_vision::CausalVisionEncoder>>,
     token_issuer: ExecutorSequenceIssuer,
     info: ModelInfo,
     resolved_plan: ResolvedModelPlan,
@@ -4835,6 +4836,14 @@ impl<R: DeviceRuntime> Drop for VNextStartupSequenceGuard<'_, R> {
 }
 
 impl<R: DeviceRuntime> ProgramExecutor<R> {
+    pub fn with_vision_encoder(
+        mut self,
+        encoder: Arc<dyn crate::causal_vision::CausalVisionEncoder>,
+    ) -> Self {
+        self.vision_encoder = Some(encoder);
+        self
+    }
+
     fn claim_prefill_resource_diagnostic_fault(
         &self,
         participants: &[VNextExecutionParticipant<'_, R>],
@@ -5098,12 +5107,11 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
             )?;
         }
         if io.causal_inputs.is_some()
-            && (managed_io.is_none()
-                || (config.device_reusable_execution_enabled
-                    && !config.supports_causal_input_replay()))
+            && config.device_reusable_execution_enabled
+            && !config.supports_causal_input_replay()
         {
             return Err(FerrumError::unsupported(
-                "extra causal inputs require managed I/O and either eager or on-demand decode-only execution",
+                "extra causal inputs require either eager or on-demand decode-only execution",
             )
             .into());
         }
@@ -5241,6 +5249,7 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 completion_readback_policy: config.completion_readback_policy,
                 sampling_readback_mode: config.sampling_readback_mode,
                 managed_io,
+                vision_encoder: None,
                 plan_resources,
                 lane,
                 submission_wave_identity,
@@ -6471,14 +6480,7 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
         {
             let bind = || -> Result<()> {
                 let inputs = match &causal_inputs {
-                    Some(inputs) => {
-                        let managed = self.managed_io.as_ref().ok_or_else(|| {
-                            FerrumError::config(
-                                "selected-prefix conditioning requires managed causal I/O",
-                            )
-                        })?;
-                        inputs.sequence_conditioning(&managed.host)?
-                    }
+                    Some(inputs) => inputs.sequence_conditioning(inputs.host())?,
                     None => SequenceConditioningInputs::new(Vec::new())
                         .map_err(|error| FerrumError::backend(error.to_string()))?,
                 };
@@ -9701,6 +9703,9 @@ impl<R: DeviceRuntime> ModelExecutor for ProgramExecutor<R> {
         }
     }
 
+    fn vision_encoder(&self) -> Option<&dyn crate::causal_vision::CausalVisionEncoder> {
+        self.vision_encoder.as_deref()
+    }
     fn capabilities(&self) -> ExecutorCapabilities {
         ExecutorCapabilities {
             max_batch_size: self.policy.memory().maximum_active_sequences as usize,

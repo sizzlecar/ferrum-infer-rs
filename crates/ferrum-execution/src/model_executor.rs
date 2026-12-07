@@ -2361,6 +2361,11 @@ pub trait ModelExecutor: Send + Sync + 'static {
         None
     }
 
+    /// Optional original encoder for structured media in a causal request.
+    fn vision_encoder(&self) -> Option<&dyn crate::causal_vision::CausalVisionEncoder> {
+        None
+    }
+
     /// Get executor capabilities
     fn capabilities(&self) -> ExecutorCapabilities;
 

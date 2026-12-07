@@ -156,6 +156,9 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 _ => return Ok(None),
             }
         };
+        if self.vision_encoder.is_some() && sequence.causal_inputs.is_some() {
+            return Ok(None);
+        }
         let processed = sequence.prefill_tokens_processed.load(Ordering::Acquire);
         if sequence.request_origin != ExecutorRequestOrigin::Product
             || !sequence.active.load(Ordering::Acquire)

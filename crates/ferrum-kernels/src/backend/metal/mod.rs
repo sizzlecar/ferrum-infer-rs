@@ -36,6 +36,8 @@ mod paged;
 pub(crate) mod quant;
 mod residency;
 mod retained_memory;
+/// Required Host backing alignment for the Metal owner-retaining transfer path.
+pub use retained_memory::native_page_size as retained_host_alignment;
 pub mod vnext_ops;
 pub mod vnext_runtime;
 

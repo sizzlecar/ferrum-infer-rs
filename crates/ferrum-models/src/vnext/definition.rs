@@ -16,6 +16,7 @@ use super::{
 
 pub struct DefinedProductionModel {
     history_inputs: Vec<ferrum_execution::TokenHistoryInput>,
+    vision: Option<Arc<super::qwen4::Qwen4VisionSource>>,
     definition: ModelFamilyDefinition,
     registration: Arc<dyn ModelFamilyRegistration>,
     weights: Arc<dyn WeightComponentSource>,
@@ -51,6 +52,7 @@ impl DefinedProductionModel {
             .map_err(|error| FerrumError::model(error.to_string()))?;
         Ok(Self {
             history_inputs: Vec::new(),
+            vision: None,
             definition,
             registration: Arc::new(registration),
             weights: Arc::new(weights),
@@ -65,6 +67,18 @@ impl DefinedProductionModel {
     ) -> Self {
         self.history_inputs = history_inputs;
         self
+    }
+
+    pub(super) fn with_vision_source(
+        mut self,
+        source: Option<super::qwen4::Qwen4VisionSource>,
+    ) -> Self {
+        self.vision = source.map(Arc::new);
+        self
+    }
+
+    pub fn vision_source(&self) -> Option<&Arc<super::qwen4::Qwen4VisionSource>> {
+        self.vision.as_ref()
     }
 
     pub fn definition(&self) -> &ModelFamilyDefinition {

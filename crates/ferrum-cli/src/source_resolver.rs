@@ -836,6 +836,7 @@ pub fn load_defined_product_chat_template(
         ));
     }
     selected.set_output_protocol(prepared.descriptor().output_protocol());
+    selected.supports_image_input = prepared.vision_source().is_some();
     selected.reasoning_effort_support = prepared.descriptor().reasoning_effort_support().clone();
     Ok(selected)
 }

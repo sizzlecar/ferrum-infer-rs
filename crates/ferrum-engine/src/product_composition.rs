@@ -96,6 +96,9 @@ pub(crate) fn create_program_executor_with_configuration<R: DeviceRuntime>(
     mut q8_predecoded_composition: Option<&mut dyn FnMut() -> Result<RuntimeComposition<R>>>,
     executor_config: impl Fn(&EngineConfig, &ModelInfo, &R) -> Result<ProgramExecutorConfig>,
 ) -> ferrum_execution::ExecutorBuildResult<ProgramExecutor<R>> {
+    let causal_inputs = defined
+        .vision_source()
+        .map(|source| source.causal_input_schema());
     let requested_kv_storage = ferrum_types::KvStorageFormat::try_from(engine.kv_cache.dtype)
         .map_err(FerrumError::config)?;
     let composition =
@@ -204,12 +207,13 @@ pub(crate) fn create_program_executor_with_configuration<R: DeviceRuntime>(
                 continue;
             }
         };
-        let compiled = match composition.compile_model(
+        let compiled = match composition.compile_model_with_optional_causal_inputs(
             prepared.execution_input()?,
             model_info.clone(),
             &selected_engine,
             config,
             materializer.clone(),
+            causal_inputs,
         ) {
             Ok(compiled) => compiled,
             Err(error) => {
@@ -253,12 +257,13 @@ pub(crate) fn create_program_executor_with_configuration<R: DeviceRuntime>(
             } else {
                 drop(compiled);
                 let config = executor_config(&selected_engine, &model_info, composition.runtime())?;
-                composition.compile_model(
+                composition.compile_model_with_optional_causal_inputs(
                     prepared.execution_input()?,
                     model_info.clone(),
                     &selected_engine,
                     config,
                     materializer.clone(),
+                    causal_inputs,
                 )?
             };
             // Compilation may select different provider layouts for the final

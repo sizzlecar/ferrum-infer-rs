@@ -281,7 +281,7 @@ impl<R: DeviceRuntime> RuntimeComposition<R> {
         config: ProgramExecutorConfig,
         materializer_selection: WeightMaterializerSelection,
     ) -> std::result::Result<CompiledProgram<'a, R>, ProgramCompilationError> {
-        self.compile_model_inner(
+        self.compile_model_with_optional_causal_inputs(
             prepared,
             info,
             engine_config,
@@ -300,7 +300,7 @@ impl<R: DeviceRuntime> RuntimeComposition<R> {
         materializer_selection: WeightMaterializerSelection,
         inputs: &CausalInputSchema,
     ) -> std::result::Result<CompiledProgram<'a, R>, ProgramCompilationError> {
-        self.compile_model_inner(
+        self.compile_model_with_optional_causal_inputs(
             prepared,
             info,
             engine_config,
@@ -310,7 +310,7 @@ impl<R: DeviceRuntime> RuntimeComposition<R> {
         )
     }
 
-    fn compile_model_inner<'a>(
+    pub fn compile_model_with_optional_causal_inputs<'a>(
         &'a self,
         prepared: PreparedExecutionInput<'a>,
         info: ModelInfo,

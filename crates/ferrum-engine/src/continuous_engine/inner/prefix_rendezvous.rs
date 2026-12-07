@@ -43,6 +43,7 @@ impl EngineInner {
                     continue;
                 };
                 if !self.sequences.is_current(&source_handle)
+                    || source.causal_inputs.is_some()
                     || !source.generated_tokens.is_empty()
                     || source.preemption_count != 0
                     || source.prefill_tokens_processed != producer.processed_tokens
@@ -76,6 +77,7 @@ impl EngineInner {
                         continue;
                     };
                     if !self.sequences.is_current(&target_handle)
+                        || target.causal_inputs.is_some()
                         || target.preemption_count != 0
                         || !target.generated_tokens.is_empty()
                     {
@@ -135,6 +137,7 @@ impl EngineInner {
                 continue;
             };
             if !self.sequences.is_current(&source_handle)
+                || source.causal_inputs.is_some()
                 || !source.generated_tokens.is_empty()
                 || source.preemption_count != 0
                 || source.prefill_tokens_processed != producer.processed_tokens
