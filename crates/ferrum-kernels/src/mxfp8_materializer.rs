@@ -1,13 +1,14 @@
-//! Exact execution-weight materialization for group-32 MXFP8 GDN projections.
+//! Exact execution-weight materialization for group-32 MXFP8 projections.
 //! Only a matrix explicitly declared by the operation as group-32 is eligible.
 /// Row-major E4M3 with group-32 UE8M0 scales in 128-row by four-group tiles.
 pub const FORMAT: &str = "quantization.mxfp8.e4m3.ue8m0.group32";
 use ferrum_runtime::{
     AttributeId, ElementType, PhysicalWeightComponentBinding, PhysicalWeightLayout,
-    PhysicalWeightPadding, PreparedModelFamily, QuantizationFormatId, QuantizationGrouping,
-    QuantizationPacking, QuantizationSpec, SemanticValue, VNextError, WeightComponentPayload,
-    WeightComponentRole, WeightComponentSource, WeightComponentSpec, WeightEncoding, WeightId,
-    WeightSchema, GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID,
+    PhysicalWeightPadding, PreparedModelFamily, QsaMropeOp, QuantizationFormatId,
+    QuantizationGrouping, QuantizationPacking, QuantizationSpec, SemanticValue, VNextError,
+    WeightComponentPayload, WeightComponentRole, WeightComponentSource, WeightComponentSpec,
+    WeightEncoding, WeightId, WeightSchema, GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID,
+    QSA_INDEXED_BF16_OPERATION_ID, QSA_WITHIN_BUDGET_BF16_OPERATION_ID,
 };
 use std::collections::{BTreeMap, BTreeSet};
 mod qkvzba;
@@ -29,11 +30,20 @@ fn candidates(family: &PreparedModelFamily) -> Result<BTreeMap<WeightId, WeightI
         .collect::<BTreeMap<_, _>>();
     let mut uses = BTreeMap::new();
     for node in program.blocks().iter().flat_map(|b| &b.nodes) {
-        let group32 = node.operation_id.as_str() == GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID
-            && matches!(node.attributes.get(&precision), Some(SemanticValue::Text(value)) if value=="mxfp8_group32");
+        let operation = node.operation_id.as_str();
+        let qsa = [
+            QSA_WITHIN_BUDGET_BF16_OPERATION_ID,
+            QSA_INDEXED_BF16_OPERATION_ID,
+            QsaMropeOp::WithinBudget.operation_id(),
+            QsaMropeOp::Indexed.operation_id(),
+        ]
+        .contains(&operation);
+        let group32 = matches!(node.attributes.get(&precision), Some(SemanticValue::Text(value)) if value=="mxfp8_group32");
         for (port, value) in node.inputs.iter().enumerate() {
             if let Some(&id) = refs.get(value) {
-                *uses.entry(id).or_insert(true) &= group32 && port == 6;
+                *uses.entry(id).or_insert(true) &= group32
+                    && ((operation == GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID && port == 6)
+                        || (qsa && (1..=4).contains(&port)));
             }
         }
     }

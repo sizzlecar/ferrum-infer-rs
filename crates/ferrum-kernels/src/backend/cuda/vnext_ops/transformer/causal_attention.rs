@@ -782,6 +782,8 @@ impl CudaCausalPagedAttentionProvider {
         if semantics.is_qsa() {
             provider_sources.extend([
                 include_bytes!("mxfp8.rs").as_slice(),
+                include_bytes!("mxfp8_lt.rs").as_slice(),
+                include_bytes!("mxfp8_weights.rs").as_slice(),
                 crate::ptx::MXFP8_ROUND.as_bytes(),
             ]);
         }
@@ -828,6 +830,12 @@ impl CudaCausalPagedAttentionProvider {
             );
             super::native_linear::quantization_formats().map_err(contract_error)?
         };
+        if semantics.is_qsa() && crate::mxfp8_materializer::device_supported(runtime) {
+            accepted_quantization_formats.insert(
+                QuantizationFormatId::new(crate::mxfp8_materializer::FORMAT)
+                    .map_err(contract_error)?,
+            );
+        }
         #[cfg(feature = "vllm-marlin")]
         if weight_support == ProjectionWeightSupport::LegacyFormats {
             let fp8_marlin_capability =
@@ -1284,14 +1292,16 @@ impl OperationResourceEstimator for CudaCausalPagedAttentionProvider {
         let pack_slop = q8act
             .as_ref()
             .map_or(0, PreparedAttentionProjections::alignment_slop);
-        let projection = CausalProjection::from_values(
+        let projection = CausalProjection::for_operation(
             request.values(),
             self.semantics.projection_ports(),
             self.functions.weight_support,
+            shape.qsa && shape.mxfp8,
             #[cfg(feature = "vllm-marlin")]
             self.projection_runtime,
         )
         .map_err(invalid_plan)?;
+        let (mx_fixed, mx_per_row) = projection.mxfp8_scratch().map_err(invalid_plan)?;
         let scratch = ProviderWorkspaceRequirement::from_formula(
             ProviderWorkspaceSizeFormula::affine(
                 projection
@@ -1299,6 +1309,7 @@ impl OperationResourceEstimator for CudaCausalPagedAttentionProvider {
                     .and_then(|bytes| {
                         bytes
                             .checked_add(pack_slop)
+                            .and_then(|v| v.checked_add(mx_fixed))
                             .and_then(|bytes| {
                                 bytes.checked_add(
                                     q8act
@@ -1317,6 +1328,7 @@ impl OperationResourceEstimator for CudaCausalPagedAttentionProvider {
                     .and_then(|bytes| {
                         bytes
                             .checked_add(projection.transform_bytes_per_token())
+                            .and_then(|v| v.checked_add(mx_per_row))
                             .and_then(|bytes| bytes.checked_add(pack_per_token))
                             .ok_or_else(|| "causal Hadamard scratch size overflows".to_owned())
                     })
@@ -1505,16 +1517,25 @@ impl OperationProvider<CudaDeviceRuntime> for CudaCausalPagedAttentionProvider {
     ) -> Result<EncodedReusableExecutionBindings<CudaDeviceCommand>, OperationFailure> {
         let identity = invocation.participants()[0].identity().clone();
         for participant in invocation.participants() {
-            self.functions
-                .weight_support
-                .validate_values(participant.bindings(), &self.semantics.projection_ports())
-                .map_err(|message| {
-                    provider_failure(
-                        identity.clone(),
-                        "cuda.causal_paged_attention.projection_abi",
-                        message,
-                    )
-                })?;
+            let validate = || {
+                let group32 =
+                    self.semantics.is_qsa() && super::mxfp8::requested(participant.attributes())?;
+                CausalProjection::for_operation(
+                    participant.bindings(),
+                    self.semantics.projection_ports(),
+                    self.functions.weight_support,
+                    group32,
+                    #[cfg(feature = "vllm-marlin")]
+                    self.projection_runtime,
+                )
+            };
+            validate().map_err(|message| {
+                provider_failure(
+                    identity.clone(),
+                    "cuda.causal_paged_attention.projection_abi",
+                    message,
+                )
+            })?;
         }
         let small_hybrid = self
             .functions
@@ -2659,6 +2680,10 @@ fn causal_projection_abi(
 
 #[derive(Debug, Clone, Copy)]
 enum CausalProjection {
+    Mxfp8 {
+        compact: [bool; 4],
+        max_width: u64,
+    },
     F16,
     Bf16,
     Native {
@@ -2675,6 +2700,65 @@ enum CausalProjection {
 }
 
 impl CausalProjection {
+    fn for_operation(
+        values: &[ResolvedValueBinding],
+        ports: [u32; 4],
+        support: ProjectionWeightSupport,
+        allow_mxfp8: bool,
+        #[cfg(feature = "vllm-marlin")] runtime: Option<MarlinProjectionRuntime>,
+    ) -> Result<Self, String> {
+        if allow_mxfp8 && support == ProjectionWeightSupport::DenseBf16 {
+            let mut compact = [false; 4];
+            let mut max_width = 0;
+            for (slot, port) in ports.into_iter().enumerate() {
+                let value = binding(values, ResolvedValueRole::Input, port)?;
+                if super::mxfp8_weights::components(value)?.is_some() {
+                    compact[slot] = true;
+                    max_width = max_width.max(value.tensor().dimensions()[1]);
+                } else {
+                    support.validate_values(values, &[port])?;
+                }
+            }
+            return Ok(if max_width > 0 {
+                Self::Mxfp8 { compact, max_width }
+            } else {
+                Self::Bf16
+            });
+        }
+        Self::from_values(
+            values,
+            ports,
+            support,
+            #[cfg(feature = "vllm-marlin")]
+            runtime,
+        )
+    }
+
+    fn compact(self) -> [bool; 4] {
+        match self {
+            Self::Mxfp8 { compact, .. } => compact,
+            _ => [false; 4],
+        }
+    }
+
+    // The value matrix has exactly M rows. UE8M0 scales use blocks of 128 rows.
+    // Round the per-row reservation to match the arena's 16-byte alignment.
+    fn mxfp8_scratch(self) -> Result<(u64, u64), String> {
+        let Self::Mxfp8 { max_width, .. } = self else {
+            return Ok((0, 0));
+        };
+        let fixed = (max_width / 32)
+            .checked_mul(128)
+            .ok_or("MXFP8 scale padding overflows")?;
+        let per_row = aligned_bytes(
+            max_width
+                .checked_add(max_width / 32)
+                .ok_or("MXFP8 row size overflows")?,
+            1,
+        )?;
+        Ok((fixed, per_row))
+    }
+
     fn from_values(
         values: &[ResolvedValueBinding],
         ports: [u32; 4],
@@ -2729,7 +2813,7 @@ impl CausalProjection {
 
     fn workspace_bytes(self) -> Result<u64, String> {
         match self {
-            Self::F16 | Self::Bf16 | Self::Native { .. } => Ok(0),
+            Self::F16 | Self::Bf16 | Self::Mxfp8 { .. } | Self::Native { .. } => Ok(0),
             #[cfg(feature = "vllm-marlin")]
             Self::MarlinFp8 { runtime } | Self::MarlinInt4 { runtime } => runtime.workspace_bytes(),
         }
@@ -2756,6 +2840,7 @@ impl CausalProjection {
         match self {
             Self::F16 => "f16-cublas",
             Self::Bf16 => "bf16-cublas",
+            Self::Mxfp8 { .. } => "mxfp8-group32",
             Self::Native { .. } => "native-compressed",
             #[cfg(feature = "vllm-marlin")]
             Self::MarlinFp8 { .. } => "mixed-fp8-marlin-f16-reduce",
@@ -2768,6 +2853,7 @@ impl CausalProjection {
 #[derive(Debug, Clone, Copy)]
 struct ScratchLayout {
     required_bytes: u64,
+    mxfp8_workspace: Option<u64>,
     transform_workspace: Option<u64>,
     projection_workspace: Option<u64>,
     normalized: u64,
@@ -2828,6 +2914,14 @@ impl ScratchLayout {
             .ok_or("causal Hadamard scratch size overflows")?;
         let transform_workspace = (transform_bytes > 0)
             .then(|| reserve_elements(&mut offset, transform_bytes, 1))
+            .transpose()?;
+        let (mx_fixed, mx_per_row) = projection.mxfp8_scratch()?;
+        let mx_bytes = mx_per_row
+            .checked_mul(total_tokens)
+            .and_then(|v| v.checked_add(mx_fixed))
+            .ok_or("MXFP8 scratch size overflows")?;
+        let mxfp8_workspace = (mx_bytes > 0)
+            .then(|| reserve_elements(&mut offset, mx_bytes, 1))
             .transpose()?;
         let normalized = reserve_tokens(&mut offset, shape.hidden_size, total_tokens)?;
         let query_raw = reserve_tokens(&mut offset, shape.query_projection_features, total_tokens)?;
@@ -2907,12 +3001,14 @@ impl ScratchLayout {
             .checked_add(attention_policy_scratch_bytes)
             .and_then(|bytes| bytes.checked_add(projection_workspace_reservation_bytes))
             .and_then(|bytes| bytes.checked_add(transform_bytes))
+            .and_then(|bytes| bytes.checked_add(mx_bytes))
             .ok_or_else(|| "causal attention scratch size overflows".to_owned())?;
         if offset != expected {
             return Err("causal attention scratch layout differs from its estimate".to_owned());
         }
         Ok(Self {
             required_bytes: offset,
+            mxfp8_workspace,
             transform_workspace,
             projection_workspace,
             normalized,
@@ -2924,6 +3020,25 @@ impl ScratchLayout {
             projected,
             vllm,
         })
+    }
+
+    fn mxfp8_pointers(
+        self,
+        base: u64,
+        rows: i32,
+        width: i32,
+    ) -> Result<[u64; 2], CudaDeviceRuntimeError> {
+        let offset = self
+            .mxfp8_workspace
+            .ok_or_else(|| CudaDeviceRuntimeError::contract("missing QSA MXFP8 workspace"))?;
+        let data = scratch_pointer(base, offset)?;
+        if rows <= 0 || width <= 0 {
+            return Err(CudaDeviceRuntimeError::contract(
+                "invalid MXFP8 activation dimensions",
+            ));
+        }
+        let bytes = rows as u64 * width as u64;
+        Ok([data, scratch_pointer(data, bytes)?])
     }
 
     fn token_offset(self, base: u64, token_start: u64, width: u64) -> Result<u64, String> {
@@ -2989,6 +3104,10 @@ struct SharedRegions {
 
 #[derive(Debug, Clone)]
 enum SharedProjectionWeight {
+    Mxfp8 {
+        values: usize,
+        scales: usize,
+    },
     Native(native_matrix::SharedNativeMatrix),
     F16 {
         region: usize,
@@ -3011,6 +3130,7 @@ impl SharedProjectionWeight {
         match *self {
             Self::F16 { .. } => "f16",
             Self::Bf16 { .. } => "bf16",
+            Self::Mxfp8 { .. } => "mxfp8-group32",
             Self::Native(_) => "native-compressed",
             #[cfg(feature = "vllm-marlin")]
             Self::Marlin { weight_type, .. } => marlin_projection_replay_tag(weight_type),
@@ -3024,6 +3144,7 @@ impl SharedProjectionWeight {
         let replay_key = replay_key.bytes(self.replay_tag().as_bytes());
         match *self {
             Self::F16 { .. } | Self::Bf16 { .. } => replay_key.i32(0),
+            Self::Mxfp8 { values, scales } => replay_key.u64(values as u64).u64(scales as u64),
             Self::Native(ref matrix) => {
                 weights::key(replay_key.u64(matrix.first_region as u64), &matrix.parts)
             }
@@ -3236,10 +3357,11 @@ fn encode_attention(
         decode_attention_grouping,
         execution_context_limit,
     )?;
-    let projection = CausalProjection::from_values(
+    let projection = CausalProjection::for_operation(
         first.bindings(),
         semantics.projection_ports(),
         functions.weight_support,
+        shape.qsa && shape.mxfp8,
         #[cfg(feature = "vllm-marlin")]
         projection_runtime,
     )?;
@@ -3254,22 +3376,17 @@ fn encode_attention(
         {
             return Err("CUDA causal attention participant attributes disagree".to_owned());
         }
-        functions
-            .weight_support
-            .validate_values(participant.bindings(), &semantics.projection_ports())?;
-        #[cfg(feature = "vllm-marlin")]
-        if CausalProjection::from_values(
+        let other = CausalProjection::for_operation(
             participant.bindings(),
             semantics.projection_ports(),
             functions.weight_support,
+            shape.qsa && shape.mxfp8,
+            #[cfg(feature = "vllm-marlin")]
             projection_runtime,
-        )?
-        .replay_tag()
-            != projection.replay_tag()
+        )?;
+        if other.replay_tag() != projection.replay_tag() || other.compact() != projection.compact()
         {
-            return Err(
-                "CUDA causal attention participants use different projection ABIs".to_owned(),
-            );
+            return Err("CUDA causal attention participants use different projection ABIs".into());
         }
         validate_signature(participant, shape, semantics, precision)?;
     }
@@ -3962,6 +4079,19 @@ fn encode_attention(
     } else {
         compute_dispatch_count
     };
+    let compact = projection.compact();
+    let extra_rounds = if compact[..3].contains(&true) && compact[..3].contains(&false) {
+        if packed_enabled {
+            1
+        } else {
+            launches.len() as u64
+        }
+    } else {
+        0
+    };
+    let compute_dispatch_count = compute_dispatch_count
+        .checked_add(extra_rounds)
+        .ok_or("MXFP8 dispatch count overflow")?;
     let projection_extra = if packed_enabled {
         native_projection_extra_dispatches(&shared, total_tokens)?
     } else {
@@ -4062,6 +4192,7 @@ fn encode_attention(
                 .u64(layout.required_bytes)
                 .u64(layout.projection_workspace.unwrap_or(u64::MAX))
                 .u64(layout.normalized)
+                .u64(layout.mxfp8_workspace.unwrap_or(u64::MAX))
                 .u64(layout.query_raw)
                 .u64(layout.key_raw)
                 .u64(layout.value_raw)
@@ -4648,18 +4779,17 @@ fn enqueue_packed_attention(
         )?;
         normalized
     } else if logical.mxfp8 {
-        functions
-            .mxfp8
-            .as_ref()
-            .ok_or_else(|| CudaDeviceRuntimeError::contract("QSA has no MXFP8 activation kernel"))?
-            .round(
-                stream,
-                input,
-                normalized,
-                packed.tokens_i32,
-                cuda.hidden_size,
-            )?;
-        normalized
+        prepare_mxfp8(
+            stream,
+            functions,
+            layout,
+            scratch_base,
+            input,
+            normalized,
+            packed.tokens_i32,
+            cuda.hidden_size,
+            &projection.compact()[..3],
+        )?
     } else {
         input
     };
@@ -4874,24 +5004,24 @@ fn enqueue_packed_attention(
     }
 
     if logical.mxfp8 {
-        functions
-            .mxfp8
-            .as_ref()
-            .ok_or_else(|| CudaDeviceRuntimeError::contract("QSA has no MXFP8 activation kernel"))?
-            .round(
-                stream,
-                context,
-                context,
-                packed.tokens_i32,
-                cuda.query_features,
-            )?;
+        prepare_mxfp8(
+            stream,
+            functions,
+            layout,
+            scratch_base,
+            context,
+            context,
+            packed.tokens_i32,
+            cuda.query_features,
+            &projection.compact()[3..],
+        )?;
     }
     launch_causal_projection(
         stream,
         blas,
         projection,
         &shared.output_weight,
-        &functions.native,
+        functions,
         context,
         if logical.qsa { output } else { projected },
         scratch,
@@ -4996,18 +5126,17 @@ fn enqueue_attention(
         )?;
         normalized
     } else if logical.mxfp8 {
-        functions
-            .mxfp8
-            .as_ref()
-            .ok_or_else(|| CudaDeviceRuntimeError::contract("QSA has no MXFP8 activation kernel"))?
-            .round(
-                stream,
-                input,
-                normalized,
-                launch.tokens_i32,
-                cuda.hidden_size,
-            )?;
-        normalized
+        prepare_mxfp8(
+            stream,
+            functions,
+            layout,
+            scratch_base,
+            input,
+            normalized,
+            launch.tokens_i32,
+            cuda.hidden_size,
+            &projection.compact()[..3],
+        )?
     } else {
         input
     };
@@ -5070,24 +5199,24 @@ fn enqueue_attention(
         )?;
     }
     if logical.mxfp8 {
-        functions
-            .mxfp8
-            .as_ref()
-            .ok_or_else(|| CudaDeviceRuntimeError::contract("QSA has no MXFP8 activation kernel"))?
-            .round(
-                stream,
-                context,
-                context,
-                launch.tokens_i32,
-                cuda.query_features,
-            )?;
+        prepare_mxfp8(
+            stream,
+            functions,
+            layout,
+            scratch_base,
+            context,
+            context,
+            launch.tokens_i32,
+            cuda.query_features,
+            &projection.compact()[3..],
+        )?;
     }
     launch_causal_projection(
         stream,
         blas,
         projection,
         &shared.output_weight,
-        &functions.native,
+        functions,
         context,
         if logical.qsa { output } else { projected },
         scratch,
@@ -5140,6 +5269,40 @@ fn enqueue_attention(
     )
 }
 
+/// Keep an independently rounded BF16 copy for any fallback projection. The
+/// compact and dense representations are both derived from the original input.
+#[allow(clippy::too_many_arguments)]
+fn prepare_mxfp8(
+    stream: &CudaStream,
+    functions: &CausalAttentionFunctions,
+    layout: ScratchLayout,
+    scratch: u64,
+    input: u64,
+    rounded: u64,
+    rows: i32,
+    width: i32,
+    compact: &[bool],
+) -> Result<u64, CudaDeviceRuntimeError> {
+    let mx = functions
+        .mxfp8
+        .as_ref()
+        .ok_or_else(|| CudaDeviceRuntimeError::contract("QSA has no MXFP8 activation kernel"))?;
+    if compact.contains(&true) {
+        mx.pack(
+            stream,
+            input,
+            layout.mxfp8_pointers(scratch, rows, width)?,
+            rows,
+            width,
+        )?;
+    }
+    if compact.contains(&false) {
+        mx.round(stream, input, rounded, rows, width)?;
+        return Ok(rounded);
+    }
+    Ok(input)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_causal_qkv(
     stream: &CudaStream,
@@ -5186,7 +5349,7 @@ fn launch_causal_qkv(
                 blas,
                 projection,
                 weight,
-                &functions.native,
+                functions,
                 input,
                 outputs[index],
                 scratch,
@@ -5233,7 +5396,7 @@ fn launch_causal_projection(
     blas: &CudaBlas,
     projection: CausalProjection,
     weight: &SharedProjectionWeight,
-    native: &CudaNativeBlockKernels,
+    functions: &CausalAttentionFunctions,
     input: u64,
     output: u64,
     scratch: &CudaBufferRegion,
@@ -5251,6 +5414,7 @@ fn launch_causal_projection(
     )>,
     q8_kernels: Option<&Q8ActKernels>,
 ) -> Result<(), CudaDeviceRuntimeError> {
+    let native = &functions.native;
     if let Some((plan, role, packed)) = q8act {
         if plan.is_upstream_for_rows(rows as u32)
             && matches!(weight, SharedProjectionWeight::Native(_))
@@ -5337,6 +5501,23 @@ fn launch_causal_projection(
         }
     }
     match *weight {
+        SharedProjectionWeight::Mxfp8 { values, scales } => {
+            let packed = layout.mxfp8_pointers(scratch.device_ptr(), rows, input_features)?;
+            functions
+                .mxfp8
+                .as_ref()
+                .ok_or_else(|| {
+                    CudaDeviceRuntimeError::contract("native QSA weight has no MXFP8 projector")
+                })?
+                .project_packed(
+                    stream,
+                    [regions[values].device_ptr(), regions[scales].device_ptr()],
+                    packed,
+                    output,
+                    [rows, output_features, input_features],
+                    output_features,
+                )
+        }
         SharedProjectionWeight::Native(ref matrix) => native_matrix::launch(
             stream,
             native,
@@ -6443,6 +6624,16 @@ fn push_shared_projection_weight(
     .element_type()
         == ElementType::Bf16
     {
+        if let Some([w, scale]) =
+            super::mxfp8_weights::shared_regions(invocation, ordinal, logical_dimensions)?
+        {
+            let values = regions.len();
+            regions.extend([w, scale]);
+            return Ok(SharedProjectionWeight::Mxfp8 {
+                values,
+                scales: values + 1,
+            });
+        }
         for participant in invocation.participants() {
             ProjectionWeightSupport::DenseBf16
                 .validate_values(participant.bindings(), &[ordinal])?;
@@ -7415,6 +7606,29 @@ mod tests {
             layout.required_bytes + 17 * 1024 * 4
         );
         assert!(transformed.transform_workspace.is_some());
+    }
+
+    #[test]
+    fn mxfp8_attention_workspace_covers_padded_scale_tiles_for_each_projection() {
+        let shape = CausalAttentionShape::from_attributes(&attributes(true)).unwrap();
+        let projection = CausalProjection::Mxfp8 {
+            compact: [true; 4],
+            max_width: 4096,
+        };
+        for rows in [1u64, 127, 128, 129] {
+            let layout = ScratchLayout::new(
+                shape,
+                rows,
+                projection,
+                AttentionExecutionPolicy::NativeAdaptive,
+            )
+            .unwrap();
+            for width in [2048u64, 4096] {
+                let [data, scales] = layout.mxfp8_pointers(0, rows as i32, width as i32).unwrap();
+                assert_eq!(scales - data, rows * width);
+                assert!(scales + rows.div_ceil(128) * 128 * (width / 32) <= layout.normalized);
+            }
+        }
     }
 
     #[cfg(feature = "vllm-marlin")]
