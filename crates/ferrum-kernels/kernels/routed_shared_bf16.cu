@@ -83,8 +83,22 @@ extern "C" __global__ void qmoe_topk(bf16* logits, int* ids, bf16* coeffs,
     if (row >= tokens) return;
     logits += uint64_t(row)*experts; ids += uint64_t(row)*k; coeffs += uint64_t(row)*k;
     float maximum = -INFINITY;
-    for (int i=lane; i<experts; i+=32) maximum=fmaxf(maximum,float(logits[i]));
+    bool has_nan = false;
+    for (int i=lane; i<experts; i+=32) {
+        const float score = float(logits[i]);
+        has_nan |= isnan(score);
+        maximum = fmaxf(maximum, score);
+    }
     for (int d=16; d; d/=2) maximum=fmaxf(maximum,__shfl_xor_sync(mask,maximum,d));
+    // Softmax is undefined for a NaN, +infinity, or an all -infinity row.
+    // Keep every downstream gather in bounds while propagating the NaN.
+    if (__any_sync(mask, has_nan) || !isfinite(maximum)) {
+        for (int slot=lane; slot<k; slot+=32) {
+            ids[slot] = slot;
+            coeffs[slot] = __float2bfloat16_rn(NAN);
+        }
+        return;
+    }
     float denominator=0;
     if (!normalize) {
         for (int i=lane;i<experts;i+=32) denominator+=expf(float(logits[i])-maximum);
@@ -103,7 +117,9 @@ extern "C" __global__ void qmoe_topk(bf16* logits, int* ids, bf16* coeffs,
             int index=__shfl_xor_sync(mask,id,d);
             if (other>best || (other==best && index<id)) {best=other; id=index;}
         }
-        if (lane==0) { ids[slot]=id; coeffs[slot]=__float2bfloat16_rn(best); logits[id]=__float2bfloat16_rn(-INFINITY); }
+        // NaN marks a consumed expert and loses every comparison, including
+        // against unselected experts whose genuine score is -infinity.
+        if (lane==0) { ids[slot]=id; coeffs[slot]=__float2bfloat16_rn(best); logits[id]=__float2bfloat16_rn(NAN); }
         if (normalize) denominator+=expf(best-maximum);
         __syncwarp();
     }
