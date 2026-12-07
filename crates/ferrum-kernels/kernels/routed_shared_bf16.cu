@@ -15,14 +15,52 @@ static __device__ __forceinline__ float swish(float x) { return x / (1.0f + expf
 static __device__ __forceinline__ float fp8(uint8_t bits) {
     __nv_fp8_e4m3 v; v.__x = bits; return float(v);
 }
-static __device__ __forceinline__ float fp4(uint8_t value) {
-    // Construct the exact IEEE representation in registers. A dynamically
-    // indexed per-thread table generates local-memory traffic inside each dot.
-    const unsigned exponent = (value >> 1) & 3;
-    const unsigned fraction = value & 1;
-    const unsigned bits = exponent ? ((exponent + 126) << 23) | (fraction << 22)
-                                   : fraction * 0x3f000000u;
-    return __uint_as_float(bits | (unsigned(value & 8) << 28));
+// A signed E2M1 nibble represents 0, .5, 1, 1.5, 2, 3, 4 or 6.
+// Expand four nibbles to signed bytes in half units for an exact DP4A dot.
+static __device__ __forceinline__ int fp4_quartet(unsigned packed) {
+    const unsigned select = packed & 0x7777u;
+    const unsigned positive = __byte_perm(0x03020100u, 0x0c080604u, select);
+    const unsigned negative = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, select);
+    const unsigned signs = __byte_perm(0, 0xffffffffu, (packed >> 1) & 0x4444u);
+    return (positive & ~signs) | (negative & signs);
+}
+
+template<bool Aligned>
+static __device__ __forceinline__ uint2 load_fp4_group(const uint8_t* bytes) {
+    if (Aligned)
+        return *reinterpret_cast<const uint2*>(bytes);
+    // The tensor contract also accepts byte-aligned views. Preserve byte
+    // accesses here: nvcc can fold a fixed-size memcpy into an aligned LDG.
+    const volatile uint8_t* unaligned = bytes;
+    uint2 group = make_uint2(0, 0);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        group.x |= unsigned(unaligned[i]) << (8*i);
+        group.y |= unsigned(unaligned[i+4]) << (8*i);
+    }
+    return group;
+}
+
+template<bool Aligned>
+static __device__ __forceinline__ float fp4_dot(const uint8_t* x_bytes, const uint8_t* w_bytes,
+        const float* x_scales, const uint8_t* w_scales, int groups, unsigned lane) {
+    float sum = 0.f;
+    for (int group=lane; group<groups; group+=32) {
+        const uint2 x = load_fp4_group<Aligned>(x_bytes + 8*group);
+        const uint2 y = load_fp4_group<Aligned>(w_bytes + 8*group);
+        int dot = __dp4a(fp4_quartet(x.x), fp4_quartet(y.x), 0);
+        dot = __dp4a(fp4_quartet(x.x >> 16), fp4_quartet(y.x >> 16), dot);
+        dot = __dp4a(fp4_quartet(x.y), fp4_quartet(y.y), dot);
+        dot = __dp4a(fp4_quartet(x.y >> 16), fp4_quartet(y.y >> 16), dot);
+        // Both arguments were doubled before the integer dot.
+        sum = fmaf(float(dot) * .25f, x_scales[group] * fp8(w_scales[group]), sum);
+    }
+    return sum;
+}
+
+static __device__ __noinline__ float unaligned_fp4_dot(const uint8_t* x, const uint8_t* w,
+        const float* x_scales, const uint8_t* w_scales, int groups, unsigned lane) {
+    return fp4_dot<false>(x, w, x_scales, w_scales, groups, lane);
 }
 static __device__ __forceinline__ unsigned quant_fp4(float x) {
     const float a = fabsf(x);
@@ -116,11 +154,13 @@ extern "C" __global__ void qmoe_project(const bf16* input, const int* ids, const
         const uint8_t* weights=static_cast<const uint8_t*>(weight)+w/2;
         const uint8_t* scales=weight_scales+w/16;
         const uint64_t a=route*width;
-        for (int c=lane;c<width/2;c+=32) {
-            uint8_t x=packed_input[a/2+c], y=weights[c];
-            float pair=fp4(x)*fp4(y) + fp4(x>>4)*fp4(y>>4);
-            sum=fmaf(pair,input_scales[a/16+c/8]*fp8(scales[c/8]),sum);
-        }
+        const uint8_t* x = packed_input + a/2;
+        const float* x_scales = input_scales + a/16;
+        const uintptr_t addresses = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(weights);
+        if ((addresses & (alignof(uint2) - 1)) == 0)
+            sum = fp4_dot<true>(x, weights, x_scales, scales, width/16, lane);
+        else
+            sum = unaligned_fp4_dot(x, weights, x_scales, scales, width/16, lane);
         sum*=weight_global[expert];
     } else {
         const bf16* weights=static_cast<const bf16*>(weight)+w;
