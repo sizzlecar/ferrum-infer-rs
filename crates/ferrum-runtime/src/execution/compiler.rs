@@ -543,6 +543,25 @@ fn infer_value_tensors(
         // contracts. Equal strings do not create an implicit equation between
         // an AttributeId and a DimensionConstraint::Symbol.
         let mut symbols = TensorSymbols::default();
+        if let Some(declared) = program.node_dimensions(&node.id) {
+            for (name, extent) in declared {
+                let known = operation
+                    .inputs
+                    .iter()
+                    .chain(&operation.outputs)
+                    .flat_map(TensorContract::dimensions)
+                    .any(
+                        |dim| matches!(dim, DimensionConstraint::Symbol(symbol) if symbol == name),
+                    );
+                if !known {
+                    return Err(invalid_plan(format!(
+                        "node `{}` binds unknown dimension `{name}`",
+                        node.id
+                    )));
+                }
+                symbols.dimensions.insert(name.clone(), *extent);
+            }
+        }
 
         for (ordinal, (value_id, contract)) in node.inputs.iter().zip(&operation.inputs).enumerate()
         {

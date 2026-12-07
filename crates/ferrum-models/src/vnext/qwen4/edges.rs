@@ -66,11 +66,20 @@ struct EdgeBuilder {
     tensors: Vec<WeightTensorSpec>,
     references: Vec<WeightReference>,
     nodes: Vec<ProgramNode>,
+    dimensions: BTreeMap<NodeId, BTreeMap<String, u64>>,
     states: Vec<StateSpec>,
     source_shapes: BTreeMap<String, (Dtype, Vec<u64>)>,
 }
 
 impl EdgeBuilder {
+    fn push_with_dimension(&mut self, node: ProgramNode, symbol: &str, extent: u64) {
+        self.dimensions.insert(
+            node.id.clone(),
+            BTreeMap::from([(symbol.to_owned(), extent)]),
+        );
+        self.nodes.push(node);
+    }
+
     fn weight(
         &mut self,
         name: &str,
@@ -196,13 +205,17 @@ impl EdgeBuilder {
             AttributeId::new("epsilon")?,
             SemanticValue::Rational(config.epsilon),
         );
-        self.nodes.push(node(
-            &format!("{scope}.mix"),
-            op.operation_id(),
-            inputs,
-            outputs,
-            attrs,
-        )?);
+        self.push_with_dimension(
+            node(
+                &format!("{scope}.mix"),
+                op.operation_id(),
+                inputs,
+                outputs,
+                attrs,
+            )?,
+            "hidden_size",
+            config.text.hidden_size,
+        );
         Ok(())
     }
 }

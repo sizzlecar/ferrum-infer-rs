@@ -191,13 +191,17 @@ impl EdgeBuilder {
             SemanticValue::Rational(config.rope_theta),
         );
         let mask = value(&format!("layer.{layer}.qsa.selected_groups"))?;
-        self.nodes.push(node(
-            &format!("layer.{layer}.qsa_index"),
-            QSA_INDEX_SELECT_BF16_OPERATION_ID,
-            inputs,
-            vec![mask.clone()],
-            attrs,
-        )?);
+        self.push_with_dimension(
+            node(
+                &format!("layer.{layer}.qsa_index"),
+                QSA_INDEX_SELECT_BF16_OPERATION_ID,
+                inputs,
+                vec![mask.clone()],
+                attrs,
+            )?,
+            "indexer_mask_words",
+            groups.div_ceil(32),
+        );
         Ok(mask)
     }
 }

@@ -29,13 +29,17 @@ impl EdgeBuilder {
                 ),
             ]),
         )?);
-        self.nodes.push(node(
-            "expand",
-            HyperConnectionOp::Expand.operation_id(),
-            vec![embedding],
-            vec![hyper.clone()],
-            hyper_attributes(config)?,
-        )?);
+        self.push_with_dimension(
+            node(
+                "expand",
+                HyperConnectionOp::Expand.operation_id(),
+                vec![embedding],
+                vec![hyper.clone()],
+                hyper_attributes(config)?,
+            )?,
+            "hyper_size",
+            config.hyper_size,
+        );
 
         Ok(hyper)
     }
@@ -100,7 +104,8 @@ impl EdgeBuilder {
             self.states,
             self.references,
             outputs,
-        )?;
+        )?
+        .with_node_dimensions(self.dimensions)?;
         weights.validate_program_references(program.family_id(), &program)?;
         Ok(Qwen4EdgeProgram {
             program,
