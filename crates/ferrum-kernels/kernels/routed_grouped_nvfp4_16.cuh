@@ -10,14 +10,23 @@ __device__ __forceinline__ void project_routes16(
     constexpr int splits = 4;
     const int stripe_warps = blockDim.x / (32 * splits);
     const int stripe_count = (out_width / 16 + stripe_warps - 1) / stripe_warps;
-    const int tile = blockIdx.x / stripe_count;
+    // Adjacent route tiles often share an expert. Visit their matching output
+    // stripes consecutively so those CTAs can reuse the same weight fragments.
+    constexpr int tiles_per_group = 4;
+    const int tile_count = gridDim.x / stripe_count;
+    const int group = blockIdx.x / (tiles_per_group * stripe_count);
+    const int local = blockIdx.x % (tiles_per_group * stripe_count);
+    const int first_tile = group * tiles_per_group;
+    const int group_size = min(tiles_per_group, tile_count - first_tile);
+    const int tile = first_tile + local % group_size;
+    const int stripe = local / group_size;
     const int expert = owners[tile];
     if (expert < 0) return;
     const int* tile_routes = routes + 16 * tile;
     const int octets = 1 + (tile_routes[8] >= 0);
     const int lane = threadIdx.x & 31, row = lane / 4, part = lane % 4;
     const int split = threadIdx.x / 32 % splits;
-    const int m = 16 * (blockIdx.x % stripe_count * stripe_warps + threadIdx.x / (32 * splits));
+    const int m = 16 * (stripe * stripe_warps + threadIdx.x / (32 * splits));
     const size_t weight_tile = ((size_t(expert) * out_width + (m < out_width ? m : 0))/16) * (width/64);
     size_t input_rows[2];
     #pragma unroll
