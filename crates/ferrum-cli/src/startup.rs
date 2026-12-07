@@ -112,7 +112,7 @@ pub(crate) fn memory_request(
     registered: Option<&ferrum_models::vnext::DefinedProductionModel>,
 ) -> Result<Option<StartupMemoryRequest>> {
     if authority == ExecutionPlanningModel::CompiledPlan {
-        let memory = ferrum_kernels::backend::probe_device_memory(device)?;
+        let memory = ferrum_kernels::backend::probe_device_memory(device);
         #[cfg(all(target_os = "linux", feature = "cuda"))]
         let memory = match (device, registered) {
             (ferrum_types::Device::CUDA(ordinal), Some(model)) => {
@@ -126,15 +126,21 @@ pub(crate) fn memory_request(
                 .and_then(|raw| raw.parse::<u64>().ok())
                 .unwrap_or(0);
                 let checked_bytes = model.sources().weight_payload_bytes()?;
-                if memory.available_bytes < checked_bytes.max(explicit_budget)
+                let pressure = match &memory {
+                    Ok(sample) => sample.available_bytes < checked_bytes.max(explicit_budget),
+                    Err(FerrumError::ResourceExhausted { .. }) => true,
+                    Err(_) => false,
+                };
+                if pressure
                     && ferrum_kernels::cuda_device_is_integrated(*ordinal)
                         .map_err(FerrumError::device)?
                 {
                     model.sources().advise_weight_fingerprints_unused();
                     let updated = ferrum_kernels::backend::probe_device_memory(device)?;
-                    tracing::info!(target: "ferrum.startup", before_bytes = memory.available_bytes,
-                        after_bytes = updated.available_bytes, checked_bytes, "Resampled integrated CUDA availability after weight fingerprint cache advice");
-                    updated
+                    tracing::info!(target: "ferrum.startup", before_bytes = memory.as_ref().ok().map(|sample| sample.available_bytes),
+                        initial_probe_out_of_memory = memory.is_err(), after_bytes = updated.available_bytes, checked_bytes,
+                        "Resampled integrated CUDA availability after weight fingerprint cache advice");
+                    Ok(updated)
                 } else {
                     memory
                 }
@@ -143,7 +149,7 @@ pub(crate) fn memory_request(
         };
         #[cfg(not(all(target_os = "linux", feature = "cuda")))]
         let _ = registered;
-        return StartupMemoryRequest::from_snapshot(memory, utilization, requested)
+        return StartupMemoryRequest::from_snapshot(memory?, utilization, requested)
             .map(Some)
             .map_err(FerrumError::config);
     }

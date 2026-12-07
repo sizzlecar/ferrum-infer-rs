@@ -24,14 +24,22 @@ pub fn cuda_device_name(ordinal: usize) -> Result<String, String> {
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 pub fn cuda_device_is_integrated(ordinal: usize) -> Result<bool, String> {
-    let context = cudarc::driver::CudaContext::new(ordinal)
-        .map_err(|error| format!("failed to open CUDA device {ordinal}: {error}"))?;
-    context
-        .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED)
-        .map(|value| value != 0)
-        .map_err(|error| {
-            format!("failed to query CUDA device {ordinal} memory architecture: {error}")
-        })
+    use cudarc::driver::{result, sys};
+    // Device attributes are available before a primary context is retained.
+    // A full page cache on an integrated device may prevent that allocation.
+    result::init().map_err(|error| format!("initialize CUDA driver: {error}"))?;
+    let index = i32::try_from(ordinal).map_err(|error| format!("invalid CUDA ordinal: {error}"))?;
+    let device = result::device::get(index)
+        .map_err(|error| format!("get CUDA device {ordinal}: {error}"))?;
+    // SAFETY: device was just resolved by the CUDA driver for this ordinal.
+    unsafe {
+        result::device::get_attribute(
+            device,
+            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED,
+        )
+    }
+    .map(|value| value != 0)
+    .map_err(|error| format!("query CUDA device {ordinal} memory architecture: {error}"))
 }
 
 pub mod backend;
