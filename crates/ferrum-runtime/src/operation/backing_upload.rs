@@ -6,6 +6,27 @@ use super::dispatch_contract::SubmissionWaveDispatchError;
 use super::foundation::invalid_operation;
 use super::storage_profile::ElementType;
 
+/// Small uploads take fewer commands as one host copy. Only consider a
+/// large, consecutive group whose *complete* row bytes agree.
+pub(super) fn bulk_repeated_rows<T>(
+    rows: &[T],
+    bytes: impl Fn(&T) -> &[u8],
+) -> Option<std::ops::Range<usize>> {
+    const MIN_ROWS: usize = 8;
+    if rows.len() < MIN_ROWS {
+        return None;
+    }
+    let mut start = 0;
+    for run in rows.chunk_by(|a, b| bytes(a) == bytes(b)) {
+        let end = start + run.len();
+        if run.len() >= MIN_ROWS && bytes(&run[0]).len() >= 64 * 1024 {
+            return Some(start..end);
+        }
+        start = end;
+    }
+    None
+}
+
 /// The caller has validated every row's source, translated destination and
 /// byte equality. Seed the first row and double the initialized prefix using
 /// disjoint device copies on the same stream, all within this wave.
