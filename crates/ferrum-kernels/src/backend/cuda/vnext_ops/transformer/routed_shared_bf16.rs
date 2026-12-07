@@ -42,6 +42,7 @@ impl Weights {
 }
 
 struct NativeProjection {
+    quant_raw_vector: CudaFunction,
     row_major: CudaFunction,
     fragments: CudaFunction,
     fragments16: CudaFunction,
@@ -96,6 +97,7 @@ pub(in crate::backend::cuda::vnext_ops) fn providers(
             })
         };
         Some(NativeProjection {
+            quant_raw_vector: load("qmoe_quant_raw_vector")?,
             row_major: load("qmoe_nvfp4_grouped")?,
             fragments: load("qmoe_nvfp4_fragments")?,
             fragments16: load("qmoe_nvfp4_fragments16")?,

@@ -5,9 +5,60 @@
 // Only the architecture-specific module contains block-scaled MMA. A generic
 // build keeps the other expert projection kernels usable on older GPUs.
 #ifdef FERRUM_HAS_NVFP4_MMA
+#include <cuda_fp8.h>
 using bf16 = __nv_bfloat16;
 static __device__ __forceinline__ uint32_t word(const uint8_t* p) {
     return *reinterpret_cast<const uint32_t*>(p);
+}
+
+// Two lanes share one E4M3 scale for 16 BF16 activations. Input and packed
+// output are vector-aligned by the caller; either lane pair owns a full group.
+extern "C" __global__ void qmoe_quant_raw_vector(const bf16* input, const int* ids,
+        const float* global, uint32_t* packed, uint8_t* scales, int width,
+        int routes_per_input, uint64_t elements) {
+    const uint64_t lane = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t offset = lane * 8;
+    const unsigned active = __ballot_sync(0xffffffffu, offset < elements);
+    if (offset >= elements) return;
+    const uint64_t route = offset / width;
+    const uint64_t source = (route / routes_per_input) * width + offset % width;
+    union alignas(16) Eight { uint4 bits; __nv_bfloat162 pairs[4]; } data;
+    data.bits = *reinterpret_cast<const uint4*>(input + source);
+    float values[8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 pair = __bfloat1622float2(data.pairs[j]);
+        values[2*j] = pair.x;
+        values[2*j+1] = pair.y;
+    }
+    float maximum = fabsf(values[0]);
+    #pragma unroll
+    for (int j = 1; j < 8; ++j) maximum = fmaxf(maximum, fabsf(values[j]));
+    maximum = fmaxf(maximum, __shfl_xor_sync(active, maximum, 1));
+    const float g = global[ids[route]];
+    const __nv_fp8_e4m3 raw(maximum / (6.f * g));
+    const float block = float(raw) * g;
+    if (!(lane & 1)) scales[offset / 16] = raw.__x;
+    if (!(block > 0.f)) {
+        packed[lane] = 0;
+        return;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float q = __fdiv_rn(values[j], block);
+        // quant_fp4 saturates an unordered magnitude and retains its sign.
+        values[j] = isnan(q) ? copysignf(INFINITY, q) : q;
+    }
+    uint32_t codes;
+    asm("{ .reg .b8 a,b,c,d;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 a,%2,%1;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b,%4,%3;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 c,%6,%5;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 d,%8,%7;\n"
+        "mov.b32 %0,{a,b,c,d}; }" : "=r"(codes) :
+        "f"(values[0]), "f"(values[1]), "f"(values[2]), "f"(values[3]),
+        "f"(values[4]), "f"(values[5]), "f"(values[6]), "f"(values[7]));
+    packed[lane] = codes;
 }
 
 // Each warp consumes 16 checkpoint rows by up to 8 routes to one expert.

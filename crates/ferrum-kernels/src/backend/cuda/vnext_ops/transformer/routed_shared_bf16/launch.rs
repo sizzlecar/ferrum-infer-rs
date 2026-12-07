@@ -146,7 +146,8 @@ impl Matrix {
 /// row per route using the originally selected expert's calibration scalar.
 fn quantize(
     stream: &CudaStream,
-    kernel: &CudaFunction,
+    k: &Kernels,
+    raw_scales: bool,
     s: &Scratch,
     input: u64,
     global: u64,
@@ -155,6 +156,17 @@ fn quantize(
     rows: u64,
 ) -> LaunchResult {
     let elements = rows * width as u64;
+    // Each vector lane reads eight BF16 values and writes a packed 32-bit word.
+    // The scalar kernel wins for small matrices, including ordinary decode.
+    let (kernel, lanes) = if let Some(native) = k.native.as_ref().filter(|_| {
+        raw_scales && elements >= 262_144 && width % 16 == 0 && input % 16 == 0 && s.packed % 4 == 0
+    }) {
+        (&native.quant_raw_vector, elements / 8)
+    } else if raw_scales {
+        (&k.quant_raw, elements)
+    } else {
+        (&k.quant, elements)
+    };
     let mut l = stream.launch_builder(kernel);
     l.arg(&input)
         .arg(&s.ids)
@@ -164,7 +176,7 @@ fn quantize(
         .arg(&width)
         .arg(&routes_per_input)
         .arg(&elements);
-    unsafe { l.launch(grid(elements, 1)?) }
+    unsafe { l.launch(grid(lanes, 1)?) }
         .map_err(|e| CudaDeviceRuntimeError::driver("quantize selected expert activations", e))?;
     Ok(())
 }
@@ -258,7 +270,8 @@ impl ExpertProjection {
             };
             quantize(
                 stream,
-                if use_native { &k.quant_raw } else { &k.quant },
+                k,
+                use_native,
                 s,
                 self.input,
                 weights.input_global,
@@ -352,11 +365,8 @@ fn gate_up_swiglu(
     up.validate_fragments()?;
     quantize(
         stream,
-        if groups.is_some() {
-            &k.quant_raw
-        } else {
-            &k.quant
-        },
+        k,
+        groups.is_some(),
         s,
         input,
         gate.input_global,
