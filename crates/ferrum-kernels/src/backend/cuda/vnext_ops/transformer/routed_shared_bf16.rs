@@ -307,9 +307,8 @@ impl Geometry {
             _ => None,
         }
     }
-    fn fused_gate_up(self, tokens: i32, group: Option<RouteGroup>) -> bool {
-        tokens >= 32
-            && self.fragments
+    fn fused_gate_up(self, group: Option<RouteGroup>) -> bool {
+        self.fragments
             && group == Some(RouteGroup::Native)
             && self.shared_gate_up == Some(Nvfp4GateUpCalibration::Uniform)
     }
@@ -532,7 +531,7 @@ impl Provider {
                 let layout = grouped.map(|(layout, _)| layout);
                 base + u64::from(grouped.is_some())
                     - u64::from(g.shared_pack(layout).is_some())
-                    - 2 * u64::from(g.fused_gate_up(n, layout))
+                    - 2 * u64::from(g.fused_gate_up(layout))
             })
             .sum();
         CudaDeviceCommand::replayable_operation_with_blas(

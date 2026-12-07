@@ -481,7 +481,7 @@ pub(super) fn run(
             Matrix::dense(b[3], size),
         )
     };
-    if let Some(groups) = groups.filter(|batch| g.fused_gate_up(rows, Some(batch.layout))) {
+    if let Some(groups) = groups.filter(|batch| g.fused_gate_up(Some(batch.layout))) {
         gate_up_swiglu(stream, k, &s, g, groups, x, n, gate, up)?;
     } else {
         let shared = g.shared_pack(groups.map(|group| group.layout));
