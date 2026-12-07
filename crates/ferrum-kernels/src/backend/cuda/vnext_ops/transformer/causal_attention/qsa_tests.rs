@@ -55,6 +55,22 @@ fn portable_qsa_batches_single_token_decode_at_the_qualified_head_width() {
     assert_eq!(path(1, 2048), CausalAttentionKernelPath::QsaDecode256);
     assert_ne!(path(1, 2049), CausalAttentionKernelPath::QsaDecode256);
     assert_ne!(path(2, 137), CausalAttentionKernelPath::QsaDecode256);
+    let captured_path = path(1, 15);
+    let topology = CausalAttentionReplayTopology::new(shape, captured_path, 15).unwrap();
+    assert!(topology.is_partition_stable());
+    assert_eq!(topology.envelope().sequence_capacity_tokens, 2048);
+    let captured = ResidentCausalReplayTopology::CapturedRow {
+        path: captured_path,
+        topology,
+    };
+    let accepts = |prefix| {
+        captured
+            .accepts(AttentionExecutionPolicy::Portable, shape, 1, prefix)
+            .unwrap()
+    };
+    assert!(accepts(17));
+    assert!(accepts(2048));
+    assert!(!accepts(2049));
     assert_eq!(
         physical_dispatch_count([path(1, 32), path(1, 137)], true, false, true, None),
         9

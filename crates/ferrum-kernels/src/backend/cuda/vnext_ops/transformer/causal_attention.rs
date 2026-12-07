@@ -134,6 +134,7 @@ const MAXIMUM_HEAD_DIM: u64 = 512;
 const MAXIMUM_STANDARD_HEAD_DIM: u64 = 256;
 const MAXIMUM_VARLEN_HEAD_DIM: u64 = 256;
 const VLLM_BLOCK_TOKENS: u64 = 16;
+const QSA_DECODE_256_MAX_TOKENS: u64 = 2048;
 const VLLM_PARTITION_TOKENS: u64 = CUDA_NATIVE_ADAPTIVE_V1_MAX_SEQUENCE_TOKENS;
 const VARLEN_DEFAULT_SHARED_LIMIT_BYTES: u64 = 48 * 1024;
 const VARLEN_STATIC_SHARED_RESERVE_BYTES: u64 = 1024;
@@ -1718,7 +1719,7 @@ impl CausalAttentionKernelPath {
             && shape.head_dim == 256
             && shape.sliding_window_tokens == 0
             && active_tokens == 1
-            && sequence_tokens <= 2048
+            && sequence_tokens <= QSA_DECODE_256_MAX_TOKENS
         {
             return Ok(Self::QsaDecode256);
         }
@@ -1867,8 +1868,8 @@ impl CausalAttentionReplayEnvelope {
                 .ok_or_else(|| "causal attention replay sequence capacity overflows".to_owned())?,
             CausalAttentionKernelPath::TokenMajorFallback
             | CausalAttentionKernelPath::VllmAddressedFallback => shape.maximum_context_tokens,
-            CausalAttentionKernelPath::QsaDecode256
-            | CausalAttentionKernelPath::QsaPrefill256
+            CausalAttentionKernelPath::QsaDecode256 => shape.qsa_decode_capacity(),
+            CausalAttentionKernelPath::QsaPrefill256
             | CausalAttentionKernelPath::VllmAddressedVarlen
             | CausalAttentionKernelPath::VllmAddressedVarlenTiled => sequence_tokens,
         };
@@ -1905,9 +1906,9 @@ impl CausalAttentionReplayTopology {
             CausalAttentionKernelPath::TokenMajorFallback
             | CausalAttentionKernelPath::VllmAddressedFallback
             | CausalAttentionKernelPath::VllmAddressedDecodeV1
-            | CausalAttentionKernelPath::VllmAddressedDecodeV2 => Self::PartitionStable(envelope),
-            CausalAttentionKernelPath::QsaDecode256
-            | CausalAttentionKernelPath::QsaPrefill256
+            | CausalAttentionKernelPath::VllmAddressedDecodeV2
+            | CausalAttentionKernelPath::QsaDecode256 => Self::PartitionStable(envelope),
+            CausalAttentionKernelPath::QsaPrefill256
             | CausalAttentionKernelPath::VllmAddressedVarlen
             | CausalAttentionKernelPath::VllmAddressedVarlenTiled => {
                 Self::ExactShapeEager(envelope)
@@ -2199,6 +2200,10 @@ where
 }
 
 impl CausalAttentionShape {
+    fn qsa_decode_capacity(self) -> u64 {
+        self.maximum_context_tokens.min(QSA_DECODE_256_MAX_TOKENS)
+    }
+
     fn from_attributes_for_execution(
         attributes: &BTreeMap<AttributeId, SemanticValue>,
         semantics: CausalAttentionSemantics,
@@ -4928,11 +4933,6 @@ fn enqueue_packed_attention(
             )?;
         }
         if packed_fallback.path == CausalAttentionKernelPath::QsaDecode256 {
-            let maximum = launches
-                .iter()
-                .map(|l| l.sequence_tokens_i32)
-                .max()
-                .unwrap_or(0);
             launch_qsa_decode_256(
                 stream,
                 functions,
@@ -4941,7 +4941,7 @@ fn enqueue_packed_attention(
                 page_table,
                 context,
                 cuda,
-                maximum,
+                logical.qsa_decode_capacity(),
                 packed_fallback.participant_grid,
                 packed_fallback.binding_slot_bytes,
             )?;
@@ -5820,7 +5820,7 @@ fn launch_selected_attention(
             page_table,
             output,
             shape,
-            launch.sequence_tokens_i32,
+            launch.replay_topology.envelope().sequence_capacity_tokens,
             1,
             0,
         ),
@@ -5925,12 +5925,14 @@ fn launch_qsa_decode_256(
     pages: u64,
     output: u64,
     shape: CudaCausalAttentionShape,
-    maximum: i32,
+    capacity_tokens: u64,
     rows: u32,
     slot_bytes: u64,
 ) -> Result<(), CudaDeviceRuntimeError> {
-    let maximum = u32::try_from(maximum)
-        .map_err(|_| CudaDeviceRuntimeError::contract("invalid QSA decode prefix"))?;
+    // The captured launch reserves scores for the whole envelope. The kernel
+    // reads each row's current length and page addresses from its live bindings.
+    let capacity = u32::try_from(capacity_tokens)
+        .map_err(|_| CudaDeviceRuntimeError::contract("invalid QSA decode capacity"))?;
     let mut builder = stream.launch_builder(&functions.decode_256_bf16);
     builder
         .arg(&query)
@@ -5945,7 +5947,7 @@ fn launch_qsa_decode_256(
         builder.launch(LaunchConfig {
             grid_dim: (shape.query_heads as u32, 1, rows),
             block_dim: (128, 1, 1),
-            shared_mem_bytes: maximum.next_multiple_of(VLLM_BLOCK_TOKENS as u32) * 4,
+            shared_mem_bytes: capacity.next_multiple_of(VLLM_BLOCK_TOKENS as u32) * 4,
         })
     }
     .map(|_| ())
