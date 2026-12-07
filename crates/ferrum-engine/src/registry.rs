@@ -1151,6 +1151,38 @@ fn validate_registered_vnext_backend(
     }
 }
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn warm_cuda_host_tables(
+    model: &DefinedProductionModel,
+    plan: &ferrum_types::StartupMemoryPlan,
+    ordinal: usize,
+) -> Result<()> {
+    if plan.selected.max_sequences <= 1 || !model.has_host_lookup_tables() {
+        return Ok(());
+    }
+    // On an integrated GPU, future KV and workspace allocations compete with
+    // the filesystem cache. Release the uploaded checkpoint pages and keep the
+    // remainder of the admitted device budget available for those allocations.
+    let device_reserve =
+        if ferrum_kernels::cuda_device_is_integrated(ordinal).map_err(FerrumError::device)? {
+            model.advise_unused_weight_fingerprints();
+            plan.request
+                .usable_capacity_bytes
+                .saturating_sub(model.estimated_device_weight_bytes()?)
+        } else {
+            0
+        };
+    let available = ferrum_kernels::backend::cpu::vnext_runtime::host_memory_available()
+        .map_err(|error| FerrumError::device(error.to_string()))?;
+    let cache_budget = available.saturating_sub(device_reserve);
+    let start = std::time::Instant::now();
+    let bytes = model
+        .warm_host_lookup_tables(cache_budget)
+        .map_err(|error| FerrumError::model(error.to_string()))?;
+    info!(target: "ferrum.startup", bytes, cache_budget, device_reserve, elapsed_ms = start.elapsed().as_millis(), "Prepared file-backed host lookup tables for concurrent generation");
+    Ok(())
+}
+
 fn create_registered_program_executor(
     config: &ComponentConfig,
     model_path: &std::path::Path,
@@ -1269,6 +1301,12 @@ fn create_registered_program_executor(
                     ferrum_kernels::backend::cuda::vnext_ops::cuda_weight_materializer_selection,
                     Some(&mut optional_q8_composition),
                 )?;
+                #[cfg(target_os = "linux")]
+                if let Some(plan) = executor.startup_memory_plan() {
+                    if let Err(error) = warm_cuda_host_tables(&prepared, plan, *ordinal) {
+                        debug!(target: "ferrum.startup", %error, "Host lookup tables will be paged on demand");
+                    }
+                }
                 info!(
                     resolved_plan_fingerprint = executor
                         .resolved_model_plan()

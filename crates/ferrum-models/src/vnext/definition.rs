@@ -80,6 +80,18 @@ impl DefinedProductionModel {
         !self.host_weight_ranges.is_empty()
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn has_host_lookup_tables(&self) -> bool {
+        !self.host_weight_ranges.is_empty()
+    }
+
+    /// Populate the file cache only if all live host tables fit the supplied headroom.
+    #[cfg(target_os = "linux")]
+    pub fn warm_host_lookup_tables(&self, available_bytes: u64) -> std::io::Result<u64> {
+        self.sources
+            .warm_host_weight_ranges(&self.host_weight_ranges, available_bytes)
+    }
+
     pub fn estimated_device_weight_bytes(&self) -> Result<u64> {
         self.descriptor.estimated_device_weight_bytes(&self.sources)
     }

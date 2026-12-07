@@ -34,20 +34,33 @@ impl HostWeightRanges {
     }
 
     #[cfg(any(target_os = "linux", test))]
+    fn live(&self, file: &str, size: u64) -> Vec<Range<u64>> {
+        let mut ranges = self.0.get(file).cloned().unwrap_or_default();
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut live: Vec<Range<u64>> = Vec::new();
+        for range in ranges {
+            let end = range.end.min(size);
+            if range.start >= end {
+                continue;
+            }
+            if let Some(previous) = live.last_mut().filter(|r| r.end >= range.start) {
+                previous.end = previous.end.max(end);
+            } else {
+                live.push(range.start..end);
+            }
+        }
+        live
+    }
+
+    #[cfg(any(target_os = "linux", test))]
     fn unused(&self, file: &str, size: u64) -> Vec<Range<u64>> {
-        let mut live = self.0.get(file).cloned().unwrap_or_default();
-        live.sort_unstable_by_key(|range| range.start);
         let mut unused = Vec::new();
         let mut cursor = 0;
-        for range in live {
-            let start = range.start.min(size);
-            if cursor < start {
-                unused.push(cursor..start);
+        for range in self.live(file, size) {
+            if cursor < range.start {
+                unused.push(cursor..range.start);
             }
-            cursor = cursor.max(range.end).min(size);
-            if cursor == size {
-                break;
-            }
+            cursor = range.end;
         }
         if cursor < size {
             unused.push(cursor..size);
@@ -470,16 +483,59 @@ impl ProductionModelSourceBundle {
     }
 
     #[cfg(target_os = "linux")]
+    fn weight_payload_path(&self, file: &str) -> PathBuf {
+        match &self.weights {
+            ProductionWeightArtifact::SafetensorsDirectory(root) => root.join(file),
+            ProductionWeightArtifact::SafetensorsFile(path)
+            | ProductionWeightArtifact::GgufFile(path) => path.clone(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn warm_host_weight_ranges(
+        &self,
+        live: &HostWeightRanges,
+        available_bytes: u64,
+    ) -> std::io::Result<u64> {
+        use std::os::unix::fs::FileExt;
+
+        let files: Vec<_> = self
+            .weight_payload_files()
+            .filter_map(|file| {
+                let ranges = live.live(&file.relative_path, file.size_bytes);
+                (!ranges.is_empty()).then_some((&file.relative_path, ranges))
+            })
+            .collect();
+        let total = files
+            .iter()
+            .flat_map(|(_, ranges)| ranges)
+            .try_fold(0_u64, |sum, range| sum.checked_add(range.end - range.start))
+            .ok_or_else(|| std::io::Error::other("host lookup table size overflow"))?;
+        if total == 0 || total > available_bytes {
+            return Ok(0);
+        }
+        // Read in physical order, keeping one small scratch buffer across shards.
+        // The retained mappings share these clean pages with the filesystem cache.
+        let mut buffer = vec![0_u8; 1024 * 1024];
+        for (name, ranges) in files {
+            let file = File::open(self.weight_payload_path(name))?;
+            for range in ranges {
+                let mut offset = range.start;
+                while offset < range.end {
+                    let length = (range.end - offset).min(buffer.len() as u64) as usize;
+                    file.read_exact_at(&mut buffer[..length], offset)?;
+                    offset += length as u64;
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn advise_unused_weight_ranges(&self, live: &HostWeightRanges) {
         use std::os::fd::AsRawFd;
         for payload in self.weight_payload_files() {
-            let path = match &self.weights {
-                ProductionWeightArtifact::SafetensorsDirectory(root) => {
-                    root.join(&payload.relative_path)
-                }
-                ProductionWeightArtifact::SafetensorsFile(path)
-                | ProductionWeightArtifact::GgufFile(path) => path.clone(),
-            };
+            let path = self.weight_payload_path(&payload.relative_path);
             let result = (|| -> std::io::Result<()> {
                 let file = File::open(&path)?;
                 for range in live.unused(&payload.relative_path, payload.size_bytes) {
@@ -956,6 +1012,7 @@ mod tests {
             vec![95..100, 40..60, 12..44, 40..42],
         )]));
         assert_eq!(ranges.unused("mixed", 100), [0..12, 60..95]);
+        assert_eq!(ranges.live("mixed", 99), [12..60, 95..99]);
         assert_eq!(ranges.unused("device", 100), [0..100]);
         assert!(ranges.unused("empty", 0).is_empty());
     }
