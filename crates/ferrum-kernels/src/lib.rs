@@ -22,6 +22,18 @@ pub fn cuda_device_name(ordinal: usize) -> Result<String, String> {
         .map_err(|error| format!("failed to query CUDA device {ordinal} name: {error}"))
 }
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub fn cuda_device_is_integrated(ordinal: usize) -> Result<bool, String> {
+    let context = cudarc::driver::CudaContext::new(ordinal)
+        .map_err(|error| format!("failed to open CUDA device {ordinal}: {error}"))?;
+    context
+        .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED)
+        .map(|value| value != 0)
+        .map_err(|error| {
+            format!("failed to query CUDA device {ordinal} memory architecture: {error}")
+        })
+}
+
 pub mod backend;
 pub use backend::probe_device_memory;
 pub mod gguf_blocks;

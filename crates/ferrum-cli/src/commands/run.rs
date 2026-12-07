@@ -1406,6 +1406,7 @@ pub async fn execute(
         execution_planning_model,
         cmd.gpu_memory_utilization,
         &effective_runtime_config,
+        defined_model.as_deref(),
     )?;
     let hardware = crate::startup::hardware_for_request(&device, startup_memory_request.as_ref());
     let selected_kv_cache_layout = crate::startup::selected_kv_cache_layout(

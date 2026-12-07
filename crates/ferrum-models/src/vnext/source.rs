@@ -404,20 +404,52 @@ impl ProductionModelSourceBundle {
     }
 
     pub fn weight_payload_bytes(&self) -> Result<u64> {
+        self.weight_payload_files().try_fold(0_u64, |total, file| {
+            total.checked_add(file.size_bytes).ok_or_else(|| {
+                FerrumError::model("resolved weight payload byte size overflows u64")
+            })
+        })
+    }
+
+    fn weight_payload_files(&self) -> impl Iterator<Item = &FileFingerprint> {
         self.resolved_sources
             .weights
             .files
             .iter()
-            .filter(|file| {
-                file.relative_path.ends_with(".safetensors")
-                    // A GGUF artifact contributes exactly its one selected file.
-                    || self.weights.is_gguf()
-            })
-            .try_fold(0_u64, |total, file| {
-                total.checked_add(file.size_bytes).ok_or_else(|| {
-                    FerrumError::model("resolved weight payload byte size overflows u64")
-                })
-            })
+            .filter(|file| file.relative_path.ends_with(".safetensors") || self.weights.is_gguf())
+    }
+
+    /// Release clean page-cache ranges populated while fingerprinting this
+    /// lease's weights. Mappings and dirty or pinned pages remain valid.
+    #[cfg(target_os = "linux")]
+    pub fn advise_weight_fingerprints_unused(&self) {
+        use std::os::fd::AsRawFd;
+        for payload in self.weight_payload_files() {
+            let path = match &self.weights {
+                ProductionWeightArtifact::SafetensorsDirectory(root) => {
+                    root.join(&payload.relative_path)
+                }
+                ProductionWeightArtifact::SafetensorsFile(path)
+                | ProductionWeightArtifact::GgufFile(path) => path.clone(),
+            };
+            let result = (|| -> std::io::Result<()> {
+                let file = File::open(&path)?;
+                let length = i64::try_from(payload.size_bytes).map_err(std::io::Error::other)?;
+                // SAFETY: the fd is borrowed from a live file, offset is zero,
+                // and length is the size of this fingerprinted payload.
+                let status = unsafe {
+                    libc::posix_fadvise(file.as_raw_fd(), 0, length, libc::POSIX_FADV_DONTNEED)
+                };
+                if status == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from_raw_os_error(status))
+                }
+            })();
+            if let Err(error) = result {
+                tracing::debug!(target: "ferrum.startup", path = %path.display(), %error, "Weight fingerprint cache advice unavailable");
+            }
+        }
     }
 
     pub fn product_source_identity(

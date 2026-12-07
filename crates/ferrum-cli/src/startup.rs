@@ -109,9 +109,40 @@ pub(crate) fn memory_request(
     authority: ExecutionPlanningModel,
     utilization: f32,
     requested: &RuntimeConfigSnapshot,
+    registered: Option<&ferrum_models::vnext::DefinedProductionModel>,
 ) -> Result<Option<StartupMemoryRequest>> {
     if authority == ExecutionPlanningModel::CompiledPlan {
         let memory = ferrum_kernels::backend::probe_device_memory(device)?;
+        #[cfg(all(target_os = "linux", feature = "cuda"))]
+        let memory = match (device, registered) {
+            (ferrum_types::Device::CUDA(ordinal), Some(model)) => {
+                // A sequential weight fingerprint can fill Linux's clean page
+                // cache on an integrated GPU. The driver counts those pages as
+                // occupied even when Linux reports them as reclaimable.
+                let explicit_budget = crate::runtime_env::runtime_snapshot_value(
+                    requested,
+                    "FERRUM_RUNTIME_MEMORY_BUDGET_BYTES",
+                )
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .unwrap_or(0);
+                let checked_bytes = model.sources().weight_payload_bytes()?;
+                if memory.available_bytes < checked_bytes.max(explicit_budget)
+                    && ferrum_kernels::cuda_device_is_integrated(*ordinal)
+                        .map_err(FerrumError::device)?
+                {
+                    model.sources().advise_weight_fingerprints_unused();
+                    let updated = ferrum_kernels::backend::probe_device_memory(device)?;
+                    tracing::info!(target: "ferrum.startup", before_bytes = memory.available_bytes,
+                        after_bytes = updated.available_bytes, checked_bytes, "Resampled integrated CUDA availability after weight fingerprint cache advice");
+                    updated
+                } else {
+                    memory
+                }
+            }
+            _ => memory,
+        };
+        #[cfg(not(all(target_os = "linux", feature = "cuda")))]
+        let _ = registered;
         return StartupMemoryRequest::from_snapshot(memory, utilization, requested)
             .map(Some)
             .map_err(FerrumError::config);
@@ -728,6 +759,7 @@ mod tests {
             ExecutionPlanningModel::ExecutorManaged,
             0.9,
             &RuntimeConfigSnapshot::default(),
+            None,
         )
         .unwrap()
         .is_none());

@@ -1106,6 +1106,7 @@ async fn run_serve_lifecycle(
         execution_planning_model,
         gpu_memory_utilization,
         &runtime_config,
+        defined_model.as_deref(),
     )?;
     let hardware = crate::startup::hardware_for_request(&device, startup_memory_request.as_ref());
     let typed_model_capabilities = defined_model
