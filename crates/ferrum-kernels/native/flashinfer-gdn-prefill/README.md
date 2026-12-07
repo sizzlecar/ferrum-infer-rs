@@ -1,6 +1,6 @@
 # SM121a BF16 GDN prefill
 
-The optional CUDA provider serves Qwen4 single-sequence prefill with 16 key heads, 32 value heads, and key and value dimensions of 128. At 256 or more rows the eligible chunked scan rounds its normalized Q, K and V operands and its result to BF16. It keeps recurrent state in FP32 and converts the log decay to a linear FP32 gate. Short rows, speculative candidates and packed multi-sequence launches use Ferrum's ordinary recurrent implementation.
+The optional CUDA provider supports Qwen4 GDN prefill with 16 key heads, 32 value heads and a head dimension of 128. A prefill segment of at least 256 tokens uses BF16 normalized Q/K, BF16 V and BF16 output, with FP32 recurrent state and linear decay gates. Adjacent eligible sequences share a launch with separate token ranges and state pointers. Shorter segments and speculative candidates follow the existing recurrent paths.
 
 Both `ferrum run` and `ferrum serve` accept `--numerical-profile qwen4.modelopt-nvfp4.bf16.gdn-prefill-bf16` for the ModelOpt checkpoint. The BF16 checkpoint uses `qwen4.bf16.gdn-prefill-bf16`. Automatic selection uses the checkpoint's original profile.
 
