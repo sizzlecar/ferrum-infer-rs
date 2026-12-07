@@ -1,10 +1,10 @@
 //! Host lookup for the sharded Qwen4 N-gram table. Shards retain their
 //! checkpoint mappings. Only the rows selected for the current step are read.
 use super::config::{invalid, Qwen4DecoderConfig};
-use crate::vnext::source::HostWeightRanges;
+use crate::vnext::source::{HostLookupWeight, HostWeightRanges};
 use ferrum_execution::{TokenHistoryInput, TokenHistoryRows};
 use ferrum_quantization::SafetensorsArchive;
-use ferrum_runtime::{ElementType, ProgramValueId, RetainedHostMemoryRegion};
+use ferrum_runtime::{ElementType, ProgramValueId};
 use ferrum_types::Result;
 use float8::F8E4M3;
 use half::{bf16, slice::HalfFloatSliceExt};
@@ -41,7 +41,7 @@ pub struct Qwen4PleEmbedding {
     rows_per_shard: usize,
     head_width: usize,
     format: RowFormat,
-    shards: Vec<(String, RetainedHostMemoryRegion)>,
+    shards: Vec<(String, Arc<HostLookupWeight>)>,
 }
 
 impl Qwen4PleEmbedding {
@@ -138,7 +138,7 @@ impl Qwen4PleEmbedding {
             }
             shards.push((
                 tensor.source_file().to_owned(),
-                tensor.retained_host_memory().clone(),
+                HostLookupWeight::new(tensor.retained_host_memory().clone()),
             ));
         }
         Ok(Self {

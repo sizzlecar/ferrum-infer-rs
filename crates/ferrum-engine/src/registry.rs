@@ -1152,7 +1152,7 @@ fn validate_registered_vnext_backend(
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-fn warm_cuda_host_tables(
+fn install_cuda_host_tables(
     model: &DefinedProductionModel,
     plan: &ferrum_types::StartupMemoryPlan,
     ordinal: usize,
@@ -1176,10 +1176,14 @@ fn warm_cuda_host_tables(
         .map_err(|error| FerrumError::device(error.to_string()))?;
     let cache_budget = available.saturating_sub(device_reserve);
     let start = std::time::Instant::now();
-    let bytes = model
-        .warm_host_lookup_tables(cache_budget)
-        .map_err(|error| FerrumError::model(error.to_string()))?;
-    info!(target: "ferrum.startup", bytes, cache_budget, device_reserve, elapsed_ms = start.elapsed().as_millis(), "Prepared file-backed host lookup tables for concurrent generation");
+    let bytes = model.install_host_lookup_tables(cache_budget)?;
+    info!(
+        bytes,
+        host_budget = cache_budget,
+        device_reserve,
+        elapsed_ms = start.elapsed().as_millis(),
+        "Installed host lookup weight backing for concurrent generation"
+    );
     Ok(())
 }
 
@@ -1312,7 +1316,7 @@ fn create_registered_program_executor(
                 } else { executor };
                 #[cfg(target_os = "linux")]
                 if let Some(plan) = executor.startup_memory_plan() {
-                    if let Err(error) = warm_cuda_host_tables(&prepared, plan, *ordinal) {
+                    if let Err(error) = install_cuda_host_tables(&prepared, plan, *ordinal) {
                         debug!(target: "ferrum.startup", %error, "Host lookup tables will be paged on demand");
                     }
                 }

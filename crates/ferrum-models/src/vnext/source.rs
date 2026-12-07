@@ -15,27 +15,114 @@ use ferrum_runtime::{
 use ferrum_types::{FerrumError, Result};
 use sha2::{Digest, Sha256};
 
-/// Byte ranges that the running model reads directly from its checkpoint.
+/// CPU lookup bytes shared by the model definition and the running token input.
+#[derive(Debug)]
+pub(super) struct HostLookupWeight {
+    mapped: ferrum_runtime::RetainedHostMemoryRegion,
+    #[cfg(any(target_os = "linux", test))]
+    resident: std::sync::OnceLock<ferrum_runtime::ManagedHostBytes>,
+}
+
+impl HostLookupWeight {
+    pub(super) fn new(mapped: ferrum_runtime::RetainedHostMemoryRegion) -> Arc<Self> {
+        Arc::new(Self {
+            mapped,
+            #[cfg(any(target_os = "linux", test))]
+            resident: Default::default(),
+        })
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        #[cfg(any(target_os = "linux", test))]
+        if let Some(bytes) = self.resident.get() {
+            return bytes.as_ref();
+        }
+        self.mapped.bytes()
+    }
+}
+
+/// Source spans needed by file-cache reclamation and CPU lookup at inference.
 #[derive(Debug, Default)]
-pub(super) struct HostWeightRanges(BTreeMap<String, Vec<Range<u64>>>);
+pub(super) struct HostWeightRanges {
+    ranges: BTreeMap<String, Vec<Range<u64>>>,
+    #[cfg(any(target_os = "linux", test))]
+    weights: Vec<Arc<HostLookupWeight>>,
+    #[cfg(any(target_os = "linux", test))]
+    install: std::sync::Mutex<()>,
+}
 
 impl HostWeightRanges {
     #[cfg(target_os = "linux")]
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.ranges.is_empty()
     }
 
-    pub(super) fn insert(&mut self, file: &str, region: &ferrum_runtime::RetainedHostMemoryRegion) {
-        let start = region.offset_bytes() as u64;
-        self.0
+    pub(super) fn insert(&mut self, file: &str, weight: &Arc<HostLookupWeight>) {
+        let start = weight.mapped.offset_bytes() as u64;
+        self.ranges
             .entry(file.to_owned())
             .or_default()
-            .push(start..start + region.length_bytes() as u64);
+            .push(start..start + weight.mapped.length_bytes() as u64);
+        #[cfg(any(target_os = "linux", test))]
+        if !self.weights.iter().any(|other| Arc::ptr_eq(other, weight)) {
+            self.weights.push(weight.clone());
+        }
+    }
+
+    /// Keep one copy in pageable host memory. A complete successful installation
+    /// publishes immutable shards; an allocation failure drops the pending copies.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn install_resident(&self, available_bytes: u64) -> Result<u64> {
+        use ferrum_runtime::{
+            HostMemoryAccount, HostMemoryClass, HostMemoryClassLimits, HostMemoryLimits,
+        };
+        let _install = self
+            .install
+            .lock()
+            .map_err(|_| FerrumError::model("host lookup installation lock poisoned"))?;
+        let pending: Vec<_> = self
+            .weights
+            .iter()
+            .filter(|w| w.resident.get().is_none())
+            .collect();
+        let bytes = pending
+            .iter()
+            .try_fold(0_usize, |sum, w| sum.checked_add(w.mapped.length_bytes()))
+            .ok_or_else(|| FerrumError::model("host lookup table size overflows"))?;
+        if bytes == 0 || bytes as u64 > available_bytes {
+            return Ok(0);
+        }
+        let limits = HostMemoryLimits::new(
+            bytes,
+            HostMemoryClassLimits {
+                input_preprocess_bytes: 0,
+                transfer_staging_bytes: 0,
+                output_bytes: 0,
+                weight_backing_bytes: bytes,
+            },
+        )
+        .map_err(|e| FerrumError::model(e.to_string()))?;
+        let host = HostMemoryAccount::new(limits);
+        let mut installed = Vec::with_capacity(pending.len());
+        for weight in pending {
+            let buffer = host
+                .reserve(HostMemoryClass::WeightBacking, weight.mapped.length_bytes())
+                .and_then(|claim| claim.allocate_copy(weight.mapped.bytes()))
+                .map_err(|e| FerrumError::model(e.to_string()))?;
+            installed.push((weight, buffer.freeze()));
+        }
+        for (weight, buffer) in installed {
+            weight
+                .resident
+                .set(buffer)
+                .map_err(|_| FerrumError::model("host lookup was already installed"))?;
+        }
+        Ok(bytes as u64)
     }
 
     #[cfg(any(target_os = "linux", test))]
     fn live(&self, file: &str, size: u64) -> Vec<Range<u64>> {
-        let mut ranges = self.0.get(file).cloned().unwrap_or_default();
+        let mut ranges = self.ranges.get(file).cloned().unwrap_or_default();
         ranges.sort_unstable_by_key(|range| range.start);
         let mut live: Vec<Range<u64>> = Vec::new();
         for range in ranges {
@@ -489,46 +576,6 @@ impl ProductionModelSourceBundle {
             ProductionWeightArtifact::SafetensorsFile(path)
             | ProductionWeightArtifact::GgufFile(path) => path.clone(),
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn warm_host_weight_ranges(
-        &self,
-        live: &HostWeightRanges,
-        available_bytes: u64,
-    ) -> std::io::Result<u64> {
-        use std::os::unix::fs::FileExt;
-
-        let files: Vec<_> = self
-            .weight_payload_files()
-            .filter_map(|file| {
-                let ranges = live.live(&file.relative_path, file.size_bytes);
-                (!ranges.is_empty()).then_some((&file.relative_path, ranges))
-            })
-            .collect();
-        let total = files
-            .iter()
-            .flat_map(|(_, ranges)| ranges)
-            .try_fold(0_u64, |sum, range| sum.checked_add(range.end - range.start))
-            .ok_or_else(|| std::io::Error::other("host lookup table size overflow"))?;
-        if total == 0 || total > available_bytes {
-            return Ok(0);
-        }
-        // Read in physical order, keeping one small scratch buffer across shards.
-        // The retained mappings share these clean pages with the filesystem cache.
-        let mut buffer = vec![0_u8; 1024 * 1024];
-        for (name, ranges) in files {
-            let file = File::open(self.weight_payload_path(name))?;
-            for range in ranges {
-                let mut offset = range.start;
-                while offset < range.end {
-                    let length = (range.end - offset).min(buffer.len() as u64) as usize;
-                    file.read_exact_at(&mut buffer[..length], offset)?;
-                    offset += length as u64;
-                }
-            }
-        }
-        Ok(total)
     }
 
     #[cfg(target_os = "linux")]
@@ -1007,10 +1054,13 @@ mod single_file_tests;
 mod tests {
     #[test]
     fn cache_advice_excludes_shared_and_overlapping_live_tensor_ranges() {
-        let ranges = super::HostWeightRanges(std::collections::BTreeMap::from([(
-            "mixed".to_owned(),
-            vec![95..100, 40..60, 12..44, 40..42],
-        )]));
+        let ranges = super::HostWeightRanges {
+            ranges: std::collections::BTreeMap::from([(
+                "mixed".to_owned(),
+                vec![95..100, 40..60, 12..44, 40..42],
+            )]),
+            ..Default::default()
+        };
         assert_eq!(ranges.unused("mixed", 100), [0..12, 60..95]);
         assert_eq!(ranges.live("mixed", 99), [12..60, 95..99]);
         assert_eq!(ranges.unused("device", 100), [0..100]);

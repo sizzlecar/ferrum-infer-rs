@@ -77,6 +77,28 @@ fn bind(tensors: Tensors) -> Result<Qwen4PleEmbedding> {
 }
 
 #[test]
+fn installs_the_same_lookup_rows_only_when_all_shards_fit() {
+    let table = bind(fixture(Dtype::F8_E4M3)).unwrap();
+    let mut host = HostWeightRanges::default();
+    for (name, weight) in &table.shards {
+        host.insert(name, weight);
+    }
+    let query = [PleTokenSegment {
+        prior_tokens: &[7],
+        tokens: &[5, 3, 11],
+    }];
+    let mut mapped = vec![bf16::ZERO; 3 * table.embedding_width()];
+    table.lookup_bf16(&query, &mut mapped).unwrap();
+    // Twenty two-channel FP8 rows span three distinct checkpoint tensors.
+    assert_eq!(host.install_resident(39).unwrap(), 0);
+    assert_eq!(host.install_resident(40).unwrap(), 40);
+    assert_eq!(host.install_resident(40).unwrap(), 0);
+    let mut resident = vec![bf16::ZERO; mapped.len()];
+    table.lookup_bf16(&query, &mut resident).unwrap();
+    assert_eq!(mapped, resident);
+}
+
+#[test]
 fn gathers_checkpoint_rows_across_shards_and_resets_after_eos() {
     for (dtype, scale) in [(Dtype::BF16, 1.0_f32), (Dtype::F8_E4M3, 21.0 / 4096.0)] {
         let embedding = bind(fixture(dtype)).unwrap();

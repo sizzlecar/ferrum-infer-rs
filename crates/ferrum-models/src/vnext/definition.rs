@@ -99,11 +99,10 @@ impl DefinedProductionModel {
         !self.host_weight_ranges.is_empty()
     }
 
-    /// Populate the file cache only if all live host tables fit the supplied headroom.
+    /// Materialize hot lookup tables only when their full host backing fits.
     #[cfg(target_os = "linux")]
-    pub fn warm_host_lookup_tables(&self, available_bytes: u64) -> std::io::Result<u64> {
-        self.sources
-            .warm_host_weight_ranges(&self.host_weight_ranges, available_bytes)
+    pub fn install_host_lookup_tables(&self, available_bytes: u64) -> Result<u64> {
+        self.host_weight_ranges.install_resident(available_bytes)
     }
 
     pub fn estimated_device_weight_bytes(&self) -> Result<u64> {
