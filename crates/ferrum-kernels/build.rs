@@ -52,6 +52,7 @@ const CORE_PTX_KERNELS: &[&str] = &[
     "kernels/fused_add_rms_norm.cu",
     "kernels/fused_silu_mul.cu",
     "kernels/dense_small_m_f16.cu",
+    "kernels/dense_gemv_bf16.cu",
     "kernels/vnext_bf16_silu.cu",
     "kernels/rms_norm.cu",
     "kernels/sandwich_norm.cu",
@@ -1571,6 +1572,7 @@ fn compile_core_ptx(out_dir: &Path, native_build_cache: Option<&CudaNativeBuildC
         let precise_math = matches!(
             *kernel,
             gguf::KERNEL
+                | "kernels/dense_gemv_bf16.cu"
                 | "kernels/residual_add.cu"
                 | "kernels/hyper_connection.cu"
                 | "kernels/routed_shared_bf16.cu"
