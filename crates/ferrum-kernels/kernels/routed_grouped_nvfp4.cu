@@ -1,5 +1,6 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
+#include <math.h>
 
 // Only the architecture-specific module contains block-scaled MMA. A generic
 // build keeps the other expert projection kernels usable on older GPUs.
@@ -98,6 +99,64 @@ extern "C" __global__ void qmoe_nvfp4_token_fragments(const int* owners, const i
         bf16* output, int width, int out_width, int routes_per_token) {
     project_grouped<true,true>(owners,routes,weights,scales,weight_global,input,input_scales,
         input_global,output,width,out_width,routes_per_token);
+}
+
+static __device__ __forceinline__ void apply_mma(float4& c,uint4 a,uint32_t b0,uint32_t b1,uint32_t sa,uint32_t sb) {
+    asm("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};"
+        : "+f"(c.x), "+f"(c.y), "+f"(c.z), "+f"(c.w)
+        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+}
+// Match the two BF16 GEMM outputs and the BF16 SiLU boundary of qmoe_swiglu.
+static __device__ __forceinline__ bf16 activate(float gval, float uval) {
+    const float g=float(__float2bfloat16_rn(gval));
+    const float u=float(__float2bfloat16_rn(uval));
+    const float gact=float(__float2bfloat16_rn(g/(1.0f+expf(-g))));
+    return __float2bfloat16_rn(gact*u);
+}
+// A token activation fragment is shared by both gate and up MMAs. Keep their
+// independent calibrated weight factors, then hand just the SwiGLU result to down.
+extern "C" __global__ void qmoe_gate_up_token_swiglu(
+        const int* owners,const int* routes,
+        const uint4* gate,const uint32_t* gate_scales,const float* gate_global,
+        const uint4* up,const uint32_t* up_scales,const float* up_global,
+        const uint8_t* input,const uint8_t* input_scales,const float* input_global,
+        bf16* output,int width,int out_width,int routes_per_token) {
+    constexpr unsigned splits=4;
+    const unsigned warps=blockDim.x/(32*splits), split=threadIdx.x/32%splits;
+    const unsigned stripes=(out_width/16+warps-1)/warps;
+    const unsigned tile=blockIdx.x/stripes, m=(blockIdx.x%stripes*warps+threadIdx.x/(32*splits))*16;
+    const int expert=owners[tile];
+    if(expert<0) return;
+    const unsigned lane=threadIdx.x%32,row=lane/4,part=lane%4;
+    const int route=routes[tile*8+row];
+    const size_t token=(route<0?0:route)/routes_per_token;
+    const uint8_t* x=input+token*size_t(width/2)+part*4+32*split;
+    const uint8_t* xs=input_scales+token*size_t(width/16)+4*split;
+    size_t wt=((size_t(expert)*out_width+(m<out_width?m:0))/16)*(width/64)+split;
+    float4 g={},u={};
+    for(int col=split;col<width/64;col+=splits) {
+        uint32_t x0=*reinterpret_cast<const uint32_t*>(x),x1=*reinterpret_cast<const uint32_t*>(x+16);
+        uint32_t sx=*reinterpret_cast<const uint32_t*>(xs);
+        size_t a=wt*32+lane,sa=wt*16+row+8*(part%2);
+        apply_mma(g,gate[a],x0,x1,gate_scales[sa],sx);
+        apply_mma(u,up[a],x0,x1,up_scales[sa],sx);
+        x+=32*splits;xs+=4*splits;wt+=splits;
+    }
+    __shared__ float4 pg[256],pu[256];
+    pg[threadIdx.x]=g;pu[threadIdx.x]=u;__syncthreads();
+    if(split || m>=out_width)return;
+    #pragma unroll
+    for(int j=1;j<splits;j++){
+        float4 a=pg[threadIdx.x+32*j],b=pu[threadIdx.x+32*j];
+        g.x+=a.x;g.y+=a.y;g.z+=a.z;g.w+=a.w;
+        u.x+=b.x;u.y+=b.y;u.z+=b.z;u.w+=b.w;
+    }
+    const float sg=gate_global[expert]*input_global[expert];
+    const float su=up_global[expert]*input_global[expert];
+    const int a=routes[tile*8+2*part],b=routes[tile*8+2*part+1];
+    if(a>=0){bf16* dst=output+size_t(a)*out_width+m+row;dst[0]=activate(g.x*sg,u.x*su);dst[8]=activate(g.z*sg,u.z*su);}
+    if(b>=0){bf16* dst=output+size_t(b)*out_width+m+row;dst[0]=activate(g.y*sg,u.y*su);dst[8]=activate(g.w*sg,u.w*su);}
 }
 
 #endif

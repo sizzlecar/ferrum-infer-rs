@@ -113,6 +113,15 @@ struct Matrix {
     expert_stride: u64,
 }
 impl Matrix {
+    fn validate_fragments(&self) -> LaunchResult {
+        if self.values % 16 != 0 || self.block_scales % 4 != 0 {
+            return Err(CudaDeviceRuntimeError::contract(
+                "unaligned native NVFP4 weight fragments",
+            ));
+        }
+        Ok(())
+    }
+
     fn dense(values: u64, stride: u64) -> Self {
         Self {
             values,
@@ -133,6 +142,32 @@ impl Matrix {
     }
 }
 
+/// Quantize one row per input token when calibration is uniform, otherwise one
+/// row per route using the originally selected expert's calibration scalar.
+fn quantize(
+    stream: &CudaStream,
+    kernel: &CudaFunction,
+    s: &Scratch,
+    input: u64,
+    global: u64,
+    width: i32,
+    routes_per_input: i32,
+    rows: u64,
+) -> LaunchResult {
+    let elements = rows * width as u64;
+    let mut l = stream.launch_builder(kernel);
+    l.arg(&input)
+        .arg(&s.ids)
+        .arg(&global)
+        .arg(&s.packed)
+        .arg(&s.scales)
+        .arg(&width)
+        .arg(&routes_per_input)
+        .arg(&elements);
+    unsafe { l.launch(grid(elements, 1)?) }
+        .map_err(|e| CudaDeviceRuntimeError::driver("quantize selected expert activations", e))?;
+    Ok(())
+}
 struct ExpertProjection {
     input: u64,
     output: u64,
@@ -202,23 +237,10 @@ impl ExpertProjection {
         groups: Option<GroupedRoutes>,
         activation: ActivationPack,
     ) -> LaunchResult {
-        let input_routes = if activation.per_token {
-            1
-        } else {
-            self.routes_per_input
-        };
-        let pack_rows = if activation.per_token {
-            routes / self.routes_per_input as u64
-        } else {
-            routes
-        };
-        let elements = pack_rows * self.width as u64;
         // Byte-aligned checkpoint views remain valid. Vectorized word loads in
         // the pair and native kernels require their stronger alignment here.
-        if fragments && ((weights.values % 16 != 0) || (weights.block_scales % 4 != 0)) {
-            return Err(CudaDeviceRuntimeError::contract(
-                "unaligned native NVFP4 weight fragments",
-            ));
+        if fragments {
+            weights.validate_fragments()?;
         }
         let groups = groups.filter(|groups| match groups.layout {
             RouteGroup::Pairs => weights.values % 8 == 0,
@@ -227,18 +249,21 @@ impl ExpertProjection {
         });
         let use_native = groups.is_some_and(|g| g.layout == RouteGroup::Native);
         if packed && !activation.reuse {
-            let mut l = stream.launch_builder(if use_native { &k.quant_raw } else { &k.quant });
-            l.arg(&self.input)
-                .arg(&s.ids)
-                .arg(&weights.input_global)
-                .arg(&s.packed)
-                .arg(&s.scales)
-                .arg(&self.width)
-                .arg(&input_routes)
-                .arg(&elements);
-            unsafe { l.launch(grid(elements, 1)?) }.map_err(|e| {
-                CudaDeviceRuntimeError::driver("quantize selected expert activations", e)
-            })?;
+            let (rows, input_routes) = if activation.per_token {
+                (routes / self.routes_per_input as u64, 1)
+            } else {
+                (routes, self.routes_per_input)
+            };
+            quantize(
+                stream,
+                if use_native { &k.quant_raw } else { &k.quant },
+                s,
+                self.input,
+                weights.input_global,
+                self.width,
+                input_routes,
+                rows,
+            )?;
         }
         if let Some(groups) = groups {
             let width = self.out_width as u64;
@@ -306,6 +331,55 @@ impl ExpertProjection {
             .map_err(|e| CudaDeviceRuntimeError::driver("project selected experts", e))?;
         Ok(())
     }
+}
+
+fn gate_up_swiglu(
+    stream: &CudaStream,
+    k: &Kernels,
+    s: &Scratch,
+    g: Geometry,
+    groups: GroupedRoutes,
+    input: u64,
+    tokens: u64,
+    gate: Matrix,
+    up: Matrix,
+) -> LaunchResult {
+    gate.validate_fragments()?;
+    up.validate_fragments()?;
+    let native = k
+        .native
+        .as_ref()
+        .ok_or_else(|| CudaDeviceRuntimeError::contract("missing native gate/up projection"))?;
+    quantize(
+        stream,
+        &k.quant_raw,
+        s,
+        input,
+        gate.input_global,
+        g.h,
+        1,
+        tokens,
+    )?;
+    let mut l = stream.launch_builder(&native.gate_up_swiglu);
+    l.arg(&groups.owners)
+        .arg(&groups.routes)
+        .arg(&gate.values)
+        .arg(&gate.block_scales)
+        .arg(&gate.weight_global)
+        .arg(&up.values)
+        .arg(&up.block_scales)
+        .arg(&up.weight_global)
+        .arg(&s.packed)
+        .arg(&s.scales)
+        .arg(&gate.input_global)
+        .arg(&s.gate)
+        .arg(&g.h)
+        .arg(&g.i)
+        .arg(&g.k);
+    let blocks = (g.i as u64).div_ceil(32) * groups.tiles as u64;
+    unsafe { l.launch(grid(blocks, 256)?) }
+        .map_err(|e| CudaDeviceRuntimeError::driver("native NVFP4 gate/up SwiGLU", e))?;
+    Ok(())
 }
 
 pub(super) struct Ports {
@@ -407,41 +481,45 @@ pub(super) fn run(
             Matrix::dense(b[3], size),
         )
     };
-    let shared = g.shared_pack(groups.map(|group| group.layout));
-    for (matrix, output, second) in [(gate, s.gate, false), (up, s.up, true)] {
-        let activation = ActivationPack {
-            reuse: shared.is_some() && second,
-            per_token: shared == Some(Nvfp4GateUpCalibration::Uniform),
-        };
-        ExpertProjection {
-            input: x,
-            output,
-            width: g.h,
-            out_width: g.i,
-            routes_per_input: g.k,
+    if let Some(groups) = groups.filter(|batch| g.fused_gate_up(rows, Some(batch.layout))) {
+        gate_up_swiglu(stream, k, &s, g, groups, x, n, gate, up)?;
+    } else {
+        let shared = g.shared_pack(groups.map(|group| group.layout));
+        for (matrix, output, second) in [(gate, s.gate, false), (up, s.up, true)] {
+            let activation = ActivationPack {
+                reuse: shared.is_some() && second,
+                per_token: shared == Some(Nvfp4GateUpCalibration::Uniform),
+            };
+            ExpertProjection {
+                input: x,
+                output,
+                width: g.h,
+                out_width: g.i,
+                routes_per_input: g.k,
+            }
+            .run(
+                stream,
+                k,
+                &s,
+                matrix,
+                routes,
+                packed,
+                g.fragments,
+                groups,
+                activation,
+            )?;
         }
-        .run(
+        swiglu(
             stream,
             k,
-            &s,
-            matrix,
-            routes,
-            packed,
-            g.fragments,
-            groups,
-            activation,
+            s.gate,
+            s.up,
+            s.gate,
+            g.i,
+            g.i as u64,
+            routes * g.i as u64,
         )?;
     }
-    swiglu(
-        stream,
-        k,
-        s.gate,
-        s.up,
-        s.gate,
-        g.i,
-        g.i as u64,
-        routes * g.i as u64,
-    )?;
     ExpertProjection {
         input: s.gate,
         output: s.down,

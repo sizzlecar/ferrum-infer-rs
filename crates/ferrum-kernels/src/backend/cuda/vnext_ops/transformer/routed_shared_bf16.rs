@@ -45,6 +45,7 @@ struct NativeProjection {
     row_major: CudaFunction,
     fragments: CudaFunction,
     token_fragments: CudaFunction,
+    gate_up_swiglu: CudaFunction,
 }
 
 struct Kernels {
@@ -95,6 +96,7 @@ pub(in crate::backend::cuda::vnext_ops) fn providers(
             row_major: load("qmoe_nvfp4_grouped")?,
             fragments: load("qmoe_nvfp4_fragments")?,
             token_fragments: load("qmoe_nvfp4_token_fragments")?,
+            gate_up_swiglu: load("qmoe_gate_up_token_swiglu")?,
         })
     } else {
         None
@@ -304,6 +306,12 @@ impl Geometry {
                 .map(|_| Nvfp4GateUpCalibration::PerExpert),
             _ => None,
         }
+    }
+    fn fused_gate_up(self, tokens: i32, group: Option<RouteGroup>) -> bool {
+        tokens >= 32
+            && self.fragments
+            && group == Some(RouteGroup::Native)
+            && self.shared_gate_up == Some(Nvfp4GateUpCalibration::Uniform)
     }
     fn bytes_per_token(self) -> Result<u64, String> {
         Ok(launch::Scratch::new(self, 1, 0)?.end)
@@ -521,8 +529,10 @@ impl Provider {
                     11
                 };
                 let grouped = g.grouped_tiles(n, self.kernels.native.is_some());
+                let layout = grouped.map(|(layout, _)| layout);
                 base + u64::from(grouped.is_some())
-                    - u64::from(g.shared_pack(grouped.map(|(layout, _)| layout)).is_some())
+                    - u64::from(g.shared_pack(layout).is_some())
+                    - 2 * u64::from(g.fused_gate_up(n, layout))
             })
             .sum();
         CudaDeviceCommand::replayable_operation_with_blas(
