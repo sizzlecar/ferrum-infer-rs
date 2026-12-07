@@ -1737,7 +1737,7 @@ impl StateBindingLayout {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct AttentionLaunch {
     input_region: usize,
     output_region: usize,
@@ -1747,6 +1747,8 @@ struct AttentionLaunch {
     host_token_seq_indices: Option<usize>,
     execution_form: GatedDeltaExecutionForm,
     mixed_chunked: bool,
+    #[cfg(ferrum_native_flashinfer_gdn)]
+    fused_runs: Vec<fused_prefill::Run>,
     batch_i32: i32,
     tokens: u64,
     tokens_i32: i32,
@@ -2260,6 +2262,18 @@ fn encode_attention(
         shape,
         token_ranges.iter().map(|range| range.immediate_tokens()),
     )?;
+    #[cfg(ferrum_native_flashinfer_gdn)]
+    let fused_runs = |lengths: &[u64]| {
+        if functions.bf16_prefill.is_some()
+            && !candidate
+            && matches!(execution_form, GatedDeltaExecutionForm::ChunkedScan(_))
+            && fused_prefill::supports_shape(cuda_shape)
+        {
+            fused_prefill::runs(lengths)
+        } else {
+            Vec::new()
+        }
+    };
     for (participant_index, (participant, token_range)) in invocation
         .participants()
         .iter()
@@ -2361,6 +2375,8 @@ fn encode_attention(
                     execution_form
                 },
                 mixed_chunked: false,
+                #[cfg(ferrum_native_flashinfer_gdn)]
+                fused_runs: fused_runs(&[tokens]),
                 batch_i32: 1,
                 tokens,
                 tokens_i32,
@@ -2394,6 +2410,8 @@ fn encode_attention(
             host_control,
             host_token_seq_indices: Some(host_token_seq_indices),
             execution_form,
+            #[cfg(ferrum_native_flashinfer_gdn)]
+            fused_runs: fused_runs(&participant_token_counts),
             mixed_chunked: matches!(execution_form, GatedDeltaExecutionForm::ChunkedScan(_))
                 && participant_token_counts
                     .iter()
@@ -2641,9 +2659,7 @@ fn encode_attention(
         // The BF16 recurrent scan packs inputs and commits outputs around one
         // native dispatch. The F32 chunked path launches coefficients and scan.
         #[cfg(ferrum_native_flashinfer_gdn)]
-        let bf16_extra = u64::from(
-            functions.bf16_prefill.is_some() && fused_prefill::supports(*launch, cuda_shape),
-        );
+        let bf16_extra = (3 * launch.fused_runs.len() as u64).saturating_sub(2);
         #[cfg(not(ferrum_native_flashinfer_gdn))]
         let bf16_extra = 0;
         let count = attention_dispatches_per_launch(
@@ -2715,7 +2731,7 @@ fn encode_attention(
                 &shared,
                 projection,
                 q8act.as_ref(),
-                *launch,
+                launch,
                 regions,
                 host_storage,
             )?;
@@ -2937,7 +2953,7 @@ fn enqueue_attention(
     shared: &SharedRegions,
     projection: AttentionProjection,
     q8act: Option<&PreparedAttentionProjections>,
-    launch: AttentionLaunch,
+    launch: &AttentionLaunch,
     regions: &[CudaBufferRegion],
     host_storage: &[Box<[u8]>],
 ) -> Result<(), CudaDeviceRuntimeError> {
@@ -3236,17 +3252,41 @@ fn enqueue_attention(
     )?;
     match launch.execution_form {
         #[cfg(ferrum_native_flashinfer_gdn)]
-        _ if functions.bf16_prefill.is_some() && fused_prefill::supports(launch, cuda) => {
-            functions.bf16_prefill.as_ref().unwrap().launch(
-                stream,
-                launch,
-                cuda,
-                [query, key, value, g, beta],
-                state_binding,
-                cu_seqlens,
-                core,
-                qkvzba,
-            )?;
+        _ if !launch.fused_runs.is_empty() => {
+            // The short recurrence consumes and commits only its own rows.
+            // Finish it before reusing long participant workspaces for BF16 packing.
+            if launch.mixed_chunked {
+                functions
+                    .chunked_scan
+                    .as_ref()
+                    .ok_or_else(|| {
+                        CudaDeviceRuntimeError::contract("mixed GDN short scan is unavailable")
+                    })?
+                    .launch_short(
+                        stream,
+                        [query, key, value, g, beta],
+                        state_binding,
+                        cu_seqlens,
+                        core,
+                        launch.batch_i32,
+                        cuda,
+                    )?;
+            }
+            let fused = functions.bf16_prefill.as_ref().ok_or_else(|| {
+                CudaDeviceRuntimeError::contract("fused GDN prefill is unavailable")
+            })?;
+            for run in &launch.fused_runs {
+                fused.launch(
+                    stream,
+                    *run,
+                    cuda,
+                    [query, key, value, g, beta],
+                    state_binding,
+                    cu_seqlens,
+                    core,
+                    qkvzba,
+                )?;
+            }
         }
         GatedDeltaExecutionForm::ChunkedScan(plan) => {
             functions

@@ -2212,7 +2212,8 @@ extern "C" __global__ void f32_to_activation_bf16(
 extern "C" __global__ void gated_delta_pack_bf16_prefill(
     const float* q, const float* k, const float* v, const float* log_gate,
     const unsigned long long* state_bindings, __nv_bfloat16* qkv,
-    float* alpha, float* initial, int rows) {
+    float* alpha, float* initial, int rows, int sequences,
+    const unsigned int* bounds, unsigned int* local_bounds, int first_row) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t keys = (size_t)rows * 2048, values = (size_t)rows * 4096;
   if (i < keys) {
@@ -2221,14 +2222,22 @@ extern "C" __global__ void gated_delta_pack_bf16_prefill(
   }
   if (i < values) qkv[2 * keys + i] = __float2bfloat16_rn(v[i]);
   if (i < (size_t)rows * 32) alpha[i] = expf(log_gate[i]);
-  if (i < 32 * 128 * 128)
-    initial[i] = reinterpret_cast<const float*>(state_bindings[1])[i];
+  if (i <= (size_t)sequences) local_bounds[i] = bounds[i] - first_row;
+  constexpr size_t state_size = 32 * 128 * 128;
+  if (i < (size_t)sequences * state_size) {
+    const float* state = reinterpret_cast<const float*>(state_bindings[2 * (i / state_size) + 1]);
+    initial[i] = state[i % state_size];
+  }
 }
 
 extern "C" __global__ void gated_delta_unpack_bf16_prefill(
     const __nv_bfloat16* values, const float* state,
-    const unsigned long long* state_bindings, float* out, int rows) {
+    const unsigned long long* state_bindings, float* out, int rows, int sequences) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < (size_t)rows * 4096) out[i] = __bfloat162float(values[i]);
-  if (i < 32 * 128 * 128) reinterpret_cast<float*>(state_bindings[1])[i] = state[i];
+  constexpr size_t state_size = 32 * 128 * 128;
+  if (i < (size_t)sequences * state_size) {
+    float* destination = reinterpret_cast<float*>(state_bindings[2 * (i / state_size) + 1]);
+    destination[i % state_size] = state[i];
+  }
 }

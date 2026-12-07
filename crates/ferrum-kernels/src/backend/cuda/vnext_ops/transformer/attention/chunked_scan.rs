@@ -126,23 +126,57 @@ impl Functions {
         unsafe { scan.launch(config(HEAD_WIDTH as u32 / 16)) }
             .map_err(|err| CudaDeviceRuntimeError::driver("GDN chunked scan", err))?;
         if mixed {
-            let mut short = stream.launch_builder(&self.short_scan);
-            short
-                .arg(&query)
-                .arg(&key)
-                .arg(&value)
-                .arg(&g)
-                .arg(&beta)
-                .arg(&state_bindings)
-                .arg(&cu_seqlens)
-                .arg(&output)
-                .arg(&shape.key_heads)
-                .arg(&shape.value_heads)
-                .arg(&shape.scale)
-                .arg(&cutoff);
-            unsafe { short.launch(config(HEAD_WIDTH as u32 / 16)) }
-                .map_err(|err| CudaDeviceRuntimeError::driver("GDN mixed-wave short scan", err))?;
+            self.launch_short(
+                stream,
+                [query, key, value, g, beta],
+                state_bindings,
+                cu_seqlens,
+                output,
+                batch,
+                shape,
+            )?;
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_short(
+        &self,
+        stream: &CudaStream,
+        inputs: [u64; 5],
+        state_bindings: u64,
+        cu_seqlens: u64,
+        output: u64,
+        batch: i32,
+        shape: CudaAttentionShape,
+    ) -> Result<(), CudaDeviceRuntimeError> {
+        let [query, key, value, g, beta] = inputs;
+        let cutoff = MIN_PREFILL_TOKENS as i32;
+        let config = LaunchConfig {
+            grid_dim: (
+                HEAD_WIDTH as u32 / 16,
+                shape.value_heads as u32,
+                batch as u32,
+            ),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut short = stream.launch_builder(&self.short_scan);
+        short
+            .arg(&query)
+            .arg(&key)
+            .arg(&value)
+            .arg(&g)
+            .arg(&beta)
+            .arg(&state_bindings)
+            .arg(&cu_seqlens)
+            .arg(&output)
+            .arg(&shape.key_heads)
+            .arg(&shape.value_heads)
+            .arg(&shape.scale)
+            .arg(&cutoff);
+        unsafe { short.launch(config) }
+            .map_err(|err| CudaDeviceRuntimeError::driver("GDN mixed-wave short scan", err))?;
         Ok(())
     }
 }

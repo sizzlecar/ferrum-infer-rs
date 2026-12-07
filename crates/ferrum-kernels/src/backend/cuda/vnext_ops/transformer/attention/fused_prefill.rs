@@ -81,20 +81,48 @@ fn map(
     Ok(descriptor)
 }
 
-pub(super) fn supports(launch: AttentionLaunch, shape: CudaAttentionShape) -> bool {
-    launch.batch_i32 == 1
-        && launch.candidate_binding_offset.is_none()
-        && matches!(
-            launch.execution_form,
-            GatedDeltaExecutionForm::ChunkedScan(_)
-        )
-        && launch.tokens >= chunked_scan::MIN_PREFILL_TOKENS
-        && (
-            shape.key_heads,
-            shape.value_heads,
-            shape.key_head_dim,
-            shape.value_head_dim,
-        ) == (16, 32, 128, 128)
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Run {
+    first_row: u64,
+    rows: u64,
+    first_sequence: usize,
+    sequences: usize,
+}
+
+pub(super) fn supports_shape(shape: CudaAttentionShape) -> bool {
+    (
+        shape.key_heads,
+        shape.value_heads,
+        shape.key_head_dim,
+        shape.value_head_dim,
+    ) == (16, 32, 128, 128)
+}
+
+// Each long request keeps the BF16 path it uses in isolation. Consecutive
+// long requests can share one batched kernel even in a wave with short rows.
+pub(super) fn runs(lengths: &[u64]) -> Vec<Run> {
+    let mut result: Vec<Run> = Vec::new();
+    let mut first_row = 0;
+    for (sequence, &rows) in lengths.iter().enumerate() {
+        if rows >= chunked_scan::MIN_PREFILL_TOKENS {
+            if let Some(run) = result
+                .last_mut()
+                .filter(|r| r.first_sequence + r.sequences == sequence)
+            {
+                run.sequences += 1;
+                run.rows += rows;
+            } else {
+                result.push(Run {
+                    first_row,
+                    rows,
+                    first_sequence: sequence,
+                    sequences: 1,
+                });
+            }
+        }
+        first_row += rows;
+    }
+    result
 }
 
 impl Functions {
@@ -146,7 +174,7 @@ impl Functions {
     pub(super) fn launch(
         &self,
         stream: &CudaStream,
-        launch: AttentionLaunch,
+        run: Run,
         shape: CudaAttentionShape,
         inputs: [u64; 5],
         bindings: u64,
@@ -154,9 +182,26 @@ impl Functions {
         core: u64,
         scratch: u64,
     ) -> Result<(), CudaDeviceRuntimeError> {
-        let rows = launch.tokens_i32;
-        let t = launch.tokens;
-        let [q, k, v, g, beta] = inputs;
+        // The enclosing packed wave has already validated its i32 row and batch limits.
+        let t = run.rows;
+        let rows = t as i32;
+        let sequences = run.sequences as i32;
+        let row_pointer = |base, width| scratch_pointer(base, run.first_row * width * 4);
+        let q = row_pointer(inputs[0], 2048)?;
+        let k = row_pointer(inputs[1], 2048)?;
+        let v = row_pointer(inputs[2], 4096)?;
+        let g = row_pointer(inputs[3], 32)?;
+        let beta = row_pointer(inputs[4], 32)?;
+        let core = row_pointer(core, 4096)?;
+        let bindings = scratch_pointer(
+            bindings,
+            run.first_sequence as u64 * STATE_BINDING_SLOT_BYTES,
+        )?;
+        let cu = scratch_pointer(cu, run.first_sequence as u64 * 4)?;
+        // Every participant contributes at least 256 rows, sufficient for its
+        // final state in K and its initial state plus local row bounds in core.
+        let local_bounds = scratch_pointer(core, run.sequences as u64 * 32 * 128 * 128 * 4)?;
+        let first_row = run.first_row as i32;
         let words = rows
             .checked_mul(32)
             .ok_or_else(|| CudaDeviceRuntimeError::contract("fused GDN gate extent overflow"))?;
@@ -198,17 +243,21 @@ impl Functions {
             .arg(&scratch)
             .arg(&packed[4])
             .arg(&core)
-            .arg(&rows);
+            .arg(&rows)
+            .arg(&sequences)
+            .arg(&cu)
+            .arg(&local_bounds)
+            .arg(&first_row);
         unsafe { pack.launch(grid) }
             .map_err(|e| CudaDeviceRuntimeError::driver("pack GDN prefill inputs", e))?;
         let tensors = [
             Tensor::new(packed[4], words),
             Tensor::new(beta, words),
-            Tensor::new(k, 1),
-            Tensor::new(core, 1),
+            Tensor::new(k, sequences),
+            Tensor::new(core, sequences),
             Tensor::new(map0, (self.sms * 128) as i32),
             Tensor::new(map1, (self.sms * 256) as i32),
-            Tensor::new(cu, 2),
+            Tensor::new(local_bounds, sequences + 1),
         ];
         let mut scan = stream.launch_builder(&self.scan);
         scan.arg(&tensors[0]).arg(&tensors[1]);
@@ -223,12 +272,12 @@ impl Functions {
             .arg(&16i32)
             .arg(&32i32)
             .arg(&32i32)
-            .arg(&1i32)
+            .arg(&sequences)
             .arg(&1i32)
             .arg(&0i32);
         unsafe {
             scan.launch(LaunchConfig {
-                grid_dim: (32, 1, 1),
+                grid_dim: (sequences as u32 * 32, 1, 1),
                 block_dim: (384, 1, 1),
                 shared_mem_bytes: SHARED,
             })
@@ -240,7 +289,8 @@ impl Functions {
             .arg(&k)
             .arg(&bindings)
             .arg(&core)
-            .arg(&rows);
+            .arg(&rows)
+            .arg(&sequences);
         unsafe { unpack.launch(grid) }
             .map_err(|e| CudaDeviceRuntimeError::driver("commit fused GDN output and state", e))?;
         Ok(())
