@@ -558,11 +558,10 @@ where
         )))
     }
 
-    pub(crate) fn revalidate_backing_view(
+    pub(crate) fn wave_shared_backing_view(
         &self,
         resource_id: &ResourceId,
-        retained: &LogicalBackingBufferView<'_, R::Buffer>,
-    ) -> Result<(), VNextError> {
+    ) -> Result<super::WaveSharedBacking<'_, R>, VNextError> {
         let authority = self
             .claimed_backing
             .backing_slice(resource_id)
@@ -573,7 +572,7 @@ where
             .request
             .plan
             .dynamic_pools()
-            .revalidate_view(authority, retained)
+            .wave_shared_view(authority)
     }
 
     pub(crate) fn dynamic_descriptor(
@@ -2277,12 +2276,11 @@ where
         self.step.backing_view(resource_id)
     }
 
-    pub(crate) fn revalidate_backing_view(
+    pub(crate) fn wave_shared_backing_view(
         &self,
         node_index: usize,
         resource_id: &ResourceId,
-        retained: &LogicalBackingBufferView<'_, R::Buffer>,
-    ) -> Result<(), VNextError> {
+    ) -> Result<super::WaveSharedBacking<'_, R>, VNextError> {
         let node = self
             .nodes
             .get(node_index)
@@ -2292,9 +2290,9 @@ where
                 .request
                 .plan
                 .dynamic_pools()
-                .revalidate_view(authority, retained);
+                .wave_shared_view(authority);
         }
-        self.step.revalidate_backing_view(resource_id, retained)
+        self.step.wave_shared_backing_view(resource_id)
     }
 
     pub(crate) fn begin_dispatch(&mut self) -> Result<(), VNextError> {

@@ -258,14 +258,13 @@ impl<'a, R: DeviceRuntime> OperationInvocationResources<'a, R> {
         }
     }
 
-    fn revalidate_backing_view(
+    fn wave_shared_backing_view(
         self,
         resource_id: &ResourceId,
-        retained: &LogicalBackingBufferView<'_, R::Buffer>,
-    ) -> Result<(), VNextError> {
+    ) -> Result<crate::resource::WaveSharedBacking<'a, R>, VNextError> {
         match self {
             Self::Wave { wave, node_index } => {
-                wave.revalidate_backing_view(node_index, resource_id, retained)
+                wave.wave_shared_backing_view(node_index, resource_id)
             }
             Self::Invocation(_) => Err(invalid_operation(
                 "shared materialization requires one prepared wave",
@@ -895,7 +894,7 @@ impl<'a, B, W: InvocationWorkProjection<'a>> OperationInvocation<'a, B, W> {
         active_binding: &TrustedActiveSequenceBinding,
         participant_index: usize,
         reusable_bindings_only: bool,
-        shared_backings: &mut [Option<Arc<LogicalBackingBufferView<'a, B>>>],
+        shared_backings: &mut [Option<crate::resource::WaveSharedBacking<'a, R>>],
         device_agreements: &mut [DeviceDescriptorAgreement<'runtime, 'a>; 2],
     ) -> Result<Self, VNextError>
     where
@@ -988,11 +987,11 @@ impl<'a, B, W: InvocationWorkProjection<'a>> OperationInvocation<'a, B, W> {
                         AllocationLifetime::Step | AllocationLifetime::Invocation => {
                             if let Some(entry) = shared_backings.get_mut(resource_index) {
                                 let retained = if let Some(retained) = entry {
-                                    resources.revalidate_backing_view(resource_id, retained)?;
-                                    Arc::clone(retained)
+                                    retained.retain()?
                                 } else {
-                                    let retained = Arc::new(resources.backing_view(resource_id)?);
-                                    *entry = Some(Arc::clone(&retained));
+                                    let shared = resources.wave_shared_backing_view(resource_id)?;
+                                    let retained = shared.view();
+                                    *entry = Some(shared);
                                     retained
                                 };
                                 OperationBacking::Shared(retained)

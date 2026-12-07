@@ -159,6 +159,49 @@ impl<'view, 'lease, B> ExactRetainedBackingView<'view, 'lease, B> {
     }
 }
 
+/// One constructor's shared Step/Invocation resource. The wave borrows the exact
+/// authority; its view retains both the extent lease and each immutable chunk.
+pub(crate) struct WaveSharedBacking<'a, R: DeviceRuntime> {
+    pools: &'a DynamicPoolSet<R>,
+    authority: &'a LogicalBackingSliceAuthority,
+    view: Arc<LogicalBackingBufferView<'a, R::Buffer>>,
+    validated_pool: Option<&'a DynamicBackingPool<R>>,
+}
+
+impl<'a, R: DeviceRuntime> WaveSharedBacking<'a, R> {
+    pub(crate) fn view(&self) -> Arc<LogicalBackingBufferView<'a, R::Buffer>> {
+        Arc::clone(&self.view)
+    }
+
+    pub(crate) fn retain(
+        &mut self,
+    ) -> Result<Arc<LogicalBackingBufferView<'a, R::Buffer>>, VNextError> {
+        if let Some(pool) = self.validated_pool {
+            let state = pool
+                .state
+                .lock()
+                .map_err(|_| invalid_resource("dynamic backing pool is poisoned"))?;
+            if state.poisoned {
+                return Err(invalid_resource("dynamic backing pool is fail-closed"));
+            }
+            // The complete identity, generation, descriptor, and physical range
+            // were checked against this exact immutable allocation. Check its
+            // current directory entry under the pool lock on every reuse.
+            for binding in &self.view.bindings {
+                let live = state.chunks.get(&binding.segment.chunk_ordinal());
+                if !live.is_some_and(|chunk| Arc::ptr_eq(&chunk.backing, &binding.chunk)) {
+                    return Err(invalid_resource(
+                        "wave backing no longer refers to its admitted chunk",
+                    ));
+                }
+            }
+        } else {
+            self.validated_pool = Some(self.pools.revalidate_view(self.authority, &self.view)?);
+        }
+        Ok(self.view())
+    }
+}
+
 impl<R> DynamicPoolSet<R>
 where
     R: DeviceRuntime,
@@ -2651,11 +2694,24 @@ where
         self.view_many(std::slice::from_ref(authority))
     }
 
+    pub(in crate::resource) fn wave_shared_view<'a>(
+        &'a self,
+        authority: &'a LogicalBackingSliceAuthority,
+    ) -> Result<WaveSharedBacking<'a, R>, VNextError> {
+        Ok(WaveSharedBacking {
+            pools: self,
+            authority,
+            view: Arc::new(self.view(authority)?),
+            validated_pool: None,
+        })
+    }
+
     pub(in crate::resource) fn view_many<'lease>(
         &'lease self,
         authorities: &'lease [LogicalBackingSliceAuthority],
     ) -> Result<LogicalBackingBufferView<'lease, R::Buffer>, VNextError> {
         self.materialize_or_revalidate(authorities, None)?
+            .1
             .ok_or_else(|| invalid_resource("backing materialization did not return a view"))
     }
 
@@ -2666,16 +2722,23 @@ where
         &self,
         authority: &LogicalBackingSliceAuthority,
         retained: &LogicalBackingBufferView<'_, R::Buffer>,
-    ) -> Result<(), VNextError> {
-        self.materialize_or_revalidate(std::slice::from_ref(authority), Some(retained))?;
-        Ok(())
+    ) -> Result<&DynamicBackingPool<R>, VNextError> {
+        Ok(self
+            .materialize_or_revalidate(std::slice::from_ref(authority), Some(retained))?
+            .0)
     }
 
-    fn materialize_or_revalidate<'lease>(
-        &'lease self,
+    fn materialize_or_revalidate<'pool, 'lease>(
+        &'pool self,
         authorities: &'lease [LogicalBackingSliceAuthority],
         retained: Option<&LogicalBackingBufferView<'_, R::Buffer>>,
-    ) -> Result<Option<LogicalBackingBufferView<'lease, R::Buffer>>, VNextError> {
+    ) -> Result<
+        (
+            &'pool DynamicBackingPool<R>,
+            Option<LogicalBackingBufferView<'lease, R::Buffer>>,
+        ),
+        VNextError,
+    > {
         let first = authorities
             .first()
             .ok_or_else(|| invalid_resource("logical backing view requires an authority"))?;
@@ -2800,16 +2863,19 @@ where
             }
         }
         drop(state);
-        Ok(bindings.map(|bindings| LogicalBackingBufferView {
-            bindings,
-            authorities: ValidatedBackingAuthorities { authorities },
-            logical_size_bytes,
-            capacity_size_bytes,
-            alignment_bytes: first.evidence.alignment_bytes,
-            usage: first.evidence.usage,
-            element_type: first.evidence.element_type,
-            storage_profile: first.evidence.storage_profile,
-        }))
+        Ok((
+            pool,
+            bindings.map(|bindings| LogicalBackingBufferView {
+                bindings,
+                authorities: ValidatedBackingAuthorities { authorities },
+                logical_size_bytes,
+                capacity_size_bytes,
+                alignment_bytes: first.evidence.alignment_bytes,
+                usage: first.evidence.usage,
+                element_type: first.evidence.element_type,
+                storage_profile: first.evidence.storage_profile,
+            }),
+        ))
     }
 
     pub(super) fn validate_authority(

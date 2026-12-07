@@ -78,6 +78,7 @@ use lane_stable_arena::*;
 mod dynamic_pool_set;
 pub use dynamic_pool_set::DynamicPoolGrowthBatchReceipt;
 use dynamic_pool_set::DynamicPoolSet;
+pub(crate) use dynamic_pool_set::WaveSharedBacking;
 mod physical_binding_table;
 mod segment_permit;
 pub use physical_binding_table::{

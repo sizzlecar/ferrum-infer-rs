@@ -174,6 +174,9 @@ fn retained_materialization_rechecks_exact_authority_and_pool_poison() {
     let (harness, authority) = paged_window_fixture();
     let pools = &harness.root.dynamic_pools;
     let backing = pools.view(&authority).unwrap();
+    let mut same_wave = pools.wave_shared_view(&authority).unwrap();
+    let original = same_wave.view();
+    assert!(Arc::ptr_eq(&original, &same_wave.retain().unwrap()));
     pools.revalidate_view(&authority, &backing).unwrap();
     let pool = Arc::clone(&pools.pools[&harness.pool_ids[0]]);
     harness
@@ -186,8 +189,14 @@ fn retained_materialization_rechecks_exact_authority_and_pool_poison() {
     // A retained chunk keeps memory alive; it cannot make a poisoned pool usable.
     pool.state.lock().unwrap().poisoned = true;
     assert!(pools.revalidate_view(&authority, &backing).is_err());
+    assert!(same_wave.retain().is_err());
     pool.state.lock().unwrap().poisoned = false;
     pools.revalidate_view(&authority, &backing).unwrap();
+    let ordinal = authority.evidence().segments()[0].chunk_ordinal();
+    let chunk = pool.state.lock().unwrap().chunks.remove(&ordinal).unwrap();
+    assert!(same_wave.retain().is_err());
+    pool.state.lock().unwrap().chunks.insert(ordinal, chunk);
+    assert!(Arc::ptr_eq(&original, &same_wave.retain().unwrap()));
 }
 
 #[test]
