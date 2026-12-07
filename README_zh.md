@@ -73,9 +73,10 @@ ferrum serve --model qwen3.5:4b-q4_k_m \
 
 `Qwen/Qwen4-35B-A3B` 已在单颗 GB10 上运行，使用 42.5 GiB 的 ModelOpt SafeTensors 混合精度权重。路由专家采用 NVFP4，注意力投影采用 MXFP8。Ferrum 从主机内存读取 19.1 GiB 的 FP8 逐层嵌入（PLE）表。以下命令将设备执行预算设为 32 GiB。[实测权重](https://huggingface.co/local-inference-lab/Qwen4-35B-A3B-NVFP4/tree/2dcbb0bfb2aa3144d979d588ed01c97732aa5bee)
 
-Spark 使用 Linux aarch64 源码构建。配置 Rust 和 CUDA Toolkit 13.0 后，在 Ferrum 仓库根目录运行。
+Spark 使用 Linux aarch64 源码构建。配置 Rust、CUDA Toolkit 13.0 和为 GB10 构建的原生算子集后，在 Ferrum 仓库根目录运行。[CUDA 原生算子集构建说明](native-operators/cuda/README.md)
 
 ```sh
+export FERRUM_NATIVE_OPERATOR_SET_LOCK=/path/to/native-operator-set.lock.json
 CUDA_COMPUTE_CAP=121 cargo build --release --locked -p ferrum-cli --bin ferrum --features cuda
 export PATH="${CARGO_TARGET_DIR:-$PWD/target}/release:$PATH"
 

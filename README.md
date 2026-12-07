@@ -73,9 +73,10 @@ Optional bearer auth: pass `--api-key KEY`, set `FERRUM_API_KEY`, or configure `
 
 `Qwen/Qwen4-35B-A3B` runs on a single GB10 with the 42.5 GiB ModelOpt SafeTensors checkpoint. It uses NVFP4 routed experts and MXFP8 attention projections. Ferrum reads the 19.1 GiB of FP8 per-layer embedding (PLE) tables from host memory. The commands below set a 32 GiB device execution budget. [Tested checkpoint](https://huggingface.co/local-inference-lab/Qwen4-35B-A3B-NVFP4/tree/2dcbb0bfb2aa3144d979d588ed01c97732aa5bee)
 
-The Spark build runs on Linux aarch64. With Rust and CUDA Toolkit 13.0 configured, run these commands from the Ferrum source directory.
+The Spark build runs on Linux aarch64. Configure Rust, CUDA Toolkit 13.0 and a native operator set built for GB10, then run the commands from the Ferrum source directory. [Build the CUDA native operator set](native-operators/cuda/README.md)
 
 ```sh
+export FERRUM_NATIVE_OPERATOR_SET_LOCK=/path/to/native-operator-set.lock.json
 CUDA_COMPUTE_CAP=121 cargo build --release --locked -p ferrum-cli --bin ferrum --features cuda
 export PATH="${CARGO_TARGET_DIR:-$PWD/target}/release:$PATH"
 
