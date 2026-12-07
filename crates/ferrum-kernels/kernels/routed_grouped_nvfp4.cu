@@ -12,7 +12,8 @@ static __device__ __forceinline__ uint32_t word(const uint8_t* p) {
 // Each warp consumes 16 checkpoint rows by up to 8 routes to one expert.
 // Native E2M1 pairs and 4 successive group-16 E4M3 scale bytes form one K64
 // fragment. Checkpoint weights are A so even a single route uses all M rows.
-extern "C" __global__ void qmoe_nvfp4_grouped(const int* owners, const int* routes,
+template<bool Fragments>
+static __device__ __forceinline__ void project_grouped(const int* owners, const int* routes,
         const uint8_t* weights, const uint8_t* scales, const float* weight_global,
         const uint8_t* input, const uint8_t* input_scales, const float* input_global,
         bf16* output, int width, int out_width) {
@@ -37,14 +38,21 @@ extern "C" __global__ void qmoe_nvfp4_grouped(const int* owners, const int* rout
     const uint8_t* bs = input_scales + input_row * groups + 4*split;
     float c[4] = {};
     for (int k = split; k < width / 64; k+=Splits) {
-        const uint32_t a0=word(a), a1=word(a+8*packed_width);
-        const uint32_t a2=word(a+16), a3=word(a+8*packed_width+16);
-        const uint32_t b0=word(b), b1=word(b+16);
-        const uint32_t sa=word(as), sb=word(bs);
+        uint4 av;
+        uint32_t sa;
+        if constexpr (Fragments) {
+            const size_t tile = ((size_t(expert)*out_width + (m<out_width?m:0))/16)*(width/64) + k;
+            av = reinterpret_cast<const uint4*>(weights)[tile*32+lane];
+            sa = reinterpret_cast<const uint32_t*>(scales)[tile*16+row+8*(part&1)];
+        } else {
+            av = make_uint4(word(a),word(a+8*packed_width),word(a+16),word(a+8*packed_width+16));
+            sa = word(as);
+        }
+        const uint32_t b0=word(b), b1=word(b+16), sb=word(bs);
         asm("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};"
             : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+            : "r"(av.x), "r"(av.y), "r"(av.z), "r"(av.w), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
         a += 32*Splits; b += 32*Splits; as += 4*Splits; bs += 4*Splits;
     }
     __shared__ float4 partial[256];
@@ -67,6 +75,20 @@ extern "C" __global__ void qmoe_nvfp4_grouped(const int* owners, const int* rout
             y[8] = __float2bfloat16_rn(c[j+2]*g);
         }
     }
+}
+
+extern "C" __global__ void qmoe_nvfp4_grouped(const int* owners, const int* routes,
+        const uint8_t* weights, const uint8_t* scales, const float* weight_global,
+        const uint8_t* input, const uint8_t* input_scales, const float* input_global,
+        bf16* output, int width, int out_width) {
+    project_grouped<false>(owners,routes,weights,scales,weight_global,input,input_scales,input_global,output,width,out_width);
+}
+
+extern "C" __global__ void qmoe_nvfp4_fragments(const int* owners, const int* routes,
+        const uint8_t* weights, const uint8_t* scales, const float* weight_global,
+        const uint8_t* input, const uint8_t* input_scales, const float* input_global,
+        bf16* output, int width, int out_width) {
+    project_grouped<true>(owners,routes,weights,scales,weight_global,input,input_scales,input_global,output,width,out_width);
 }
 
 #endif

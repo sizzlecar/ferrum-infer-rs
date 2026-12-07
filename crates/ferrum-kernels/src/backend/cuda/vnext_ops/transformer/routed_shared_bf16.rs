@@ -40,6 +40,11 @@ impl Weights {
     }
 }
 
+struct NativeProjection {
+    row_major: CudaFunction,
+    fragments: CudaFunction,
+}
+
 struct Kernels {
     topk: CudaFunction,
     swiglu: CudaFunction,
@@ -51,7 +56,7 @@ struct Kernels {
     project_pairs: CudaFunction,
     group_native: CudaFunction,
     quant_raw: CudaFunction,
-    native: Option<CudaFunction>,
+    native: Option<NativeProjection>,
     combine: CudaFunction,
 }
 struct Provider {
@@ -74,32 +79,20 @@ pub(in crate::backend::cuda::vnext_ops) fn providers(
     };
     // Architecture-specific PTX can run only on its matching device. The
     // generic module supplies the portable projection for every other build.
-    let native = if let Some(target) = option_env!("FERRUM_ROUTED_NVFP4_COMPUTE_CAP") {
-        use cudarc::driver::sys::CUdevice_attribute::{
-            CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-            CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
-        };
-        let attr = |kind| {
-            runtime
-                .context()
-                .attribute(kind)
-                .map_err(|e| CudaDeviceRuntimeError::driver("query NVFP4 device architecture", e))
-        };
-        let major = attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
-        let minor = attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
-        if (major * 10 + minor).to_string() == target {
-            let module = runtime
-                .context()
-                .load_module(Ptx::from_src(crate::ptx::ROUTED_GROUPED_NVFP4))
-                .map_err(|e| {
-                    CudaDeviceRuntimeError::driver("load native routed NVFP4 module", e)
-                })?;
-            Some(module.load_function("qmoe_nvfp4_grouped").map_err(|e| {
+    let native = if super::super::native_routed_nvfp4_supported(runtime)? {
+        let module = runtime
+            .context()
+            .load_module(Ptx::from_src(crate::ptx::ROUTED_GROUPED_NVFP4))
+            .map_err(|e| CudaDeviceRuntimeError::driver("load native routed NVFP4 module", e))?;
+        let load = |name| {
+            module.load_function(name).map_err(|e| {
                 CudaDeviceRuntimeError::driver("load native routed NVFP4 projection", e)
-            })?)
-        } else {
-            None
-        }
+            })
+        };
+        Some(NativeProjection {
+            row_major: load("qmoe_nvfp4_grouped")?,
+            fragments: load("qmoe_nvfp4_fragments")?,
+        })
     } else {
         None
     };
@@ -169,6 +162,41 @@ struct Geometry {
     s: i32,
     normalize: bool,
     weights: Weights,
+    fragments: bool,
+}
+
+fn fragment_bindings(values: &[ResolvedValueBinding]) -> Result<bool, String> {
+    use ferrum_runtime::{Nvfp4MmaFragment, PhysicalStorageLayout, PhysicalWeightLayout};
+    let mut layout = None;
+    for (port, expected) in [
+        (2, Nvfp4MmaFragment::Values),
+        (3, Nvfp4MmaFragment::GroupScales),
+        (6, Nvfp4MmaFragment::Values),
+        (7, Nvfp4MmaFragment::GroupScales),
+        (10, Nvfp4MmaFragment::Values),
+        (11, Nvfp4MmaFragment::GroupScales),
+    ] {
+        let weight = binding(values, ResolvedValueRole::Input, port)?.weight();
+        let fragment = match weight.map(|w| w.physical_layout()) {
+            Some(PhysicalWeightLayout::Stored { component }) => match component.storage {
+                PhysicalStorageLayout::Nvfp4Mma16x64 { fragment } => {
+                    if fragment != expected {
+                        return Err("wrong NVFP4 fragment operand".into());
+                    }
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if layout
+            .replace(fragment)
+            .is_some_and(|other| other != fragment)
+        {
+            return Err("mixed NVFP4 expert fragment layouts".into());
+        }
+    }
+    Ok(layout.unwrap_or(false))
 }
 
 impl Geometry {
@@ -189,7 +217,13 @@ impl Geometry {
                 Some(SemanticValue::Bool(v)) => *v,
                 _ => return Err("missing normalize_topk".into()),
             };
+        let fragments = if weights == Weights::Packed {
+            fragment_bindings(values)?
+        } else {
+            false
+        };
         let g = Self {
+            fragments,
             h: dimension("hidden_size")?,
             e: dimension("expert_count")?,
             k: dimension("experts_per_token")?,
@@ -257,7 +291,12 @@ impl Geometry {
         {
             return None;
         }
-        let layout = if routes < 4 * experts {
+        let layout = if self.fragments {
+            if !native || tokens < 8 {
+                return None;
+            }
+            RouteGroup::Native
+        } else if routes < 4 * experts {
             RouteGroup::Pairs
         } else if native && self.h % 64 == 0 && self.i % 64 == 0 {
             RouteGroup::Native
@@ -388,6 +427,7 @@ impl Provider {
         .i32(g.k)
         .i32(g.i)
         .i32(g.s)
+        .boolean(g.fragments)
         .boolean(g.normalize)
         .boolean(input_packed)
         .boolean(output_packed)

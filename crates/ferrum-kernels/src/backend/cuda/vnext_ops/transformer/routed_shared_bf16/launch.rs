@@ -193,11 +193,17 @@ impl ExpertProjection {
         weights: Matrix,
         routes: u64,
         packed: bool,
+        fragments: bool,
         groups: Option<GroupedRoutes>,
     ) -> LaunchResult {
         let elements = routes * self.width as u64;
         // Byte-aligned checkpoint views remain valid. Vectorized word loads in
         // the pair and native kernels require their stronger alignment here.
+        if fragments && ((weights.values % 16 != 0) || (weights.block_scales % 4 != 0)) {
+            return Err(CudaDeviceRuntimeError::contract(
+                "unaligned native NVFP4 weight fragments",
+            ));
+        }
         let groups = groups.filter(|groups| match groups.layout {
             RouteGroup::Pairs => weights.values % 8 == 0,
             RouteGroup::Native => (weights.values | weights.block_scales) % 4 == 0,
@@ -224,9 +230,16 @@ impl ExpertProjection {
                 RouteGroup::Pairs => (&k.project_pairs, width.div_ceil(8)),
                 RouteGroup::Mma16 => (&k.project_grouped, width.div_ceil(64)),
                 RouteGroup::Native => (
-                    k.native.as_ref().ok_or_else(|| {
-                        CudaDeviceRuntimeError::contract("native MoE projection unavailable")
-                    })?,
+                    {
+                        let native = k.native.as_ref().ok_or_else(|| {
+                            CudaDeviceRuntimeError::contract("native MoE projection unavailable")
+                        })?;
+                        if fragments {
+                            &native.fragments
+                        } else {
+                            &native.row_major
+                        }
+                    },
                     width.div_ceil(32),
                 ),
             };
@@ -247,7 +260,7 @@ impl ExpertProjection {
             return Ok(());
         }
         let elements = routes * self.out_width as u64;
-        let packed = packed as i32;
+        let packed = if fragments { 2 } else { packed as i32 };
         let mut l = stream.launch_builder(&k.project);
         l.arg(&self.input)
             .arg(&s.ids)
@@ -376,7 +389,7 @@ pub(super) fn run(
             out_width: g.i,
             routes_per_input: g.k,
         }
-        .run(stream, k, &s, matrix, routes, packed, groups)?;
+        .run(stream, k, &s, matrix, routes, packed, g.fragments, groups)?;
     }
     swiglu(
         stream,
@@ -395,7 +408,7 @@ pub(super) fn run(
         out_width: g.h,
         routes_per_input: 1,
     }
-    .run(stream, k, &s, down, routes, packed, groups)?;
+    .run(stream, k, &s, down, routes, packed, g.fragments, groups)?;
     let count = n * g.h as u64;
     let mut l = stream.launch_builder(&k.combine);
     l.arg(&s.down)

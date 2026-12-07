@@ -41,6 +41,34 @@ static __device__ __forceinline__ uint2 load_fp4_group(const uint8_t* bytes) {
     return group;
 }
 
+static __device__ __forceinline__ int fp4_group_dot(uint2 x, uint2 y) {
+        int dot = __dp4a(fp4_quartet(x.x), fp4_quartet(y.x), 0);
+        dot = __dp4a(fp4_quartet(x.x >> 16), fp4_quartet(y.x >> 16), dot);
+        dot = __dp4a(fp4_quartet(x.y), fp4_quartet(y.y), dot);
+        dot = __dp4a(fp4_quartet(x.y >> 16), fp4_quartet(y.y >> 16), dot);
+    return dot;
+}
+
+// Small batches use the original DP4A dot and reduction order, gathering the
+// same group of sixteen columns from the installed native A packets.
+static __device__ __forceinline__ float fragment_dot(const uint8_t* x_bytes,
+        const float* x_scales, const uint32_t* w, const uint8_t* ws,
+        uint64_t row, int groups, unsigned lane) {
+    float sum=0;
+    const uint64_t tile_base=(row/16)*(groups/4);
+    for (int group=lane; group<groups; group+=32) {
+        const uint64_t tile=tile_base+group/4;
+        const unsigned first_lane=(row%8)*4+(group%2)*2;
+        const unsigned reg=(group%4)/2*2+(row%16)/8;
+        const uint32_t* words=w+(tile*32+first_lane)*4+reg;
+        const uint2 y=make_uint2(words[0],words[4]);
+        const uint2 x=load_fp4_group<true>(x_bytes+8*group);
+        const uint8_t scale=ws[(tile*16+row%16)*4+group%4];
+        sum=fmaf(float(fp4_group_dot(x,y))*.25f,x_scales[group]*fp8(scale),sum);
+    }
+    return sum;
+}
+
 template<bool Aligned>
 static __device__ __forceinline__ float fp4_dot(const uint8_t* x_bytes, const uint8_t* w_bytes,
         const float* x_scales, const uint8_t* w_scales, int groups, unsigned lane) {
@@ -48,10 +76,7 @@ static __device__ __forceinline__ float fp4_dot(const uint8_t* x_bytes, const ui
     for (int group=lane; group<groups; group+=32) {
         const uint2 x = load_fp4_group<Aligned>(x_bytes + 8*group);
         const uint2 y = load_fp4_group<Aligned>(w_bytes + 8*group);
-        int dot = __dp4a(fp4_quartet(x.x), fp4_quartet(y.x), 0);
-        dot = __dp4a(fp4_quartet(x.x >> 16), fp4_quartet(y.x >> 16), dot);
-        dot = __dp4a(fp4_quartet(x.y), fp4_quartet(y.y), dot);
-        dot = __dp4a(fp4_quartet(x.y >> 16), fp4_quartet(y.y >> 16), dot);
+        const int dot=fp4_group_dot(x,y);
         // Both arguments were doubled before the integer dot.
         sum = fmaf(float(dot) * .25f, x_scales[group] * fp8(w_scales[group]), sum);
     }
@@ -190,7 +215,9 @@ extern "C" __global__ void qmoe_project(const bf16* input, const int* ids, const
         const uint8_t* x = packed_input + a/2;
         const float* x_scales = input_scales + a/16;
         const uintptr_t addresses = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(weights);
-        if ((addresses & (alignof(uint2) - 1)) == 0)
+        if (nvfp4 == 2)
+            sum=fragment_dot(x,x_scales,static_cast<const uint32_t*>(weight),weight_scales,w/width,width/16,lane);
+        else if ((addresses & (alignof(uint2) - 1)) == 0)
             sum = fp4_dot<true>(x, weights, x_scales, scales, width/16, lane);
         else
             sum = unaligned_fp4_dot(x, weights, x_scales, scales, width/16, lane);

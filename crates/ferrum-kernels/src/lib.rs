@@ -53,6 +53,8 @@ pub(crate) mod hadamard;
 pub mod native_ops;
 #[cfg(any(feature = "cuda", test))]
 mod retained_plan_cache;
+#[cfg(any(feature = "cuda", test))]
+mod routed_nvfp4_materializer;
 
 pub mod linear;
 pub use linear::{Linear, LinearMetadata, LinearProjectionRole};

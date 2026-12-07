@@ -162,6 +162,7 @@ fn selected_experts_and_shared_swiglu_match_scalar_reference() {
                 e: EXPERTS as i32,
                 k: 2,
                 normalize,
+                fragments: false,
                 weights,
             };
             let size = g.bytes_per_token().unwrap() * 2;

@@ -1222,7 +1222,9 @@ fn matches_execution_storage(
         PhysicalStorageLayout::Contiguous {
             padding: PhysicalWeightPadding::ZeroFill { padded_dimensions },
         } => semantic_dimensions != physical_dimensions && padded_dimensions == physical_dimensions,
-        PhysicalStorageLayout::Strided { .. } | PhysicalStorageLayout::Tiled { .. } => false,
+        PhysicalStorageLayout::Strided { .. }
+        | PhysicalStorageLayout::Tiled { .. }
+        | PhysicalStorageLayout::Nvfp4Mma16x64 { .. } => false,
     }
 }
 

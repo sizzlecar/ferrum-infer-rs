@@ -673,6 +673,20 @@ impl<'schema, 'references> PhysicalLayoutValidator<'schema, 'references> {
             ))
         })?;
         match storage {
+            PhysicalStorageLayout::Nvfp4Mma16x64 { fragment } => {
+                if component.encoding
+                    != (WeightEncoding::Dense {
+                        element_type: ElementType::U8,
+                    })
+                    || fragment.packet_dimensions(semantic_dimensions).as_ref()
+                        != Some(&component.dimensions)
+                {
+                    return Err(self.invalid(format!(
+                        "component `{}` has invalid NVFP4 MMA fragment geometry",
+                        component.id
+                    )));
+                }
+            }
             PhysicalStorageLayout::Contiguous { padding } => {
                 let padded = self.resolve_padding(semantic_dimensions, padding)?;
                 if component.dimensions != padded {

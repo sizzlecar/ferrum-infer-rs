@@ -234,6 +234,36 @@ pub enum PhysicalWeightPadding {
     ZeroFill { padded_dimensions: Vec<u64> },
 }
 
+/// Byte-preserving operand-A storage for native block-scaled m16n8k64 NVFP4 MMA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Nvfp4MmaFragment {
+    Values,
+    GroupScales,
+}
+
+impl Nvfp4MmaFragment {
+    /// Logical byte shape [experts, output rows, bytes per row] to physical packets.
+    pub fn packet_dimensions(self, logical: &[u64]) -> Option<Vec<u64>> {
+        let &[experts, rows, bytes] = logical else {
+            return None;
+        };
+        let row_bytes = match self {
+            Self::Values => 32,
+            Self::GroupScales => 4,
+        };
+        if experts == 0 || rows == 0 || rows % 16 != 0 || bytes == 0 || bytes % row_bytes != 0 {
+            return None;
+        }
+        let mut dimensions = vec![experts, rows / 16, bytes / row_bytes];
+        match self {
+            Self::Values => dimensions.extend([32, 4, 4]), // lane, A register, byte
+            Self::GroupScales => dimensions.extend([16, 4]), // output row, group
+        }
+        Some(dimensions)
+    }
+}
+
 /// Storage geometry for one physical component binding. Strides are measured
 /// in the component's schema storage unit: elements for dense encodings,
 /// bytes for separate-component packing, and blocks for block quantization.
@@ -243,6 +273,9 @@ pub enum PhysicalWeightPadding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PhysicalStorageLayout {
+    Nvfp4Mma16x64 {
+        fragment: Nvfp4MmaFragment,
+    },
     Contiguous {
         padding: PhysicalWeightPadding,
     },

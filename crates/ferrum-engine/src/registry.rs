@@ -1279,6 +1279,9 @@ fn create_registered_program_executor(
                     })
                 };
                 let composition = create_composition(config.engine_config.runtime.q8_projection_weight_preparation)?;
+                let native_fragments = composition
+                    .routed_nvfp4_fragments(config.engine_config.scheduler.max_running_requests)
+                    .map_err(|error| FerrumError::device(error.to_string()))?;
                 let mut optional_q8_composition = || {
                     let (runtime, operations, materializers, catalog) = create_composition(
                         ferrum_types::Q8ProjectionWeightPreparation::PredecodedF32,
@@ -1298,7 +1301,7 @@ fn create_registered_program_executor(
                     operation_registry,
                     weight_materializers,
                     catalog,
-                    ferrum_kernels::backend::cuda::vnext_ops::cuda_weight_materializer_selection,
+                    |family| ferrum_kernels::backend::cuda::vnext_ops::cuda_weight_materializer_selection_for_batch(family, native_fragments),
                     Some(&mut optional_q8_composition),
                 )?;
                 #[cfg(target_os = "linux")]
