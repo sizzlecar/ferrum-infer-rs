@@ -69,6 +69,23 @@ Point any OpenAI client to `http://127.0.0.1:8000/v1` with model `ferrum`. Execu
 
 Optional bearer auth: pass `--api-key KEY`, set `FERRUM_API_KEY`, or configure `[server] api_key = "KEY"` (applies to text, image, and video APIs; `/health` and static `/playground` assets remain public).
 
+#### Qwen4-35B-A3B on DGX Spark
+
+`Qwen/Qwen4-35B-A3B` runs on a single GB10 with the 42.5 GiB ModelOpt SafeTensors checkpoint. It uses NVFP4 routed experts and MXFP8 attention projections. Ferrum reads the 19.1 GiB of FP8 per-layer embedding (PLE) tables from host memory. The commands below set a 32 GiB device execution budget. [Tested checkpoint](https://huggingface.co/local-inference-lab/Qwen4-35B-A3B-NVFP4/tree/2dcbb0bfb2aa3144d979d588ed01c97732aa5bee)
+
+```sh
+model=/path/to/Qwen4-35B-A3B-NVFP4
+ferrum run "$model" --backend cuda --max-model-len 2048 --max-num-seqs 1 \
+  --max-num-batched-tokens 512 --runtime-memory-budget-bytes 34359738368 \
+  --disable-thinking --temperature 0 --max-tokens 32 --prompt 'What is 2 + 2?'
+
+ferrum serve "$model" --backend cuda --served-model-name Qwen/Qwen4-35B-A3B \
+  --max-model-len 2048 --max-num-batched-tokens 2048 --max-num-seqs 32 \
+  --runtime-memory-budget-bytes 34359738368 --no-enable-prefix-caching --port 8000
+```
+
+At 32 concurrent requests, Ferrum build `e82c6b562` completed all 128 requests across two ShareGPT runs on Spark. Effective output throughput was 254.5 and 272.8 tokens/s for Ferrum, versus 258.8 and 284.7 for vLLM. Ferrum's P95 time per output token was higher in both runs, so performance parity is still open. [Spark benchmark and acceptance criteria](docs/goal-qwen4-35b-a3b-spark.zh.md)
+
 ### Image Generation & Editing
 
 Supports **Qwen-Image-2.1-Turbo** (up to 10 ordered PNG references on Linux CUDA and Apple Silicon Metal) and **P-H3-Image** (up to 8 ordered references with continuous batching on Linux CUDA SM89/SM120). Open `http://127.0.0.1:8000/playground` after starting an image server.
@@ -192,7 +209,7 @@ $W$ is the fixed request schedule over window $T$; $N_{\mathrm{out}}$ counts val
 
 | Scope | Models, Formats & Backend Limits |
 |---|---|
-| Text architectures | Llama, Mistral, Qwen2, Qwen3 dense/MoE, Qwen3.5 hybrid dense/MoE, Gemma 3 text |
+| Text architectures | Llama, Mistral, Qwen2, Qwen3 dense/MoE, Qwen3.5 hybrid dense/MoE, Qwen4-35B-A3B (CUDA), Gemma 3 text |
 | Weight formats | GGUF (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`), SafeTensors |
 | CUDA quantization | Selected paths: GPTQ INT4, compressed-tensors INT4, block-FP8; Gemma 4 CT W4A16; GPT-OSS MXFP4 |
 | PQ2_0 | Complete-model validation on Metal; CUDA operator coverage only |

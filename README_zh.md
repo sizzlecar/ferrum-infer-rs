@@ -69,6 +69,23 @@ ferrum serve --model qwen3.5:4b-q4_k_m \
 
 可选鉴权：支持 `--api-key KEY`、`FERRUM_API_KEY` 环境变量或 `[server] api_key = "KEY"`，统一覆盖文本、图像和视频接口；`/health` 与 `/playground` 静态资源保持公开。
 
+#### 在 DGX Spark 上运行 Qwen4-35B-A3B
+
+`Qwen/Qwen4-35B-A3B` 已在单颗 GB10 上运行，使用 42.5 GiB 的 ModelOpt SafeTensors 混合精度权重。路由专家采用 NVFP4，注意力投影采用 MXFP8。Ferrum 从主机内存读取 19.1 GiB 的 FP8 逐层嵌入（PLE）表。以下命令将设备执行预算设为 32 GiB。[实测权重](https://huggingface.co/local-inference-lab/Qwen4-35B-A3B-NVFP4/tree/2dcbb0bfb2aa3144d979d588ed01c97732aa5bee)
+
+```sh
+model=/path/to/Qwen4-35B-A3B-NVFP4
+ferrum run "$model" --backend cuda --max-model-len 2048 --max-num-seqs 1 \
+  --max-num-batched-tokens 512 --runtime-memory-budget-bytes 34359738368 \
+  --disable-thinking --temperature 0 --max-tokens 32 --prompt '2 加 2 等于多少？'
+
+ferrum serve "$model" --backend cuda --served-model-name Qwen/Qwen4-35B-A3B \
+  --max-model-len 2048 --max-num-batched-tokens 2048 --max-num-seqs 32 \
+  --runtime-memory-budget-bytes 34359738368 --no-enable-prefix-caching --port 8000
+```
+
+在 Spark 的 32 并发 ShareGPT 对照中，Ferrum 构建 `e82c6b562` 两轮共完成全部 128 个请求。两轮有效输出吞吐分别为 254.5、272.8 token/s，vLLM 为 258.8、284.7 token/s。Ferrum 两轮的 P95 单个输出 token 耗时均高于 vLLM，性能打平目标仍待达成。[Spark 实测与验收标准](docs/goal-qwen4-35b-a3b-spark.zh.md)
+
 ### 图像生成与编辑
 
 支持 **Qwen-Image-2.1-Turbo**（Linux CUDA 与 Apple Silicon Metal，最多 10 张有序 PNG 参考图）及 **P-H3-Image**（Linux CUDA SM89/SM120，最多 8 张有序参考图与连续批处理）。启动图像服务后可直接访问 `http://127.0.0.1:8000/playground`。
@@ -192,7 +209,7 @@ $W$ 为固定请求集与到达时序，$T$ 为固定窗口，$N_{\mathrm{out}}$
 
 | 范围 | 模型、格式与后端限制 |
 |---|---|
-| 文本架构 | Llama、Mistral、Qwen2、Qwen3 dense/MoE、Qwen3.5 hybrid dense/MoE、Gemma 3 文本 |
+| 文本架构 | Llama、Mistral、Qwen2、Qwen3 dense/MoE、Qwen3.5 hybrid dense/MoE、Qwen4-35B-A3B（CUDA）、Gemma 3 文本 |
 | 权重格式 | GGUF（`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`）、SafeTensors |
 | CUDA 量化 | 部分模型路径支持 GPTQ INT4、compressed-tensors INT4、block-FP8；Gemma 4 CT W4A16；GPT-OSS MXFP4 |
 | PQ2_0 | Metal 已验证完整模型；CUDA 仅有算子覆盖 |
