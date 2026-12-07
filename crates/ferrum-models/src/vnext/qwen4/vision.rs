@@ -3,8 +3,9 @@ use super::super::ProductionModelSourceBundle;
 use crate::{
     qwen3_vl_vision::{
         PreparedQwen3VLVisionCheckpoint, Qwen3VLVisionArchitecture, Qwen3VLVisionCheckpointLimits,
-        Qwen3VLVisionFamily, Qwen3VLVisionImagePlan, Qwen3VLVisionImageProcessor,
-        Qwen3VLVisionProcessorLimits,
+        Qwen3VLVisionConfig, Qwen3VLVisionFamily, Qwen3VLVisionImagePlan,
+        Qwen3VLVisionImageProcessor, Qwen3VLVisionProcessorLimits, Qwen3VLVisionVideoPlan,
+        Qwen3VLVisionVideoProcessor,
     },
     qwen_image21::image_input::ImageInputLimits,
 };
@@ -18,7 +19,7 @@ use ferrum_runtime::{ElementType, ProgramValueId};
 use serde_json::Value;
 use std::{
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
@@ -31,6 +32,7 @@ pub struct Qwen4VisionSource {
     processor_file: PathBuf,
     video_processor_file: Option<PathBuf>,
     processor: OnceLock<Qwen3VLVisionImageProcessor>,
+    video_processor: OnceLock<Qwen3VLVisionVideoProcessor>,
     maximum_image_rows: u64,
 }
 
@@ -85,8 +87,12 @@ impl Qwen4VisionSource {
         })
         .collect::<Result<Vec<_>>>()?;
         let schema = CausalInputSchema::new(specs)?.with_zero_default()?;
-        let video_processor_file = sources.semantic_root().join("video_preprocessor_config.json");
-        let video_processor_file = video_processor_file.is_file().then_some(video_processor_file);
+        let video_processor_file = sources
+            .semantic_root()
+            .join("video_preprocessor_config.json");
+        let video_processor_file = video_processor_file
+            .is_file()
+            .then_some(video_processor_file);
         Ok(Some(Self {
             token_ids,
             schema,
@@ -95,6 +101,7 @@ impl Qwen4VisionSource {
             processor_file: sources.semantic_root().join("preprocessor_config.json"),
             processor: OnceLock::new(),
             video_processor_file,
+            video_processor: OnceLock::new(),
             maximum_image_rows: maximum_context,
         }))
     }
@@ -112,37 +119,8 @@ impl Qwen4VisionSource {
 
     pub fn image_plan(&self, width: u32, height: u32) -> Result<Qwen3VLVisionImagePlan> {
         if self.processor.get().is_none() {
-            let merge = self.architecture.merge_size();
-            let maximum_patch_rows = self
-                .maximum_image_rows
-                .checked_mul(merge)
-                .and_then(|n| n.checked_mul(merge))
-                .context("image patch row capacity overflow")?;
-            let maximum_patch_bytes = maximum_patch_rows
-                .checked_mul(self.architecture.patch_columns()?)
-                .and_then(|n| n.checked_mul(2))
-                .and_then(|n| usize::try_from(n).ok())
-                .context("image patch buffer capacity overflow")?;
-            // Original processor metadata is small and independent of the weight archive.
-            const MAXIMUM_PROCESSOR_BYTES: usize = 1 << 20;
-            let mut raw = Vec::new();
-            std::fs::File::open(&self.processor_file)
-                .with_context(|| format!("open image processor {}", self.processor_file.display()))?
-                .take(MAXIMUM_PROCESSOR_BYTES as u64 + 1)
-                .read_to_end(&mut raw)?;
-            ensure!(
-                raw.len() <= MAXIMUM_PROCESSOR_BYTES,
-                "image processor metadata exceeds capacity"
-            );
-            let processor = Qwen3VLVisionImageProcessor::from_source_bytes(
-                &raw,
-                Qwen3VLVisionProcessorLimits {
-                    maximum_metadata_bytes: MAXIMUM_PROCESSOR_BYTES,
-                    image: ImageInputLimits::default(),
-                    maximum_patch_rows,
-                    maximum_patch_bytes,
-                },
-            )?;
+            let (raw, limits) = self.processor_inputs(&self.processor_file)?;
+            let processor = Qwen3VLVisionImageProcessor::from_source_bytes(&raw, limits)?;
             let _ = self.processor.set(processor);
         }
         self.processor
@@ -151,14 +129,81 @@ impl Qwen4VisionSource {
             .prepare_image(self.architecture.clone(), width, height)
     }
 
+    fn processor_inputs(&self, path: &Path) -> Result<(Vec<u8>, Qwen3VLVisionProcessorLimits)> {
+        const MAXIMUM_METADATA_BYTES: usize = 1 << 20;
+        let merge = self.architecture.merge_size();
+        let maximum_patch_rows = self
+            .maximum_image_rows
+            .checked_mul(merge)
+            .and_then(|n| n.checked_mul(merge))
+            .context("visual patch row capacity overflow")?;
+        let maximum_patch_bytes = maximum_patch_rows
+            .checked_mul(self.architecture.patch_columns()?)
+            .and_then(|n| n.checked_mul(2))
+            .and_then(|n| usize::try_from(n).ok())
+            .context("visual patch buffer capacity overflow")?;
+        let mut raw = Vec::new();
+        std::fs::File::open(path)
+            .with_context(|| format!("open visual processor {}", path.display()))?
+            .take(MAXIMUM_METADATA_BYTES as u64 + 1)
+            .read_to_end(&mut raw)?;
+        ensure!(
+            raw.len() <= MAXIMUM_METADATA_BYTES,
+            "visual processor metadata exceeds capacity"
+        );
+        Ok((
+            raw,
+            Qwen3VLVisionProcessorLimits {
+                maximum_metadata_bytes: MAXIMUM_METADATA_BYTES,
+                image: ImageInputLimits::default(),
+                maximum_patch_rows,
+                maximum_patch_bytes,
+            },
+        ))
+    }
+
+    /// Read only the sampled frames into the planar processor input. Preserve their
+    /// original indices for the checkpoint's per-temporal-patch timestamp markers.
+    pub fn video_plan(
+        &self,
+        width: u32,
+        height: u32,
+        frames: usize,
+        fps: f64,
+    ) -> Result<(Qwen3VLVisionVideoPlan, Vec<usize>, Vec<f64>)> {
+        if self.video_processor.get().is_none() {
+            let path = self
+                .video_processor_file
+                .as_deref()
+                .context("missing video processor")?;
+            let (raw, limits) = self.processor_inputs(path)?;
+            let processor = Qwen3VLVisionVideoProcessor::from_source_bytes(&raw, limits)?;
+            let _ = self.video_processor.set(processor);
+        }
+        let processor = self
+            .video_processor
+            .get()
+            .expect("initialized video processor");
+        let (indices, timestamps) = processor.sample_source_frames(frames, fps)?;
+        let dense: Vec<_> = (0..indices.len()).collect();
+        let plan = processor.prepare_video(
+            self.architecture.clone(),
+            width,
+            height,
+            dense.len(),
+            &dense,
+        )?;
+        Ok((plan, indices, timestamps))
+    }
+
     pub fn prepare_encoder(
         &self,
-        image: &Qwen3VLVisionImagePlan,
+        config: &Qwen3VLVisionConfig,
         profile: &NumericalProfileId,
         device_bytes: u64,
     ) -> Result<PreparedQwen3VLVisionCheckpoint> {
         PreparedQwen3VLVisionCheckpoint::prepare(
-            image.config().clone(),
+            config.clone(),
             Arc::clone(&self.archive),
             profile,
             Qwen3VLVisionCheckpointLimits {

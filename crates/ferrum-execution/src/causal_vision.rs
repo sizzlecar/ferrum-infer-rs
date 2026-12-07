@@ -15,9 +15,20 @@ pub struct EncodedVisionImage {
     pub rows: ManagedHostTensor,
 }
 
+pub struct EncodedVisionVideo {
+    pub embedding: EncodedVisionImage,
+    /// One original-source timestamp for each merged temporal patch.
+    pub timestamps: Vec<f64>,
+}
+
 pub trait CausalVisionEncoder: Send + Sync {
     fn token_ids(&self) -> VisionTokenIds;
     fn schema(&self) -> &crate::CausalInputSchema;
     fn host(&self) -> &HostMemoryAccount;
     fn encode_image(&self, encoded: &[u8]) -> Result<EncodedVisionImage>;
+    fn encode_video(&self, _encoded: &[u8]) -> Result<EncodedVisionVideo> {
+        Err(ferrum_types::FerrumError::request_validation(
+            "video input is unavailable",
+        ))
+    }
 }

@@ -8,6 +8,10 @@ pub const QWEN3_VL_VIDEO_PREPROCESS_PROFILE: &str =
 #[derive(Deserialize)]
 struct VideoMetadata {
     video_processor_type: String,
+    fps: Option<f64>,
+    min_frames: Option<usize>,
+    max_frames: Option<usize>,
+    timestamp_anchor: Option<String>,
     #[serde(flatten)]
     rgb: RgbMetadata,
 }
@@ -20,6 +24,11 @@ pub struct Qwen3VLVisionVideoProcessor {
     maximum: u64,
     limits: Qwen3VLVisionProcessorLimits,
     source_sha256: String,
+    frames_per_second: f64,
+    min_frames: usize,
+    max_frames: usize,
+    timestamp_at_start: bool,
+    budget_padded_temporal_grid: bool,
 }
 impl Qwen3VLVisionVideoProcessor {
     pub fn from_source_bytes(source: &[u8], limits: Qwen3VLVisionProcessorLimits) -> Result<Self> {
@@ -33,6 +42,10 @@ impl Qwen3VLVisionVideoProcessor {
         );
         let VideoMetadata {
             video_processor_type,
+            fps,
+            min_frames,
+            max_frames,
+            timestamp_anchor,
             mut rgb,
         } = serde_json::from_slice(source)?;
         ensure!(
@@ -40,6 +53,26 @@ impl Qwen3VLVisionVideoProcessor {
             "unsupported video processor type"
         );
         rgb.validate()?;
+        let (frames_per_second, min_frames, max_frames) = (
+            fps.unwrap_or(2.),
+            min_frames.unwrap_or(4),
+            max_frames.unwrap_or(768),
+        );
+        ensure!(
+            frames_per_second.is_finite()
+                && frames_per_second > 0.
+                && min_frames > 0
+                && min_frames <= max_frames,
+            "invalid video frame sampling policy"
+        );
+        ensure!(
+            matches!(
+                timestamp_anchor.as_deref(),
+                None | Some("midpoint") | Some("start")
+            ),
+            "unsupported video timestamp anchor"
+        );
+        let timestamp_at_start = timestamp_anchor.as_deref() == Some("start");
         Ok(Self {
             patch: rgb.patch_size,
             temporal: rgb.temporal_patch_size,
@@ -47,11 +80,45 @@ impl Qwen3VLVisionVideoProcessor {
             minimum: rgb.size.shortest_edge,
             maximum: rgb.size.longest_edge,
             limits,
+            frames_per_second,
+            min_frames,
+            max_frames,
+            timestamp_at_start,
+            budget_padded_temporal_grid: rgb.processor_class == "Qwen4VLProcessor",
             source_sha256: format!("{:x}", Sha256::digest(source)),
         })
     }
     pub fn source_sha256(&self) -> &str {
         &self.source_sha256
+    }
+
+    pub fn sample_source_frames(&self, total: usize, fps: f64) -> Result<(Vec<usize>, Vec<f64>)> {
+        ensure!(
+            total > 0 && total <= 1 << 24 && fps.is_finite() && fps > 0.,
+            "invalid source video frame geometry"
+        );
+        let sampled = ((total as f64 / fps * self.frames_per_second) as usize)
+            .clamp(self.min_frames, self.max_frames)
+            .min(total);
+        let step = (total - 1) as f64 / sampled.saturating_sub(1).max(1) as f64;
+        let mut indices: Vec<_> = (0..sampled)
+            .map(|i| (i as f64 * step).round_ties_even() as usize)
+            .collect();
+        if sampled > 1 {
+            indices[sampled - 1] = total - 1;
+        }
+        let timestamps = indices
+            .chunks(self.temporal as usize)
+            .map(|frames| {
+                let start = frames[0] as f64 / fps;
+                if self.timestamp_at_start {
+                    start
+                } else {
+                    (start + *frames.last().unwrap() as f64 / fps) / 2.
+                }
+            })
+            .collect();
+        Ok((indices, timestamps))
     }
 
     pub fn prepare_video(
@@ -91,10 +158,20 @@ impl Qwen3VLVisionVideoProcessor {
             Ok(())
         };
         check(width as usize, height as usize)?;
+        let resize_frames = if self.budget_padded_temporal_grid {
+            let patch = self.temporal as usize;
+            ensure!(
+                selected_frames.len() >= patch,
+                "video is shorter than one temporal patch"
+            );
+            selected_frames.len().div_ceil(patch) * patch
+        } else {
+            selected_frames.len()
+        };
         let resized = resize(
             width,
             height,
-            selected_frames.len(),
+            resize_frames,
             self.patch * self.merge,
             self.minimum,
             self.maximum,

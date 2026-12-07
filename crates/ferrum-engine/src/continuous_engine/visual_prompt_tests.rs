@@ -51,6 +51,19 @@ impl ImageRows {
     }
 }
 impl CausalVisionEncoder for ImageRows {
+    fn encode_video(
+        &self,
+        payload: &[u8],
+    ) -> Result<ferrum_execution::causal_vision::EncodedVisionVideo> {
+        let mut embedding = self.encode_image(payload)?;
+        // Two time patches, with two merged spatial rows each.
+        embedding.grid_thw = [2, 2, 4];
+        Ok(ferrum_execution::causal_vision::EncodedVisionVideo {
+            embedding,
+            timestamps: vec![0.25, 1.5],
+        })
+    }
+
     fn token_ids(&self) -> VisionTokenIds {
         VisionTokenIds {
             start: 10,
@@ -98,7 +111,7 @@ fn interleaved_images_preserve_original_pad_ids_and_per_request_rotary_delta() {
         bytes: Arc::from([x]),
     });
     let prompt = [17, 10, 12, 11, 21, 10, 12, 11, 25].map(TokenId).to_vec();
-    let (expanded, state) = expand(&encoder, &media, prompt, 16).unwrap();
+    let (expanded, state) = expand(&encoder, &media, prompt, 16, |_| unreachable!()).unwrap();
     assert_eq!(
         expanded,
         [17, 10, 12, 12, 12, 12, 11, 21, 10, 12, 12, 12, 12, 11, 25].map(TokenId)
@@ -147,4 +160,36 @@ fn interleaved_images_preserve_original_pad_ids_and_per_request_rotary_delta() {
             .collect::<Vec<_>>(),
         expected.into_iter().flatten().collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn temporal_patches_follow_their_timestamp_and_keep_outer_template_bounds() {
+    let encoder = ImageRows::new();
+    let media = [PromptMedia {
+        kind: PromptMediaKind::Video,
+        mime_type: "video/mp4".into(),
+        bytes: Arc::from([43]),
+    }];
+    let prompt = [17, 10, 13, 11, 25].map(TokenId).to_vec();
+    let (expanded, state) = expand(&encoder, &media, prompt, 20, |text| {
+        Ok(vec![TokenId(match text {
+            "<0.2 seconds>" => 61,
+            "<1.5 seconds>" => 62,
+            _ => panic!("unexpected timestamp {text}"),
+        })])
+    })
+    .unwrap();
+    assert_eq!(
+        expanded,
+        [17, 10, 61, 10, 13, 13, 11, 62, 10, 13, 13, 11, 11, 25].map(TokenId)
+    );
+    let inputs = state.unwrap().finish(15).unwrap();
+    let (_, mask) = inputs
+        .materialize_rows(
+            &encoder.host,
+            &ProgramValueId::new(VISUAL_REPLACE_MASK_INPUT_ID).unwrap(),
+            0..15,
+        )
+        .unwrap();
+    assert_eq!(mask.bytes(), &[0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0]);
 }
