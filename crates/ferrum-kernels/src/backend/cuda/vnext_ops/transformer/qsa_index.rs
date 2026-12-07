@@ -1,6 +1,8 @@
 //! Per-request BF16 sparse-attention index for unpadded text.
 use super::*;
-use ferrum_runtime::{QSA_INDEX_SELECT_BF16_CAPABILITY_ID, QSA_INDEX_SELECT_BF16_OPERATION_ID};
+use ferrum_runtime::{
+    QsaMropeOp, QSA_INDEX_SELECT_BF16_CAPABILITY_ID, QSA_INDEX_SELECT_BF16_OPERATION_ID,
+};
 mod launch;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -17,12 +19,14 @@ struct Geometry {
     rope: i32,
     eps: f32,
     theta: f32,
+    mrope: Option<[i32; 2]>,
 }
 
 impl Geometry {
     fn resolve(
         attrs: &BTreeMap<AttributeId, SemanticValue>,
         values: &[ResolvedValueBinding],
+        multimodal: bool,
     ) -> Result<Self, String> {
         let dim = |k| checked_i32(unsigned_attribute(attrs, k)?, k);
         let context = dim("maximum_context_tokens")?;
@@ -41,6 +45,9 @@ impl Geometry {
             rope: dim("rope_dim")?,
             eps: rational_attribute(attrs, "epsilon")?,
             theta: rational_attribute(attrs, "rope_theta")?,
+            mrope: multimodal
+                .then(|| Ok::<_, String>([dim("mrope_height_pairs")?, dim("mrope_width_pairs")?]))
+                .transpose()?,
             groups,
             ratio,
             context,
@@ -89,6 +96,19 @@ impl Geometry {
                 ));
             }
         }
+        if multimodal {
+            for (port, dimensions) in [(5, vec![rows, 3]), (6, vec![3])] {
+                let value = binding(values, Input, port)?;
+                if !typed_contiguous(value, ElementType::I32)
+                    || value.tensor().dimensions() != dimensions
+                {
+                    return Err(
+                        "QSA M-RoPE offsets and group anchor must have three I32 coordinates"
+                            .into(),
+                    );
+                }
+            }
+        }
         ProjectionWeightSupport::DenseBf16.validate_values(values, &[1, 2, 3])?;
         Ok(g)
     }
@@ -109,6 +129,8 @@ struct Kernels {
 pub(in crate::backend::cuda::vnext_ops) struct Provider {
     descriptor: OperationProviderDescriptor,
     kernels: Kernels,
+    operation: &'static str,
+    multimodal: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -139,15 +161,34 @@ impl Sequence {
 impl Provider {
     pub(in crate::backend::cuda::vnext_ops) fn new(
         runtime: &CudaDeviceRuntime,
+        multimodal: bool,
     ) -> Result<Self, CudaDeviceRuntimeError> {
-        let contract = ferrum_runtime::qsa_index_select_bf16_contract().map_err(contract_error)?;
+        let (contract, operation, capability, provider, estimator) = if multimodal {
+            let op = QsaMropeOp::SelectGroups;
+            (
+                op.contract(),
+                op.operation_id(),
+                op.capability_id(),
+                "provider.cuda.qsa.index_select.mrope.bf16",
+                "resource-estimator.cuda.qsa.index_select.mrope.bf16",
+            )
+        } else {
+            (
+                ferrum_runtime::qsa_index_select_bf16_contract(),
+                QSA_INDEX_SELECT_BF16_OPERATION_ID,
+                QSA_INDEX_SELECT_BF16_CAPABILITY_ID,
+                "provider.cuda.qsa.index_select.bf16",
+                "resource-estimator.cuda.qsa.index_select.bf16",
+            )
+        };
+        let contract = contract.map_err(contract_error)?;
         let descriptor = provider_descriptor(
             runtime,
             &contract,
-            "provider.cuda.qsa.index_select.bf16",
-            QSA_INDEX_SELECT_BF16_CAPABILITY_ID,
-            "resource-estimator.cuda.qsa.index_select.bf16",
-            contiguous_bindings(5),
+            provider,
+            capability,
+            estimator,
+            contiguous_bindings(if multimodal { 7 } else { 5 }),
             implementation_fingerprint(&[
                 include_bytes!("qsa_index.rs"),
                 include_bytes!("qsa_index/launch.rs"),
@@ -165,10 +206,24 @@ impl Provider {
         };
         Ok(Self {
             descriptor,
+            operation,
+            multimodal,
             kernels: Kernels {
-                queries: fun("qsa_index_queries")?,
-                compress: fun("qsa_index_compress")?,
-                tail: fun("qsa_index_commit_tail")?,
+                queries: fun(if multimodal {
+                    "qsa_index_queries_mrope"
+                } else {
+                    "qsa_index_queries"
+                })?,
+                compress: fun(if multimodal {
+                    "qsa_index_compress_mrope"
+                } else {
+                    "qsa_index_compress"
+                })?,
+                tail: fun(if multimodal {
+                    "qsa_index_commit_tail_mrope"
+                } else {
+                    "qsa_index_commit_tail"
+                })?,
                 scores: fun("qsa_index_scores")?,
                 select: fun("qsa_index_select")?,
             },
@@ -180,9 +235,9 @@ impl Provider {
         i: BatchedOperationInvocation<'_, CudaDeviceBuffer>,
     ) -> Result<CudaDeviceCommand, String> {
         use ResolvedValueRole::{Input, Output};
-        ensure_invocation(&i, QSA_INDEX_SELECT_BF16_OPERATION_ID)?;
+        ensure_invocation(&i, self.operation)?;
         let first = &i.participants()[0];
-        let g = Geometry::resolve(first.attributes(), first.bindings())?;
+        let g = Geometry::resolve(first.attributes(), first.bindings(), self.multimodal)?;
         let tokens = i.work_shape().immediate_tokens();
         let total = checked_i32(tokens, "QSA index token count")?;
         let count = checked_u32(i.participants().len() as u64, "QSA index request count")?;
@@ -196,6 +251,7 @@ impl Provider {
         regions.push(shared_scratch_region(&i, needed)?);
         let packed = token_binding_is_packed(&i, Input, 0)?;
         let packed_mask = token_binding_is_packed(&i, Output, 0)?;
+        let packed_offsets = self.multimodal && token_binding_is_packed(&i, Input, 5)?;
         if packed {
             regions.push(shared_token_region(&i, Input, 0, bf, tokens)?);
         }
@@ -203,7 +259,7 @@ impl Provider {
         let mut cursor = 0;
         let mut key = CudaCommandReplayKeyBuilder::new(
             self.descriptor.provider_implementation_fingerprint(),
-            QSA_INDEX_SELECT_BF16_OPERATION_ID,
+            self.operation,
         )
         .i32(g.hidden)
         .i32(g.heads)
@@ -215,11 +271,14 @@ impl Provider {
         .f32(g.theta)
         .f32(g.eps)
         .boolean(packed);
+        if let Some([height, width]) = g.mrope {
+            key = key.i32(height).i32(width).boolean(packed_offsets);
+        }
         let mut dispatches = if packed { 1 } else { 0 };
         for (p, r) in i.participants().iter().zip(i.participant_token_ranges()) {
             let src = r.source_token_range();
             let n = r.immediate_tokens();
-            if Geometry::resolve(p.attributes(), p.bindings())? != g
+            if Geometry::resolve(p.attributes(), p.bindings(), self.multimodal)? != g
                 || n == 0
                 || r.immediate_token_range().start != cursor
                 || src.end > g.context as u64
@@ -250,6 +309,20 @@ impl Provider {
                 if packed_mask { cursor } else { src.start },
                 n,
             )?);
+            if self.multimodal {
+                regions.push(contiguous_token_region(
+                    p,
+                    binding(p.bindings(), Input, 5)?,
+                    ElementType::I32,
+                    if packed_offsets { cursor } else { src.start },
+                    n,
+                )?);
+                regions.push(contiguous_region(
+                    p,
+                    binding(p.bindings(), Input, 6)?,
+                    ElementType::I32,
+                )?);
+            }
             key = key.i32(seq.start).i32(seq.rows);
             dispatches += 1
                 + u64::from(!packed)
@@ -266,7 +339,7 @@ impl Provider {
         }
         let kernels = self.kernels.clone();
         CudaDeviceCommand::replayable_operation_with_blas(
-            QSA_INDEX_SELECT_BF16_OPERATION_ID,
+            self.operation,
             regions,
             key.finish(),
             move |stream, blas, buffers| {
@@ -298,8 +371,9 @@ impl OperationResourceEstimator for Provider {
         &self,
         r: OperationResourceEstimateRequest<'_>,
     ) -> Result<OperationResourceEstimate, VNextError> {
-        ensure_estimator_request(&self.descriptor, &r, QSA_INDEX_SELECT_BF16_OPERATION_ID)?;
-        let g = Geometry::resolve(r.attributes(), r.values()).map_err(invalid_plan)?;
+        ensure_estimator_request(&self.descriptor, &r, self.operation)?;
+        let g =
+            Geometry::resolve(r.attributes(), r.values(), self.multimodal).map_err(invalid_plan)?;
         let scratch = ProviderWorkspaceRequirement::from_formula(
             ProviderWorkspaceSizeFormula::tokens(g.scratch_per_row())?,
             VALUE_ALIGNMENT_BYTES,
