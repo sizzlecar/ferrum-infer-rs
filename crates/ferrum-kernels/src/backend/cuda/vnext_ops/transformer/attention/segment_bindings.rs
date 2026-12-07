@@ -133,21 +133,23 @@ pub(in crate::backend::cuda::vnext_ops) fn write_physical_program(
 
 pub(super) fn declare(
     invocation: &BatchedOperationInvocation<'_, CudaDeviceBuffer>,
-    conv_type: ElementType,
+    precision: AttentionPrecision,
     validations: Vec<ValidationRecipe>,
 ) -> Result<Option<SegmentBindingDeclaration>, String> {
     if invocation.program_binding().is_none() {
         return Ok(None);
     }
     let first = &invocation.participants()[0];
+    let ports = precision.inputs();
+    let conv_type = precision.activation();
     let conv = contiguous_region(
         first,
-        binding(first.bindings(), ResolvedValueRole::Input, 8)?,
+        binding(first.bindings(), ResolvedValueRole::Input, ports.conv_state)?,
         conv_type,
     )?;
     let delta = contiguous_region(
         first,
-        binding(first.bindings(), ResolvedValueRole::Input, 9)?,
+        binding(first.bindings(), ResolvedValueRole::Input, ports.delta_state)?,
         ElementType::F32,
     )?;
     let layout = StateBindingLayout::new(invocation.participants().len())?;
@@ -162,7 +164,7 @@ pub(super) fn declare(
         request(
             SegmentBindingRegionSelector::Value {
                 role: ResolvedValueRole::Input,
-                ordinal: 8,
+                ordinal: ports.conv_state,
                 component: None,
             },
             conv.length_bytes(),
@@ -172,7 +174,7 @@ pub(super) fn declare(
         request(
             SegmentBindingRegionSelector::Value {
                 role: ResolvedValueRole::Input,
-                ordinal: 9,
+                ordinal: ports.delta_state,
                 component: None,
             },
             delta.length_bytes(),

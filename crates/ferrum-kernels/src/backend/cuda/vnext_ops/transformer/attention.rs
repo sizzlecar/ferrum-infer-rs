@@ -2489,7 +2489,7 @@ fn encode_attention(
     if let Some(declaration) = segment_declaration.filter(|_| !candidate) {
         *declaration = segment_bindings::declare(
             &invocation,
-            precision.activation(),
+            precision,
             segment_validations.unwrap_or_default(),
         )?;
     }
