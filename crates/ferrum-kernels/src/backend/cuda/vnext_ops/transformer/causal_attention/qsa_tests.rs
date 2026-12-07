@@ -31,12 +31,27 @@ fn qsa_admits_only_complete_history_within_the_indexer_budget() {
 #[test]
 #[ignore = "requires an actual CUDA device"]
 fn qsa_bf16_prepare_uses_unit_offset_norm_and_preserves_gate_head_stride() {
+    check_qsa_prepare(None);
+}
+
+#[test]
+#[ignore = "requires an actual CUDA device"]
+fn qsa_mrope_uses_time_height_width_for_qk_and_absolute_positions_for_kv() {
+    check_qsa_prepare(Some([8, -2, 4]));
+}
+
+fn check_qsa_prepare(axis_offsets: Option<[i32; 3]>) {
     let device = cudarc::driver::CudaContext::new(0).unwrap();
     let stream = device.default_stream();
     let module = device
         .load_module(Ptx::from_src(crate::ptx::VNEXT_CAUSAL_ATTENTION))
         .unwrap();
-    let f = module.load_function("vnext_causal_prepare_bf16").unwrap();
+    let symbol = if axis_offsets.is_some() {
+        "vnext_causal_prepare_mrope_bf16"
+    } else {
+        "vnext_causal_prepare_bf16"
+    };
+    let f = module.load_function(symbol).unwrap();
     let shape = CausalAttentionShape::from_attributes_for(
         &attributes(8, 8),
         CausalAttentionSemantics::QsaWithinBudget,
@@ -71,7 +86,8 @@ fn qsa_bf16_prepare_uses_unit_offset_norm_and_preserves_gate_head_stride() {
         &[1, position as i32, 1, position as i32 + 1, 0],
         -1,
     );
-    launch_prepare(
+    let offsets = Guarded::new(&stream, &axis_offsets.unwrap_or_default(), i32::MIN);
+    launch_prepare_with_rope(
         &stream,
         &f,
         qg.pointer(&stream),
@@ -86,6 +102,11 @@ fn qsa_bf16_prepare_uses_unit_offset_norm_and_preserves_gate_head_stride() {
         shape.cuda_shape().unwrap(),
         0,
         None,
+        axis_offsets.map(|_| RotarySource::ThreeAxis {
+            offsets: offsets.pointer(&stream),
+            height: 2,
+            width: 1,
+        }),
     )
     .unwrap();
     let actual_q = queries.read(&stream);
@@ -102,7 +123,14 @@ fn qsa_bf16_prepare_uses_unit_offset_norm_and_preserves_gate_head_stride() {
         let mut out = norm.clone();
         let half = (shape.rope_dim / 2) as usize;
         for i in 0..half {
-            let angle = position as f64
+            // Hugging Face replaces frequency indices 1, 4 for H and 2 for W.
+            let axis = match i {
+                1 | 4 => 1,
+                2 => 2,
+                _ => 0,
+            };
+            let rotary_position = position as i32 + axis_offsets.unwrap_or_default()[axis];
+            let angle = f64::from(rotary_position)
                 * (shape.rope_theta as f64).powf(-2.0 * i as f64 / shape.rope_dim as f64);
             let (s, c) = angle.sin_cos();
             let (s, c) = (bf16::from_f64(s).to_f64(), bf16::from_f64(c).to_f64());

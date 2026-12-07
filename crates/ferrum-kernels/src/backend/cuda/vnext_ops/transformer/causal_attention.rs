@@ -162,6 +162,8 @@ enum CausalAttentionSemantics {
     Standard,
     QsaWithinBudget,
     QsaIndexed,
+    QsaWithinBudgetMrope,
+    QsaIndexedMrope,
     ExplicitRope,
     StandardInt8,
     Gemma4,
@@ -169,11 +171,19 @@ enum CausalAttentionSemantics {
 
 impl CausalAttentionSemantics {
     const fn is_qsa(self) -> bool {
-        matches!(self, Self::QsaWithinBudget | Self::QsaIndexed)
+        matches!(self, Self::QsaWithinBudget | Self::QsaIndexed) || self.is_mrope()
+    }
+
+    const fn is_mrope(self) -> bool {
+        matches!(self, Self::QsaWithinBudgetMrope | Self::QsaIndexedMrope)
+    }
+
+    const fn is_indexed(self) -> bool {
+        matches!(self, Self::QsaIndexed | Self::QsaIndexedMrope)
     }
 
     const fn uses_sequence_local_attention(self) -> bool {
-        matches!(self, Self::ExplicitRope | Self::QsaIndexed)
+        matches!(self, Self::ExplicitRope | Self::QsaIndexed) || self.is_mrope()
     }
 
     const fn provider_id(self) -> &'static str {
@@ -181,6 +191,8 @@ impl CausalAttentionSemantics {
             Self::Standard => PROVIDER_ID,
             Self::QsaWithinBudget => "provider.cuda.qsa.within_budget.bf16",
             Self::QsaIndexed => "provider.cuda.qsa.indexed.bf16",
+            Self::QsaWithinBudgetMrope => "provider.cuda.qsa.within_budget.mrope.bf16",
+            Self::QsaIndexedMrope => "provider.cuda.qsa.indexed.mrope.bf16",
             Self::ExplicitRope => "provider.cuda.causal_paged_attention.explicit-rope.f16",
             Self::StandardInt8 => "provider.cuda.causal_paged_attention.f16.int8-kv",
             Self::Gemma4 => GEMMA4_PROVIDER_ID,
@@ -192,6 +204,8 @@ impl CausalAttentionSemantics {
             Self::Standard => ESTIMATOR_ID,
             Self::QsaWithinBudget => "resource-estimator.cuda.qsa.within_budget.bf16",
             Self::QsaIndexed => "resource-estimator.cuda.qsa.indexed.bf16",
+            Self::QsaWithinBudgetMrope => "resource-estimator.cuda.qsa.within_budget.mrope.bf16",
+            Self::QsaIndexedMrope => "resource-estimator.cuda.qsa.indexed.mrope.bf16",
             Self::ExplicitRope => {
                 "resource-estimator.cuda.causal_paged_attention.explicit-rope.f16"
             }
@@ -205,6 +219,8 @@ impl CausalAttentionSemantics {
             Self::Standard => 9,
             Self::QsaWithinBudget => 8,
             Self::QsaIndexed => 9,
+            Self::QsaWithinBudgetMrope => 9,
+            Self::QsaIndexedMrope => 10,
             Self::ExplicitRope => 11,
             Self::StandardInt8 => 10,
             Self::Gemma4 => 10,
@@ -244,6 +260,8 @@ impl CausalAttentionSemantics {
             Self::Standard => b"standard-causal-attention-v2",
             Self::QsaWithinBudget => b"qsa-within-budget-bf16-v1",
             Self::QsaIndexed => b"qsa-indexed-bf16-v1",
+            Self::QsaWithinBudgetMrope => b"qsa-within-budget-mrope-bf16-v1",
+            Self::QsaIndexedMrope => b"qsa-indexed-mrope-bf16-v1",
             Self::ExplicitRope => b"explicit-table-half-split-causal-attention-f16-v1",
             Self::StandardInt8 => b"standard-causal-attention-int8-f32-scales-v1",
             Self::Gemma4 => b"gemma4-causal-attention-v1",
@@ -314,6 +332,33 @@ impl CudaCausalPagedAttentionProvider {
             &ferrum_runtime::qsa_indexed_bf16_contract().map_err(contract_error)?,
             ferrum_runtime::QSA_INDEXED_BF16_CAPABILITY_ID,
             CausalAttentionSemantics::QsaIndexed,
+            CausalPrecision::Bf16,
+            ProjectionWeightSupport::DenseBf16,
+        )
+    }
+
+    pub(in crate::backend::cuda::vnext_ops) fn new_qsa_mrope_bf16(
+        runtime: &CudaDeviceRuntime,
+        indexed: bool,
+    ) -> Result<Self, CudaDeviceRuntimeError> {
+        use ferrum_runtime::QsaMropeOp;
+        let (op, semantics) = if indexed {
+            (
+                QsaMropeOp::Indexed,
+                CausalAttentionSemantics::QsaIndexedMrope,
+            )
+        } else {
+            (
+                QsaMropeOp::WithinBudget,
+                CausalAttentionSemantics::QsaWithinBudgetMrope,
+            )
+        };
+        Self::new_for_contract_and_weights(
+            runtime,
+            AttentionExecutionPolicy::Portable,
+            &op.contract().map_err(contract_error)?,
+            op.capability_id(),
+            semantics,
             CausalPrecision::Bf16,
             ProjectionWeightSupport::DenseBf16,
         )
@@ -594,6 +639,8 @@ impl CudaCausalPagedAttentionProvider {
                         | CausalAttentionSemantics::ExplicitRope
                         | CausalAttentionSemantics::QsaWithinBudget
                         | CausalAttentionSemantics::QsaIndexed
+                        | CausalAttentionSemantics::QsaWithinBudgetMrope
+                        | CausalAttentionSemantics::QsaIndexedMrope
                 )
                 || rounded_gguf
                 || q8act
@@ -1025,6 +1072,8 @@ impl CudaCausalPagedAttentionProvider {
                 &attention_module,
                 if semantics.int8_kv() {
                     "vnext_causal_prepare_int8_kv"
+                } else if semantics.is_mrope() {
+                    "vnext_causal_prepare_mrope_bf16"
                 } else if precision == CausalPrecision::Bf16 {
                     "vnext_causal_prepare_bf16"
                 } else {
@@ -1058,7 +1107,7 @@ impl CudaCausalPagedAttentionProvider {
                 &attention_module,
                 if semantics.int8_kv() {
                     "vnext_causal_attention_int8_kv"
-                } else if semantics == CausalAttentionSemantics::QsaIndexed {
+                } else if semantics.is_indexed() {
                     "vnext_qsa_indexed_attention_bf16"
                 } else if precision == CausalPrecision::Bf16 {
                     "vnext_causal_attention_bf16"
@@ -2092,6 +2141,8 @@ impl CausalAttentionShape {
             CausalAttentionSemantics::Standard
             | CausalAttentionSemantics::QsaWithinBudget
             | CausalAttentionSemantics::QsaIndexed
+            | CausalAttentionSemantics::QsaWithinBudgetMrope
+            | CausalAttentionSemantics::QsaIndexedMrope
             | CausalAttentionSemantics::StandardInt8
             | CausalAttentionSemantics::ExplicitRope => (
                 rope_dim,
@@ -2115,7 +2166,7 @@ impl CausalAttentionShape {
         let mxfp8 = semantics.is_qsa() && super::mxfp8::requested(attributes)?;
         let shape = Self {
             qsa: semantics.is_qsa(),
-            group_mask: (semantics == CausalAttentionSemantics::QsaIndexed)
+            group_mask: (semantics.is_indexed())
                 .then(|| QsaGroupMask::from_attributes(attributes))
                 .transpose()?,
             mxfp8,
@@ -2135,6 +2186,8 @@ impl CausalAttentionShape {
                 CausalAttentionSemantics::Standard
                 | CausalAttentionSemantics::QsaWithinBudget
                 | CausalAttentionSemantics::QsaIndexed
+                | CausalAttentionSemantics::QsaWithinBudgetMrope
+                | CausalAttentionSemantics::QsaIndexedMrope
                 | CausalAttentionSemantics::StandardInt8
                 | CausalAttentionSemantics::ExplicitRope => rope_dim / 2,
                 CausalAttentionSemantics::Gemma4 => head_dim / 2,
@@ -2197,6 +2250,8 @@ impl CausalAttentionShape {
             CausalAttentionSemantics::Standard
             | CausalAttentionSemantics::QsaWithinBudget
             | CausalAttentionSemantics::QsaIndexed
+            | CausalAttentionSemantics::QsaWithinBudgetMrope
+            | CausalAttentionSemantics::QsaIndexedMrope
             | CausalAttentionSemantics::StandardInt8
             | CausalAttentionSemantics::ExplicitRope => MAXIMUM_STANDARD_HEAD_DIM,
             CausalAttentionSemantics::Gemma4 => MAXIMUM_HEAD_DIM,
@@ -2928,6 +2983,31 @@ const fn marlin_projection_replay_tag(weight_type: MarlinF16WeightType) -> &'sta
 }
 
 #[derive(Debug, Clone, Copy)]
+enum RotarySource<T> {
+    Tables([T; 2]),
+    ThreeAxis { offsets: T, height: i32, width: i32 },
+}
+
+impl RotarySource<usize> {
+    fn pointers(self, regions: &[CudaBufferRegion]) -> RotarySource<u64> {
+        match self {
+            Self::Tables([cos, sin]) => {
+                RotarySource::Tables([regions[cos].device_ptr(), regions[sin].device_ptr()])
+            }
+            Self::ThreeAxis {
+                offsets,
+                height,
+                width,
+            } => RotarySource::ThreeAxis {
+                offsets: regions[offsets].device_ptr(),
+                height,
+                width,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct CausalAttentionLaunch {
     input_region: usize,
     output_region: usize,
@@ -2945,7 +3025,7 @@ struct CausalAttentionLaunch {
     table_entries_i32: i32,
     replay_topology: CausalAttentionReplayTopology,
     path: CausalAttentionKernelPath,
-    rotary: Option<[usize; 2]>,
+    rotary: Option<RotarySource<usize>>,
     group_mask: Option<(usize, QsaGroupMask)>,
 }
 
@@ -3409,7 +3489,30 @@ fn encode_attention(
                 *slot = compute_regions.len();
                 compute_regions.push(region);
             }
-            Some(indices)
+            Some(RotarySource::Tables(indices))
+        } else if semantics.is_mrope() {
+            let port = semantics.input_count() - 1;
+            let packed_offsets =
+                super::token_binding_is_packed(&invocation, ResolvedValueRole::Input, port)?;
+            let offsets = compute_regions.len();
+            compute_regions.push(contiguous_token_region(
+                participant,
+                binding(participant.bindings(), ResolvedValueRole::Input, port)?,
+                ElementType::I32,
+                if packed_offsets {
+                    packed_range.start
+                } else {
+                    source.start
+                },
+                tokens,
+            )?);
+            let pairs =
+                |name| checked_i32(unsigned_attribute(participant.attributes(), name)?, name);
+            Some(RotarySource::ThreeAxis {
+                offsets,
+                height: pairs("mrope_height_pairs")?,
+                width: pairs("mrope_width_pairs")?,
+            })
         } else {
             None
         };
@@ -4540,9 +4643,7 @@ fn enqueue_packed_attention(
                 cuda,
                 i32::from(launch.path.uses_vllm_layout()),
                 None,
-                launch
-                    .rotary
-                    .map(|[cos, sin]| [regions[cos].device_ptr(), regions[sin].device_ptr()]),
+                launch.rotary.map(|table| table.pointers(regions)),
             )?;
             launch_selected_attention(
                 stream,
@@ -4741,9 +4842,7 @@ fn enqueue_attention(
         cuda,
         i32::from(launch.path.uses_vllm_layout()),
         None,
-        launch
-            .rotary
-            .map(|[cos, sin]| [regions[cos].device_ptr(), regions[sin].device_ptr()]),
+        launch.rotary.map(|table| table.pointers(regions)),
     )?;
     launch_selected_attention(
         stream,
@@ -5172,7 +5271,7 @@ fn launch_prepare_with_rope(
     shape: CudaCausalAttentionShape,
     kv_layout: i32,
     packed: Option<PackedPrepareLaunch>,
-    rotary: Option<[u64; 2]>,
+    rotary: Option<RotarySource<u64>>,
 ) -> Result<(), CudaDeviceRuntimeError> {
     let page_elements = checked_i32_runtime(
         VNEXT_KV_PAGE_BYTES
@@ -5222,11 +5321,22 @@ fn launch_prepare_with_rope(
     builder.arg(&shape.value_rms_norm);
     let binding_slot_bytes = packed.map_or(0, |packed| packed.binding_slot_bytes);
     builder.arg(&binding_slot_bytes);
-    let [explicit_cos, explicit_sin] = rotary.unwrap_or([0, 0]);
+    let ([explicit_cos, explicit_sin], offsets, height_pairs, width_pairs) = match rotary {
+        Some(RotarySource::Tables(tables)) => (tables, 0, 0, 0),
+        Some(RotarySource::ThreeAxis {
+            offsets,
+            height,
+            width,
+        }) => ([0, 0], offsets, height, width),
+        None => ([0, 0], 0, 0, 0),
+    };
     if !shape.int8_kv {
         builder.arg(&explicit_cos);
         builder.arg(&explicit_sin);
         builder.arg(&shape.qsa);
+        if matches!(rotary, Some(RotarySource::ThreeAxis { .. })) {
+            builder.arg(&offsets).arg(&height_pairs).arg(&width_pairs);
+        }
     }
     let token_grid = packed.map_or(launch.tokens, |packed| packed.token_grid);
     let participant_grid = packed.map_or(1, |packed| packed.participant_grid);
@@ -6014,6 +6124,14 @@ fn validate_signature(
             (value(9)?, vec![*tokens, shape.rope_dim / 2]),
             (value(10)?, vec![*tokens, shape.rope_dim / 2]),
         ]);
+    }
+    if semantics.is_mrope() {
+        let offsets = value(semantics.input_count() - 1)?;
+        if !super::typed_contiguous(offsets, ElementType::I32)
+            || offsets.tensor().dimensions() != [*tokens, 3]
+        {
+            return Err("QSA M-RoPE requires three signed position offsets per token".into());
+        }
     }
     if let Some(mask) = shape.group_mask {
         let bits = value(8)?;
