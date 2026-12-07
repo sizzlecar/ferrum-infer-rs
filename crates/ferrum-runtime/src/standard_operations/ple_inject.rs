@@ -17,6 +17,8 @@ pub fn ple_inject_bf16_contract() -> Result<StandardOperationContract, VNextErro
     };
     let mut resources = no_auxiliary_resources();
     resources.scratch = ResourcePresenceRequirement::Required;
+    // Providers can bind sequence-owned convolution history through a replay slot.
+    resources.binding = ResourcePresenceRequirement::Optional;
     let version = ContractVersion::new(1, 0);
     let descriptor = OperationDescriptor {
         id: OperationId::new(PLE_INJECT_BF16_OPERATION_ID)?,
