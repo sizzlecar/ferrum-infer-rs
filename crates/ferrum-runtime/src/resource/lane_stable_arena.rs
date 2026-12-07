@@ -137,6 +137,7 @@ impl LaneStableArenaSlot {
 }
 
 pub(super) trait LaneStableArenaLane: Send + Sync {
+    fn can_reclaim_unpinned_slot_without_trim(&self) -> Result<bool, VNextError>;
     fn try_trim_reusable_executables(&self) -> Result<bool, VNextError>;
 }
 
@@ -144,6 +145,10 @@ impl<R> LaneStableArenaLane for ExecutionLane<R>
 where
     R: DeviceRuntime,
 {
+    fn can_reclaim_unpinned_slot_without_trim(&self) -> Result<bool, VNextError> {
+        ExecutionLane::can_reclaim_unpinned_slot_without_trim(self)
+    }
+
     fn try_trim_reusable_executables(&self) -> Result<bool, VNextError> {
         self.trim_reusable_executables_if_quiescent()
     }
@@ -155,6 +160,7 @@ pub(super) struct LaneStableArenaEntry {
 }
 
 pub(super) struct LaneStableArenaEvictionCandidate {
+    pub(super) had_external_address_pins: bool,
     pub(super) key: LaneStableArenaKey,
     pub(super) slot_id: u64,
     pub(super) last_used: u64,

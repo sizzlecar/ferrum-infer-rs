@@ -1764,6 +1764,7 @@ where
                         .values()
                         .filter(|slot| !slot.in_use)
                         .map(move |slot| LaneStableArenaEvictionCandidate {
+                            had_external_address_pins: slot.has_external_address_pins(),
                             key: key.clone(),
                             slot_id: slot.slot_id,
                             last_used: slot.last_used,
@@ -1774,49 +1775,58 @@ where
         };
         candidates.sort_by_key(|candidate| candidate.last_used);
 
-        for candidate in candidates {
-            if !candidate.lane.try_trim_reusable_executables()? {
-                continue;
+        // A captured address holds an external segment lease. Reclaim an idle
+        // slot with no such owner before invalidating an entire lane of graphs.
+        for candidate in &candidates {
+            if !candidate.had_external_address_pins
+                && candidate.lane.can_reclaim_unpinned_slot_without_trim()?
+                && self.try_remove_idle_unpinned_slot(candidate)?
+            {
+                return Ok(true);
             }
-            let victim = {
-                let mut arenas = self
-                    .lane_stable_arenas
-                    .lock()
-                    .map_err(|_| invalid_resource("lane-stable arena registry is poisoned"))?;
-                if arenas.poisoned {
-                    return Err(invalid_resource(
-                        "lane-stable arena registry is fail-closed",
-                    ));
-                }
-                let removable = arenas
-                    .entries
-                    .get(&candidate.key)
-                    .and_then(|entry| entry.slots.get(&candidate.slot_id))
-                    .is_some_and(|slot| !slot.in_use && !slot.has_external_address_pins());
-                if !removable {
-                    None
-                } else {
-                    let (victim, remove_entry) = {
-                        let entry = arenas.entries.get_mut(&candidate.key).ok_or_else(|| {
-                            invalid_resource("lane-stable arena eviction lost its entry")
-                        })?;
-                        let victim = entry.slots.remove(&candidate.slot_id).ok_or_else(|| {
-                            invalid_resource("lane-stable arena eviction lost its idle slot")
-                        })?;
-                        (victim, entry.slots.is_empty())
-                    };
-                    if remove_entry {
-                        arenas.entries.remove(&candidate.key);
-                    }
-                    Some(victim)
-                }
-            };
-            if let Some(victim) = victim {
-                drop(victim);
+        }
+        for candidate in &candidates {
+            if candidate.lane.try_trim_reusable_executables()?
+                && self.try_remove_idle_unpinned_slot(candidate)?
+            {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    fn try_remove_idle_unpinned_slot(
+        &self,
+        candidate: &LaneStableArenaEvictionCandidate,
+    ) -> Result<bool, VNextError> {
+        let victim = {
+            let mut arenas = self
+                .lane_stable_arenas
+                .lock()
+                .map_err(|_| invalid_resource("lane-stable arena registry is poisoned"))?;
+            if arenas.poisoned {
+                return Err(invalid_resource(
+                    "lane-stable arena registry is fail-closed",
+                ));
+            }
+            let Some(entry) = arenas.entries.get_mut(&candidate.key) else {
+                return Ok(false);
+            };
+            if !entry
+                .slots
+                .get(&candidate.slot_id)
+                .is_some_and(|slot| !slot.in_use && !slot.has_external_address_pins())
+            {
+                return Ok(false);
+            }
+            let victim = entry.slots.remove(&candidate.slot_id);
+            if entry.slots.is_empty() {
+                arenas.entries.remove(&candidate.key);
+            }
+            victim
+        };
+        // Dropping the backing may enter the pool; release it outside the arena lock.
+        Ok(victim.is_some())
     }
 
     pub(in crate::resource) fn prepare_initial_sequence_claim(

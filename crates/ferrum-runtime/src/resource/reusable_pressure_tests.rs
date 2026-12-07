@@ -27,8 +27,9 @@ fn reusable_preparation_preserves_plan_catalog_lifetime() {
 }
 
 #[test]
-fn idle_lane_slot_reclaim_trims_on_demand_resident_catalog_and_advances_epoch() {
-    let (harness, lane) = idle_reusable_step_slot_harness();
+fn unpinned_idle_lane_slot_reclaim_preserves_on_demand_catalog_and_epoch() {
+    let (harness, lane, mut pins) = idle_reusable_step_slots_with_pins(2);
+    drop(pins.pop().unwrap());
     harness
         .runtime
         .set_reusable_catalog_lifetime(ReusableExecutionCatalogLifetime::OnDemandBounded);
@@ -40,8 +41,8 @@ fn idle_lane_slot_reclaim_trims_on_demand_resident_catalog_and_advances_epoch() 
         .dynamic_pools
         .try_reclaim_one_idle_lane_slot()
         .unwrap());
-    assert_eq!(harness.runtime.reusable_trim_calls(), 1);
-    assert_eq!(lane.reusable_execution_epoch(), epoch_before + 1);
+    assert_eq!(harness.runtime.reusable_trim_calls(), 0);
+    assert_eq!(lane.reusable_execution_epoch(), epoch_before);
     let status = harness.root.maintenance_controller.status().unwrap();
     assert_eq!(
         status.pools()[0]
@@ -49,12 +50,13 @@ fn idle_lane_slot_reclaim_trims_on_demand_resident_catalog_and_advances_epoch() 
             .lane_stable()
             .total()
             .claim_count(),
-        0
+        1
     );
 
-    // An empty second trim cannot invalidate another generation of programs.
+    // The unrelated resident program is still present for a later explicit trim.
     assert!(lane.trim_reusable_executables_if_quiescent().unwrap());
     assert_eq!(lane.reusable_execution_epoch(), epoch_before + 1);
+    drop(pins);
     drop(lane);
     close_dynamic_test_root(harness.root);
 }
@@ -94,7 +96,7 @@ fn on_demand_trim_cannot_reclaim_externally_retained_addresses() {
 
 #[test]
 fn failed_on_demand_trim_closes_lane_without_reclaim_or_epoch_change() {
-    let (harness, lane) = idle_reusable_step_slot_harness();
+    let (harness, lane, external_pin) = idle_reusable_step_slot_harness_with_pin();
     harness
         .runtime
         .set_reusable_catalog_lifetime(ReusableExecutionCatalogLifetime::OnDemandBounded);
@@ -121,6 +123,7 @@ fn failed_on_demand_trim_closes_lane_without_reclaim_or_epoch_change() {
     assert!(lane.trim_reusable_executables_if_quiescent().is_err());
     assert_eq!(harness.runtime.reusable_trim_calls(), 1);
 
+    drop(external_pin);
     drop(lane);
     close_dynamic_test_root(harness.root);
 }
