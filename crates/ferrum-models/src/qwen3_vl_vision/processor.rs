@@ -82,8 +82,10 @@ impl RgbMetadata {
             p.size.longest_edge = maximum;
         }
         ensure!(
-            p.processor_class == "Qwen3VLProcessor"
-                && p.data_format == "channels_first"
+            matches!(
+                p.processor_class.as_str(),
+                "Qwen3VLProcessor" | "Qwen4VLProcessor"
+            ) && p.data_format == "channels_first"
                 && p.do_convert_rgb
                 && p.do_normalize
                 && p.do_rescale
