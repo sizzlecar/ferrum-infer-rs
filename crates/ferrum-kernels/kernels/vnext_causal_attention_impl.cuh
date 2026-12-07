@@ -403,7 +403,8 @@ __device__ __forceinline__ void vnext_prepare_rows(
   }
   sum_squares = warp_reduce_sum(sum_squares);
   const float norm_scale = rsqrtf(sum_squares / (float)head_dim + epsilon);
-  // The offset tensor has already been sliced to this participant's rows.
+  // Packed offsets follow packed Q/K rows. For a participant-local launch
+  // packed_token is the local token and the offset pointer is already sliced.
   // M-RoPE affects the Q/K phase only: physical KV writes use absolute_position.
   const auto rotary_position = [&](int pair) -> float {
     if constexpr (ThreeAxis) {
@@ -412,7 +413,7 @@ __device__ __forceinline__ void vnext_prepare_rows(
       const bool spatial = (lane_axis == 1 && slot < height_pairs) ||
                            (lane_axis == 2 && slot < width_pairs);
       const int axis = spatial ? lane_axis : 0;
-      return float((long long)absolute_position + axis_offsets[(long long)token * 3 + axis]);
+      return float((long long)absolute_position + axis_offsets[(long long)packed_token * 3 + axis]);
     }
     return float(absolute_position);
   };

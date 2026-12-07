@@ -1373,7 +1373,9 @@ impl OperationProvider<CudaDeviceRuntime> for CudaCausalPagedAttentionProvider {
         &self,
         request: ReusableExecutionTopologyRequest<'_>,
     ) -> Result<ReusableExecutionTopology, VNextError> {
-        if self.semantics.uses_sequence_local_attention() {
+        if self.semantics.uses_sequence_local_attention()
+            && self.semantics != CausalAttentionSemantics::QsaWithinBudgetMrope
+        {
             return Ok(ReusableExecutionTopology::EagerBoundary);
         }
         let mut values = (0..self.semantics.input_count())
@@ -1943,11 +1945,41 @@ fn reusable_attention_topology(
         return Err("CUDA causal topology has no participant token ranges".to_owned());
     }
 
+    if semantics == CausalAttentionSemantics::QsaWithinBudgetMrope {
+        // Reuse only the stable, shared offsets owner. Local slices move with
+        // the request's source position and must be rebound on each step.
+        let shared = |role, port| {
+            request
+                .binding_uses_packed_batch_coordinates(role, port)
+                .map_err(|e| e.to_string())
+        };
+        if ranges.len() < 2
+            || !shared(ResolvedValueRole::Input, 0)?
+            || !shared(ResolvedValueRole::Output, 0)?
+            || !shared(ResolvedValueRole::Input, semantics.input_count() - 1)?
+        {
+            return Ok(ReusableExecutionTopology::EagerBoundary);
+        }
+        for range in ranges {
+            if !CausalAttentionKernelPath::select(
+                attention_policy,
+                shape,
+                range.immediate_tokens(),
+                range.source_token_range().end,
+            )?
+            .supports_packed_portable()
+            {
+                return Ok(ReusableExecutionTopology::EagerBoundary);
+            }
+        }
+    }
+
     if matches!(
         grouping,
         CausalDecodeAttentionGrouping::FixedCapacity
             | CausalDecodeAttentionGrouping::FixedExecutionCapacity
-    ) && cfg!(feature = "cuda-indexed-causal-attention")
+    ) && !semantics.uses_sequence_local_attention()
+        && cfg!(feature = "cuda-indexed-causal-attention")
         && !shape.int8_kv
         && request
             .binding_uses_packed_batch_coordinates(ResolvedValueRole::Input, 0)
@@ -3059,6 +3091,8 @@ struct CausalAttentionLaunch {
 
 #[derive(Debug, Clone, Copy)]
 struct PackedCausalAttentionLaunch {
+    parallel_attention: bool,
+    shared_rotary: Option<RotarySource<usize>>,
     input_region: usize,
     output_region: usize,
     tokens: u64,
@@ -3096,10 +3130,9 @@ fn packed_fallback_launch(
     launches: &[CausalAttentionLaunch],
     binding_layout: BindingLayout,
 ) -> Result<Option<PackedFallbackLaunch>, String> {
-    if launches
-        .iter()
-        .any(|launch| launch.rotary.is_some() || launch.group_mask.is_some())
-    {
+    if launches.iter().any(|launch| {
+        matches!(launch.rotary, Some(RotarySource::Tables(_))) || launch.group_mask.is_some()
+    }) {
         return Ok(None);
     }
     packed_fallback_geometry(launches, binding_layout)
@@ -3340,7 +3373,7 @@ fn encode_attention(
         && token_ranges
             .iter()
             .all(|range| range.immediate_tokens() == 1);
-    let packed =
+    let mut packed =
         if input_packed && output_packed && (invocation.participants().len() > 1 || fixed_decode) {
             let input_region = compute_regions.len();
             compute_regions.push(super::shared_token_region(
@@ -3358,7 +3391,33 @@ fn encode_attention(
                 precision.hidden(),
                 total_tokens,
             )?);
+            let shared_rotary = if semantics == CausalAttentionSemantics::QsaWithinBudgetMrope
+                && super::token_binding_is_packed(
+                    &invocation,
+                    ResolvedValueRole::Input,
+                    semantics.input_count() - 1,
+                )? {
+                let offsets = compute_regions.len();
+                compute_regions.push(super::shared_token_region(
+                    &invocation,
+                    ResolvedValueRole::Input,
+                    semantics.input_count() - 1,
+                    ElementType::I32,
+                    total_tokens,
+                )?);
+                let attrs = invocation.participants()[0].attributes();
+                let pairs = |name| checked_i32(unsigned_attribute(attrs, name)?, name);
+                Some(RotarySource::ThreeAxis {
+                    offsets,
+                    height: pairs("mrope_height_pairs")?,
+                    width: pairs("mrope_width_pairs")?,
+                })
+            } else {
+                None
+            };
             Some(PackedCausalAttentionLaunch {
+                parallel_attention: true,
+                shared_rotary,
                 input_region,
                 output_region,
                 tokens: total_tokens,
@@ -3438,7 +3497,10 @@ fn encode_attention(
             )?,
             shape.kv_element_type_for(precision),
         )?;
-        if packed_decode_prepare_gate || semantics == CausalAttentionSemantics::ExplicitRope {
+        if packed_decode_prepare_gate
+            || semantics == CausalAttentionSemantics::ExplicitRope
+            || semantics.is_mrope()
+        {
             independent_sequence_kv &= state_is_sequence_owned(participant, state);
         }
         let scale_pages = scale_state_regions(participant, shape, source.end)?;
@@ -3801,6 +3863,9 @@ fn encode_attention(
         .filter(|path| launches.iter().all(|launch| launch.path == *path))
         .map(CausalAttentionKernelPath::operation)
         .unwrap_or(COMPUTE_MIXED_OPERATION);
+    if let Some(packed) = &mut packed {
+        packed.parallel_attention = !semantics.is_mrope() || independent_sequence_kv;
+    }
     let packed_enabled = packed.is_some();
     let batch_decode = if semantics.uses_sequence_local_attention() {
         None
@@ -3850,6 +3915,22 @@ fn encode_attention(
         batch.dispatch_count(&launches, shape.output_gate, shape.post_attention_norm)
     } else if let Some(batch) = &explicit_decode {
         batch.dispatch_count(shape.output_gate, shape.post_attention_norm)
+    } else if semantics == CausalAttentionSemantics::QsaWithinBudgetMrope
+        && packed_enabled
+        && independent_sequence_kv
+        && packed_fallback_launch(&launches, binding_layout)?.is_some()
+    {
+        physical_dispatch_count(
+            launches.iter().map(|l| l.path),
+            shape.output_gate,
+            shape.post_attention_norm,
+            true,
+            None,
+        ) + if packed.and_then(|p| p.shared_rotary).is_none() {
+            launches.len() as u64 - 1
+        } else {
+            0
+        }
     } else if semantics.uses_sequence_local_attention() {
         sequence_local_dispatch_count(
             launches.iter().map(|l| l.path),
@@ -3917,7 +3998,13 @@ fn encode_attention(
     let q8_replay_bytes = q8act.as_ref().map(|plan| plan.replay_bytes()).transpose()?;
     let replay_key = (!shape.int8_kv || has_compiled_program_slot)
         .then_some(())
-        .filter(|_| !semantics.uses_sequence_local_attention())
+        .filter(|_| {
+            !semantics.uses_sequence_local_attention()
+                || (semantics == CausalAttentionSemantics::QsaWithinBudgetMrope
+                    && independent_sequence_kv
+                    && packed.and_then(|p| p.shared_rotary).is_some()
+                    && launches.iter().all(|l| l.path.supports_packed_portable()))
+        })
         .filter(|_| {
             launches
                 .iter()
@@ -3997,6 +4084,18 @@ fn encode_attention(
             );
             if let Some(batch) = &batch_decode {
                 replay_key = batch.bind_replay(replay_key);
+            }
+            if let Some(RotarySource::ThreeAxis {
+                offsets,
+                height,
+                width,
+            }) = packed.and_then(|p| p.shared_rotary)
+            {
+                replay_key = replay_key
+                    .bytes(b"packed_three_axis")
+                    .u64(offsets as u64)
+                    .i32(height)
+                    .i32(width);
             }
             for launch in &launches {
                 let replay_envelope = launch.replay_topology.envelope();
@@ -4612,29 +4711,55 @@ fn enqueue_packed_attention(
         )?;
     } else if let Some(packed_fallback) = packed_fallback_launch(launches, binding_layout)
         .map_err(CudaDeviceRuntimeError::contract)?
+        .filter(|_| packed.parallel_attention)
     {
         let launch = launches[0];
         let control = binding.device_ptr();
         let page_table = control.checked_add(BINDING_CONTROL_BYTES).ok_or_else(|| {
             CudaDeviceRuntimeError::contract("packed causal attention page-table pointer overflows")
         })?;
-        launch_prepare_with_rope(
-            stream,
-            &functions.prepare,
-            query_raw,
-            key_raw,
-            value_raw,
-            regions[shared.query_norm].device_ptr(),
-            regions[shared.key_norm].device_ptr(),
-            scratch_pointer(scratch_base, layout.query)?,
-            control,
-            page_table,
-            launch,
-            cuda,
-            i32::from(packed_fallback.path.uses_vllm_layout()),
-            Some(packed_fallback.prepare_geometry()),
-            None,
-        )?;
+        if launch.rotary.is_some() && packed.shared_rotary.is_none() {
+            // Independent offset buffers are sliced for each participant. Q/K
+            // rotation remains local; the attention below still consumes one batch.
+            for &row in launches {
+                let local_control = scratch_pointer(binding.device_ptr(), row.binding_offset)?;
+                launch_prepare_with_rope(
+                    stream,
+                    &functions.prepare,
+                    scratch_pointer(scratch_base, row.packed_query_raw)?,
+                    scratch_pointer(scratch_base, row.packed_key_raw)?,
+                    scratch_pointer(scratch_base, row.packed_value_raw)?,
+                    regions[shared.query_norm].device_ptr(),
+                    regions[shared.key_norm].device_ptr(),
+                    scratch_pointer(scratch_base, row.packed_query)?,
+                    local_control,
+                    scratch_pointer(local_control, BINDING_CONTROL_BYTES)?,
+                    row,
+                    cuda,
+                    i32::from(row.path.uses_vllm_layout()),
+                    None,
+                    row.rotary.map(|r| r.pointers(regions)),
+                )?;
+            }
+        } else {
+            launch_prepare_with_rope(
+                stream,
+                &functions.prepare,
+                query_raw,
+                key_raw,
+                value_raw,
+                regions[shared.query_norm].device_ptr(),
+                regions[shared.key_norm].device_ptr(),
+                scratch_pointer(scratch_base, layout.query)?,
+                control,
+                page_table,
+                launch,
+                cuda,
+                i32::from(packed_fallback.path.uses_vllm_layout()),
+                Some(packed_fallback.prepare_geometry()),
+                packed.shared_rotary.map(|r| r.pointers(regions)),
+            )?;
+        }
         if packed_fallback.path == CausalAttentionKernelPath::QsaDecode256 {
             let maximum = launches
                 .iter()
@@ -5743,7 +5868,7 @@ fn launch_attention_scan(
     // has no cross-request dispatch overhead to amortize. Keep that latency
     // path unchanged; group Q heads only when multiple packed participants can
     // fill the wider KV-head grid and reuse each loaded K/V tile.
-    if packed.is_some() && launch.rotary.is_none() && !shape.int8_kv {
+    if packed.is_some() && !shape.int8_kv {
         if let Some(block_threads) = grouped_fallback_block_threads(shape) {
             return launch_grouped_fallback_attention(
                 stream,
