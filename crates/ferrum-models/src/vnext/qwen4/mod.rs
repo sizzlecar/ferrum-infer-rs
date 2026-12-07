@@ -2,7 +2,8 @@
 mod config;
 mod family;
 pub(super) use family::{
-    define_from_sources, family_registration, validate_semantic_config, EXTERNAL_METADATA_ID,
+    define_from_sources_with_context, family_registration, validate_semantic_config,
+    EXTERNAL_METADATA_ID,
 };
 mod edges;
 mod numerical;

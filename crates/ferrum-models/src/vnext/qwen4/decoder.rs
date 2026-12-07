@@ -128,6 +128,20 @@ impl Qwen4DecoderConfig {
             .map_err(invalid)
     }
 
+    /// Compile the text decoder for an explicitly admitted context. Long
+    /// requests retain index keys and carry a true per-query selection mask.
+    pub fn decoder(
+        &self,
+        maximum_tokens: u64,
+        moe_weights: Qwen4MoeWeights,
+    ) -> Result<Qwen4EdgeProgram> {
+        if maximum_tokens == 0 || maximum_tokens > self.maximum_sequence_tokens() {
+            return Err(invalid("decoder context exceeds Qwen4 position range"));
+        }
+        self.build_decoder(maximum_tokens, moe_weights)
+            .map_err(invalid)
+    }
+
     fn build_decoder(
         &self,
         maximum_tokens: u64,

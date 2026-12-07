@@ -50,7 +50,9 @@ impl EdgeBuilder {
         for node in &mut self.nodes {
             if matches!(
                 node.operation_id.as_str(),
-                GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID | QSA_WITHIN_BUDGET_BF16_OPERATION_ID
+                GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID
+                    | QSA_WITHIN_BUDGET_BF16_OPERATION_ID
+                    | QSA_INDEXED_BF16_OPERATION_ID
             ) {
                 node.attributes.insert(
                     AttributeId::new("projection_precision")?,

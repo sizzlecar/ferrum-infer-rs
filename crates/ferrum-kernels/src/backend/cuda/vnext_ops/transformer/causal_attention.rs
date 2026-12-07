@@ -161,16 +161,26 @@ pub(in crate::backend::cuda::vnext_ops) struct CudaCausalPagedAttentionProvider 
 enum CausalAttentionSemantics {
     Standard,
     QsaWithinBudget,
+    QsaIndexed,
     ExplicitRope,
     StandardInt8,
     Gemma4,
 }
 
 impl CausalAttentionSemantics {
+    const fn is_qsa(self) -> bool {
+        matches!(self, Self::QsaWithinBudget | Self::QsaIndexed)
+    }
+
+    const fn uses_sequence_local_attention(self) -> bool {
+        matches!(self, Self::ExplicitRope | Self::QsaIndexed)
+    }
+
     const fn provider_id(self) -> &'static str {
         match self {
             Self::Standard => PROVIDER_ID,
             Self::QsaWithinBudget => "provider.cuda.qsa.within_budget.bf16",
+            Self::QsaIndexed => "provider.cuda.qsa.indexed.bf16",
             Self::ExplicitRope => "provider.cuda.causal_paged_attention.explicit-rope.f16",
             Self::StandardInt8 => "provider.cuda.causal_paged_attention.f16.int8-kv",
             Self::Gemma4 => GEMMA4_PROVIDER_ID,
@@ -181,6 +191,7 @@ impl CausalAttentionSemantics {
         match self {
             Self::Standard => ESTIMATOR_ID,
             Self::QsaWithinBudget => "resource-estimator.cuda.qsa.within_budget.bf16",
+            Self::QsaIndexed => "resource-estimator.cuda.qsa.indexed.bf16",
             Self::ExplicitRope => {
                 "resource-estimator.cuda.causal_paged_attention.explicit-rope.f16"
             }
@@ -193,6 +204,7 @@ impl CausalAttentionSemantics {
         match self {
             Self::Standard => 9,
             Self::QsaWithinBudget => 8,
+            Self::QsaIndexed => 9,
             Self::ExplicitRope => 11,
             Self::StandardInt8 => 10,
             Self::Gemma4 => 10,
@@ -208,7 +220,7 @@ impl CausalAttentionSemantics {
     }
 
     const fn kv_port(self) -> u32 {
-        if matches!(self, Self::QsaWithinBudget) {
+        if self.is_qsa() {
             7
         } else {
             8
@@ -216,7 +228,7 @@ impl CausalAttentionSemantics {
     }
 
     const fn projection_ports(self) -> [u32; 4] {
-        if matches!(self, Self::QsaWithinBudget) {
+        if self.is_qsa() {
             [1, 2, 3, 4]
         } else {
             [2, 3, 4, 5]
@@ -231,6 +243,7 @@ impl CausalAttentionSemantics {
         match self {
             Self::Standard => b"standard-causal-attention-v2",
             Self::QsaWithinBudget => b"qsa-within-budget-bf16-v1",
+            Self::QsaIndexed => b"qsa-indexed-bf16-v1",
             Self::ExplicitRope => b"explicit-table-half-split-causal-attention-f16-v1",
             Self::StandardInt8 => b"standard-causal-attention-int8-f32-scales-v1",
             Self::Gemma4 => b"gemma4-causal-attention-v1",
@@ -287,6 +300,20 @@ impl CudaCausalPagedAttentionProvider {
             &ferrum_runtime::qsa_within_budget_bf16_contract().map_err(contract_error)?,
             ferrum_runtime::QSA_WITHIN_BUDGET_BF16_CAPABILITY_ID,
             CausalAttentionSemantics::QsaWithinBudget,
+            CausalPrecision::Bf16,
+            ProjectionWeightSupport::DenseBf16,
+        )
+    }
+
+    pub(in crate::backend::cuda::vnext_ops) fn new_qsa_indexed_bf16(
+        runtime: &CudaDeviceRuntime,
+    ) -> Result<Self, CudaDeviceRuntimeError> {
+        Self::new_for_contract_and_weights(
+            runtime,
+            AttentionExecutionPolicy::Portable,
+            &ferrum_runtime::qsa_indexed_bf16_contract().map_err(contract_error)?,
+            ferrum_runtime::QSA_INDEXED_BF16_CAPABILITY_ID,
+            CausalAttentionSemantics::QsaIndexed,
             CausalPrecision::Bf16,
             ProjectionWeightSupport::DenseBf16,
         )
@@ -566,6 +593,7 @@ impl CudaCausalPagedAttentionProvider {
                     CausalAttentionSemantics::Standard
                         | CausalAttentionSemantics::ExplicitRope
                         | CausalAttentionSemantics::QsaWithinBudget
+                        | CausalAttentionSemantics::QsaIndexed
                 )
                 || rounded_gguf
                 || q8act
@@ -703,7 +731,7 @@ impl CudaCausalPagedAttentionProvider {
                     .as_bytes(),
             );
         }
-        if semantics == CausalAttentionSemantics::QsaWithinBudget {
+        if semantics.is_qsa() {
             provider_sources.extend([
                 include_bytes!("mxfp8.rs").as_slice(),
                 crate::ptx::MXFP8_ROUND.as_bytes(),
@@ -965,7 +993,7 @@ impl CudaCausalPagedAttentionProvider {
                 CudaDeviceRuntimeError::driver("causal attention residual module", error)
             })?;
         let functions = CausalAttentionFunctions {
-            mxfp8: (semantics == CausalAttentionSemantics::QsaWithinBudget)
+            mxfp8: (semantics.is_qsa())
                 .then(|| super::mxfp8::RoundActivations::load(runtime))
                 .transpose()?,
             weight_support,
@@ -1030,6 +1058,8 @@ impl CudaCausalPagedAttentionProvider {
                 &attention_module,
                 if semantics.int8_kv() {
                     "vnext_causal_attention_int8_kv"
+                } else if semantics == CausalAttentionSemantics::QsaIndexed {
+                    "vnext_qsa_indexed_attention_bf16"
                 } else if precision == CausalPrecision::Bf16 {
                     "vnext_causal_attention_bf16"
                 } else {
@@ -1288,7 +1318,7 @@ impl OperationProvider<CudaDeviceRuntime> for CudaCausalPagedAttentionProvider {
         &self,
         request: ReusableExecutionTopologyRequest<'_>,
     ) -> Result<ReusableExecutionTopology, VNextError> {
-        if self.semantics == CausalAttentionSemantics::ExplicitRope {
+        if self.semantics.uses_sequence_local_attention() {
             return Ok(ReusableExecutionTopology::EagerBoundary);
         }
         let mut values = (0..self.semantics.input_count())
@@ -1499,9 +1529,37 @@ impl OperationProvider<CudaDeviceRuntime> for CudaCausalPagedAttentionProvider {
     }
 }
 
+/// Each U32 word selects 32 completed compression groups for one query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QsaGroupMask {
+    group_size: i32,
+    words: i32,
+}
+
+impl QsaGroupMask {
+    fn from_attributes(attributes: &BTreeMap<AttributeId, SemanticValue>) -> Result<Self, String> {
+        let ratio = unsigned_attribute(attributes, "indexer_compress_ratio")?;
+        let words = unsigned_attribute(attributes, "indexer_mask_words")?;
+        let context = unsigned_attribute(attributes, "maximum_context_tokens")?;
+        let budget = unsigned_attribute(attributes, "indexer_budget")?;
+        if ratio == 0
+            || budget < ratio
+            || budget % ratio != 0
+            || words != context.div_ceil(ratio).div_ceil(32)
+        {
+            return Err("QSA mask geometry differs from its context and group budget".into());
+        }
+        Ok(Self {
+            group_size: checked_i32(ratio, "QSA group size")?,
+            words: checked_i32(words, "QSA mask row words")?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CausalAttentionShape {
     qsa: bool,
+    group_mask: Option<QsaGroupMask>,
     mxfp8: bool,
     int8_kv: bool,
     hidden_size: u64,
@@ -2033,6 +2091,7 @@ impl CausalAttentionShape {
         ) = match semantics {
             CausalAttentionSemantics::Standard
             | CausalAttentionSemantics::QsaWithinBudget
+            | CausalAttentionSemantics::QsaIndexed
             | CausalAttentionSemantics::StandardInt8
             | CausalAttentionSemantics::ExplicitRope => (
                 rope_dim,
@@ -2053,10 +2112,12 @@ impl CausalAttentionShape {
                 true,
             ),
         };
-        let mxfp8 = semantics == CausalAttentionSemantics::QsaWithinBudget
-            && super::mxfp8::requested(attributes)?;
+        let mxfp8 = semantics.is_qsa() && super::mxfp8::requested(attributes)?;
         let shape = Self {
-            qsa: semantics == CausalAttentionSemantics::QsaWithinBudget,
+            qsa: semantics.is_qsa(),
+            group_mask: (semantics == CausalAttentionSemantics::QsaIndexed)
+                .then(|| QsaGroupMask::from_attributes(attributes))
+                .transpose()?,
             mxfp8,
             int8_kv: semantics.int8_kv(),
             hidden_size: unsigned_attribute(attributes, "hidden_size")?,
@@ -2073,6 +2134,7 @@ impl CausalAttentionShape {
             rope_pair_offset: match semantics {
                 CausalAttentionSemantics::Standard
                 | CausalAttentionSemantics::QsaWithinBudget
+                | CausalAttentionSemantics::QsaIndexed
                 | CausalAttentionSemantics::StandardInt8
                 | CausalAttentionSemantics::ExplicitRope => rope_dim / 2,
                 CausalAttentionSemantics::Gemma4 => head_dim / 2,
@@ -2092,11 +2154,13 @@ impl CausalAttentionShape {
             return Err("MXFP8 projection inputs must have widths divisible by 32".into());
         }
         if shape.qsa
-            && (shape.maximum_context_tokens > unsigned_attribute(attributes, "indexer_budget")?
+            && ((shape.group_mask.is_none()
+                && shape.maximum_context_tokens
+                    > unsigned_attribute(attributes, "indexer_budget")?)
                 || !shape.output_gate
                 || shape.rope_interleaved)
         {
-            return Err("QSA requires half-split RoPE, query gates and an admitted context within its indexer budget".into());
+            return Err("QSA requires half-split RoPE, query gates and a group mask for contexts above the indexer budget".into());
         }
         if !bool_attribute(attributes, "causal")? {
             return Err("causal attention requires causal=true".to_owned());
@@ -2132,6 +2196,7 @@ impl CausalAttentionShape {
         let maximum_head_dim = match semantics {
             CausalAttentionSemantics::Standard
             | CausalAttentionSemantics::QsaWithinBudget
+            | CausalAttentionSemantics::QsaIndexed
             | CausalAttentionSemantics::StandardInt8
             | CausalAttentionSemantics::ExplicitRope => MAXIMUM_STANDARD_HEAD_DIM,
             CausalAttentionSemantics::Gemma4 => MAXIMUM_HEAD_DIM,
@@ -2881,6 +2946,7 @@ struct CausalAttentionLaunch {
     replay_topology: CausalAttentionReplayTopology,
     path: CausalAttentionKernelPath,
     rotary: Option<[usize; 2]>,
+    group_mask: Option<(usize, QsaGroupMask)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2922,7 +2988,10 @@ fn packed_fallback_launch(
     launches: &[CausalAttentionLaunch],
     binding_layout: BindingLayout,
 ) -> Result<Option<PackedFallbackLaunch>, String> {
-    if launches.iter().any(|launch| launch.rotary.is_some()) {
+    if launches
+        .iter()
+        .any(|launch| launch.rotary.is_some() || launch.group_mask.is_some())
+    {
         return Ok(None);
     }
     packed_fallback_geometry(launches, binding_layout)
@@ -3157,7 +3226,7 @@ fn encode_attention(
         decode_attention_grouping,
         CausalDecodeAttentionGrouping::FixedCapacity
             | CausalDecodeAttentionGrouping::FixedExecutionCapacity
-    ) && semantics != CausalAttentionSemantics::ExplicitRope
+    ) && !semantics.uses_sequence_local_attention()
         && !shape.int8_kv
         && token_ranges
             .iter()
@@ -3344,7 +3413,27 @@ fn encode_attention(
         } else {
             None
         };
+        let group_mask = if let Some(mask) = shape.group_mask {
+            let packed = super::token_binding_is_packed(&invocation, ResolvedValueRole::Input, 8)?;
+            let region = contiguous_token_region(
+                participant,
+                binding(participant.bindings(), ResolvedValueRole::Input, 8)?,
+                ElementType::U32,
+                if packed {
+                    packed_range.start
+                } else {
+                    source.start
+                },
+                tokens,
+            )?;
+            let index = compute_regions.len();
+            compute_regions.push(region);
+            Some((index, mask))
+        } else {
+            None
+        };
         launches.push(CausalAttentionLaunch {
+            group_mask,
             input_region,
             output_region,
             binding_offset,
@@ -3573,7 +3662,7 @@ fn encode_attention(
         .map(CausalAttentionKernelPath::operation)
         .unwrap_or(COMPUTE_MIXED_OPERATION);
     let packed_enabled = packed.is_some();
-    let batch_decode = if semantics == CausalAttentionSemantics::ExplicitRope {
+    let batch_decode = if semantics.uses_sequence_local_attention() {
         None
     } else {
         batch_decode::PreparedBatchDecode::for_launches(
@@ -3621,7 +3710,7 @@ fn encode_attention(
         batch.dispatch_count(&launches, shape.output_gate, shape.post_attention_norm)
     } else if let Some(batch) = &explicit_decode {
         batch.dispatch_count(shape.output_gate, shape.post_attention_norm)
-    } else if semantics == CausalAttentionSemantics::ExplicitRope {
+    } else if semantics.uses_sequence_local_attention() {
         sequence_local_dispatch_count(
             launches.iter().map(|l| l.path),
             shape.output_gate,
@@ -3688,7 +3777,7 @@ fn encode_attention(
     let q8_replay_bytes = q8act.as_ref().map(|plan| plan.replay_bytes()).transpose()?;
     let replay_key = (!shape.int8_kv || has_compiled_program_slot)
         .then_some(())
-        .filter(|_| semantics != CausalAttentionSemantics::ExplicitRope)
+        .filter(|_| !semantics.uses_sequence_local_attention())
         .filter(|_| {
             launches
                 .iter()
@@ -4467,6 +4556,7 @@ fn enqueue_packed_attention(
                 cuda,
                 layout,
                 scratch_base,
+                regions,
             )?;
             if logical.output_gate {
                 launch_attention_gate(
@@ -4667,6 +4757,7 @@ fn enqueue_attention(
         cuda,
         layout,
         scratch_base,
+        regions,
     )?;
     if logical.output_gate {
         launch_attention_gate(
@@ -5169,15 +5260,24 @@ fn launch_selected_attention(
     shape: CudaCausalAttentionShape,
     layout: ScratchLayout,
     scratch_base: u64,
+    regions: &[CudaBufferRegion],
 ) -> Result<(), CudaDeviceRuntimeError> {
+    let selection = launch
+        .group_mask
+        .map(|(index, mask)| (regions[index].device_ptr(), mask));
+    if selection.is_some() && !launch.path.is_fallback() {
+        return Err(CudaDeviceRuntimeError::contract(
+            "QSA group masks require the indexed attention kernel",
+        ));
+    }
     match launch.path {
-        CausalAttentionKernelPath::TokenMajorFallback => launch_fallback_attention(
+        CausalAttentionKernelPath::TokenMajorFallback => launch_attention_scan(
             stream, functions, query, query_raw, control, page_table, output, launch, shape, 0,
-            None,
+            None, selection,
         ),
-        CausalAttentionKernelPath::VllmAddressedFallback => launch_fallback_attention(
+        CausalAttentionKernelPath::VllmAddressedFallback => launch_attention_scan(
             stream, functions, query, query_raw, control, page_table, output, launch, shape, 1,
-            None,
+            None, selection,
         ),
         CausalAttentionKernelPath::VllmAddressedVarlen => launch_addressed_varlen_attention(
             stream,
@@ -5384,6 +5484,27 @@ fn launch_fallback_attention(
     kv_layout: i32,
     packed: Option<PackedFallbackLaunch>,
 ) -> Result<(), CudaDeviceRuntimeError> {
+    launch_attention_scan(
+        stream, functions, query, query_raw, control, page_table, output, launch, shape, kv_layout,
+        packed, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_attention_scan(
+    stream: &CudaStream,
+    functions: &CausalAttentionFunctions,
+    query: u64,
+    query_raw: u64,
+    control: u64,
+    page_table: u64,
+    output: u64,
+    launch: CausalAttentionLaunch,
+    shape: CudaCausalAttentionShape,
+    kv_layout: i32,
+    packed: Option<PackedFallbackLaunch>,
+    selection: Option<(u64, QsaGroupMask)>,
+) -> Result<(), CudaDeviceRuntimeError> {
     // A scalar launch already exposes its Q heads as independent blocks and
     // has no cross-request dispatch overhead to amortize. Keep that latency
     // path unchanged; group Q heads only when multiple packed participants can
@@ -5438,6 +5559,11 @@ fn launch_fallback_attention(
     builder.arg(&shape.sliding_window_tokens);
     let binding_slot_bytes = packed.map_or(0, |packed| packed.binding_slot_bytes);
     builder.arg(&binding_slot_bytes);
+    // The masked BF16 export extends the original portable kernel ABI.
+    if let Some((pointer, mask)) = selection.as_ref() {
+        builder.arg(pointer).arg(&mask.group_size).arg(&mask.words);
+    }
+
     let token_grid = packed.map_or(launch.tokens, |packed| packed.token_grid);
     let participant_grid = packed.map_or(1, |packed| packed.participant_grid);
     // Decode's small head grid benefits from parallel KV scans within each CTA.
@@ -5888,6 +6014,14 @@ fn validate_signature(
             (value(9)?, vec![*tokens, shape.rope_dim / 2]),
             (value(10)?, vec![*tokens, shape.rope_dim / 2]),
         ]);
+    }
+    if let Some(mask) = shape.group_mask {
+        let bits = value(8)?;
+        if !super::typed_contiguous(bits, ElementType::U32)
+            || bits.tensor().dimensions() != [*tokens, mask.words as u64]
+        {
+            return Err("QSA group mask must have one contiguous U32 row per query".into());
+        }
     }
     if shape.attention_k_eq_v && value(k)?.value_id() != value(v)?.value_id() {
         return Err(
@@ -6734,6 +6868,7 @@ mod tests {
             attention_k_eq_v: false,
             post_attention_norm: false,
             qsa: false,
+            group_mask: None,
             mxfp8: false,
         }
     }
@@ -7255,6 +7390,7 @@ mod tests {
             ),
             path,
             rotary: None,
+            group_mask: None,
         };
 
         let packed = packed_fallback_launch(

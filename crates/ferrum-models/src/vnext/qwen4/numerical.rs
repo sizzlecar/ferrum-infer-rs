@@ -30,7 +30,10 @@ impl Qwen4EdgeProgram {
                 LAST_TOKEN_MASKED_ARGMAX_BF16_OPERATION_ID => (Some(ElementType::F32), None),
                 _ => (Some(ElementType::F32), Some(ElementType::F32)),
             };
-            let dtype = if op == LAST_TOKEN_MASKED_ARGMAX_BF16_OPERATION_ID {
+            let dtype = if matches!(
+                op,
+                LAST_TOKEN_MASKED_ARGMAX_BF16_OPERATION_ID | QSA_INDEX_SELECT_BF16_OPERATION_ID
+            ) {
                 ElementType::U32
             } else {
                 ElementType::Bf16
@@ -48,7 +51,10 @@ impl Qwen4EdgeProgram {
                     staged_arithmetic: None,
                     composite_arithmetic: None,
                 });
-            if op == QSA_WITHIN_BUDGET_BF16_OPERATION_ID {
+            if matches!(
+                op,
+                QSA_WITHIN_BUDGET_BF16_OPERATION_ID | QSA_INDEXED_BF16_OPERATION_ID
+            ) {
                 let state = node
                     .inputs
                     .get(7)

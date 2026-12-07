@@ -178,6 +178,31 @@ pub fn qsa_within_budget_bf16_contract() -> Result<StandardOperationContract, VN
         QSA_WITHIN_BUDGET_BF16_CAPABILITY_ID,
     )
 }
+pub const QSA_INDEXED_BF16_OPERATION_ID: &str = "operation.qsa.indexed.bf16";
+pub const QSA_INDEXED_BF16_CAPABILITY_ID: &str = "capability.operation.qsa.indexed.bf16";
+
+/// Each query row selects complete compression groups. Its causal suffix,
+/// including the current token, is visible until that group becomes complete.
+pub fn qsa_indexed_bf16_contract() -> Result<StandardOperationContract, VNextError> {
+    let mut contract = qsa_within_budget_bf16_contract()?;
+    contract.descriptor.inputs.push(contiguous_tensor(
+        vec![symbol("tokens"), symbol("indexer_mask_words")],
+        [ElementType::U32],
+        TensorAccess::Read,
+    )?);
+    let mut attributes = contract.descriptor.attributes.entries().clone();
+    attributes.extend([
+        unsigned_attribute("indexer_compress_ratio")?,
+        unsigned_attribute("indexer_mask_words")?,
+    ]);
+    contract.descriptor.attributes = AttributeSchema::new(attributes)?;
+    bf16_boundaries(
+        contract,
+        QSA_INDEXED_BF16_OPERATION_ID,
+        QSA_INDEXED_BF16_CAPABILITY_ID,
+    )
+}
+
 bf16_operation!(
     row_select_bf16_contract,
     ROW_SELECT_BF16_OPERATION_ID,

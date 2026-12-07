@@ -70,6 +70,10 @@ pub struct BenchCommand {
     #[arg(long)]
     pub long_context: bool,
 
+    /// Maximum context tokens per sequence, equivalent to FERRUM_MAX_MODEL_LEN.
+    #[arg(long, value_name = "N")]
+    pub max_model_len: Option<usize>,
+
     /// KV cache element dtype. Accepts `fp16`, `bf16`, `int8`, `fp8`.
     #[arg(long, value_name = "DTYPE")]
     pub kv_dtype: Option<String>,
@@ -138,7 +142,23 @@ pub async fn execute(
     config: CliConfig,
 ) -> ferrum_execution::ExecutorBuildResult<()> {
     validate_command(&cmd)?;
-    let runtime_config = crate::runtime_env::capture_supported_runtime_environment()?;
+    let mut cli_context = Vec::new();
+    crate::runtime_env::push_cli_runtime_usize(
+        &mut cli_context,
+        "FERRUM_MAX_MODEL_LEN",
+        cmd.max_model_len,
+    );
+    let file_context = config
+        .runtime
+        .runtime_config_entries()
+        .into_iter()
+        .filter(|entry| entry.key == "FERRUM_MAX_MODEL_LEN")
+        .collect();
+    let runtime_config = super::serve::merge_runtime_config_sources(
+        file_context,
+        crate::runtime_env::capture_supported_runtime_environment()?,
+        cli_context,
+    );
     let cache_dir = crate::source_resolver::hf_cache_dir(&config);
     let resolved = crate::source_resolver::resolve_model_source(
         &cmd.model,
@@ -155,6 +175,9 @@ pub async fn execute(
     engine_config.output.validate()?;
     engine_config.numerical_execution =
         config.resolve_numerical_execution(cmd.numerical_profile.as_ref());
+    engine_config
+        .apply_model_context_limit(&runtime_config)
+        .map_err(ferrum_types::FerrumError::config)?;
     let model_sources = product_input.model_sources;
     let defined_model = crate::source_resolver::define_registered_product_model(
         model_sources.as_ref(),
@@ -693,6 +716,7 @@ mod tests {
             concurrency: 2,
             long_context: false,
             kv_dtype: None,
+            max_model_len: None,
             n_repeats: 1,
             goodput: None,
             output: "json".to_string(),

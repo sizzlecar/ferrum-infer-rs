@@ -12,9 +12,9 @@ impl EdgeBuilder {
         context: u64,
     ) -> std::result::Result<(), VNextError> {
         let t = &config.text;
-        if context == 0 || context > t.indexer_budget || context > t.max_position_embeddings {
+        if context == 0 || context > t.max_position_embeddings {
             return Err(VNextError::InvalidExecutionPlan {
-                reason: "QSA within-budget path exceeds available context or indexer budget".into(),
+                reason: "QSA context exceeds the model position range".into(),
             });
         }
         let width = |a: u64, b: u64| {
@@ -36,7 +36,7 @@ impl EdgeBuilder {
             streams.clone(),
             vec![mixed.clone(), inject.clone()],
         )?;
-        let mut inputs = vec![mixed];
+        let mut inputs = vec![mixed.clone()];
         let prefix = format!("{prefix}.self_attn");
         for (name, shape) in [
             ("q_proj", vec![q_gate, t.hidden_size]),
@@ -90,10 +90,25 @@ impl EdgeBuilder {
             AttributeId::new("epsilon")?,
             SemanticValue::Rational(config.epsilon),
         );
+        let operation = if context > t.indexer_budget {
+            let mask = self.qsa_index(config, layer, mixed, &prefix, context)?;
+            inputs.push(mask);
+            attrs.insert(
+                AttributeId::new("indexer_compress_ratio")?,
+                SemanticValue::Unsigned(t.indexer_compress_ratio),
+            );
+            attrs.insert(
+                AttributeId::new("indexer_mask_words")?,
+                SemanticValue::Unsigned(context.div_ceil(t.indexer_compress_ratio).div_ceil(32)),
+            );
+            QSA_INDEXED_BF16_OPERATION_ID
+        } else {
+            QSA_WITHIN_BUDGET_BF16_OPERATION_ID
+        };
         let block = value(&format!("layer.{layer}.attention.block"))?;
         self.nodes.push(node(
             &format!("layer.{layer}.qsa"),
-            QSA_WITHIN_BUDGET_BF16_OPERATION_ID,
+            operation,
             inputs,
             vec![block.clone()],
             attrs,
@@ -106,5 +121,83 @@ impl EdgeBuilder {
             hyper_attributes(config)?,
         )?);
         Ok(())
+    }
+}
+
+impl EdgeBuilder {
+    fn qsa_index(
+        &mut self,
+        config: &Qwen4DecoderConfig,
+        layer: usize,
+        mixed: ProgramValueId,
+        prefix: &str,
+        context: u64,
+    ) -> std::result::Result<ProgramValueId, VNextError> {
+        let t = &config.text;
+        let overflow = || VNextError::InvalidExecutionPlan {
+            reason: "QSA index or cache dimensions overflow".into(),
+        };
+        let features = t
+            .indexer_n_heads
+            .checked_add(t.indexer_kv_heads)
+            .and_then(|n| n.checked_mul(t.indexer_head_dim))
+            .ok_or_else(overflow)?;
+        let ratio = t.indexer_compress_ratio;
+        let groups = context.div_ceil(ratio);
+        let cache_rows = ratio.checked_add(groups).ok_or_else(overflow)?;
+        let mut inputs = vec![mixed];
+        for (name, shape) in [
+            ("index_qk_proj", vec![features, t.hidden_size]),
+            ("q_layernorm", vec![t.indexer_head_dim]),
+            ("k_layernorm", vec![t.indexer_head_dim]),
+        ] {
+            inputs.push(self.weight(&format!("{prefix}.indexer.{name}.weight"), shape)?);
+        }
+        // BF16 raw-key ring, followed by one pooled, normalized and rotated
+        // key per group. Reserve exactly the requested context at admission.
+        let cache = value(&format!("layer.{layer}.state.index_keys"))?;
+        self.states.push(StateSpec {
+            id: StateId::new(format!("state.layer.{layer}.index_keys"))?,
+            value_id: cache.clone(),
+            tensor: tensor(vec![cache_rows, t.indexer_head_dim], ElementType::Bf16),
+            lifetime: StateLifetime::Sequence,
+            capacity_demand: StateCapacityDemand::FixedPerScope,
+            initialization: StateInitialization::Zero,
+            checkpoint: StateCheckpointCapability::Unsupported,
+        });
+        inputs.push(cache);
+        let mut attrs = BTreeMap::new();
+        for (k, n) in [
+            ("hidden_size", t.hidden_size),
+            ("indexer_qk_features", features),
+            ("indexer_n_heads", t.indexer_n_heads),
+            ("indexer_head_dim", t.indexer_head_dim),
+            ("indexer_compress_ratio", ratio),
+            ("indexer_budget", t.indexer_budget),
+            ("indexer_cache_rows", cache_rows),
+            ("indexer_mask_words", groups.div_ceil(32)),
+            ("maximum_context_tokens", context),
+            ("rope_dim", config.rotary_width),
+            ("layer_index", layer as u64),
+        ] {
+            attrs.insert(AttributeId::new(k)?, SemanticValue::Unsigned(n));
+        }
+        attrs.insert(
+            AttributeId::new("epsilon")?,
+            SemanticValue::Rational(config.epsilon),
+        );
+        attrs.insert(
+            AttributeId::new("rope_theta")?,
+            SemanticValue::Rational(config.rope_theta),
+        );
+        let mask = value(&format!("layer.{layer}.qsa.selected_groups"))?;
+        self.nodes.push(node(
+            &format!("layer.{layer}.qsa_index"),
+            QSA_INDEX_SELECT_BF16_OPERATION_ID,
+            inputs,
+            vec![mask.clone()],
+            attrs,
+        )?);
+        Ok(mask)
     }
 }

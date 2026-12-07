@@ -133,3 +133,80 @@ fn qsa_bf16_prepare_uses_unit_offset_norm_and_preserves_gate_head_stride() {
     );
     assert!(actual_page[..start].iter().all(|&v| v == sentinel));
 }
+
+/// Two adjacent query positions use different group selections. Uniform logits
+/// make the exact expected value the mean of the visible value rows.
+#[test]
+#[ignore = "requires an actual CUDA device"]
+fn indexed_qsa_skips_unselected_keys_and_keeps_the_incomplete_tail() {
+    let runtime = runtime();
+    let provider = CudaCausalPagedAttentionProvider::new_qsa_indexed_bf16(&runtime).unwrap();
+    let stream = runtime.context().default_stream();
+    let mut attrs = attributes(16, 4);
+    for (key, value) in [("indexer_compress_ratio", 4), ("indexer_mask_words", 1)] {
+        attrs.insert(
+            AttributeId::new(key).unwrap(),
+            SemanticValue::Unsigned(value),
+        );
+    }
+    let shape =
+        CausalAttentionShape::from_attributes_for(&attrs, CausalAttentionSemantics::QsaIndexed)
+            .unwrap();
+    let tokens = 2;
+    let start = 8;
+    let qwidth = shape.query_features as usize;
+    let kvwidth = shape.kv_features as usize;
+    let queries = Guarded::new(
+        &stream,
+        &vec![bf16::ZERO; tokens * qwidth],
+        bf16::from_f32(-91.0),
+    );
+    let mut kv = vec![bf16::ZERO; VNEXT_KV_PAGE_BYTES as usize / 2];
+    for position in 0..start + tokens {
+        let offset = (position * 2 + 1) * kvwidth;
+        kv[offset..offset + kvwidth].fill(bf16::from_f32(position as f32));
+    }
+    let page = Guarded::new(&stream, &kv, bf16::from_f32(-91.0));
+    let pages = Guarded::new(&stream, &[page.pointer(&stream)], 0u64);
+    let control = Guarded::new(
+        &stream,
+        &[
+            1,
+            start as i32,
+            tokens as i32,
+            (start + tokens) as i32,
+            0,
+            0,
+        ],
+        0,
+    );
+    let mask = Guarded::new(&stream, &[1u32, 2u32], 0);
+    let output = Guarded::new(
+        &stream,
+        &vec![bf16::NAN; tokens * qwidth],
+        bf16::from_f32(-91.0),
+    );
+    launch_attention_scan(
+        &stream,
+        &provider.functions,
+        queries.pointer(&stream),
+        queries.pointer(&stream),
+        control.pointer(&stream),
+        pages.pointer(&stream),
+        output.pointer(&stream),
+        launch(shape, start, tokens),
+        shape.cuda_shape().unwrap(),
+        0,
+        None,
+        Some((mask.pointer(&stream), shape.group_mask.unwrap())),
+    )
+    .unwrap();
+    // At position 8 keys 0..3,8 are visible; at 9 they are 4..7,8,9.
+    for (row, expected) in output
+        .read(&stream)
+        .chunks_exact(qwidth)
+        .zip([14. / 5., 39. / 6.])
+    {
+        assert!(row.iter().all(|&v| v == bf16::from_f32(expected)));
+    }
+}

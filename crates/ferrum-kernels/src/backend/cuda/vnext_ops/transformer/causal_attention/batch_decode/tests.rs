@@ -269,6 +269,7 @@ fn batched_launch_rejects_reordered_query_rows_and_single_owner_scratch() {
                 .unwrap(),
                 path: CausalAttentionKernelPath::VllmAddressedDecodeV2,
                 rotary: None,
+                group_mask: None,
             }
         })
         .collect::<Vec<_>>();
@@ -605,6 +606,7 @@ fn build_launches(
                 replay_topology: CausalAttentionReplayTopology::new(shape, path, length).unwrap(),
                 path,
                 rotary: None,
+                group_mask: None,
             }
         })
         .collect()

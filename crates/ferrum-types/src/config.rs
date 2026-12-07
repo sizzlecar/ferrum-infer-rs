@@ -901,6 +901,20 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
+    /// Apply the requested model context before a family defines its graph.
+    pub fn apply_model_context_limit(
+        &mut self,
+        snapshot: &RuntimeConfigSnapshot,
+    ) -> std::result::Result<(), String> {
+        if let Some(value) = runtime_config_value(snapshot, "FERRUM_MAX_MODEL_LEN") {
+            self.runtime.max_model_len = Some(parse_required_positive_usize(
+                "FERRUM_MAX_MODEL_LEN",
+                value,
+            )?);
+        }
+        Ok(())
+    }
+
     pub fn apply_runtime_config_snapshot(
         &mut self,
         snapshot: &RuntimeConfigSnapshot,
@@ -982,12 +996,7 @@ impl EngineConfig {
             self.runtime.kv_capacity =
                 Some(parse_required_positive_usize("FERRUM_KV_CAPACITY", value)?);
         }
-        if let Some(value) = runtime_config_value(snapshot, "FERRUM_MAX_MODEL_LEN") {
-            self.runtime.max_model_len = Some(parse_required_positive_usize(
-                "FERRUM_MAX_MODEL_LEN",
-                value,
-            )?);
-        }
+        self.apply_model_context_limit(snapshot)?;
         if let Some(value) = runtime_config_value(snapshot, "FERRUM_ATTENTION_POLICY") {
             self.runtime.attention_execution_policy =
                 AttentionExecutionPolicy::parse_runtime_value(value)

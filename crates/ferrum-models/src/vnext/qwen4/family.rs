@@ -34,6 +34,7 @@ fn invalid_config(reason: impl std::fmt::Display) -> VNextError {
 struct FamilyConfig {
     semantic: Source,
     format: Qwen4MoeWeights,
+    maximum_tokens: u64,
     metadata: CausalLanguageMetadata,
     #[serde(skip)]
     graph: Arc<OnceLock<Result<Qwen4EdgeProgram, VNextError>>>,
@@ -45,7 +46,7 @@ impl FamilyConfig {
             .get_or_init(|| {
                 let cfg = Qwen4DecoderConfig::from_source(self.semantic.clone())
                     .map_err(invalid_config)?;
-                cfg.decoder_within_indexer_budget(context(&cfg), self.format)
+                cfg.decoder(self.maximum_tokens, self.format)
                     .map_err(invalid_config)
             })
             .as_ref()
@@ -215,15 +216,22 @@ fn text_parameter_count(archive: &SafetensorsArchive) -> ProductResult<u64> {
         })
 }
 
-pub(crate) fn define_from_sources(
+pub(crate) fn define_from_sources_with_context(
     sources: Arc<ProductionModelSourceBundle>,
+    maximum_tokens: Option<usize>,
 ) -> ProductResult<DefinedProductionModel> {
     let semantic: Source = serde_json::from_slice(sources.config_json()).map_err(invalid)?;
     let cfg = Qwen4DecoderConfig::from_source(semantic.clone())?;
     let archive = Arc::new(sources.weights().open_safetensors_archive()?);
     let format = checkpoint_format(&archive, sources.weight_config_json(), &cfg)?;
     let model = serde_json::from_slice(sources.config_json()).map_err(invalid)?;
+    let maximum_tokens = maximum_tokens
+        .map(u64::try_from)
+        .transpose()
+        .map_err(invalid)?
+        .unwrap_or_else(|| context(&cfg));
     let config = FamilyConfig {
+        maximum_tokens,
         semantic,
         format,
         metadata: semantic_metadata(&sources, &model)?,
@@ -232,7 +240,7 @@ pub(crate) fn define_from_sources(
     let graph = config.graph().map_err(invalid)?;
     graph.validate_archive(&archive)?;
     // Only declared device components are installed. PLE tables remain mapped
-    // on the host, and unused visual/indexer tensors never enter this plan.
+    // on the host, and unused tensors never enter this plan.
     let on_device = graph
         .weights
         .components
@@ -254,7 +262,7 @@ pub(crate) fn define_from_sources(
         size(t.num_key_value_heads)?,
         size(t.head_dim)?,
         size(t.vocab_size)?,
-        size(context(&cfg))?,
+        size(maximum_tokens)?,
         DataType::BF16,
     )?
     .with_reasoning_effort_support(ferrum_types::qwen4_reasoning_efforts())

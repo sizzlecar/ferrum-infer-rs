@@ -482,7 +482,8 @@ extern "C" __global__ void vnext_causal_prepare_f16(
   }
 }
 
-extern "C" __global__ void vnext_causal_attention_f16(
+template<bool Indexed>
+static __device__ __forceinline__ void causal_attention_scan(
     const CausalScalar* __restrict__ query,
     const CausalScalar* __restrict__ query_raw,
     const int* __restrict__ control,
@@ -497,7 +498,8 @@ extern "C" __global__ void vnext_causal_attention_f16(
     const int output_gate,
     const float attention_scale,
     const int sliding_window,
-    const unsigned long long binding_slot_bytes) {
+    const unsigned long long binding_slot_bytes,
+    const uint32_t* selected_groups, const int group_size, const int mask_words) {
   const int participant = blockIdx.z;
   if (binding_slot_bytes != 0) {
     control = vnext_participant_control(
@@ -553,6 +555,14 @@ extern "C" __global__ void vnext_causal_attention_f16(
   float running_sum = 0.0f;
   for (long long key_position = (long long)key_start + warp;
        key_position <= absolute_position; key_position += warps) {
+    if constexpr (Indexed) {
+      const long long group = key_position / group_size;
+      const long long completed_groups = ((long long)absolute_position + 1) / group_size;
+      if (group < completed_groups) {
+        const uint32_t word = selected_groups[(long long)packed_token * mask_words + group / 32];
+        if ((word & (1u << (group % 32))) == 0) continue;
+      }
+    }
     float partial_dot = 0.0f;
 #pragma unroll
     for (int chunk = 0; chunk < VNEXT_MAX_HEAD_CHUNKS; ++chunk) {
@@ -649,6 +659,51 @@ extern "C" __global__ void vnext_causal_attention_f16(
     }
   }
 }
+
+extern "C" __global__ void vnext_causal_attention_f16(
+    const CausalScalar* __restrict__ query,
+    const CausalScalar* __restrict__ query_raw,
+    const int* __restrict__ control,
+    const unsigned long long* __restrict__ page_pointers,
+    CausalScalar* __restrict__ output,
+    const int page_elements,
+    const int kv_layout,
+    const int query_heads,
+    const int kv_heads,
+    const int head_dim,
+    const int query_projection_stride,
+    const int output_gate,
+    const float attention_scale,
+    const int sliding_window,
+    const unsigned long long binding_slot_bytes) {
+  causal_attention_scan<false>(query, query_raw, control, page_pointers, output, page_elements,
+      kv_layout, query_heads, kv_heads, head_dim, query_projection_stride,
+      output_gate, attention_scale, sliding_window, binding_slot_bytes, nullptr, 0, 0);
+}
+
+#ifdef FERRUM_QSA_INDEXED_BF16
+extern "C" __global__ void vnext_qsa_indexed_attention_bf16(
+    const CausalScalar* __restrict__ query,
+    const CausalScalar* __restrict__ query_raw,
+    const int* __restrict__ control,
+    const unsigned long long* __restrict__ page_pointers,
+    CausalScalar* __restrict__ output,
+    const int page_elements,
+    const int kv_layout,
+    const int query_heads,
+    const int kv_heads,
+    const int head_dim,
+    const int query_projection_stride,
+    const int output_gate,
+    const float attention_scale,
+    const int sliding_window,
+    const unsigned long long binding_slot_bytes,
+    const uint32_t* __restrict__ selected_groups, const int group_size, const int mask_words) {
+  causal_attention_scan<true>(query, query_raw, control, page_pointers, output, page_elements,
+      kv_layout, query_heads, kv_heads, head_dim, query_projection_stride,
+      output_gate, attention_scale, sliding_window, binding_slot_bytes, selected_groups, group_size, mask_words);
+}
+#endif
 
 // INT8 KV uses independent token-major I8 payload and F32 scale page tables.
 // The scale table follows control[0] payload pointers. Its length follows from

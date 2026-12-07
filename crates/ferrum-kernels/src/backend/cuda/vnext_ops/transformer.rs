@@ -67,6 +67,7 @@ mod causal_attention;
 pub(super) mod hyper_connection;
 mod mxfp8;
 pub(super) mod ple_inject;
+pub(super) mod qsa_index;
 pub(super) mod routed_shared_bf16;
 mod visual_row_select_f16;
 pub(super) use visual_row_select_f16::CudaVisualRowSelectF16Provider;

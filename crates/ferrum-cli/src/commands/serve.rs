@@ -789,14 +789,23 @@ async fn run_serve_lifecycle(
     non_env_runtime_entries.extend(config_runtime_entries);
     let mut non_env_runtime_entries =
         RuntimeConfigSnapshot::from_entries(non_env_runtime_entries).entries;
-    let kv_runtime_snapshot = merge_runtime_config_sources(
+    let mut model_cli_entries = Vec::new();
+    push_cli_runtime_usize(
+        &mut model_cli_entries,
+        "FERRUM_MAX_MODEL_LEN",
+        max_model_len,
+    );
+    let model_runtime_snapshot = merge_runtime_config_sources(
         non_env_runtime_entries.clone(),
         user_environment.clone(),
-        Vec::new(),
+        model_cli_entries,
     );
+    product_engine_config
+        .apply_model_context_limit(&model_runtime_snapshot)
+        .map_err(FerrumError::config)?;
     let effective_kv_dtype = resolve_effective_kv_dtype(
         kv_dtype.as_deref(),
-        runtime_snapshot_value(&kv_runtime_snapshot, "FERRUM_KV_DTYPE"),
+        runtime_snapshot_value(&model_runtime_snapshot, "FERRUM_KV_DTYPE"),
         config.runtime.kv_dtype.as_deref(),
     );
     let model_sources = product_input.model_sources;

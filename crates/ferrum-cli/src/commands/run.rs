@@ -1272,6 +1272,9 @@ pub async fn execute(
     // Family candidates and startup sizing must see the same KV request as
     // the eventual executor; resolving it after model definition loses this
     // constraint when the numerical policy is Auto.
+    engine_config
+        .apply_model_context_limit(&early_effective_runtime_config)
+        .map_err(FerrumError::config)?;
     let model_sources = product_input.model_sources;
     let defined_model = crate::source_resolver::define_registered_product_model(
         model_sources.as_ref(),

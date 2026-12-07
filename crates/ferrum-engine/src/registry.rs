@@ -1194,8 +1194,12 @@ fn create_registered_program_executor(
             prepared
         }
         None => Arc::new(match sources {
-            Some(sources) => registration.define_from_sources(sources)?,
-            None => registration.define(model_path)?,
+            Some(sources) => registration.define_from_sources_with_context(
+                sources,
+                config.engine_config.runtime.max_model_len,
+            )?,
+            None => registration
+                .define_with_context(model_path, config.engine_config.runtime.max_model_len)?,
         }),
     };
 

@@ -1253,7 +1253,10 @@ pub fn define_registered_product_model(
         if let ferrum_models::vnext::ProductionModelRegistration::Registered(registration) =
             ferrum_models::vnext::resolve_registered_model_from_sources(sources)?
         {
-            let defined = registration.define_from_sources(Arc::clone(sources))?;
+            let defined = registration.define_from_sources_with_context(
+                Arc::clone(sources),
+                engine.runtime.max_model_len,
+            )?;
             let profiles = defined.definition().numerical_profiles();
             if requested_kv_dtype.is_none() {
                 engine.kv_cache.dtype = profiles
@@ -1906,6 +1909,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(engine.kv_cache.dtype, ferrum_types::KvCacheDtype::Bf16);
+        assert_eq!(defined.descriptor().maximum_sequence_tokens(), 2048);
         let mut snapshot = RuntimeConfigSnapshot::default();
         record_family_kv_default(&mut snapshot, &engine);
         assert_eq!(
@@ -1923,11 +1927,16 @@ mod tests {
         assert!(
             define_registered_product_model(Some(&sources), &mut engine, Some("fp16")).is_err()
         );
-        assert!(
-            define_registered_product_model(Some(&sources), &mut engine, Some("bf16"))
-                .unwrap()
-                .is_some()
+        snapshot.upsert(
+            "FERRUM_MAX_MODEL_LEN",
+            "4096",
+            ferrum_types::RuntimeConfigSource::Cli,
         );
+        engine.apply_model_context_limit(&snapshot).unwrap();
+        let long = define_registered_product_model(Some(&sources), &mut engine, Some("bf16"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(long.descriptor().maximum_sequence_tokens(), 4096);
         let resolved = super::load_defined_product_chat_template(&defined).unwrap();
         assert!(resolved.uses_native_qwen4());
         assert_eq!(resolved.template, ferrum_types::QWEN4_NATIVE_TEMPLATE);

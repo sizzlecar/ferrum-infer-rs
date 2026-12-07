@@ -131,6 +131,7 @@ mod tests {
             ),
             path: CausalAttentionKernelPath::VllmAddressedFallback,
             rotary: Some([2 + index as usize * 2, 3 + index as usize * 2]),
+            group_mask: None,
         }
     }
 

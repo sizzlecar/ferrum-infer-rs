@@ -206,7 +206,9 @@ fn production_registration_binds_checkpoint_and_token_history_before_execution()
     let plan = geometry
         .decoder_within_indexer_budget(4, Qwen4MoeWeights::Bf16)
         .unwrap();
-    let mut weights: BTreeMap<_, _> = plan
+    let mut weights: BTreeMap<_, _> = geometry
+        .decoder(11, Qwen4MoeWeights::Bf16)
+        .unwrap()
         .source_shapes
         .into_iter()
         .map(|(name, (dtype, dims))| {
@@ -255,6 +257,41 @@ fn production_registration_binds_checkpoint_and_token_history_before_execution()
         .unwrap();
     let prepared = defined.prepare(&profile).unwrap();
     let input = prepared.execution_input().unwrap();
+    use ferrum_runtime::{QSA_INDEXED_BF16_OPERATION_ID, QSA_INDEX_SELECT_BF16_OPERATION_ID};
+    let longer = registered
+        .define_with_context(dir.path(), Some(11))
+        .unwrap();
+    assert_eq!(longer.descriptor().maximum_sequence_tokens(), 11);
+    let longer = longer.prepare(&profile).unwrap();
+    let long_input = longer.execution_input().unwrap();
+    let graph = long_input.family().program();
+    let nodes = &graph.blocks()[0].nodes;
+    let select = nodes
+        .iter()
+        .find(|n| n.operation_id.as_str() == QSA_INDEX_SELECT_BF16_OPERATION_ID)
+        .unwrap();
+    let attn = nodes
+        .iter()
+        .find(|n| n.operation_id.as_str() == QSA_INDEXED_BF16_OPERATION_ID)
+        .unwrap();
+    assert_eq!(attn.inputs[8], select.outputs[0]);
+    assert_eq!(select.inputs[0], attn.inputs[0]);
+    let index_cache = graph
+        .states()
+        .iter()
+        .find(|s| s.value_id == select.inputs[4])
+        .unwrap();
+    assert_eq!(index_cache.tensor.dimensions, [2 + 6, 2]);
+    assert!(!input
+        .family()
+        .program()
+        .states()
+        .iter()
+        .any(|s| s.id == index_cache.id));
+    assert!(registered
+        .define_with_context(dir.path(), Some(65))
+        .is_err());
+
     let device_bytes: u64 = input
         .family()
         .stored_weight_schema()
@@ -284,27 +321,40 @@ fn production_registration_binds_checkpoint_and_token_history_before_execution()
 }
 
 #[test]
-#[ignore = "requires a local Qwen4 BF16 checkpoint"]
-fn bf16_decoder_bindings_match_checkpoint_headers() {
+#[ignore = "requires a local Qwen4 BF16 or NVFP4 checkpoint"]
+fn decoder_graph_matches_local_checkpoint_headers() {
     use ferrum_quantization::SafetensorsArchive;
-    let root = std::path::PathBuf::from(
-        std::env::var_os("FERRUM_TEST_QWEN4_BF16_DIR").expect("FERRUM_TEST_QWEN4_BF16_DIR"),
+    let sources = [
+        ("FERRUM_TEST_QWEN4_BF16_DIR", Qwen4MoeWeights::Bf16),
+        (
+            "FERRUM_TEST_QWEN4_NVFP4_DIR",
+            Qwen4MoeWeights::ModelOptNvfp4,
+        ),
+    ];
+    let available = sources
+        .into_iter()
+        .filter_map(|(name, format)| {
+            std::env::var_os(name).map(|dir| (std::path::PathBuf::from(dir), format))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !available.is_empty(),
+        "supply a local BF16 or ModelOpt NVFP4 checkpoint directory"
     );
-    let config =
-        Qwen4DecoderConfig::from_hf_config(&std::fs::read(root.join("config.json")).unwrap())
-            .unwrap();
-    let decoder = config
-        .decoder_within_indexer_budget(
-            config
-                .indexer_budget()
-                .min(config.maximum_sequence_tokens()),
-            Qwen4MoeWeights::Bf16,
-        )
-        .unwrap();
-    decoder
-        .validate_archive(&SafetensorsArchive::open(root).unwrap())
-        .unwrap();
-    decoder.numerical_profiles().unwrap();
+    for (root, format) in available {
+        let config =
+            Qwen4DecoderConfig::from_hf_config(&std::fs::read(root.join("config.json")).unwrap())
+                .unwrap();
+        let archive = SafetensorsArchive::open(root).unwrap();
+        let budget = config.indexer_budget();
+        for limit in [budget, budget.saturating_mul(3)] {
+            let decoder = config
+                .decoder(limit.min(config.maximum_sequence_tokens()), format)
+                .unwrap();
+            decoder.validate_archive(&archive).unwrap();
+            decoder.numerical_profiles().unwrap();
+        }
+    }
 }
 
 #[test]
@@ -341,6 +391,20 @@ fn modelopt_decoder_bindings_match_checkpoint_headers() {
             .filter(|&layer| config.has_ple(layer))
             .count()
     );
+    let context = usize::try_from(
+        config
+            .indexer_budget()
+            .saturating_mul(3)
+            .min(config.maximum_sequence_tokens()),
+    )
+    .unwrap();
+    let longer = registered
+        .define_from_sources_with_context(prepared.sources().clone(), Some(context))
+        .unwrap()
+        .prepare(&profile)
+        .unwrap();
+    let longer = longer.execution_input().unwrap();
+    assert_eq!(longer.facts().maximum_sequence_tokens(), context);
     let device_bytes = prepared
         .model_capabilities()
         .unwrap()

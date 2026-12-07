@@ -40,8 +40,10 @@ pub use source::{
     ProductionWeightArtifact,
 };
 
-type DefineModel =
-    fn(Arc<ProductionModelSourceBundle>) -> ferrum_types::Result<DefinedProductionModel>;
+type DefineModel = fn(
+    Arc<ProductionModelSourceBundle>,
+    Option<usize>,
+) -> ferrum_types::Result<DefinedProductionModel>;
 type ValidateSemanticConfig = fn(&ExternalModelMetadataId, &[u8]) -> ferrum_types::Result<()>;
 type CreateFamilyRegistration = fn() -> ferrum_types::Result<Box<dyn ModelFamilyRegistration>>;
 
@@ -60,7 +62,7 @@ const MODEL_LOADERS: &[ModelLoaderRegistration] = &[
         gguf_architectures: &[],
         execution_kind: ProductionExecutionKind::CausalLanguage,
         validate_semantic_config: qwen4::validate_semantic_config,
-        define: qwen4::define_from_sources,
+        define: qwen4::define_from_sources_with_context,
         create_family_registration: qwen4::family_registration,
     },
     ModelLoaderRegistration {
@@ -68,7 +70,7 @@ const MODEL_LOADERS: &[ModelLoaderRegistration] = &[
         gguf_architectures: &[],
         execution_kind: ProductionExecutionKind::CausalLanguage,
         validate_semantic_config: gemma4::validate_semantic_config,
-        define: gemma4::define_from_sources,
+        define: |sources, _| gemma4::define_from_sources(sources),
         create_family_registration: gemma4::family_registration,
     },
     ModelLoaderRegistration {
@@ -76,7 +78,7 @@ const MODEL_LOADERS: &[ModelLoaderRegistration] = &[
         gguf_architectures: &[],
         execution_kind: ProductionExecutionKind::CausalLanguage,
         validate_semantic_config: gpt_oss::validate_semantic_config,
-        define: gpt_oss::define_from_sources,
+        define: |sources, _| gpt_oss::define_from_sources(sources),
         create_family_registration: gpt_oss::family_registration,
     },
     ModelLoaderRegistration {
@@ -87,7 +89,7 @@ const MODEL_LOADERS: &[ModelLoaderRegistration] = &[
         gguf_architectures: &["qwen35", "qwen35moe"],
         execution_kind: ProductionExecutionKind::CausalLanguage,
         validate_semantic_config: qwen35::validate_semantic_config,
-        define: qwen35::define_from_sources,
+        define: |sources, _| qwen35::define_from_sources(sources),
         create_family_registration: qwen35_family_registration,
     },
     ModelLoaderRegistration {
@@ -95,7 +97,7 @@ const MODEL_LOADERS: &[ModelLoaderRegistration] = &[
         gguf_architectures: &["qwen3moe"],
         execution_kind: ProductionExecutionKind::CausalLanguage,
         validate_semantic_config: qwen3_moe::validate_semantic_config,
-        define: qwen3_moe::define_from_sources,
+        define: |sources, _| qwen3_moe::define_from_sources(sources),
         create_family_registration: qwen3_moe::family_registration,
     },
 ];
@@ -758,6 +760,14 @@ impl RegisteredProductionModel {
     }
 
     pub fn define(&self, model_dir: &Path) -> ferrum_types::Result<DefinedProductionModel> {
+        self.define_with_context(model_dir, None)
+    }
+
+    pub fn define_with_context(
+        &self,
+        model_dir: &Path,
+        max_model_len: Option<usize>,
+    ) -> ferrum_types::Result<DefinedProductionModel> {
         let original = OriginalModelSource {
             kind: ModelSourceKind::LocalDirectory,
             location: model_dir.display().to_string(),
@@ -774,15 +784,25 @@ impl RegisteredProductionModel {
             },
             |raw| self.validate_semantic_config(raw),
         )?);
-        self.define_from_sources(sources)
+        self.define_from_sources_with_context(sources, max_model_len)
     }
 
     pub fn define_from_sources(
         &self,
         sources: Arc<ProductionModelSourceBundle>,
     ) -> ferrum_types::Result<DefinedProductionModel> {
+        self.define_from_sources_with_context(sources, None)
+    }
+
+    /// Families with length-dependent graphs select them before memory planning.
+    /// An absent limit retains the family's default graph and capacity.
+    pub fn define_from_sources_with_context(
+        &self,
+        sources: Arc<ProductionModelSourceBundle>,
+        max_model_len: Option<usize>,
+    ) -> ferrum_types::Result<DefinedProductionModel> {
         self.validate_semantic_config(sources.config_json())?;
-        let defined = (self.registration.define)(sources)?;
+        let defined = (self.registration.define)(sources, max_model_len)?;
         if defined.definition().external_metadata_id() != &self.external_metadata_id {
             return Err(ferrum_types::FerrumError::model(format!(
                 "registered model loader returned metadata identity {} for resolved identity {}",
