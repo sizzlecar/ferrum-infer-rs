@@ -211,11 +211,12 @@ extern "C" __global__ void qmoe_project(const bf16* input, const int* ids, const
     if (nvfp4) {
         const uint8_t* weights=static_cast<const uint8_t*>(weight)+w/2;
         const uint8_t* scales=weight_scales+w/16;
-        const uint64_t a=route*width;
+        // A negative packed format selects one packed input row per token.
+        const uint64_t a=(nvfp4<0 ? route/routes_per_input : route)*width;
         const uint8_t* x = packed_input + a/2;
         const float* x_scales = input_scales + a/16;
         const uintptr_t addresses = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(weights);
-        if (nvfp4 == 2)
+        if (nvfp4 == 2 || nvfp4 == -2)
             sum=fragment_dot(x,x_scales,static_cast<const uint32_t*>(weight),weight_scales,w/width,width/16,lane);
         else if ((addresses & (alignof(uint2) - 1)) == 0)
             sum = fp4_dot<true>(x, weights, x_scales, scales, width/16, lane);

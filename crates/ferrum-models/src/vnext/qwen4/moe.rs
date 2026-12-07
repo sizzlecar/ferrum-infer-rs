@@ -140,6 +140,14 @@ impl EdgeBuilder {
             vec![hidden, shared],
         )?);
         let mut attrs = BTreeMap::new();
+        if weights == Qwen4MoeWeights::ModelOptNvfp4 {
+            if let Some(calibration) = config.shared_gate_up.get(&layer) {
+                attrs.insert(
+                    AttributeId::new(Nvfp4GateUpCalibration::ATTRIBUTE)?,
+                    SemanticValue::Text(calibration.as_str().into()),
+                );
+            }
+        }
         for (name, value) in [
             ("hidden_size", hidden),
             ("expert_count", experts),

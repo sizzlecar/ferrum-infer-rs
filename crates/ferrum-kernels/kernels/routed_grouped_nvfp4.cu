@@ -12,11 +12,11 @@ static __device__ __forceinline__ uint32_t word(const uint8_t* p) {
 // Each warp consumes 16 checkpoint rows by up to 8 routes to one expert.
 // Native E2M1 pairs and 4 successive group-16 E4M3 scale bytes form one K64
 // fragment. Checkpoint weights are A so even a single route uses all M rows.
-template<bool Fragments>
+template<bool Fragments, bool TokenInputs=false>
 static __device__ __forceinline__ void project_grouped(const int* owners, const int* routes,
         const uint8_t* weights, const uint8_t* scales, const float* weight_global,
         const uint8_t* input, const uint8_t* input_scales, const float* input_global,
-        bf16* output, int width, int out_width) {
+        bf16* output, int width, int out_width, int routes_per_token=1) {
     constexpr int Splits = 4;
     const unsigned warps = blockDim.x / (32*Splits);
     const unsigned split = threadIdx.x / 32 % Splits;
@@ -27,7 +27,8 @@ static __device__ __forceinline__ void project_grouped(const int* owners, const 
     if (expert < 0) return;
     const unsigned lane = threadIdx.x & 31, row = lane / 4, part = lane % 4;
     const int route = routes[tile*8 + row];
-    const size_t input_row = size_t(route < 0 ? 0 : route);
+    const int slot = route < 0 ? 0 : route;
+    const size_t input_row = TokenInputs ? slot/routes_per_token : slot;
     const size_t weight_row = size_t(expert)*out_width + (m < out_width ? m : 0) + row;
     const int groups = width / 16, packed_width = width / 2;
     const uint8_t* a = weights + weight_row*packed_width + part*4 + 32*split;
@@ -89,6 +90,14 @@ extern "C" __global__ void qmoe_nvfp4_fragments(const int* owners, const int* ro
         const uint8_t* input, const uint8_t* input_scales, const float* input_global,
         bf16* output, int width, int out_width) {
     project_grouped<true>(owners,routes,weights,scales,weight_global,input,input_scales,input_global,output,width,out_width);
+}
+
+extern "C" __global__ void qmoe_nvfp4_token_fragments(const int* owners, const int* routes,
+        const uint8_t* weights, const uint8_t* scales, const float* weight_global,
+        const uint8_t* input, const uint8_t* input_scales, const float* input_global,
+        bf16* output, int width, int out_width, int routes_per_token) {
+    project_grouped<true,true>(owners,routes,weights,scales,weight_global,input,input_scales,
+        input_global,output,width,out_width,routes_per_token);
 }
 
 #endif

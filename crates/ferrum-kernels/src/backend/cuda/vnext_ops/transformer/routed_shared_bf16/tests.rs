@@ -156,6 +156,7 @@ fn selected_experts_and_shared_swiglu_match_scalar_reference() {
             .collect::<Vec<_>>();
         for normalize in [true, false] {
             let g = Geometry {
+                shared_gate_up: None,
                 h: WIDTH as i32,
                 i: WIDTH as i32,
                 s: WIDTH as i32,

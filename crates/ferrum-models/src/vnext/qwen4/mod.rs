@@ -1,6 +1,7 @@
 //! Text decoder geometry and checkpoint bindings for Qwen4 MoE.
 mod config;
 mod family;
+mod moe_calibration;
 pub(super) use family::{
     define_from_sources_with_context, family_registration, validate_semantic_config,
     EXTERNAL_METADATA_ID,

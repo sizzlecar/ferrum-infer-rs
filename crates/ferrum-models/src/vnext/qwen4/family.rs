@@ -37,6 +37,8 @@ struct FamilyConfig {
     maximum_tokens: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     visual_prompt: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    shared_gate_up: std::collections::BTreeMap<usize, Nvfp4GateUpCalibration>,
     metadata: CausalLanguageMetadata,
     #[serde(skip)]
     graph: Arc<OnceLock<Result<Qwen4EdgeProgram, VNextError>>>,
@@ -46,8 +48,9 @@ impl FamilyConfig {
     fn graph(&self) -> Result<&Qwen4EdgeProgram, VNextError> {
         self.graph
             .get_or_init(|| {
-                let cfg = Qwen4DecoderConfig::from_source(self.semantic.clone())
+                let mut cfg = Qwen4DecoderConfig::from_source(self.semantic.clone())
                     .map_err(invalid_config)?;
+                cfg.shared_gate_up.clone_from(&self.shared_gate_up);
                 if self.visual_prompt {
                     cfg.decoder_with_vision(self.maximum_tokens, self.format)
                 } else {
@@ -240,6 +243,7 @@ pub(crate) fn define_from_sources_with_context(
         .map_err(invalid)?;
     let config = FamilyConfig {
         visual_prompt: vision.is_some(),
+        shared_gate_up: super::moe_calibration::from_archive(&archive, &cfg, format)?,
         maximum_tokens,
         semantic,
         format,

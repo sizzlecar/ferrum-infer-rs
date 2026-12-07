@@ -184,6 +184,11 @@ impl GroupedRoutes {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct ActivationPack {
+    reuse: bool,
+    per_token: bool,
+}
 impl ExpertProjection {
     fn run(
         &self,
@@ -195,8 +200,19 @@ impl ExpertProjection {
         packed: bool,
         fragments: bool,
         groups: Option<GroupedRoutes>,
+        activation: ActivationPack,
     ) -> LaunchResult {
-        let elements = routes * self.width as u64;
+        let input_routes = if activation.per_token {
+            1
+        } else {
+            self.routes_per_input
+        };
+        let pack_rows = if activation.per_token {
+            routes / self.routes_per_input as u64
+        } else {
+            routes
+        };
+        let elements = pack_rows * self.width as u64;
         // Byte-aligned checkpoint views remain valid. Vectorized word loads in
         // the pair and native kernels require their stronger alignment here.
         if fragments && ((weights.values % 16 != 0) || (weights.block_scales % 4 != 0)) {
@@ -210,7 +226,7 @@ impl ExpertProjection {
             RouteGroup::Mma16 => true,
         });
         let use_native = groups.is_some_and(|g| g.layout == RouteGroup::Native);
-        if packed {
+        if packed && !activation.reuse {
             let mut l = stream.launch_builder(if use_native { &k.quant_raw } else { &k.quant });
             l.arg(&self.input)
                 .arg(&s.ids)
@@ -218,7 +234,7 @@ impl ExpertProjection {
                 .arg(&s.packed)
                 .arg(&s.scales)
                 .arg(&self.width)
-                .arg(&self.routes_per_input)
+                .arg(&input_routes)
                 .arg(&elements);
             unsafe { l.launch(grid(elements, 1)?) }.map_err(|e| {
                 CudaDeviceRuntimeError::driver("quantize selected expert activations", e)
@@ -234,7 +250,9 @@ impl ExpertProjection {
                         let native = k.native.as_ref().ok_or_else(|| {
                             CudaDeviceRuntimeError::contract("native MoE projection unavailable")
                         })?;
-                        if fragments {
+                        if activation.per_token {
+                            &native.token_fragments
+                        } else if fragments {
                             &native.fragments
                         } else {
                             &native.row_major
@@ -255,12 +273,20 @@ impl ExpertProjection {
                 l.arg(&weights.input_global);
             }
             l.arg(&self.output).arg(&self.width).arg(&self.out_width);
+            if activation.per_token {
+                l.arg(&self.routes_per_input);
+            }
             unsafe { l.launch(grid(stripes * groups.tiles as u64, 256)?) }
                 .map_err(|e| CudaDeviceRuntimeError::driver("project grouped expert routes", e))?;
             return Ok(());
         }
         let elements = routes * self.out_width as u64;
         let packed = if fragments { 2 } else { packed as i32 };
+        let packed = if activation.per_token {
+            -packed
+        } else {
+            packed
+        };
         let mut l = stream.launch_builder(&k.project);
         l.arg(&self.input)
             .arg(&s.ids)
@@ -381,7 +407,12 @@ pub(super) fn run(
             Matrix::dense(b[3], size),
         )
     };
-    for (matrix, output) in [(gate, s.gate), (up, s.up)] {
+    let shared = g.shared_pack(groups.map(|group| group.layout));
+    for (matrix, output, second) in [(gate, s.gate, false), (up, s.up, true)] {
+        let activation = ActivationPack {
+            reuse: shared.is_some() && second,
+            per_token: shared == Some(Nvfp4GateUpCalibration::Uniform),
+        };
         ExpertProjection {
             input: x,
             output,
@@ -389,7 +420,17 @@ pub(super) fn run(
             out_width: g.i,
             routes_per_input: g.k,
         }
-        .run(stream, k, &s, matrix, routes, packed, g.fragments, groups)?;
+        .run(
+            stream,
+            k,
+            &s,
+            matrix,
+            routes,
+            packed,
+            g.fragments,
+            groups,
+            activation,
+        )?;
     }
     swiglu(
         stream,
@@ -408,7 +449,17 @@ pub(super) fn run(
         out_width: g.h,
         routes_per_input: 1,
     }
-    .run(stream, k, &s, down, routes, packed, g.fragments, groups)?;
+    .run(
+        stream,
+        k,
+        &s,
+        down,
+        routes,
+        packed,
+        g.fragments,
+        groups,
+        ActivationPack::default(),
+    )?;
     let count = n * g.h as u64;
     let mut l = stream.launch_builder(&k.combine);
     l.arg(&s.down)

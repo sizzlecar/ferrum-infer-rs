@@ -3,8 +3,9 @@
 use super::*;
 use ferrum_runtime::{
     routed_shared_nvfp4_moe_bf16_contract, routed_shared_swiglu_moe_bf16_contract,
-    ROUTED_SHARED_NVFP4_MOE_BF16_CAPABILITY_ID, ROUTED_SHARED_NVFP4_MOE_BF16_OPERATION_ID,
-    ROUTED_SHARED_SWIGLU_MOE_BF16_CAPABILITY_ID, ROUTED_SHARED_SWIGLU_MOE_BF16_OPERATION_ID,
+    Nvfp4GateUpCalibration, ROUTED_SHARED_NVFP4_MOE_BF16_CAPABILITY_ID,
+    ROUTED_SHARED_NVFP4_MOE_BF16_OPERATION_ID, ROUTED_SHARED_SWIGLU_MOE_BF16_CAPABILITY_ID,
+    ROUTED_SHARED_SWIGLU_MOE_BF16_OPERATION_ID,
 };
 use std::sync::Arc;
 mod launch;
@@ -43,6 +44,7 @@ impl Weights {
 struct NativeProjection {
     row_major: CudaFunction,
     fragments: CudaFunction,
+    token_fragments: CudaFunction,
 }
 
 struct Kernels {
@@ -92,6 +94,7 @@ pub(in crate::backend::cuda::vnext_ops) fn providers(
         Some(NativeProjection {
             row_major: load("qmoe_nvfp4_grouped")?,
             fragments: load("qmoe_nvfp4_fragments")?,
+            token_fragments: load("qmoe_nvfp4_token_fragments")?,
         })
     } else {
         None
@@ -161,6 +164,7 @@ struct Geometry {
     i: i32,
     s: i32,
     normalize: bool,
+    shared_gate_up: Option<Nvfp4GateUpCalibration>,
     weights: Weights,
     fragments: bool,
 }
@@ -222,7 +226,18 @@ impl Geometry {
         } else {
             false
         };
+        let shared_gate_up = match attrs
+            .get(&AttributeId::new(Nvfp4GateUpCalibration::ATTRIBUTE).map_err(|e| e.to_string())?)
+        {
+            None => None,
+            Some(SemanticValue::Text(mode)) if weights == Weights::Packed => Some(
+                Nvfp4GateUpCalibration::parse(mode)
+                    .ok_or("unknown gate/up input calibration layout")?,
+            ),
+            _ => return Err("invalid gate/up input calibration attribute".into()),
+        };
         let g = Self {
+            shared_gate_up,
             fragments,
             h: dimension("hidden_size")?,
             e: dimension("expert_count")?,
@@ -277,6 +292,18 @@ impl Geometry {
         check(Input, b + 1, &[2, s, h])?;
         check(Input, b + 2, &[h, s])?;
         Ok(g)
+    }
+    // The raw-scale native and scalar layouts have different activation-scale
+    // encodings. Only share when the pair is guaranteed to use the same ABI.
+    fn shared_pack(self, group: Option<RouteGroup>) -> Option<Nvfp4GateUpCalibration> {
+        match group {
+            None => self.shared_gate_up,
+            Some(RouteGroup::Native) if self.fragments => self.shared_gate_up,
+            Some(RouteGroup::Mma16) => self
+                .shared_gate_up
+                .map(|_| Nvfp4GateUpCalibration::PerExpert),
+            _ => None,
+        }
     }
     fn bytes_per_token(self) -> Result<u64, String> {
         Ok(launch::Scratch::new(self, 1, 0)?.end)
@@ -428,6 +455,11 @@ impl Provider {
         .i32(g.i)
         .i32(g.s)
         .boolean(g.fragments)
+        .bytes(
+            g.shared_gate_up
+                .map_or("", Nvfp4GateUpCalibration::as_str)
+                .as_bytes(),
+        )
         .boolean(g.normalize)
         .boolean(input_packed)
         .boolean(output_packed)
@@ -488,7 +520,9 @@ impl Provider {
                 } else {
                     11
                 };
-                base + u64::from(g.grouped_tiles(n, self.kernels.native.is_some()).is_some())
+                let grouped = g.grouped_tiles(n, self.kernels.native.is_some());
+                base + u64::from(grouped.is_some())
+                    - u64::from(g.shared_pack(grouped.map(|(layout, _)| layout)).is_some())
             })
             .sum();
         CudaDeviceCommand::replayable_operation_with_blas(
