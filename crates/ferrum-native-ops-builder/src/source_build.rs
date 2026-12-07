@@ -128,6 +128,9 @@ pub enum NativeOperatorCudaArchitecture {
     /// Architecture-specific tensor instructions. Only physical SM120 is
     /// accepted; the locked NVCC target is sm_120a (CUDA 12.8 or later).
     Sm120ArchitectureSpecific,
+    /// Physical SM121 (GB10) instructions. The resulting sm_121a image
+    /// is specific to that architecture.
+    Sm121ArchitectureSpecific,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -5765,6 +5768,14 @@ fn architecture_argument(
             }
             "-arch=sm_120a".to_string()
         }
+        NativeOperatorCudaArchitecture::Sm121ArchitectureSpecific => {
+            if compute_capability != "sm_121" {
+                return Err(NativeOperatorBuilderError::Invalid(
+                    "sm121_architecture_specific requires physical sm_121".to_string(),
+                ));
+            }
+            "-arch=sm_121a".to_string()
+        }
     })
 }
 
@@ -6413,6 +6424,17 @@ mod tests {
             .unwrap(),
             "-arch=compute_80"
         );
+    }
+
+    #[test]
+    fn sm121_source_receipts_verify_the_architecture_specific_target() {
+        let policy: NativeOperatorCudaArchitecture =
+            serde_json::from_str(r#""sm121_architecture_specific""#).unwrap();
+        assert_eq!(
+            architecture_argument(policy, "sm_121").unwrap(),
+            "-arch=sm_121a"
+        );
+        assert!(architecture_argument(policy, "sm_120").is_err());
     }
 
     #[test]
