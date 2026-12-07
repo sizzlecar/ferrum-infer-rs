@@ -149,7 +149,11 @@ pub(super) fn declare(
     )?;
     let delta = contiguous_region(
         first,
-        binding(first.bindings(), ResolvedValueRole::Input, ports.delta_state)?,
+        binding(
+            first.bindings(),
+            ResolvedValueRole::Input,
+            ports.delta_state,
+        )?,
         ElementType::F32,
     )?;
     let layout = StateBindingLayout::new(invocation.participants().len())?;
