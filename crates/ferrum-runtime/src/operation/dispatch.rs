@@ -16,7 +16,8 @@ use super::super::{
     EXECUTION_IDENTITY_VERSION,
 };
 use super::backing_upload::{
-    encode_submission_wave_backing_upload, encode_submission_wave_managed_backing_upload,
+    encode_repeated_byte_rows, encode_submission_wave_backing_upload,
+    encode_submission_wave_managed_backing_upload,
 };
 use super::determinism::{
     SubmissionWaveDeterminismHandle, SubmissionWaveDeterminismReadbackPlan,
@@ -3095,6 +3096,42 @@ where
                     component.resource_id(),
                 )
                 .map_err(SubmissionWaveDispatchError::Contract)?;
+            // Large masks often recur on adjacent requests with the same
+            // policy. Compare actual bytes; per-request masks can change on
+            // any token. Managed sources keep their original owner and path.
+            if contiguous_end > validated_cursor + 1
+                && first.upload.source_layout().element_type()
+                    == super::storage_profile::ElementType::U8
+                && first.upload.bytes().len() >= 64 * 1024
+            {
+                let group = &validated[validated_cursor..contiguous_end];
+                if let Some(start) = group
+                    .windows(2)
+                    .position(|pair| pair[0].upload.bytes() == pair[1].upload.bytes())
+                {
+                    if start == 0 {
+                        let count = group
+                            .iter()
+                            .take_while(|input| input.upload.bytes() == first.upload.bytes())
+                            .count();
+                        contiguous_end = validated_cursor + count;
+                        let destination = first.destination.start..group[count - 1].destination.end;
+                        if encode_repeated_byte_rows(
+                            runtime,
+                            &first.identity,
+                            &backing,
+                            destination,
+                            first.upload.bytes(),
+                            |command| commands.push_dynamic_binding(command),
+                        )? {
+                            validated_cursor = contiguous_end;
+                            continue;
+                        }
+                    } else {
+                        contiguous_end = validated_cursor + start;
+                    }
+                }
+            }
             if let Some(managed) = first.upload.managed_bytes() {
                 encode_submission_wave_managed_backing_upload(
                     runtime,
