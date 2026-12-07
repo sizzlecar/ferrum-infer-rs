@@ -38,6 +38,7 @@ __device__ __forceinline__ CausalScalar causal_round(float x) { return __float2b
 #define vnext_paged_varlen_attn_vllm_tiled_q4_addressed_f16 vnext_paged_varlen_attn_vllm_tiled_q4_addressed_bf16
 #include "paged_varlen_attention_vllm_impl.cuh"
 #include "paged_decode_bf16_256.cuh"
+#include "qsa_indexed_bf16_256.cuh"
 #undef paged_varlen_attn_vllm_f16
 #undef vnext_paged_varlen_attn_vllm_addressed_f16
 #undef paged_varlen_attn_vllm_tiled_q4_f16

@@ -77,6 +77,7 @@ const GEMMA4_PROVIDER_ID: &str = "provider.cuda.gemma4_causal_paged_attention.f1
 const GEMMA4_ESTIMATOR_ID: &str = "resource-estimator.cuda.gemma4_causal_paged_attention.f16";
 mod batch_decode;
 mod explicit_decode;
+mod indexed_qsa;
 #[cfg(test)]
 #[path = "causal_attention/int8_tests.rs"]
 mod int8_tests;
@@ -290,6 +291,8 @@ struct CausalAttentionFunctions {
     attention: CudaFunction,
     grouped_attention: CudaFunction,
     decode_256_bf16: CudaFunction,
+    indexed_256_bf16: CudaFunction,
+    indexed_merge_256_bf16: CudaFunction,
     qsa_prefill: Option<CudaFunction>,
     varlen_addressed: CudaFunction,
     varlen_tiled_addressed: CudaFunction,
@@ -707,6 +710,7 @@ impl CudaCausalPagedAttentionProvider {
         let qsa_prefill = qsa_prefill::load(runtime, semantics, precision)?;
         let mut provider_sources = vec![
             source.as_bytes(),
+            include_bytes!("causal_attention/indexed_qsa.rs"),
             include_bytes!("../transformer.rs"),
             weight_support_identity,
             packed_decode_mode.as_slice(),
@@ -804,6 +808,7 @@ impl CudaCausalPagedAttentionProvider {
                 .as_runtime_value()
                 .as_bytes(),
             source.as_bytes(),
+            include_bytes!("causal_attention/indexed_qsa.rs"),
             include_bytes!("../transformer.rs"),
             weight_support_identity,
             packed_decode_mode.as_slice(),
@@ -1150,6 +1155,16 @@ impl CudaCausalPagedAttentionProvider {
                 "vnext_paged_decode_256_addressed_bf16",
                 "BF16 addressed decode with 256-wide heads",
             )?,
+            indexed_256_bf16: load_function(
+                &varlen_module,
+                "qsa_indexed_paged_256",
+                "indexed paged BF16 QSA",
+            )?,
+            indexed_merge_256_bf16: load_function(
+                &varlen_module,
+                "qsa_indexed_paged_256_merge",
+                "indexed QSA partition merge",
+            )?,
             varlen_addressed: load_function(
                 &varlen_module,
                 if precision == CausalPrecision::Bf16 {
@@ -1314,6 +1329,7 @@ impl OperationResourceEstimator for CudaCausalPagedAttentionProvider {
         )
         .map_err(invalid_plan)?;
         let (mx_fixed, mx_per_row) = projection.mxfp8_scratch().map_err(invalid_plan)?;
+        let indexed_bytes = indexed_qsa::scratch_bytes(shape).map_err(invalid_plan)?;
         let scratch = ProviderWorkspaceRequirement::from_formula(
             ProviderWorkspaceSizeFormula::affine(
                 projection
@@ -1322,6 +1338,7 @@ impl OperationResourceEstimator for CudaCausalPagedAttentionProvider {
                         bytes
                             .checked_add(pack_slop)
                             .and_then(|v| v.checked_add(mx_fixed))
+                            .and_then(|v| v.checked_add(indexed_bytes))
                             .and_then(|bytes| {
                                 bytes.checked_add(
                                     q8act
@@ -1691,6 +1708,8 @@ enum CausalAttentionKernelPath {
     TokenMajorFallback,
     VllmAddressedFallback,
     QsaDecode256,
+    QsaIndexedSplit256,
+    QsaIndexedPrefill256,
     QsaPrefill256,
     VllmAddressedVarlen,
     VllmAddressedVarlenTiled,
@@ -1712,7 +1731,7 @@ impl CausalAttentionKernelPath {
             return Ok(Self::TokenMajorFallback);
         }
         if shape.group_mask.is_some() {
-            return Ok(Self::VllmAddressedFallback);
+            return Ok(indexed_qsa::select(shape, active_tokens, sequence_tokens));
         }
         if attention_policy == AttentionExecutionPolicy::Portable
             && shape.qsa
@@ -1790,6 +1809,8 @@ impl CausalAttentionKernelPath {
         match self {
             Self::TokenMajorFallback => COMPUTE_TOKEN_MAJOR_OPERATION,
             Self::VllmAddressedFallback => COMPUTE_VLLM_FALLBACK_OPERATION,
+            Self::QsaIndexedSplit256 => "vnext.qsa.indexed_decode_256",
+            Self::QsaIndexedPrefill256 => "vnext.qsa.indexed_prefill_256",
             Self::QsaDecode256 => "vnext.qsa.decode_256_addressed",
             Self::QsaPrefill256 => "vnext.qsa.prefill_256_addressed",
             Self::VllmAddressedVarlen => COMPUTE_VLLM_VARLEN_OPERATION,
@@ -1803,6 +1824,8 @@ impl CausalAttentionKernelPath {
         match self {
             Self::TokenMajorFallback => "ferrum.vnext_causal_attention.token_major",
             Self::VllmAddressedFallback => "ferrum.vnext_causal_attention.vllm_addressed",
+            Self::QsaIndexedSplit256 => "ferrum.qsa.indexed_split_256.bf16",
+            Self::QsaIndexedPrefill256 => "ferrum.qsa.indexed_prefill_256.bf16",
             Self::QsaDecode256 => "ferrum.paged_decode_256_addressed.bf16",
             Self::QsaPrefill256 => "ferrum.paged_prefill_256_addressed.bf16",
             Self::VllmAddressedVarlen => "ferrum.paged_varlen_attention.vllm_addressed",
@@ -1817,6 +1840,8 @@ impl CausalAttentionKernelPath {
             Self::TokenMajorFallback => 0,
             Self::VllmAddressedFallback => 1,
             Self::QsaDecode256 => 6,
+            Self::QsaIndexedSplit256 => 8,
+            Self::QsaIndexedPrefill256 => 9,
             Self::QsaPrefill256 => 7,
             Self::VllmAddressedVarlen => 2,
             Self::VllmAddressedVarlenTiled => 3,
@@ -1827,7 +1852,7 @@ impl CausalAttentionKernelPath {
 
     fn attention_dispatch_count(self) -> u64 {
         match self {
-            Self::VllmAddressedDecodeV2 => 2,
+            Self::QsaIndexedSplit256 | Self::VllmAddressedDecodeV2 => 2,
             _ => 1,
         }
     }
@@ -1858,6 +1883,9 @@ impl CausalAttentionReplayEnvelope {
         sequence_tokens: u64,
     ) -> Result<Self, String> {
         let sequence_capacity_tokens = match path {
+            CausalAttentionKernelPath::QsaIndexedSplit256 => sequence_tokens
+                .next_multiple_of(indexed_qsa::PARTITION)
+                .min(shape.maximum_context_tokens),
             CausalAttentionKernelPath::VllmAddressedDecodeV1 => {
                 VLLM_PARTITION_TOKENS.min(shape.maximum_context_tokens)
             }
@@ -1869,7 +1897,8 @@ impl CausalAttentionReplayEnvelope {
             CausalAttentionKernelPath::TokenMajorFallback
             | CausalAttentionKernelPath::VllmAddressedFallback => shape.maximum_context_tokens,
             CausalAttentionKernelPath::QsaDecode256 => shape.qsa_decode_capacity(),
-            CausalAttentionKernelPath::QsaPrefill256
+            CausalAttentionKernelPath::QsaIndexedPrefill256
+            | CausalAttentionKernelPath::QsaPrefill256
             | CausalAttentionKernelPath::VllmAddressedVarlen
             | CausalAttentionKernelPath::VllmAddressedVarlenTiled => sequence_tokens,
         };
@@ -1906,9 +1935,11 @@ impl CausalAttentionReplayTopology {
             CausalAttentionKernelPath::TokenMajorFallback
             | CausalAttentionKernelPath::VllmAddressedFallback
             | CausalAttentionKernelPath::VllmAddressedDecodeV1
+            | CausalAttentionKernelPath::QsaIndexedSplit256
             | CausalAttentionKernelPath::VllmAddressedDecodeV2
             | CausalAttentionKernelPath::QsaDecode256 => Self::PartitionStable(envelope),
-            CausalAttentionKernelPath::QsaPrefill256
+            CausalAttentionKernelPath::QsaIndexedPrefill256
+            | CausalAttentionKernelPath::QsaPrefill256
             | CausalAttentionKernelPath::VllmAddressedVarlen
             | CausalAttentionKernelPath::VllmAddressedVarlenTiled => {
                 Self::ExactShapeEager(envelope)
@@ -2902,6 +2933,7 @@ struct ScratchLayout {
     context: u64,
     projected: u64,
     vllm: Option<VllmScratchLayout>,
+    indexed_partials: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3031,6 +3063,12 @@ impl ScratchLayout {
                 participants,
             })
         };
+        let indexed_bytes = indexed_qsa::scratch_bytes(shape)?;
+        // Participant-local attention launches share the same CUDA stream. Each
+        // merge consumes this single reservation before the next owner writes it.
+        let indexed_partials = (indexed_bytes > 0)
+            .then(|| reserve_elements(&mut offset, indexed_bytes, 1))
+            .transpose()?;
         let token_bytes = shape
             .scratch_bytes_per_token()?
             .checked_mul(total_tokens)
@@ -3040,6 +3078,7 @@ impl ScratchLayout {
             .and_then(|bytes| bytes.checked_add(projection_workspace_reservation_bytes))
             .and_then(|bytes| bytes.checked_add(transform_bytes))
             .and_then(|bytes| bytes.checked_add(mx_bytes))
+            .and_then(|bytes| bytes.checked_add(indexed_bytes))
             .ok_or_else(|| "causal attention scratch size overflows".to_owned())?;
         if offset != expected {
             return Err("causal attention scratch layout differs from its estimate".to_owned());
@@ -3057,6 +3096,7 @@ impl ScratchLayout {
             context,
             projected,
             vllm,
+            indexed_partials,
         })
     }
 
@@ -5794,12 +5834,33 @@ fn launch_selected_attention(
     let selection = launch
         .group_mask
         .map(|(index, mask)| (regions[index].device_ptr(), mask));
-    if selection.is_some() && !launch.path.is_fallback() {
+    let indexed = matches!(
+        launch.path,
+        CausalAttentionKernelPath::QsaIndexedSplit256
+            | CausalAttentionKernelPath::QsaIndexedPrefill256
+    );
+    if selection.is_some() && !(launch.path.is_fallback() || indexed) {
         return Err(CudaDeviceRuntimeError::contract(
             "QSA group masks require the indexed attention kernel",
         ));
     }
     match launch.path {
+        CausalAttentionKernelPath::QsaIndexedSplit256
+        | CausalAttentionKernelPath::QsaIndexedPrefill256 => indexed_qsa::launch(
+            stream,
+            functions,
+            query,
+            control,
+            page_table,
+            selection.ok_or_else(|| {
+                CudaDeviceRuntimeError::contract("indexed QSA requires a group mask")
+            })?,
+            output,
+            launch,
+            shape,
+            layout,
+            scratch_base,
+        ),
         CausalAttentionKernelPath::QsaPrefill256 => qsa_prefill::launch(
             stream,
             functions.qsa_prefill.as_ref().ok_or_else(|| {
