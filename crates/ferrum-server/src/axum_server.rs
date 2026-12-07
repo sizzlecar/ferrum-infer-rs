@@ -3317,6 +3317,7 @@ fn convert_chat_request_with_template_model_and_default(
         session_id: None,
         created_at: chrono::Utc::now(),
         ingress: None,
+        prompt_media: Vec::new(),
         api_request: Some(ferrum_types::ApiRequest::Chat(api_chat)),
         evidence_request: Default::default(),
         metadata,
@@ -4553,6 +4554,7 @@ fn convert_completion_request(request: &CompletionsRequest) -> InferenceRequest 
         session_id: None,
         created_at: chrono::Utc::now(),
         ingress: None,
+        prompt_media: Vec::new(),
         api_request: Some(ferrum_types::ApiRequest::Completion(
             ferrum_types::ApiCompletionRequest {
                 prompt: prompt.to_string(),

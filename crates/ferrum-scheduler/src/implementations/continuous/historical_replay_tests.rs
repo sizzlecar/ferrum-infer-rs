@@ -307,6 +307,7 @@ fn request(_role: HistoricalRequestRole, request_id: RequestId) -> InferenceRequ
         session_id: None,
         created_at: chrono::Utc::now(),
         ingress: None,
+        prompt_media: Vec::new(),
         api_request: None,
         evidence_request: Default::default(),
         metadata: std::collections::HashMap::new(),

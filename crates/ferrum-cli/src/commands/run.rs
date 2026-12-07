@@ -1630,6 +1630,7 @@ pub async fn execute(
             session_id: None,
             created_at: Utc::now(),
             ingress: None,
+            prompt_media: Vec::new(),
             api_request: None,
             evidence_request: ferrum_types::InferenceEvidenceRequest {
                 capture_engine_token_timing: product_observability
@@ -1982,6 +1983,7 @@ pub async fn execute(
                     session_id: None,
                     created_at: Utc::now(),
                     ingress: None,
+                    prompt_media: Vec::new(),
                     api_request: None,
                     evidence_request: ferrum_types::InferenceEvidenceRequest {
                         capture_engine_token_timing: product_observability
