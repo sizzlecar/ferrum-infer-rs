@@ -5023,17 +5023,10 @@ fn contiguous_scratch_region(
     {
         return Err("CUDA dense SwiGLU scratch differs from its estimate".to_owned());
     }
-    let translated = view
+    let (buffer, range, retention) = view
         .translate(0, view.descriptor().size_bytes)
+        .and_then(|regions| regions.into_single_physical_range())
         .map_err(|error| error.to_string())?;
-    let mut physical = translated.iter();
-    let region = physical
-        .next()
-        .ok_or_else(|| "CUDA dense SwiGLU scratch has no physical region".to_owned())?;
-    if physical.next().is_some() {
-        return Err("CUDA dense SwiGLU scratch is not physically contiguous".to_owned());
-    }
-    let (buffer, range, retention) = region.buffer_and_physical_range();
     buffer
         .retained_region(range, retention)
         .map_err(|error| error.to_string())
@@ -5051,17 +5044,10 @@ fn contiguous_binding_region(
     {
         return Err("CUDA binding workspace differs from its estimate".to_owned());
     }
-    let translated = view
+    let (buffer, range, retention) = view
         .translate(0, view.descriptor().size_bytes)
+        .and_then(|regions| regions.into_single_physical_range())
         .map_err(|error| error.to_string())?;
-    let mut physical = translated.iter();
-    let region = physical
-        .next()
-        .ok_or_else(|| "CUDA binding workspace has no physical region".to_owned())?;
-    if physical.next().is_some() {
-        return Err("CUDA binding workspace is not physically contiguous".to_owned());
-    }
-    let (buffer, range, retention) = region.buffer_and_physical_range();
     buffer
         .retained_region(range, retention)
         .map_err(|error| error.to_string())

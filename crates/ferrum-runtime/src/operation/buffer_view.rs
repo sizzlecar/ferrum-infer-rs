@@ -368,6 +368,45 @@ impl<'a, B> OperationBufferRegions<'a, B> {
         self.logical_length_bytes
     }
 
+    /// Transfer the retained owner to a command that accepts one physical range.
+    /// A subrange of paged storage is eligible if it lies within one segment.
+    pub fn into_single_physical_range(
+        self,
+    ) -> Result<(&'a B, std::ops::Range<u64>, DeviceBufferRetention), VNextError> {
+        let (buffer, offset, retention) = match self.source {
+            OperationRegionSource::Contiguous {
+                buffer,
+                physical_base_offset_bytes,
+                retention,
+            } => {
+                let offset = physical_base_offset_bytes
+                    .checked_add(self.logical_offset_bytes)
+                    .ok_or_else(|| invalid_operation("physical buffer offset overflows u64"))?;
+                (buffer, offset, retention)
+            }
+            OperationRegionSource::Paged { .. } => {
+                let mut regions = self.iter();
+                let region = regions
+                    .next()
+                    .ok_or_else(|| invalid_operation("logical range has no physical region"))?;
+                if regions.next().is_some() || region.length_bytes != self.logical_length_bytes {
+                    return Err(invalid_operation(
+                        "logical range spans multiple physical regions",
+                    ));
+                }
+                (
+                    region.buffer,
+                    region.physical_offset_bytes,
+                    region.retention,
+                )
+            }
+        };
+        let end = offset
+            .checked_add(self.logical_length_bytes)
+            .ok_or_else(|| invalid_operation("physical buffer range overflows u64"))?;
+        Ok((buffer, offset..end, retention))
+    }
+
     pub fn iter(&self) -> OperationBufferRegionIter<'a, B> {
         let logical_end_bytes = self
             .logical_offset_bytes
@@ -1283,10 +1322,14 @@ mod operation_buffer_region_tests {
 
         let translated = regions.iter().collect::<Vec<_>>();
         assert_eq!(translated.len(), 1);
-        let (actual, physical, _retention) = translated[0].buffer_and_physical_range();
+        let (actual, physical, iter_retention) = translated[0].buffer_and_physical_range();
         assert_eq!(*actual, buffer);
         assert_eq!(translated[0].logical_offset_bytes(), 16);
         assert_eq!(physical, 4112..4144);
+        let (direct, range, retained) = regions.into_single_physical_range().unwrap();
+        assert!(std::ptr::eq(direct, actual));
+        assert_eq!(range, physical);
+        assert!(retained.same_owners(&iter_retention));
     }
 
     #[test]

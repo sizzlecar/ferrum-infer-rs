@@ -4791,17 +4791,10 @@ fn contiguous_region_range(
     // The invocation construction has already proved the resource view and
     // component describe the same allocation. The provider still translates
     // the logical slice instead of assuming an arena base pointer.
-    let translated = view
+    let (buffer, range, retention) = view
         .translate(logical_offset_bytes, logical_length_bytes)
+        .and_then(|regions| regions.into_single_physical_range())
         .map_err(|error| error.to_string())?;
-    let mut physical = translated.iter();
-    let region = physical
-        .next()
-        .ok_or_else(|| "CUDA operation translated to no physical region".to_owned())?;
-    if physical.next().is_some() {
-        return Err("CUDA operation requires contiguous physical storage".to_owned());
-    }
-    let (buffer, range, retention) = region.buffer_and_physical_range();
     let region = buffer
         .retained_region(range, retention)
         .map_err(|error| error.to_string())?;
