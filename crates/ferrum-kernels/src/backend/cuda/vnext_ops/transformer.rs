@@ -63,6 +63,7 @@ use moe_weights::{
 };
 
 mod attention;
+pub(super) mod bf16_gemv;
 mod causal_attention;
 pub(super) mod hyper_connection;
 mod mxfp8;

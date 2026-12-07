@@ -137,8 +137,9 @@ extern "C" __global__ void qmoe_swiglu(const bf16* gate, const bf16* up, bf16* o
 
 // Each 16-lane subgroup quantizes one activation block in the selected
 // expert's input scale. Keep the common dequantization factor once per block.
-extern "C" __global__ void qmoe_quant(const bf16* input, const int* ids,
-                                      const float* global, uint8_t* packed, float* scales,
+template<bool RawScale>
+static __device__ __forceinline__ void quantize_routes(const bf16* input, const int* ids,
+                                      const float* global, uint8_t* packed, void* scales,
                                       int width, int routes_per_input, uint64_t elements) {
     uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
     const unsigned active=__ballot_sync(mask,i<elements);
@@ -148,11 +149,27 @@ extern "C" __global__ void qmoe_quant(const bf16* input, const int* ids,
     float amax=fabsf(x);
     for(int d=8;d;d/=2) amax=fmaxf(amax,__shfl_xor_sync(active,amax,d,16));
     const float g=global[ids[route]];
-    const float block=float(__nv_fp8_e4m3(amax/(6.f*g)))*g;
+    const __nv_fp8_e4m3 raw(amax/(6.f*g));
+    const float block=float(raw)*g;
     unsigned code=quant_fp4(block>0.f ? x/block : 0.f);
     const unsigned hi=__shfl_down_sync(active,code,1,16);
     if (!(i&1)) packed[i/2]=uint8_t(code|(hi<<4));
-    if (!(i&15)) scales[i/16]=block;
+    if (!(i&15)) {
+        if (RawScale) static_cast<uint8_t*>(scales)[i/16]=raw.__x;
+        else static_cast<float*>(scales)[i/16]=block;
+    }
+}
+
+extern "C" __global__ void qmoe_quant(const bf16* input, const int* ids,
+        const float* global, uint8_t* packed, float* scales, int width, int routes_per_input,
+        uint64_t elements) {
+    quantize_routes<false>(input,ids,global,packed,scales,width,routes_per_input,elements);
+}
+
+extern "C" __global__ void qmoe_quant_raw(const bf16* input, const int* ids,
+        const float* global, uint8_t* packed, uint8_t* scales, int width, int routes_per_input,
+        uint64_t elements) {
+    quantize_routes<true>(input,ids,global,packed,scales,width,routes_per_input,elements);
 }
 
 extern "C" __global__ void qmoe_project(const bf16* input, const int* ids, const void* weight,
@@ -185,6 +202,157 @@ extern "C" __global__ void qmoe_project(const bf16* input, const int* ids, const
     }
     sum=warp_sum(sum);
     if (lane==0) output[i]=__float2bfloat16_rn(sum);
+}
+
+// Produce padded 16-route tiles with one expert per tile. Each real route
+// keeps its original index, so the pointwise SwiGLU and combine still read
+// the original token/top-k layout. The three projections share this directory.
+template<int TileSize>
+static __device__ __forceinline__ void group_routes(const int* ids, int* owners, int* routes,
+                                                    int count, int experts, int tiles) {
+    __shared__ int cursors[256];
+    __shared__ int next_tile;
+    const int tid = threadIdx.x;
+    cursors[tid] = 0;
+    if (tid == 0) next_tile = 0;
+    for (int i = tid; i < tiles; i += blockDim.x) owners[i] = -1;
+    for (int i = tid; i < TileSize * tiles; i += blockDim.x) routes[i] = -1;
+    __syncthreads();
+    for (int r = tid; r < count; r += blockDim.x) atomicAdd(&cursors[ids[r]], 1);
+    __syncthreads();
+    if (tid < experts) {
+        const int n = (cursors[tid] + TileSize-1) / TileSize;
+        const int first = atomicAdd(&next_tile, n);
+        for (int j = 0; j < n; ++j) owners[first + j] = tid;
+        cursors[tid] = TileSize * first;
+    }
+    __syncthreads();
+    for (int r = tid; r < count; r += blockDim.x) routes[atomicAdd(&cursors[ids[r]], 1)] = r;
+}
+
+extern "C" __global__ void qmoe_group_routes(const int* ids, int* owners, int* routes,
+        int count, int experts, int tiles) {
+    group_routes<16>(ids,owners,routes,count,experts,tiles);
+}
+
+extern "C" __global__ void qmoe_group_routes8(const int* ids, int* owners, int* routes,
+        int count, int experts, int tiles) {
+    group_routes<8>(ids,owners,routes,count,experts,tiles);
+}
+
+extern "C" __global__ void qmoe_group_routes2(const int* ids, int* owners, int* routes,
+        int count, int experts, int tiles) {
+    group_routes<2>(ids,owners,routes,count,experts,tiles);
+}
+
+static __device__ __forceinline__ float paired_dot(uint2 x,int w0,int w1,int w2,int w3) {
+    int d=__dp4a(fp4_quartet(x.x),w0,0);
+    d=__dp4a(fp4_quartet(x.x>>16),w1,d);
+    d=__dp4a(fp4_quartet(x.y),w2,d);
+    d=__dp4a(fp4_quartet(x.y>>16),w3,d);
+    return float(d)*.25f;
+}
+
+extern "C" __global__ void qmoe_project_pairs(const int* owners,const int* routes,
+        const uint8_t* weights,const uint8_t* scales,const float* weight_global,
+        const uint8_t* input,const float* input_scales,const float*,bf16* output,
+        int width,int out_width) {
+    const uint64_t warp=(uint64_t(blockIdx.x)*blockDim.x+threadIdx.x)/32;
+    const unsigned lane=threadIdx.x&31;
+    const int tile=warp/out_width, column=warp%out_width;
+    const int expert=owners[tile];
+    if(expert<0) return;
+    const int first=routes[tile*2], second=routes[tile*2+1];
+    const int groups=width/16;
+    const size_t wbase=(size_t(expert)*out_width+column)*groups;
+    const size_t abase=size_t(first)*groups;
+    const float global=weight_global[expert];
+    float a=0.f, b=0.f;
+    if(second<0) {
+        a=fp4_dot<true>(input+8*abase,weights+8*wbase,input_scales+abase,scales+wbase,groups,lane);
+    } else {
+        const size_t bbase=size_t(second)*groups;
+        for(int g=lane;g<groups;g+=32) {
+            const uint2 y=load_fp4_group<true>(weights+8*(wbase+g));
+            const int w0=fp4_quartet(y.x), w1=fp4_quartet(y.x>>16);
+            const int w2=fp4_quartet(y.y), w3=fp4_quartet(y.y>>16);
+            const float scale=fp8(scales[wbase+g]);
+            a=fmaf(paired_dot(load_fp4_group<true>(input+8*(abase+g)),w0,w1,w2,w3),
+                   input_scales[abase+g]*scale,a);
+            b=fmaf(paired_dot(load_fp4_group<true>(input+8*(bbase+g)),w0,w1,w2,w3),
+                   input_scales[bbase+g]*scale,b);
+        }
+    }
+    a=warp_sum(a*global);
+    b=warp_sum(b*global);
+    if(lane==0) {
+        output[size_t(first)*out_width+column]=__float2bfloat16_rn(a);
+        if(second>=0)output[size_t(second)*out_width+column]=__float2bfloat16_rn(b);
+    }
+}
+
+static __device__ __forceinline__ int quartet_at(const uint8_t* p) {
+    return fp4_quartet(unsigned(p[0]) | (unsigned(p[1]) << 8));
+}
+
+// A warp computes 16 routed rows by 8 output channels. Integer MMA exactly
+// represents the E2M1 dot within each group, including subnormal half units.
+// The FP32 input scale already includes this route's activation global scale.
+extern "C" __global__ void qmoe_project_grouped(const int* owners, const int* routes,
+        const uint8_t* weight, const uint8_t* weight_scales, const float* weight_global,
+        const uint8_t* input, const float* input_scales, bf16* output, int width, int out_width) {
+    const unsigned warps = blockDim.x / 32;
+    const unsigned stripes = (out_width / 8 + warps - 1) / warps;
+    const unsigned tile = blockIdx.x / stripes;
+    const int expert = owners[tile];
+    const unsigned n = (blockIdx.x % stripes * warps + threadIdx.x / 32) * 8;
+    if (expert < 0 || n >= out_width) return;
+    const unsigned lane = threadIdx.x & 31, row = lane / 4, part = lane % 4;
+    const int r0 = routes[tile*16 + row], r1 = routes[tile*16 + row + 8];
+    const int groups = width / 16;
+    const size_t a0base = size_t(r0 < 0 ? 0 : r0) * groups;
+    const size_t a1base = size_t(r1 < 0 ? 0 : r1) * groups;
+    const size_t wbase = (size_t(expert)*out_width + n) * groups;
+    const size_t bbase = wbase + row * size_t(groups);
+    const size_t scale_base = wbase + 2*part * size_t(groups);
+    float c[4] = {};
+    for (int g = 0; g < groups; ++g) {
+        const int a0 = quartet_at(input + (a0base + g)*8 + part*2);
+        const int a1 = quartet_at(input + (a1base + g)*8 + part*2);
+        const int b = quartet_at(weight + (bbase + g)*8 + part*2);
+        int d[4];
+#if __CUDA_ARCH__ >= 800
+        asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5}, {%6}, {0,0,0,0};"
+            : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+            : "r"(a0), "r"(a1), "r"(b));
+#else
+        d[0] = d[1] = d[2] = d[3] = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int x0 = __shfl_sync(mask, a0, 4*row+j);
+            const int x1 = __shfl_sync(mask, a1, 4*row+j);
+            const int y0 = __shfl_sync(mask, b, 8*part+j);
+            const int y1 = __shfl_sync(mask, b, 8*part+4+j);
+            d[0] = __dp4a(x0,y0,d[0]); d[1] = __dp4a(x0,y1,d[1]);
+            d[2] = __dp4a(x1,y0,d[2]); d[3] = __dp4a(x1,y1,d[3]);
+        }
+#endif
+        const float sa0 = input_scales[a0base+g], sa1 = input_scales[a1base+g];
+        const float sb0 = fp8(weight_scales[scale_base+g]);
+        const float sb1 = fp8(weight_scales[scale_base+groups+g]);
+        c[0] = fmaf(.25f*d[0], sa0*sb0, c[0]); c[1] = fmaf(.25f*d[1], sa0*sb1, c[1]);
+        c[2] = fmaf(.25f*d[2], sa1*sb0, c[2]); c[3] = fmaf(.25f*d[3], sa1*sb1, c[3]);
+    }
+    const float scale = weight_global[expert];
+    if (r0 >= 0) {
+        bf16* y = output + size_t(r0)*out_width + n + 2*part;
+        y[0] = __float2bfloat16_rn(c[0]*scale); y[1] = __float2bfloat16_rn(c[1]*scale);
+    }
+    if (r1 >= 0) {
+        bf16* y = output + size_t(r1)*out_width + n + 2*part;
+        y[0] = __float2bfloat16_rn(c[2]*scale); y[1] = __float2bfloat16_rn(c[3]*scale);
+    }
 }
 
 extern "C" __global__ void qmoe_combine(const bf16* routed, const bf16* coeffs,

@@ -140,6 +140,50 @@ struct ExpertProjection {
     out_width: i32,
     routes_per_input: i32,
 }
+
+#[derive(Clone, Copy)]
+struct GroupedRoutes {
+    owners: u64,
+    routes: u64,
+    tiles: i32,
+    layout: RouteGroup,
+}
+
+impl GroupedRoutes {
+    fn build(
+        stream: &CudaStream,
+        kernels: &Kernels,
+        scratch: &Scratch,
+        (layout, tiles): (RouteGroup, i32),
+        routes: u64,
+        experts: i32,
+    ) -> Result<Self, CudaDeviceRuntimeError> {
+        let groups = Self {
+            owners: scratch.router,
+            routes: scratch.router + tiles as u64 * 4,
+            tiles,
+            layout,
+        };
+        let count = i32::try_from(routes)
+            .map_err(|_| CudaDeviceRuntimeError::contract("MoE grouped route count overflow"))?;
+        let kernel = match layout {
+            RouteGroup::Pairs => &kernels.group_pairs,
+            RouteGroup::Mma16 => &kernels.group_routes,
+            RouteGroup::Native => &kernels.group_native,
+        };
+        let mut l = stream.launch_builder(kernel);
+        l.arg(&scratch.ids)
+            .arg(&groups.owners)
+            .arg(&groups.routes)
+            .arg(&count)
+            .arg(&experts)
+            .arg(&tiles);
+        unsafe { l.launch(grid(256, 1)?) }
+            .map_err(|e| CudaDeviceRuntimeError::driver("group selected expert routes", e))?;
+        Ok(groups)
+    }
+}
+
 impl ExpertProjection {
     fn run(
         &self,
@@ -149,10 +193,19 @@ impl ExpertProjection {
         weights: Matrix,
         routes: u64,
         packed: bool,
+        groups: Option<GroupedRoutes>,
     ) -> LaunchResult {
         let elements = routes * self.width as u64;
+        // Byte-aligned checkpoint views remain valid. Vectorized word loads in
+        // the pair and native kernels require their stronger alignment here.
+        let groups = groups.filter(|groups| match groups.layout {
+            RouteGroup::Pairs => weights.values % 8 == 0,
+            RouteGroup::Native => (weights.values | weights.block_scales) % 4 == 0,
+            RouteGroup::Mma16 => true,
+        });
+        let use_native = groups.is_some_and(|g| g.layout == RouteGroup::Native);
         if packed {
-            let mut l = stream.launch_builder(&k.quant);
+            let mut l = stream.launch_builder(if use_native { &k.quant_raw } else { &k.quant });
             l.arg(&self.input)
                 .arg(&s.ids)
                 .arg(&weights.input_global)
@@ -164,6 +217,34 @@ impl ExpertProjection {
             unsafe { l.launch(grid(elements, 1)?) }.map_err(|e| {
                 CudaDeviceRuntimeError::driver("quantize selected expert activations", e)
             })?;
+        }
+        if let Some(groups) = groups {
+            let width = self.out_width as u64;
+            let (kernel, stripes) = match groups.layout {
+                RouteGroup::Pairs => (&k.project_pairs, width.div_ceil(8)),
+                RouteGroup::Mma16 => (&k.project_grouped, width.div_ceil(64)),
+                RouteGroup::Native => (
+                    k.native.as_ref().ok_or_else(|| {
+                        CudaDeviceRuntimeError::contract("native MoE projection unavailable")
+                    })?,
+                    width.div_ceil(32),
+                ),
+            };
+            let mut l = stream.launch_builder(kernel);
+            l.arg(&groups.owners)
+                .arg(&groups.routes)
+                .arg(&weights.values)
+                .arg(&weights.block_scales)
+                .arg(&weights.weight_global)
+                .arg(&s.packed)
+                .arg(&s.scales);
+            if groups.layout != RouteGroup::Mma16 {
+                l.arg(&weights.input_global);
+            }
+            l.arg(&self.output).arg(&self.width).arg(&self.out_width);
+            unsafe { l.launch(grid(stripes * groups.tiles as u64, 256)?) }
+                .map_err(|e| CudaDeviceRuntimeError::driver("project grouped expert routes", e))?;
+            return Ok(());
         }
         let elements = routes * self.out_width as u64;
         let packed = packed as i32;
@@ -227,6 +308,10 @@ pub(super) fn run(
         .arg(&rows);
     unsafe { l.launch(grid(n, 32)?) }
         .map_err(|e| CudaDeviceRuntimeError::driver("select top-k experts", e))?;
+    let groups = g
+        .grouped_tiles(rows, k.native.is_some())
+        .map(|tiles| GroupedRoutes::build(stream, k, &s, tiles, routes, g.e))
+        .transpose()?;
     launch_gemm_bf16(
         blas,
         x,
@@ -291,7 +376,7 @@ pub(super) fn run(
             out_width: g.i,
             routes_per_input: g.k,
         }
-        .run(stream, k, &s, matrix, routes, packed)?;
+        .run(stream, k, &s, matrix, routes, packed, groups)?;
     }
     swiglu(
         stream,
@@ -310,7 +395,7 @@ pub(super) fn run(
         out_width: g.h,
         routes_per_input: 1,
     }
-    .run(stream, k, &s, down, routes, packed)?;
+    .run(stream, k, &s, down, routes, packed, groups)?;
     let count = n * g.h as u64;
     let mut l = stream.launch_builder(&k.combine);
     l.arg(&s.down)

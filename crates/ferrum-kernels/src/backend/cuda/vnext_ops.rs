@@ -3257,6 +3257,7 @@ impl OperationProvider<CudaDeviceRuntime> for CudaTokenEmbeddingProvider {
 }
 
 pub struct CudaLastTokenDenseLinearProvider {
+    bf16_gemv: transformer::bf16_gemv::Bf16Gemv,
     descriptor: OperationProviderDescriptor,
     native: native_blocks::CudaNativeBlockKernels,
     precision: TokenPrecision,
@@ -3302,6 +3303,10 @@ impl CudaLastTokenDenseLinearProvider {
             runtime, &contract, provider, capability, estimator, precision,
         )?;
         Ok(Self {
+            bf16_gemv: transformer::bf16_gemv::Bf16Gemv::load(
+                runtime,
+                precision == TokenPrecision::Bf16,
+            )?,
             descriptor,
             native: native_blocks::CudaNativeBlockKernels::load(runtime.context())?,
             precision,
@@ -3374,6 +3379,7 @@ impl OperationProvider<CudaDeviceRuntime> for CudaLastTokenDenseLinearProvider {
             )
         } else {
             encode_last_token_dense_linear(
+                self.bf16_gemv.clone(),
                 self.descriptor.provider_implementation_fingerprint(),
                 self.precision,
                 invocation,
@@ -4046,6 +4052,7 @@ fn packed_last_token_rows(
 }
 
 fn encode_last_token_dense_linear(
+    bf16_gemv: transformer::bf16_gemv::Bf16Gemv,
     provider_fingerprint: &str,
     precision: TokenPrecision,
     invocation: BatchedOperationInvocation<'_, CudaDeviceBuffer>,
@@ -4218,12 +4225,22 @@ fn encode_last_token_dense_linear(
                 )?;
             }
             for launch in &launches {
-                let gemm = if precision == TokenPrecision::Bf16 {
-                    transformer::launch_gemm_bf16
-                } else {
-                    transformer::launch_gemm_f16
-                };
-                gemm(
+                if precision == TokenPrecision::Bf16 {
+                    bf16_gemv.project(
+                        stream,
+                        blas,
+                        regions[launch.input_region].device_ptr(),
+                        weight,
+                        regions[launch.output_region].device_ptr(),
+                        launch.rows,
+                        out_features,
+                        hidden_size,
+                        out_features,
+                        "vNext BF16 last-token projection",
+                    )?;
+                    continue;
+                }
+                transformer::launch_gemm_f16(
                     blas,
                     regions[launch.input_region].device_ptr(),
                     weight,

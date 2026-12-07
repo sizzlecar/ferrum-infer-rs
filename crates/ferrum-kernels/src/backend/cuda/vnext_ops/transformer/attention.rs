@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use super::replay_encoding::{Encoding, EncodingTarget};
 use super::{
     attach_invocation_binding, contiguous_bindings, ensure_estimator_request, estimate,
-    launch_gemm_bf16, launch_gemm_f16, provider_failure, ProjectionWeightSupport,
+    launch_gemm_f16, provider_failure, ProjectionWeightSupport,
 };
 #[cfg(feature = "vllm-marlin")]
 use super::{
@@ -106,6 +106,7 @@ pub(in crate::backend::cuda::vnext_ops) struct CudaGatedDeltaRecurrentAttentionP
 
 #[derive(Clone)]
 struct AttentionFunctions {
+    bf16_gemv: super::bf16_gemv::Bf16Gemv,
     mxfp8: Option<super::mxfp8::RoundActivations>,
     weight_support: ProjectionWeightSupport,
     candidates: Option<candidate_scan::Functions>,
@@ -314,6 +315,12 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             COMPRESSED_TENSORS_MARLIN_QUANTIZATION_FORMAT_ID.as_bytes(),
         ]);
 
+        if precision.activation() == ElementType::Bf16 {
+            provider_fingerprint_parts.extend([
+                include_bytes!("bf16_gemv.rs").as_slice(),
+                crate::ptx::DENSE_GEMV_BF16.as_bytes(),
+            ]);
+        }
         if precision.sigmoid_block() {
             provider_fingerprint_parts.extend([
                 include_bytes!("mxfp8.rs").as_slice(),
@@ -520,6 +527,7 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             .map_err(|error| CudaDeviceRuntimeError::driver("attention residual module", error))?;
         let bf16 = precision.activation() == ElementType::Bf16;
         let functions = AttentionFunctions {
+            bf16_gemv: super::bf16_gemv::Bf16Gemv::load(runtime, bf16)?,
             mxfp8: precision
                 .sigmoid_block()
                 .then(|| super::mxfp8::RoundActivations::load(runtime))
@@ -2976,7 +2984,8 @@ fn enqueue_attention(
         let weights = regions[*region].device_ptr();
         // B and A have ordinary BF16 coefficients and use the original input.
         // The two strided GEMMs fill adjacent columns of one row-major output.
-        super::launch_gemm_dense_16(
+        functions.bf16_gemv.project(
+            stream,
             blas,
             normalized,
             weights,
@@ -2985,7 +2994,6 @@ fn enqueue_attention(
             qkvz,
             cuda.hidden_size,
             packed,
-            super::cudaDataType_t::CUDA_R_16BF,
             "MXFP8 GDN QKVZ projection",
         )?;
         let ba_weight = weights
@@ -3012,6 +3020,7 @@ fn enqueue_attention(
             blas,
             projection,
             &shared.qkvzba,
+            &functions.bf16_gemv,
             &functions.native,
             #[cfg(feature = "vllm-marlin")]
             &functions.projection_stitch,
@@ -3142,6 +3151,7 @@ fn enqueue_attention(
         blas,
         projection,
         &shared.output,
+        &functions.bf16_gemv,
         &functions.native,
         #[cfg(feature = "vllm-marlin")]
         &functions.projection_stitch,
@@ -3181,6 +3191,7 @@ fn launch_attention_projection(
     blas: &CudaBlas,
     projection: AttentionProjection,
     weight: &SharedProjectionWeight,
+    bf16_gemv: &super::bf16_gemv::Bf16Gemv,
     native: &CudaNativeBlockKernels,
     #[cfg(feature = "vllm-marlin")] projection_stitch: &CudaFunction,
     input: u64,
@@ -3298,7 +3309,8 @@ fn launch_attention_projection(
             input_features,
             operation,
         ),
-        SharedProjectionWeight::Bf16 { region } => launch_gemm_bf16(
+        SharedProjectionWeight::Bf16 { region } => bf16_gemv.project(
+            stream,
             blas,
             input,
             regions[region].device_ptr(),
@@ -3306,6 +3318,7 @@ fn launch_attention_projection(
             rows,
             output_features,
             input_features,
+            output_features,
             operation,
         ),
         #[cfg(feature = "vllm-marlin")]
