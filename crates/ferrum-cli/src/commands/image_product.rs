@@ -227,9 +227,9 @@ pub fn validate_cli_matches(
         .or_else(|| args.try_get_one::<String>("model_option").ok().flatten());
     let automatic = !explicit && directory::discover(model.map(String::as_str))?.is_some();
     if !explicit && !automatic {
+        // --image is also the causal chat input. Its selected model validates vision support.
         for id in [
             "output",
-            "image",
             "width",
             "height",
             "image_cudnn_library",

@@ -56,6 +56,21 @@ pub(super) fn metadata_fixture(root: &std::path::Path) {
 }
 
 #[test]
+fn causal_chat_image_inputs_reach_the_model_route() {
+    let args = [
+        "ferrum",
+        "run",
+        "local-causal-model",
+        "--image",
+        "red.png",
+        "--prompt",
+        "Color?",
+    ];
+    validate(&args).unwrap();
+    assert!(validate(&["ferrum", "run", "local-causal-model", "--width", "512"]).is_err());
+}
+
+#[test]
 fn image_serve_cli_accepts_api_key_for_discovered_directory() {
     use clap::FromArgMatches;
 
