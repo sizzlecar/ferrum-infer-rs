@@ -1616,6 +1616,9 @@ impl CausalAttentionKernelPath {
         if matches!(shape.kv_layout()?, CausalKvLayout::TokenMajorPages) {
             return Ok(Self::TokenMajorFallback);
         }
+        if shape.group_mask.is_some() {
+            return Ok(Self::VllmAddressedFallback);
+        }
         if active_tokens == 1 && shape.tiled_vllm_supported()? {
             return match attention_policy {
                 AttentionExecutionPolicy::Portable => Ok(Self::VllmAddressedFallback),
