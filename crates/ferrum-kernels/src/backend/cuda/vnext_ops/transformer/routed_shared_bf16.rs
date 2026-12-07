@@ -45,6 +45,8 @@ struct Kernels {
     swiglu: CudaFunction,
     quant: CudaFunction,
     project: CudaFunction,
+    group_routes: CudaFunction,
+    project_grouped: CudaFunction,
     combine: CudaFunction,
 }
 struct Provider {
@@ -70,6 +72,8 @@ pub(in crate::backend::cuda::vnext_ops) fn providers(
         swiglu: load("qmoe_swiglu")?,
         quant: load("qmoe_quant")?,
         project: load("qmoe_project")?,
+        group_routes: load("qmoe_group_routes")?,
+        project_grouped: load("qmoe_project_grouped")?,
         combine: load("qmoe_combine")?,
     });
     [
@@ -200,6 +204,24 @@ impl Geometry {
     }
     fn bytes_per_token(self) -> Result<u64, String> {
         Ok(launch::Scratch::new(self, 1, 0)?.end)
+    }
+    fn grouped_tiles(self, tokens: i32) -> Option<i32> {
+        let routes = i64::from(tokens) * i64::from(self.k);
+        let experts = i64::from(self.e);
+        // Short batches rarely reuse a selected expert. Keep the single-route
+        // projection for these and for geometries outside the grouping CTA.
+        if self.weights != Weights::Packed || experts > 256 || routes < 4 * experts {
+            return None;
+        }
+        // Each expert can add at most 15 empty slots. After top-k, the router
+        // logits are dead: reuse that space for one owner plus 16 IDs per tile.
+        let slots = routes.checked_add(15 * experts)?;
+        let tiles = slots / 16;
+        let router_bytes = i64::from(tokens) * ((experts * 2 + 15) & !15);
+        if slots > i64::from(i32::MAX) - 256 || tiles * 17 * 4 > router_bytes {
+            return None;
+        }
+        i32::try_from(tiles).ok()
     }
 }
 
@@ -359,11 +381,17 @@ impl Provider {
             DeviceBatchingForm::ParticipantLoop
         };
         let kernels = self.kernels.clone();
-        let dispatches = (if self.weights == Weights::Packed {
-            14u64
-        } else {
-            11u64
-        }) * rows.len() as u64;
+        let dispatches = rows
+            .iter()
+            .map(|&n| {
+                let base = if self.weights == Weights::Packed {
+                    14
+                } else {
+                    11
+                };
+                base + u64::from(g.grouped_tiles(n).is_some())
+            })
+            .sum();
         CudaDeviceCommand::replayable_operation_with_blas(
             self.weights.id(),
             regions,
