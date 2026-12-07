@@ -544,12 +544,7 @@ where
         &self,
         resource_id: &ResourceId,
     ) -> Result<LogicalBackingBufferView<'_, R::Buffer>, VNextError> {
-        if let Some(authority) = self
-            .claimed_backing
-            .backing_slices()
-            .iter()
-            .find(|authority| authority.resource_id() == resource_id)
-        {
+        if let Some(authority) = self.claimed_backing.backing_slice(resource_id) {
             return self.participants[0]
                 .session
                 .resources()
@@ -570,9 +565,7 @@ where
     ) -> Result<(), VNextError> {
         let authority = self
             .claimed_backing
-            .backing_slices()
-            .iter()
-            .find(|authority| authority.resource_id() == resource_id)
+            .backing_slice(resource_id)
             .ok_or_else(|| invalid_resource("retained resource is not step-shared backing"))?;
         self.participants[0]
             .session
@@ -1921,16 +1914,13 @@ impl<'w, R: DeviceRuntime> SegmentBackingContext<'w, R> {
             AllocationLifetime::Step => self
                 .wave
                 .step
-                .backing_slices()
-                .iter()
-                .find(|authority| authority.resource_id() == resource)
+                .claimed_backing
+                .backing_slice(resource)
                 .map(std::slice::from_ref),
             AllocationLifetime::Invocation => self
                 .wave
                 .claimed_backing
-                .backing_slices()
-                .iter()
-                .find(|authority| authority.resource_id() == resource)
+                .backing_slice(resource)
                 .map(std::slice::from_ref),
             AllocationLifetime::Plan => None,
         };
@@ -2249,15 +2239,12 @@ where
                 }
                 AllocationLifetime::Step => self
                     .step
-                    .backing_slices()
-                    .iter()
-                    .find(|authority| authority.resource_id() == resource_id)
+                    .claimed_backing
+                    .backing_slice(resource_id)
                     .map(std::slice::from_ref),
                 AllocationLifetime::Invocation => self
                     .claimed_backing
-                    .backing_slices()
-                    .iter()
-                    .find(|authority| authority.resource_id() == resource_id)
+                    .backing_slice(resource_id)
                     .map(std::slice::from_ref),
                 AllocationLifetime::Plan => None,
             }
@@ -2280,12 +2267,7 @@ where
             .nodes
             .get(node_index)
             .ok_or_else(|| invalid_resource("submission wave node index is out of bounds"))?;
-        if let Some(authority) = self
-            .claimed_backing
-            .backing_slices()
-            .iter()
-            .find(|authority| authority.resource_id() == resource_id)
-        {
+        if let Some(authority) = self.claimed_backing.backing_slice(resource_id) {
             return node.participant_authority.participants[0]
                 .request
                 .plan
@@ -2305,12 +2287,7 @@ where
             .nodes
             .get(node_index)
             .ok_or_else(|| invalid_resource("submission wave node index is out of bounds"))?;
-        if let Some(authority) = self
-            .claimed_backing
-            .backing_slices()
-            .iter()
-            .find(|authority| authority.resource_id() == resource_id)
-        {
+        if let Some(authority) = self.claimed_backing.backing_slice(resource_id) {
             return node.participant_authority.participants[0]
                 .request
                 .plan
@@ -2828,12 +2805,7 @@ where
         &self,
         resource_id: &ResourceId,
     ) -> Result<LogicalBackingBufferView<'_, R::Buffer>, VNextError> {
-        if let Some(authority) = self
-            .claimed_backing
-            .backing_slices()
-            .iter()
-            .find(|authority| authority.resource_id() == resource_id)
-        {
+        if let Some(authority) = self.claimed_backing.backing_slice(resource_id) {
             return self.step.participants[0]
                 .session
                 .resources()
