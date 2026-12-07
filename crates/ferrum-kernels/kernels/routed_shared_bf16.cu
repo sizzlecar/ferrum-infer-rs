@@ -51,20 +51,27 @@ static __device__ __forceinline__ int fp4_group_dot(uint2 x, uint2 y) {
 
 // Small batches use the original DP4A dot and reduction order, gathering the
 // same group of sixteen columns from the installed native A packets.
-static __device__ __forceinline__ float fragment_dot(const uint8_t* x_bytes,
+template<bool Paired>
+static __device__ __forceinline__ float2 fragment_dot(const uint8_t* x_bytes,
         const float* x_scales, const uint32_t* w, const uint8_t* ws,
-        uint64_t row, int groups, unsigned lane) {
-    float sum=0;
+        uint64_t row, int groups, unsigned lane,
+        const uint32_t* up=nullptr, const uint8_t* up_scales=nullptr) {
+    float2 sum=make_float2(0.f,0.f);
     const uint64_t tile_base=(row/16)*(groups/4);
     for (int group=lane; group<groups; group+=32) {
         const uint64_t tile=tile_base+group/4;
         const unsigned first_lane=(row%8)*4+(group%2)*2;
         const unsigned reg=(group%4)/2*2+(row%16)/8;
-        const uint32_t* words=w+(tile*32+first_lane)*4+reg;
-        const uint2 y=make_uint2(words[0],words[4]);
+        const uint64_t word=(tile*32+first_lane)*4+reg;
+        const uint64_t scale=(tile*16+row%16)*4+group%4;
+        const uint2 y=make_uint2(w[word],w[word+4]);
         const uint2 x=load_fp4_group<true>(x_bytes+8*group);
-        const uint8_t scale=ws[(tile*16+row%16)*4+group%4];
-        sum=fmaf(float(fp4_group_dot(x,y))*.25f,x_scales[group]*fp8(scale),sum);
+        const float xs=x_scales[group];
+        sum.x=fmaf(float(fp4_group_dot(x,y))*.25f,xs*fp8(ws[scale]),sum.x);
+        if constexpr (Paired) {
+            const uint2 u=make_uint2(up[word],up[word+4]);
+            sum.y=fmaf(float(fp4_group_dot(x,u))*.25f,xs*fp8(up_scales[scale]),sum.y);
+        }
     }
     return sum;
 }
@@ -217,7 +224,7 @@ extern "C" __global__ void qmoe_project(const bf16* input, const int* ids, const
         const float* x_scales = input_scales + a/16;
         const uintptr_t addresses = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(weights);
         if (nvfp4 == 2 || nvfp4 == -2)
-            sum=fragment_dot(x,x_scales,static_cast<const uint32_t*>(weight),weight_scales,w/width,width/16,lane);
+            sum=fragment_dot<false>(x,x_scales,static_cast<const uint32_t*>(weight),weight_scales,w/width,width/16,lane).x;
         else if ((addresses & (alignof(uint2) - 1)) == 0)
             sum = fp4_dot<true>(x, weights, x_scales, scales, width/16, lane);
         else
@@ -230,6 +237,28 @@ extern "C" __global__ void qmoe_project(const bf16* input, const int* ids, const
     }
     sum=warp_sum(sum);
     if (lane==0) output[i]=__float2bfloat16_rn(sum);
+}
+
+// The two projections use the same token pack. Keep the scalar projection's
+// lane order and both BF16 projection boundaries before applying SwiGLU.
+extern "C" __global__ void qmoe_gate_up_scalar_swiglu(const int* ids,
+        const uint32_t* gate, const uint8_t* gate_scales, const float* gate_global,
+        const uint32_t* up, const uint8_t* up_scales, const float* up_global,
+        const uint8_t* input, const float* input_scales, bf16* output,
+        int width, int out_width, int routes_per_token, uint64_t elements) {
+    const uint64_t i=(uint64_t(blockIdx.x)*blockDim.x+threadIdx.x)/32;
+    if (i>=elements) return;
+    const unsigned lane=threadIdx.x&31;
+    const uint64_t route=i/out_width;
+    const int expert=ids[route];
+    const uint64_t row=uint64_t(expert)*out_width+i%out_width;
+    const uint64_t offset=(route/routes_per_token)*width;
+    const float2 sums=fragment_dot<true>(input+offset/2,input_scales+offset/16,
+        gate,gate_scales,row,width/16,lane,up,up_scales);
+    const float g=warp_sum(sums.x*gate_global[expert]);
+    const float u=warp_sum(sums.y*up_global[expert]);
+    if (lane==0)
+        output[i]=__float2bfloat16_rn(rounded(swish(rounded(g)))*rounded(u));
 }
 
 // Produce padded 16-route tiles with one expert per tile. Each real route

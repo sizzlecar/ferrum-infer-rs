@@ -135,6 +135,7 @@ fn selected_experts_and_shared_swiglu_match_scalar_reference() {
         swiglu: load("qmoe_swiglu"),
         quant: load("qmoe_quant"),
         project: load("qmoe_project"),
+        scalar_gate_up: load("qmoe_gate_up_scalar_swiglu"),
         group_routes: load("qmoe_group_routes"),
         project_grouped: load("qmoe_project_grouped"),
         group_pairs: load("qmoe_group_routes2"),

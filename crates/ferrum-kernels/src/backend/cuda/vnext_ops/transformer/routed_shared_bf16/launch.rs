@@ -342,7 +342,7 @@ fn gate_up_swiglu(
     k: &Kernels,
     s: &Scratch,
     g: Geometry,
-    groups: GroupedRoutes,
+    groups: Option<GroupedRoutes>,
     input: u64,
     tokens: u64,
     gate: Matrix,
@@ -350,13 +350,13 @@ fn gate_up_swiglu(
 ) -> LaunchResult {
     gate.validate_fragments()?;
     up.validate_fragments()?;
-    let native = k
-        .native
-        .as_ref()
-        .ok_or_else(|| CudaDeviceRuntimeError::contract("missing native gate/up projection"))?;
     quantize(
         stream,
-        &k.quant_raw,
+        if groups.is_some() {
+            &k.quant_raw
+        } else {
+            &k.quant
+        },
         s,
         input,
         gate.input_global,
@@ -364,6 +364,31 @@ fn gate_up_swiglu(
         1,
         tokens,
     )?;
+    let Some(groups) = groups else {
+        let elements = tokens * g.k as u64 * g.i as u64;
+        let mut l = stream.launch_builder(&k.scalar_gate_up);
+        l.arg(&s.ids)
+            .arg(&gate.values)
+            .arg(&gate.block_scales)
+            .arg(&gate.weight_global)
+            .arg(&up.values)
+            .arg(&up.block_scales)
+            .arg(&up.weight_global)
+            .arg(&s.packed)
+            .arg(&s.scales)
+            .arg(&s.gate)
+            .arg(&g.h)
+            .arg(&g.i)
+            .arg(&g.k)
+            .arg(&elements);
+        unsafe { l.launch(grid(elements, 32)?) }
+            .map_err(|e| CudaDeviceRuntimeError::driver("scalar NVFP4 gate/up SwiGLU", e))?;
+        return Ok(());
+    };
+    let native = k
+        .native
+        .as_ref()
+        .ok_or_else(|| CudaDeviceRuntimeError::contract("missing native gate/up projection"))?;
     let kernel = if groups.layout == RouteGroup::Native16 {
         &native.gate_up16_swiglu
     } else {
@@ -490,7 +515,7 @@ pub(super) fn run(
             Matrix::dense(b[3], size),
         )
     };
-    if let Some(groups) = groups.filter(|batch| g.fused_gate_up(Some(batch.layout))) {
+    if g.fused_gate_up(groups.map(|batch| batch.layout), rows) {
         gate_up_swiglu(stream, k, &s, g, groups, x, n, gate, up)?;
     } else {
         let shared = g.shared_pack(groups.map(|group| group.layout));

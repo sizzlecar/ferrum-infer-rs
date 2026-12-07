@@ -55,6 +55,7 @@ struct Kernels {
     swiglu: CudaFunction,
     quant: CudaFunction,
     project: CudaFunction,
+    scalar_gate_up: CudaFunction,
     group_routes: CudaFunction,
     project_grouped: CudaFunction,
     group_pairs: CudaFunction,
@@ -110,6 +111,7 @@ pub(in crate::backend::cuda::vnext_ops) fn providers(
         swiglu: load("qmoe_swiglu")?,
         quant: load("qmoe_quant")?,
         project: load("qmoe_project")?,
+        scalar_gate_up: load("qmoe_gate_up_scalar_swiglu")?,
         group_routes: load("qmoe_group_routes")?,
         project_grouped: load("qmoe_project_grouped")?,
         group_pairs: load("qmoe_group_routes2")?,
@@ -311,10 +313,12 @@ impl Geometry {
             _ => None,
         }
     }
-    fn fused_gate_up(self, group: Option<RouteGroup>) -> bool {
+    fn fused_gate_up(self, group: Option<RouteGroup>, rows: i32) -> bool {
         self.fragments
-            && group.is_some_and(RouteGroup::is_native)
             && self.shared_gate_up == Some(Nvfp4GateUpCalibration::Uniform)
+            // The fused DP4A path consistently reduces latency through four
+            // token rows. Larger scalar batches retain separate projections.
+            && group.map_or(rows <= 4, RouteGroup::is_native)
     }
     fn bytes_per_token(self) -> Result<u64, String> {
         Ok(launch::Scratch::new(self, 1, 0)?.end)
@@ -554,7 +558,7 @@ impl Provider {
                 let layout = grouped.map(|(layout, _)| layout);
                 base + u64::from(grouped.is_some())
                     - u64::from(g.shared_pack(layout).is_some())
-                    - 2 * u64::from(g.fused_gate_up(layout))
+                    - 2 * u64::from(g.fused_gate_up(layout, n))
             })
             .sum();
         CudaDeviceCommand::replayable_operation_with_blas(
