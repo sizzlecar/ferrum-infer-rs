@@ -4,7 +4,7 @@ use ferrum_runtime::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) const ID: &str = "weight-materializer.cuda.routed-nvfp4-mma16x64";
+const EXPERT_ID: &str = "weight-materializer.cuda.routed-nvfp4-mma16x64";
 pub(crate) const CAPABILITY: &str = "capability.weight-materializer.cuda.routed-nvfp4-mma16x64";
 
 fn invalid(reason: impl Into<String>) -> VNextError {
@@ -117,21 +117,82 @@ pub(crate) fn eligible(family: &PreparedModelFamily) -> Result<bool, VNextError>
     Ok(plan(family)?.is_some())
 }
 
-pub(crate) fn materializer() -> Result<Box<dyn WeightMaterializer>, VNextError> {
-    let fingerprint = format!(
-        "{:x}",
-        Sha256::digest(include_bytes!("routed_nvfp4_materializer.rs"))
-    );
-    Ok(Box::new(Materializer(WeightMaterializerDescriptor::new(
-        WeightMaterializerId::new(ID)?,
-        ContractVersion::new(1, 0),
-        fingerprint,
-        WeightMaterializationFidelity::Exact,
-        BTreeSet::from([CapabilityId::new(CAPABILITY)?]),
-    )?)))
+/// These two physical transforms consume disjoint operation ports. An
+/// immutable materializer describes exactly which transforms a plan installs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeLayout {
+    Experts,
+    GatedDelta,
+    Both,
 }
 
-struct Materializer(WeightMaterializerDescriptor);
+impl NativeLayout {
+    pub(crate) fn for_features(experts: bool, gdn: bool) -> Option<Self> {
+        match (experts, gdn) {
+            (true, true) => Some(Self::Both),
+            (true, false) => Some(Self::Experts),
+            (false, true) => Some(Self::GatedDelta),
+            (false, false) => None,
+        }
+    }
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Experts => EXPERT_ID,
+            Self::GatedDelta => "weight-materializer.cuda.gdn-mxfp8",
+            Self::Both => "weight-materializer.cuda.routed-nvfp4-gdn-mxfp8",
+        }
+    }
+    fn schema(self, family: &PreparedModelFamily) -> Result<WeightSchema, VNextError> {
+        let mut schema = if self == Self::GatedDelta {
+            family.stored_weight_schema()?.clone()
+        } else {
+            plan(family)?
+                .ok_or_else(|| invalid("model does not support the native expert layout"))?
+        };
+        if self != Self::Experts {
+            if !crate::mxfp8_materializer::apply_schema(family, &mut schema)? {
+                return Err(invalid("model does not define MXFP8 GDN output weights"));
+            }
+            schema.layout_id = WeightLayoutId::new(if self == Self::Both {
+                "weight-layout.cuda.routed-nvfp4-gdn-mxfp8"
+            } else {
+                "weight-layout.cuda.gdn-mxfp8"
+            })?;
+            schema.validate(family.program().family_id())?;
+        }
+        Ok(schema)
+    }
+    pub(crate) fn materializer(self) -> Result<Box<dyn WeightMaterializer>, VNextError> {
+        let mut hash = Sha256::new();
+        hash.update(include_bytes!("routed_nvfp4_materializer.rs"));
+        hash.update(include_bytes!("mxfp8_materializer.rs"));
+        hash.update(self.id());
+        let mut caps = BTreeSet::new();
+        if self != Self::GatedDelta {
+            caps.insert(CapabilityId::new(CAPABILITY)?);
+        }
+        if self != Self::Experts {
+            caps.insert(CapabilityId::new(GDN_CAPABILITY)?);
+        }
+        let descriptor = WeightMaterializerDescriptor::new(
+            WeightMaterializerId::new(self.id())?,
+            ContractVersion::new(1, 0),
+            format!("{:x}", hash.finalize()),
+            WeightMaterializationFidelity::Exact,
+            caps,
+        )?;
+        Ok(Box::new(Materializer {
+            layout: self,
+            descriptor,
+        }))
+    }
+}
+
+pub(crate) const GDN_CAPABILITY: &str = "capability.weight-materializer.cuda.gdn-mxfp8";
+struct Materializer {
+    layout: NativeLayout,
+    descriptor: WeightMaterializerDescriptor,
+}
 
 fn convert<'a>(
     source: &'a dyn WeightComponentSource,
@@ -142,10 +203,13 @@ fn convert<'a>(
     let &[input] = sources else {
         return Err(invalid("expected one NVFP4 source stack"));
     };
-    let input_bytes = source.component(input)?;
     if input == output {
-        return Ok(input_bytes);
+        return source.component(input);
     }
+    if crate::mxfp8_materializer::is_gdn_component(input, output) {
+        return crate::mxfp8_materializer::convert(source, sources, output);
+    }
+    let input_bytes = source.component(input)?;
     let kind = [Nvfp4MmaFragment::Values, Nvfp4MmaFragment::GroupScales]
         .into_iter()
         .find(|kind| kind.packet_dimensions(&input.dimensions).as_ref() == Some(&output.dimensions))
@@ -228,22 +292,42 @@ fn repack(kind: Nvfp4MmaFragment, source: &[u8], output: &mut [u8], stride: usiz
 
 impl WeightMaterializer for Materializer {
     fn descriptor(&self) -> &WeightMaterializerDescriptor {
-        &self.0
+        &self.descriptor
     }
     fn execution_schema(
         &self,
         family: &PreparedModelFamily,
         _: &DeviceDescriptor,
     ) -> Result<WeightSchema, VNextError> {
-        plan(family)?
-            .ok_or_else(|| invalid("family cannot install the routed NVFP4 native fragment layout"))
+        self.layout.schema(family)
+    }
+    fn component_sources(
+        &self,
+        family: &PreparedModelFamily,
+        schema: &WeightSchema,
+    ) -> Result<BTreeMap<WeightId, Vec<WeightId>>, VNextError> {
+        let scales = if self.layout == NativeLayout::Experts {
+            BTreeMap::new()
+        } else {
+            crate::mxfp8_materializer::component_source_map(family)?
+        };
+        Ok(schema
+            .components
+            .iter()
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    vec![scales.get(&c.id).unwrap_or(&c.id).clone()],
+                )
+            })
+            .collect())
     }
     fn static_weight_transforms(
         &self,
         family: &PreparedModelFamily,
         schema: &WeightSchema,
     ) -> Result<Vec<StaticWeightTransformPlan>, VNextError> {
-        if plan(family)?.as_ref() != Some(schema) {
+        if self.layout.schema(family)? != *schema {
             return Err(invalid(
                 "routed NVFP4 execution schema disagrees with its consumers",
             ));
@@ -255,7 +339,10 @@ impl WeightMaterializer for Materializer {
         family: &PreparedModelFamily,
         _: Option<&dyn WeightComponentSource>,
     ) -> Result<usize, VNextError> {
-        let prepared = plan(family)?.ok_or_else(|| invalid("missing NVFP4 fragment schema"))?;
+        if self.layout == NativeLayout::GatedDelta {
+            return Ok(0);
+        }
+        let prepared = self.layout.schema(family)?;
         let mut largest = 0;
         for tensor in &prepared.tensors {
             if let PhysicalWeightLayout::Stored { component } = &tensor.physical_layout {

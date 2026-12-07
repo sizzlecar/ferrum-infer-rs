@@ -118,8 +118,8 @@ pub fn create_cuda_vnext_determinism_collector(
         engine.runtime.attention_execution_policy,
     )
     .map_err(|error| FerrumError::device(format!("create vNext CUDA runtime: {error}")))?;
-    let native_fragments = composition
-        .routed_nvfp4_fragments(engine.scheduler.max_running_requests)
+    let native_layouts = composition
+        .native_weight_layouts(engine.scheduler.max_running_requests)
         .map_err(|e| FerrumError::device(e.to_string()))?;
     let (runtime, operation_registry, weight_materializers, catalog) = composition.into_parts();
     let executor = crate::product_composition::create_program_executor_with_configuration(
@@ -129,12 +129,7 @@ pub fn create_cuda_vnext_determinism_collector(
         operation_registry,
         weight_materializers,
         catalog,
-        |family| {
-            ferrum_kernels::backend::cuda::vnext_ops::cuda_weight_materializer_selection_for_batch(
-                family,
-                native_fragments,
-            )
-        },
+        |family| native_layouts.select(family),
         None,
         |engine, info, runtime| {
             ProgramExecutorConfig::for_determinism_collection(engine, info, runtime)

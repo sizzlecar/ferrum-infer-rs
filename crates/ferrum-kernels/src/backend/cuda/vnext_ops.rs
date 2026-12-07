@@ -1571,6 +1571,7 @@ pub fn cuda_vnext_capabilities() -> Result<BTreeSet<CapabilityId>, VNextError> {
         ferrum_runtime::DENSE_SWIGLU_GGUF_RN_F16_FRAGMENT_M1_TO8_CAPABILITY_ID,
         crate::gguf_rn_fragment_materializer::GGUF_RN_FRAGMENT_CAPABILITY_ID,
         crate::routed_nvfp4_materializer::CAPABILITY,
+        crate::routed_nvfp4_materializer::GDN_CAPABILITY,
         ferrum_runtime::GATED_DELTA_RECURRENT_ATTENTION_F32_MASTER_GGUF_F16_PROJECTIONS_CAPABILITY_ID,
         ferrum_runtime::CAUSAL_PAGED_ATTENTION_F32_MASTER_GGUF_F16_PROJECTIONS_CAPABILITY_ID,
         DENSE_GEGLU_TANH_F16_CAPABILITY_ID,
@@ -1700,20 +1701,36 @@ pub fn cuda_vnext_capabilities() -> Result<BTreeSet<CapabilityId>, VNextError> {
     Ok(capabilities)
 }
 
-pub fn cuda_weight_materializer_selection_for_batch(
-    family: &PreparedModelFamily,
-    native_fragments: bool,
-) -> Result<WeightMaterializerSelection, VNextError> {
-    let selection = cuda_weight_materializer_selection(family)?;
-    if native_fragments
-        && selection.materializer_id().as_str() == IDENTITY_WEIGHT_MATERIALIZER_ID
-        && crate::routed_nvfp4_materializer::eligible(family)?
-    {
-        return Ok(WeightMaterializerSelection::exact(
-            WeightMaterializerId::new(crate::routed_nvfp4_materializer::ID)?,
-        ));
+#[derive(Clone, Copy)]
+pub struct CudaNativeWeightLayouts {
+    experts: bool,
+    gdn: bool,
+}
+
+impl CudaNativeWeightLayouts {
+    fn supported(runtime: &CudaDeviceRuntime) -> Result<Self, CudaDeviceRuntimeError> {
+        Ok(Self {
+            experts: native_routed_nvfp4_supported(runtime)?,
+            gdn: crate::mxfp8_materializer::device_supported(runtime),
+        })
     }
-    Ok(selection)
+    pub fn select(
+        self,
+        family: &PreparedModelFamily,
+    ) -> Result<WeightMaterializerSelection, VNextError> {
+        let selection = cuda_weight_materializer_selection(family)?;
+        if selection.materializer_id().as_str() != IDENTITY_WEIGHT_MATERIALIZER_ID {
+            return Ok(selection);
+        }
+        let experts = self.experts && crate::routed_nvfp4_materializer::eligible(family)?;
+        let gdn = self.gdn && crate::mxfp8_materializer::eligible(family)?;
+        match crate::routed_nvfp4_materializer::NativeLayout::for_features(experts, gdn) {
+            Some(layout) => Ok(WeightMaterializerSelection::exact(
+                WeightMaterializerId::new(layout.id())?,
+            )),
+            None => Ok(selection),
+        }
+    }
 }
 
 fn native_routed_nvfp4_supported(
@@ -2413,10 +2430,23 @@ impl CudaVNextComposition {
         let registry = cuda_vnext_operation_registry(&runtime)?;
         #[allow(unused_mut)]
         let mut weight_materializers = vec![
-            crate::routed_nvfp4_materializer::materializer().map_err(contract_error)?,
             crate::gguf_rn_fragment_materializer::gguf_rn_fragment_materializer()
                 .map_err(contract_error)?,
         ];
+        let native_layouts = CudaNativeWeightLayouts::supported(&runtime)?;
+        use crate::routed_nvfp4_materializer::NativeLayout;
+        for (layout, supported) in [
+            (NativeLayout::Experts, native_layouts.experts),
+            (NativeLayout::GatedDelta, native_layouts.gdn),
+            (
+                NativeLayout::Both,
+                native_layouts.gdn && native_layouts.experts,
+            ),
+        ] {
+            if supported {
+                weight_materializers.push(layout.materializer().map_err(contract_error)?);
+            }
+        }
         #[cfg(feature = "vllm-marlin")]
         weight_materializers.extend([
             crate::marlin_fp8_materializer::marlin_fp8_weight_materializer()
@@ -2743,11 +2773,13 @@ impl CudaVNextComposition {
         .map_err(CudaDeviceRuntimeError::contract)
     }
 
-    pub fn routed_nvfp4_fragments(
+    pub fn native_weight_layouts(
         &self,
         max_sequences: usize,
-    ) -> Result<bool, CudaDeviceRuntimeError> {
-        Ok(max_sequences > 1 && native_routed_nvfp4_supported(&self.runtime)?)
+    ) -> Result<CudaNativeWeightLayouts, CudaDeviceRuntimeError> {
+        let mut layouts = CudaNativeWeightLayouts::supported(&self.runtime)?;
+        layouts.experts &= max_sequences > 1;
+        Ok(layouts)
     }
 
     pub fn runtime(&self) -> &Arc<CudaDeviceRuntime> {
