@@ -258,6 +258,8 @@ fn retained_materialization_rechecks_current_chunk_generation_bounds_and_identit
     let pools = &harness.root.dynamic_pools;
     let pool = &pools.pools[&harness.pool_ids[0]];
     let mut backing = pools.view(&authority).unwrap();
+    let mut shared = pools.wave_shared_view(&authority).unwrap();
+    shared.retain().unwrap();
     let index = 1;
     let ordinal = authority.evidence().segments()[index].chunk_ordinal();
     let original = pool.state.lock().unwrap().chunks.remove(&ordinal).unwrap();
@@ -317,6 +319,7 @@ fn retained_materialization_rechecks_current_chunk_generation_bounds_and_identit
         .insert(ordinal, replacement);
     // Equal chunk identity and bounds cannot substitute a different allocation.
     assert!(pools.revalidate_view(&authority, &backing).is_err());
+    assert!(shared.retain().is_err());
 
     let mut replacement = pool.state.lock().unwrap().chunks.remove(&ordinal).unwrap();
     let current = Arc::get_mut(&mut replacement.backing).unwrap();
@@ -330,6 +333,7 @@ fn retained_materialization_rechecks_current_chunk_generation_bounds_and_identit
         .insert(ordinal, replacement);
     pool.state.lock().unwrap().chunks.insert(ordinal, original);
     pools.revalidate_view(&authority, &backing).unwrap();
+    shared.retain().unwrap();
 }
 
 #[test]
