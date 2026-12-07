@@ -1,6 +1,8 @@
 //! Request and response types for inference
 
 mod native_projection;
+mod prompt_media;
+pub use prompt_media::{PromptMedia, PromptMediaKind};
 mod qwen4_channels;
 pub use qwen4_channels::{
     qwen4_reasoning_efforts, Qwen4OutputChannels, QWEN4_CHANNELS_KEY, QWEN4_NATIVE_TEMPLATE,
@@ -169,6 +171,9 @@ pub struct InferenceRequest {
     pub id: RequestId,
     /// Input prompt text
     pub prompt: String,
+    /// Media payloads in the same order as their model-generated prompt placeholders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_media: Vec<PromptMedia>,
     /// Model to use for inference
     pub model_id: ModelId,
     /// Sampling parameters
@@ -1062,6 +1067,7 @@ impl InferenceRequest {
             session_id: None,
             created_at: Utc::now(),
             ingress: None,
+            prompt_media: Vec::new(),
             api_request: None,
             evidence_request: InferenceEvidenceRequest::default(),
             metadata: HashMap::new(),

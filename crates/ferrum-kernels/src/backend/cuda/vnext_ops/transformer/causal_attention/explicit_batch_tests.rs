@@ -65,7 +65,7 @@ fn execute(runtime: &CudaDeviceRuntime, packed: bool) -> (Vec<u16>, Vec<u16>, Ve
         current.table_entries_i32 = entries;
         current.binding_offset = row as u64 * slot_bytes;
         current.packed_token_start = row as u64;
-        current.rotary = Some([row * 2, row * 2 + 1]);
+        current.rotary = Some(RotarySource::Tables([row * 2, row * 2 + 1]));
         launches.push(current);
     }
     assert!(
@@ -137,10 +137,10 @@ fn execute(runtime: &CudaDeviceRuntime, packed: bool) -> (Vec<u16>, Vec<u16>, Ve
             cuda,
             1,
             None,
-            Some([
+            Some(RotarySource::Tables([
                 cos.pointer(&stream) + (row * rope * 2) as u64,
                 sin.pointer(&stream) + (row * rope * 2) as u64,
-            ]),
+            ])),
         )
         .unwrap();
     };

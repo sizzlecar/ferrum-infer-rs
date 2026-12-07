@@ -259,3 +259,27 @@ fn snapshot_tracks_split_grants_and_partially_released_static_claims() {
     drop((weights, frame, bootstrap, lane));
     assert_eq!(owner.usage().unwrap(), Default::default());
 }
+
+#[test]
+fn component_runtime_fingerprints_keep_one_physical_capacity_account() {
+    let parent = descriptor(128);
+    let mut component = parent.clone();
+    component.runtime_implementation_fingerprint = "b".repeat(64);
+    let language = DeviceCapacityOwner::open(&parent, 112).unwrap();
+    let decoder = language
+        .reserve(DeviceOpaqueMemoryKind::Bootstrap, 80)
+        .unwrap();
+    assert!(DeviceCapacityOwner::open(&component, 112).is_err());
+    let visual = DeviceCapacityOwner::open_for_component(&component, &parent, 112).unwrap();
+    assert!(Arc::ptr_eq(
+        &visual.account_for_descriptor(&component).unwrap(),
+        &language.budget.account
+    ));
+    assert!(visual.reserve(DeviceOpaqueMemoryKind::Stream, 33).is_err());
+    let visual_stream = visual.reserve(DeviceOpaqueMemoryKind::Stream, 32).unwrap();
+    assert_eq!(language.usage().unwrap().claimed_bytes, 112);
+    drop((visual_stream, decoder));
+    assert_eq!(visual.usage().unwrap().claimed_bytes, 0);
+    component.ordinal += 1;
+    assert!(DeviceCapacityOwner::open_for_component(&component, &parent, 112).is_err());
+}

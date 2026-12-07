@@ -2,7 +2,8 @@
 use super::{
     ChatFunction, ChatTemplateOptions, ChatTool, PromptMessage, ReasoningEffort, RenderedPrompt,
 };
-use ferrum_types::PromptTokenSegment;
+use crate::chat_media::PromptContentPart;
+use ferrum_types::{PromptMediaKind, PromptTokenSegment};
 use minijinja::{Error, ErrorKind};
 use serde_json::Value;
 
@@ -18,6 +19,44 @@ impl RenderedPrompt {
                 end: self.text.len(),
                 allow_special,
             });
+        }
+    }
+    fn push_content(&mut self, m: &PromptMessage, trim: bool) {
+        if m.content_parts.is_empty() {
+            self.push(if trim { m.content.trim() } else { &m.content }, false);
+            return;
+        }
+        // Qwen trims the outer data-text edges of an assistant turn until
+        // it reaches non-whitespace text or a media delimiter.
+        let boundary = |p: &PromptContentPart| match p {
+            PromptContentPart::Text(t) => !t.trim().is_empty(),
+            PromptContentPart::Media(_) => true,
+        };
+        let first = m.content_parts.iter().position(boundary);
+        let last = m.content_parts.iter().rposition(boundary);
+        for (index, part) in m.content_parts.iter().enumerate() {
+            match part {
+                PromptContentPart::Text(text) => {
+                    let mut value = text.as_str();
+                    if trim && first.is_none_or(|i| index <= i) {
+                        value = value.trim_start();
+                    }
+                    if trim && last.is_none_or(|i| index >= i) {
+                        value = value.trim_end();
+                    }
+                    self.push(value, false);
+                }
+                PromptContentPart::Media(media) => {
+                    self.push(
+                        match media.kind {
+                            PromptMediaKind::Image => "<|vision_start|><|image_pad|><|vision_end|>",
+                            PromptMediaKind::Video => "<|vision_start|><|video_pad|><|vision_end|>",
+                        },
+                        true,
+                    );
+                    self.media.push(media.clone());
+                }
+            }
         }
     }
 }
@@ -97,7 +136,7 @@ pub(super) fn render(
                     "<|im_start|>system\n"
                 };
                 out.push(header, true);
-                out.push(&m.content, false);
+                out.push_content(m, false);
                 out.push("<|im_end|>\n", true);
             }
             "assistant" => {
@@ -112,7 +151,7 @@ pub(super) fn render(
                     );
                 }
                 out.push("</think>", true);
-                out.push(m.content.trim(), false);
+                out.push_content(m, true);
                 call_positions.clear();
                 for (index, call) in m.tool_calls.iter().flatten().enumerate() {
                     call_positions.entry(call.id.as_str()).or_insert(index);
@@ -145,7 +184,7 @@ pub(super) fn render(
                 }
                 for m in run {
                     out.push("<|im_start|>tool\n", true);
-                    out.push(&m.content, false);
+                    out.push_content(m, false);
                     out.push("\n<|im_end|>\n", true);
                 }
                 pos += length;

@@ -24,6 +24,12 @@ struct RopeParameters {
     rope_type: String,
     rope_theta: f64,
     partial_rotary_factor: f64,
+    #[serde(default = "default_mrope_section")]
+    mrope_section: [u64; 3],
+}
+
+fn default_mrope_section() -> [u64; 3] {
+    [11, 11, 10]
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -82,6 +88,10 @@ pub struct Qwen4DecoderConfig {
 }
 
 impl Qwen4DecoderConfig {
+    pub(super) fn mrope_section(&self) -> [u64; 3] {
+        self.text.rope_parameters.mrope_section
+    }
+
     pub const ARCHITECTURE: &'static str = "Qwen4MoeForConditionalGeneration";
 
     pub fn from_hf_config(raw: &[u8]) -> Result<Self> {

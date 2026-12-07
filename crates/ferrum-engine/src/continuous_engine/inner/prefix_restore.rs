@@ -78,6 +78,7 @@ impl EngineInner {
                 let state = handle.lock();
                 let sequence = state.as_ref()?;
                 let eligible = self.sequences.is_current(&handle)
+                    && sequence.causal_inputs.is_none()
                     && !sequence.prefill_complete
                     && sequence.prefill_tokens_processed == 0
                     && sequence

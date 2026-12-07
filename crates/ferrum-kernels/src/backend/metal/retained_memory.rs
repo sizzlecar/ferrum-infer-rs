@@ -42,7 +42,7 @@ pub(super) fn checked_native_window(
     })
 }
 
-pub(super) fn native_page_size() -> Result<usize> {
+pub fn native_page_size() -> Result<usize> {
     // SAFETY: sysconf has no pointer arguments and does not mutate host memory.
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     usize::try_from(size)

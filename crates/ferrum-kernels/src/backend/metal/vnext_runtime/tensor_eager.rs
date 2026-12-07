@@ -66,7 +66,7 @@ impl MetalTensorRuntimeConfig {
 
 pub(super) struct TensorEagerState {
     _bootstrap: DeviceCapacityRetention,
-    capacity: DeviceCapacityOwner,
+    pub(super) capacity: DeviceCapacityOwner,
     usable_bytes: u64,
     stream_bytes: u64,
     maximum_streams: usize,
@@ -181,12 +181,21 @@ impl MetalDeviceRuntime {
         config.validate()?;
         let device =
             metal::Device::system_default().ok_or_else(|| invalid("no default Metal device"))?;
-        Self::new_tensor_eager_on_device(config, device)
+        Self::new_tensor_eager_on_device(config, device, None)
     }
 
+    pub fn new_tensor_component(
+        config: MetalTensorRuntimeConfig,
+        parent: &DeviceDescriptor,
+    ) -> Result<Self, MetalDeviceRuntimeError> {
+        let device =
+            metal::Device::system_default().ok_or_else(|| invalid("no default Metal device"))?;
+        Self::new_tensor_eager_on_device(config, device, Some(parent))
+    }
     fn new_tensor_eager_on_device(
         mut config: MetalTensorRuntimeConfig,
         device: metal::Device,
+        parent: Option<&DeviceDescriptor>,
     ) -> Result<Self, MetalDeviceRuntimeError> {
         config.validate()?;
         let mut hash = Sha256::new();
@@ -222,8 +231,12 @@ impl MetalDeviceRuntime {
             capabilities: config.device.capabilities.clone(),
             dynamic_storage_profiles: config.device.dynamic_storage_profiles.clone(),
         };
-        let capacity = DeviceCapacityOwner::open(&descriptor, config.usable_memory_bytes)
-            .map_err(MetalDeviceRuntimeError::Capacity)?;
+        let capacity = DeviceCapacityOwner::open_for_component(
+            &descriptor,
+            parent.unwrap_or(&descriptor),
+            config.usable_memory_bytes,
+        )
+        .map_err(MetalDeviceRuntimeError::Capacity)?;
         let bootstrap = capacity
             .reserve(
                 DeviceOpaqueMemoryKind::Bootstrap,

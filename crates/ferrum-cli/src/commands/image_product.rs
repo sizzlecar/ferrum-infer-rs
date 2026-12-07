@@ -186,10 +186,8 @@ pub struct ImageRunArgs {
     /// PNG or MP4 destination, created exclusively. Required for media generation.
     #[arg(long, value_name = "FILE")]
     pub output: Option<PathBuf>,
-    /// Ordered reference images. Video accepts PNG, JPEG or WebP.
-    /// Image editing accepts 8-bit RGB/RGBA PNG.
-    #[arg(long, value_name = "FILE")]
-    pub image: Vec<PathBuf>,
+    #[command(flatten)]
+    pub(super) media: super::chat_media::MediaFiles,
     /// Image width in pixels (image default: 512; never rounded).
     #[arg(long)]
     pub width: Option<u32>,
@@ -226,9 +224,9 @@ pub fn validate_cli_matches(
         .or_else(|| args.try_get_one::<String>("model_option").ok().flatten());
     let automatic = !explicit && directory::discover(model.map(String::as_str))?.is_some();
     if !explicit && !automatic {
+        // --image is also the causal chat input. Its selected model validates vision support.
         for id in [
             "output",
-            "image",
             "width",
             "height",
             "image_cudnn_library",

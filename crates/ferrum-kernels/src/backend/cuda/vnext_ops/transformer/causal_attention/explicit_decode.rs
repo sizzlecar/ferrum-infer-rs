@@ -50,7 +50,7 @@ impl PreparedExplicitDecode {
     ) -> Result<(), CudaDeviceRuntimeError> {
         for launch in launches {
             let control = scratch_pointer(binding, launch.binding_offset)?;
-            let [cos, sin] = launch.rotary.ok_or_else(|| {
+            let rotary = launch.rotary.ok_or_else(|| {
                 CudaDeviceRuntimeError::contract("explicit decode lost its rotary tables")
             })?;
             launch_prepare_with_rope(
@@ -68,7 +68,7 @@ impl PreparedExplicitDecode {
                 shape,
                 i32::from(launch.path.uses_vllm_layout()),
                 None,
-                Some([regions[cos].device_ptr(), regions[sin].device_ptr()]),
+                Some(rotary.pointers(regions)),
             )?;
         }
         // The original kernel's z dimension selects a request's control/table
@@ -130,7 +130,10 @@ mod tests {
                 },
             ),
             path: CausalAttentionKernelPath::VllmAddressedFallback,
-            rotary: Some([2 + index as usize * 2, 3 + index as usize * 2]),
+            rotary: Some(RotarySource::Tables([
+                2 + index as usize * 2,
+                3 + index as usize * 2,
+            ])),
             group_mask: None,
         }
     }

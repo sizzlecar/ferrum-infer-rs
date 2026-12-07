@@ -250,20 +250,16 @@ pub struct OpenAiJsonSchema {
 }
 
 /// Chat message
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "ChatMessageWire")]
 pub struct ChatMessage {
     /// Message role
     pub role: MessageRole,
 
-    /// Message content. Accepts either a plain string or the OpenAI
-    /// "typed parts" array form (`[{"type":"text","text":"..."}]`)
-    /// — both shapes deserialize into a single String. Non-text parts
-    /// fail deserialization so multimodal input is rejected instead of
-    /// silently dropped.
-    #[serde(default)]
-    #[serde(deserialize_with = "deserialize_message_content")]
+    /// Text projection for legacy templates and text-only responses.
     pub content: String,
+    /// Ordered content used by native multimodal templates.
+    pub content_parts: Vec<crate::chat_media::PromptContentPart>,
 
     /// vLLM-compatible parsed reasoning text. When Ferrum parses
     /// `<think>...</think>`, `content` contains only the final visible
@@ -271,24 +267,48 @@ pub struct ChatMessage {
     /// Historical input also accepts `reasoning_content`. A string in
     /// `reasoning` takes precedence, including an empty string; missing or
     /// null `reasoning` falls back to the alias. Output uses only `reasoning`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
 
     /// Message name (for function calls)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 
     /// Assistant tool calls.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ChatToolCall>>,
 
     /// Tool response correlation id.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
 
     /// Legacy assistant function call.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub function_call: Option<ChatFunctionCall>,
+}
+
+impl Serialize for ChatMessage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("role", &self.role)?;
+        if self.content_parts.is_empty() {
+            map.serialize_entry("content", &self.content)?;
+        } else {
+            map.serialize_entry("content", &self.content_parts)?;
+        }
+        if let Some(v) = &self.reasoning {
+            map.serialize_entry("reasoning", v)?;
+        }
+        if let Some(v) = &self.name {
+            map.serialize_entry("name", v)?;
+        }
+        if let Some(v) = &self.tool_calls {
+            map.serialize_entry("tool_calls", v)?;
+        }
+        if let Some(v) = &self.tool_call_id {
+            map.serialize_entry("tool_call_id", v)?;
+        }
+        if let Some(v) = &self.function_call {
+            map.serialize_entry("function_call", v)?;
+        }
+        map.end()
+    }
 }
 
 /// Deserialization wire shape. Both reasoning field names are parsed separately
@@ -297,8 +317,8 @@ pub struct ChatMessage {
 #[derive(Deserialize)]
 struct ChatMessageWire {
     role: MessageRole,
-    #[serde(default, deserialize_with = "deserialize_message_content")]
-    content: String,
+    #[serde(default)]
+    content: crate::chat_media::MessageContent,
     #[serde(default)]
     reasoning: serde_json::Value,
     #[serde(default)]
@@ -329,7 +349,8 @@ impl TryFrom<ChatMessageWire> for ChatMessage {
 
         Ok(Self {
             role: message.role,
-            content: message.content,
+            content: message.content.text,
+            content_parts: message.content.parts,
             reasoning,
             name: message.name,
             tool_calls: message.tool_calls,
@@ -355,43 +376,6 @@ pub struct ChatToolCall {
 pub struct ChatFunctionCall {
     pub name: String,
     pub arguments: String,
-}
-
-/// Deserialize chat message content from either a plain string or the
-/// OpenAI typed-parts array form. Real OpenAI clients (and `vllm bench
-/// serve`'s openai-chat backend) send `content` as
-/// `[{"type":"text","text":"..."}]` even for plain text; refusing that
-/// breaks every standard client.
-fn deserialize_message_content<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = serde_json::Value::deserialize(deserializer)?;
-    match value {
-        serde_json::Value::Null => Ok(String::new()),
-        serde_json::Value::String(s) => Ok(s),
-        serde_json::Value::Array(parts) => {
-            let mut text_parts = Vec::with_capacity(parts.len());
-            for part in parts {
-                let ty = part
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| de::Error::custom("message content part missing type"))?;
-                if ty != "text" {
-                    return Err(de::Error::custom(format!(
-                        "unsupported message content part type `{ty}`"
-                    )));
-                }
-                if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                    text_parts.push(text.to_string());
-                }
-            }
-            Ok(text_parts.join("\n"))
-        }
-        _ => Err(de::Error::custom(
-            "message content must be a string, null, or an array of text parts",
-        )),
-    }
 }
 
 fn deserialize_stop_sequences<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>

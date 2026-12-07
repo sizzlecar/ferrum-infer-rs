@@ -1294,6 +1294,8 @@ fn create_registered_program_executor(
                     weight_materializers,
                     catalog,
                 ) = composition.into_parts();
+                let visual_capacity = config.engine_config.memory.usable_capacity_bytes.map(|n| n as u64)
+                    .unwrap_or_else(|| ferrum_runtime::DeviceRuntime::descriptor(runtime.as_ref()).total_memory_bytes);
                 let executor = crate::product_composition::create_program_executor(
                     &config.engine_config,
                     prepared.as_ref(),
@@ -1304,6 +1306,10 @@ fn create_registered_program_executor(
                     |family| ferrum_kernels::backend::cuda::vnext_ops::cuda_weight_materializer_selection_for_batch(family, native_fragments),
                     Some(&mut optional_q8_composition),
                 )?;
+                let executor = if let Some(source) = prepared.vision_source() {
+                    let encoder = crate::causal_vision::create(source.clone(), &config.device, visual_capacity, executor.device_descriptor().clone())?;
+                    executor.with_vision_encoder(encoder)
+                } else { executor };
                 #[cfg(target_os = "linux")]
                 if let Some(plan) = executor.startup_memory_plan() {
                     if let Err(error) = warm_cuda_host_tables(&prepared, plan, *ordinal) {
@@ -1361,6 +1367,8 @@ fn create_registered_program_executor(
                 ferrum_runtime::WeightMaterializerSelection::exact(
                     weight_materializer_id,
                 );
+            let visual_capacity = config.engine_config.memory.usable_capacity_bytes.map(|n| n as u64)
+                .unwrap_or_else(|| ferrum_runtime::DeviceRuntime::descriptor(runtime.as_ref()).total_memory_bytes);
             let executor = crate::product_composition::create_program_executor(
                 &config.engine_config,
                 prepared.as_ref(),
@@ -1371,6 +1379,10 @@ fn create_registered_program_executor(
                 |_| Ok(weight_materializer_selection.clone()),
                 None,
             )?;
+            let executor = if let Some(source) = prepared.vision_source() {
+                let encoder = crate::causal_vision::create(source.clone(), &config.device, visual_capacity, executor.device_descriptor().clone())?;
+                    executor.with_vision_encoder(encoder)
+            } else { executor };
             info!(
                 resolved_plan_fingerprint = executor
                     .resolved_model_plan()

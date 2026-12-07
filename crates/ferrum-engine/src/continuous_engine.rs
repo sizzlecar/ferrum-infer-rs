@@ -1200,6 +1200,7 @@ fn token_id_tail(tokens: &[TokenId], limit: usize) -> Vec<u32> {
 
 mod sequence;
 mod sequence_registry;
+mod visual_prompt;
 pub use sequence::SequenceState;
 use sequence::*;
 use sequence_registry::{SequenceHandle, SequenceRegistry};
@@ -2429,7 +2430,8 @@ impl LlmInferenceEngine for ContinuousBatchEngine {
         let session = inner.output_budget.try_open_session()?;
         counter!("ferrum.engine.requests_total").increment(1);
 
-        let input_tokens = inner.tokenizer.encode_request(&request)?;
+        let tokens = inner.tokenizer.encode_request(&request)?;
+        let (input_tokens, visual) = visual_prompt::prepare(&inner, &request, tokens).await?;
         clamp_default_max_tokens_to_context(
             &mut request,
             input_tokens.len(),
@@ -2469,6 +2471,10 @@ impl LlmInferenceEngine for ContinuousBatchEngine {
                 session.clone(),
             )?;
         seq_state.response_sender = Some(resp_tx);
+        if let Some(visual) = visual {
+            seq_state.causal_inputs =
+                Some(visual.finish(seq_state.model_maximum_sequence_tokens())?);
+        }
         self.publish_request(request, seq_state).await?;
         let _active_request = ActiveInferGuard::new();
 
@@ -2511,7 +2517,8 @@ impl LlmInferenceEngine for ContinuousBatchEngine {
         );
         let receiver_drop_wake = ClientReceiverDropWake::new(Arc::clone(&inner.work_notify));
 
-        let input_tokens = inner.tokenizer.encode_request(&request)?;
+        let tokens = inner.tokenizer.encode_request(&request)?;
+        let (input_tokens, visual) = visual_prompt::prepare(&inner, &request, tokens).await?;
         clamp_default_max_tokens_to_context(
             &mut request,
             input_tokens.len(),
@@ -2548,6 +2555,10 @@ impl LlmInferenceEngine for ContinuousBatchEngine {
                 session.clone(),
             )?;
         seq_state.stream_sender = Some(tx);
+        if let Some(visual) = visual {
+            seq_state.causal_inputs =
+                Some(visual.finish(seq_state.model_maximum_sequence_tokens())?);
+        }
         self.publish_request(request, seq_state).await?;
 
         Ok(InferenceStream::new(

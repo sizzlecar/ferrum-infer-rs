@@ -10,6 +10,7 @@ pub use driver::{
     CausalTokenInputSpec, CausalTokenInputStorage, TokenHistoryInput, TokenHistoryRows,
 };
 
+pub mod causal_vision;
 pub mod component;
 pub mod driver;
 mod event_sink;

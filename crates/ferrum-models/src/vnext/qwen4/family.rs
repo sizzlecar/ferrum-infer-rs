@@ -35,6 +35,8 @@ struct FamilyConfig {
     semantic: Source,
     format: Qwen4MoeWeights,
     maximum_tokens: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    visual_prompt: bool,
     metadata: CausalLanguageMetadata,
     #[serde(skip)]
     graph: Arc<OnceLock<Result<Qwen4EdgeProgram, VNextError>>>,
@@ -46,8 +48,12 @@ impl FamilyConfig {
             .get_or_init(|| {
                 let cfg = Qwen4DecoderConfig::from_source(self.semantic.clone())
                     .map_err(invalid_config)?;
-                cfg.decoder(self.maximum_tokens, self.format)
-                    .map_err(invalid_config)
+                if self.visual_prompt {
+                    cfg.decoder_with_vision(self.maximum_tokens, self.format)
+                } else {
+                    cfg.decoder(self.maximum_tokens, self.format)
+                }
+                .map_err(invalid_config)
             })
             .as_ref()
             .map_err(Clone::clone)
@@ -230,7 +236,10 @@ pub(crate) fn define_from_sources_with_context(
         .transpose()
         .map_err(invalid)?
         .unwrap_or_else(|| context(&cfg));
+    let vision = super::Qwen4VisionSource::from_sources(&sources, archive.clone(), maximum_tokens)
+        .map_err(invalid)?;
     let config = FamilyConfig {
+        visual_prompt: vision.is_some(),
         maximum_tokens,
         semantic,
         format,
@@ -281,5 +290,9 @@ pub(crate) fn define_from_sources_with_context(
         descriptor,
         sources,
     )
-    .map(|model| model.with_token_history_inputs(history, host_weight_ranges))
+    .map(|model| {
+        model
+            .with_token_history_inputs(history, host_weight_ranges)
+            .with_vision_source(vision)
+    })
 }

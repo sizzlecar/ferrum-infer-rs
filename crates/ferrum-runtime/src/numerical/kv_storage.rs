@@ -130,7 +130,12 @@ pub(super) fn validate_program_kv_storage(
     let mut consumed = BTreeSet::new();
     for node in program.blocks().iter().flat_map(|block| &block.nodes) {
         let (format, payload_port, scale_port) = match node.operation_id.as_str() {
-            crate::QSA_WITHIN_BUDGET_BF16_OPERATION_ID | crate::QSA_INDEXED_BF16_OPERATION_ID => {
+            op if matches!(
+                op,
+                crate::QSA_WITHIN_BUDGET_BF16_OPERATION_ID | crate::QSA_INDEXED_BF16_OPERATION_ID
+            ) || op == crate::QsaMropeOp::WithinBudget.operation_id()
+                || op == crate::QsaMropeOp::Indexed.operation_id() =>
+            {
                 (KvStorageFormat::Bf16, 7, None)
             }
             crate::CAUSAL_PAGED_ATTENTION_BF16_OPERATION_ID

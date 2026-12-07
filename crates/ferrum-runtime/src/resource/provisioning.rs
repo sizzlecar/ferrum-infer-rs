@@ -270,11 +270,7 @@ impl ExecutionPlan {
                 },
             )));
         }
-        let account = device_capacity_account(
-            binding.device_id(),
-            binding.device_runtime_implementation_fingerprint(),
-            binding.device_capacity_bytes(),
-        )?;
+        let account = &budget.account;
         let capacity_claim = account.claim(
             &budget,
             reservations.total_size_bytes(),
@@ -371,11 +367,14 @@ impl ExecutionPlan {
             &binding,
             "resource admission preflight",
         )?;
-        let account = device_capacity_account(
-            binding.device_id(),
-            binding.device_runtime_implementation_fingerprint(),
-            binding.device_capacity_bytes(),
-        )?;
+        let account = match runtime.device_capacity_owner() {
+            Some(owner) => owner.account_for_descriptor(runtime.descriptor())?,
+            None => device_capacity_account(
+                binding.device_id(),
+                binding.device_runtime_implementation_fingerprint(),
+                binding.device_capacity_bytes(),
+            )?,
+        };
         let budget = account.register_budget(binding.usable_capacity_bytes())?;
         let nodes: Arc<[PlanNode]> = Arc::from(payload.nodes().to_vec());
         let dynamic_pools = Arc::new(DynamicPoolSet::new(

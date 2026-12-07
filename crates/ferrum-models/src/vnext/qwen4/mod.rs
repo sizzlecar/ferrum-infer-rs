@@ -7,6 +7,8 @@ pub(super) use family::{
 };
 mod edges;
 mod numerical;
+mod vision;
+pub use vision::{Qwen4VisionSource, MROPE_OFFSETS_INPUT_ID};
 mod weight_source;
 pub use weight_source::Qwen4WeightSource;
 pub mod ple_embedding;

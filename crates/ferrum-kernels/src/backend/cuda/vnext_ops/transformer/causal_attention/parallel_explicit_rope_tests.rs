@@ -216,7 +216,10 @@ fn exercise_explicit<T: AttentionScalar>(
             cuda,
             1,
             None,
-            Some([cos_gpu.pointer(stream), sin_gpu.pointer(stream)]),
+            Some(RotarySource::Tables([
+                cos_gpu.pointer(stream),
+                sin_gpu.pointer(stream),
+            ])),
         )
         .unwrap();
         let prepared_query = query.read(stream);

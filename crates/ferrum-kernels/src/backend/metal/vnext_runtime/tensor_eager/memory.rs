@@ -123,6 +123,7 @@ impl MetalDeviceRuntime {
         let runtime = Self::new_tensor_eager_on_device(
             config.explicit(observation.effective_ceiling_bytes),
             device,
+            None,
         )?;
         Ok((runtime, observation))
     }

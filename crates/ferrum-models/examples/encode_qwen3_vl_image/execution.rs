@@ -67,7 +67,7 @@ pub(super) fn run(c: Configuration) -> Result<Value, Failure> {
     let metadata =
         config::read(&c.encoder_dir.join("config.json"), c.maximum_metadata_bytes).map_err(fail)?;
     let raw = serde_json::from_slice(&metadata).map_err(fail)?;
-    let architecture = Qwen3VLVisionArchitecture::from_hf_value(&raw).map_err(fail)?;
+    let architecture = Qwen3VLVisionArchitecture::from_hf_encoder_value(&raw).map_err(fail)?;
     let processor_bytes = config::read(&c.processor, c.maximum_metadata_bytes).map_err(fail)?;
     let image_limits = c.image_limits().map_err(fail)?;
     let processor = Qwen3VLVisionImageProcessor::from_source_bytes(
@@ -358,15 +358,16 @@ pub(super) fn run(c: Configuration) -> Result<Value, Failure> {
     let (returned, close) = session
         .close()
         .map_err(|e| Failure::retain("close", e, phase.clone()))?;
-    let expected = [
-        Qwen3VLVisionFamily::OUTPUT_ID,
-        Qwen3VLVisionFamily::DEEPSTACK_IDS[0],
-        Qwen3VLVisionFamily::DEEPSTACK_IDS[1],
-        Qwen3VLVisionFamily::DEEPSTACK_IDS[2],
-    ];
+    let expected = std::iter::once(Qwen3VLVisionFamily::OUTPUT_ID)
+        .chain(
+            Qwen3VLVisionFamily::DEEPSTACK_IDS
+                .into_iter()
+                .take(checkpoint.config().architecture().deepstack_layers().len()),
+        )
+        .collect::<Vec<_>>();
     if outputs.len() != expected.len() {
         return Err(fail(
-            "vision must publish main plus all three DeepStack outputs",
+            "vision output count differs from the declared merger stages",
         ));
     }
     std::fs::create_dir_all(&c.output_dir).map_err(fail)?;
@@ -406,7 +407,7 @@ pub(super) fn run(c: Configuration) -> Result<Value, Failure> {
         artifacts.push(json!({"value_id":value,"file":path,"element_type":"bf16","dimensions":o.tensor().dimensions(),"sha256":format!("{:x}",Sha256::digest(o.bytes().bytes()))}));
     }
     let grid = &checkpoint.config().grids()[0];
-    let mut report = json!({"schema":"ferrum.qwen3_vl.vision_forward.v1","configuration":c,"metadata_sha256":format!("{:x}",Sha256::digest(metadata)),"processor_sha256":format!("{:x}",Sha256::digest(processor_bytes)),"input_rgba_sha256":image_sha,"original_rgba_sha256":original_image_sha,"presentation":presentation,"grid":[grid.temporal(),grid.height(),grid.width()],"merge_size":checkpoint.config().architecture().merge_size(),"layers":checkpoint.config().architecture().depth(),"deepstack_layers":checkpoint.config().architecture().deepstack_layers(),"source_fingerprint":fingerprint,"selected_source_bytes":checkpoint.selected_source_bytes(),"stored_components":component_count,"source_component_reads":source.reads.load(Ordering::Relaxed),"plan_hash":plan_hash,"nodes":nodes,"outputs":artifacts,"preprocessing_profile":image_plan.preprocessing_profile(),"position_profile":QWEN3_VL_VISION_POSITION_PROFILE,"prepare_seconds":prepare_seconds,"execute_and_copy_seconds":execute_seconds,"released_static_resources":close.released_static_resources(),"scope":"complete original BF16 visual graph and all DeepStack outputs; numerical/resize parity with upstream Torch binary and generation quality remain unqualified"});
+    let mut report = json!({"schema":"ferrum.qwen3_vl.vision_forward.v1","configuration":c,"metadata_sha256":format!("{:x}",Sha256::digest(metadata)),"processor_sha256":format!("{:x}",Sha256::digest(processor_bytes)),"input_rgba_sha256":image_sha,"original_rgba_sha256":original_image_sha,"presentation":presentation,"grid":[grid.temporal(),grid.height(),grid.width()],"merge_size":checkpoint.config().architecture().merge_size(),"layers":checkpoint.config().architecture().depth(),"deepstack_layers":checkpoint.config().architecture().deepstack_layers(),"source_fingerprint":fingerprint,"selected_source_bytes":checkpoint.selected_source_bytes(),"stored_components":component_count,"source_component_reads":source.reads.load(Ordering::Relaxed),"plan_hash":plan_hash,"nodes":nodes,"outputs":artifacts,"preprocessing_profile":image_plan.preprocessing_profile(),"position_profile":QWEN3_VL_VISION_POSITION_PROFILE,"prepare_seconds":prepare_seconds,"execute_and_copy_seconds":execute_seconds,"released_static_resources":close.released_static_resources(),"scope":"original BF16 visual graph with the main merger and declared DeepStack outputs"});
     drop(outputs);
     drop(returned);
     drop(phase);

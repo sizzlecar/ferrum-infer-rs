@@ -1,5 +1,4 @@
-// BF16 text-only QSA index. One request's ring and compressed cache are
-// addressed separately from every other request, including packed prefills.
+// BF16 QSA index with sequence-local key history and optional three-axis RoPE.
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include <math.h>
@@ -9,7 +8,8 @@ static __device__ float round_bf(float x) { return __bfloat162float(__float2bflo
 // All 256 threads must enter. The reference casts the normalized vector and
 // the rotary coefficients to BF16 before rotating the two half-split lanes.
 static __device__ void norm_rope(float x, const bf* norm, bf* out, int dim, int rope,
-                                 int position, float theta, float eps) {
+                                 int position, float theta, float eps, const int* offsets=nullptr,
+                                 int height_pairs=0, int width_pairs=0) {
     __shared__ float sums[256];
     __shared__ float v[256];
     int i = threadIdx.x;
@@ -25,24 +25,43 @@ static __device__ void norm_rope(float x, const bf* norm, bf* out, int dim, int 
     float y=v[i];
     if (i<rope) {
         int half=rope/2, freq=i%half;
-        float angle=position * powf(theta, -2.f*freq/rope);
+        int64_t rotary_position=position;
+        if (offsets) {
+            const int axis = freq % 3;
+            const bool spatial = (axis == 1 && freq/3 < height_pairs) ||
+                                 (axis == 2 && freq/3 < width_pairs);
+            rotary_position += offsets[spatial ? axis : 0];
+        }
+        float angle=float(rotary_position) * powf(theta, -2.f*freq/rope);
         float other=i<half ? -v[i+half] : v[i-half];
         y=round_bf(y*round_bf(cosf(angle)))+round_bf(other*round_bf(sinf(angle)));
     }
     out[i]=__float2bfloat16_rn(y);
 }
 
-extern "C" __global__ void qsa_index_queries(bf* qk, const bf* norm, int heads, int dim,
-                                              int rope, int start, float theta, float eps) {
+static __device__ void prepare_query(bf* qk, const bf* norm, int heads, int dim,
+                                     int rope, int start, float theta, float eps,
+                                     const int* offsets, int height_pairs, int width_pairs) {
     int row=blockIdx.x/heads, head=blockIdx.x%heads;
     bf* q=qk+((int64_t)row*(heads+1)+head)*dim;
     float x=threadIdx.x<dim ? __bfloat162float(q[threadIdx.x]) : 0.f;
-    norm_rope(x,norm,q,dim,rope,start+row,theta,eps);
+    const int* thw=offsets ? offsets+(int64_t)row*3 : nullptr;
+    norm_rope(x,norm,q,dim,rope,start+row,theta,eps,thw,height_pairs,width_pairs);
 }
 
-extern "C" __global__ void qsa_index_compress(const bf* qk, const bf* norm, bf* cache,
-                                              int heads, int dim, int ratio, int rope,
-                                              int start, float theta, float eps) {
+extern "C" __global__ void qsa_index_queries(bf* qk, const bf* norm, int heads, int dim,
+                                              int rope, int start, float theta, float eps) {
+    prepare_query(qk,norm,heads,dim,rope,start,theta,eps,nullptr,0,0);
+}
+
+extern "C" __global__ void qsa_index_queries_mrope(bf* qk, const bf* norm, int heads, int dim,
+        int rope, int start, float theta, float eps, const int* offsets, int h, int w) {
+    prepare_query(qk,norm,heads,dim,rope,start,theta,eps,offsets,h,w);
+}
+
+static __device__ void compress_group(const bf* qk, const bf* norm, bf* cache, int heads,
+        int dim, int ratio, int rope, int start, float theta, float eps, const int* offsets,
+        const int* previous_anchor, int height_pairs, int width_pairs) {
     int group=start/ratio+blockIdx.x, i=threadIdx.x;
     float sum=0.f;
     if (i<dim) for (int j=0; j<ratio; ++j) {
@@ -51,17 +70,42 @@ extern "C" __global__ void qsa_index_compress(const bf* qk, const bf* norm, bf* 
                                : qk+((int64_t)(pos-start)*(heads+1)+heads)*dim;
         sum += __bfloat162float(key[i]);
     }
+    const int group_start=group*ratio;
+    const int* thw=nullptr;
+    if (offsets) thw=group_start<start ? previous_anchor : offsets+(int64_t)(group_start-start)*3;
     norm_rope(round_bf(sum/ratio),norm,cache+((int64_t)ratio+group)*dim,dim,rope,
-              group*ratio,theta,eps);
+              group_start,theta,eps,thw,height_pairs,width_pairs);
 }
 
-// Only newly arrived keys in the unfinished group must survive the boundary.
-extern "C" __global__ void qsa_index_commit_tail(const bf* qk, bf* cache, int heads, int dim,
-                                                 int ratio, int start, int rows) {
+extern "C" __global__ void qsa_index_compress(const bf* qk, const bf* norm, bf* cache,
+                                              int heads, int dim, int ratio, int rope,
+                                              int start, float theta, float eps) {
+    compress_group(qk,norm,cache,heads,dim,ratio,rope,start,theta,eps,nullptr,nullptr,0,0);
+}
+
+extern "C" __global__ void qsa_index_compress_mrope(const bf* qk, const bf* norm, bf* cache,
+        int heads, int dim, int ratio, int rope, int start, float theta, float eps,
+        const int* offsets, const int* previous_anchor, int h, int w) {
+    compress_group(qk,norm,cache,heads,dim,ratio,rope,start,theta,eps,offsets,previous_anchor,h,w);
+}
+
+static __device__ void commit_tail(const bf* qk, bf* cache, int heads, int dim, int ratio,
+                                   int start, int rows, const int* offsets, int* anchor) {
     int end=start+rows, group_start=end-end%ratio, pos=max(group_start,start)+blockIdx.x;
     if (pos>=end) return;
     int i=threadIdx.x;
     if (i<dim) cache[(int64_t)(pos%ratio)*dim+i]=qk[((int64_t)(pos-start)*(heads+1)+heads)*dim+i];
+    if (anchor && pos==group_start && i<3) anchor[i]=offsets[(int64_t)(pos-start)*3+i];
+}
+
+extern "C" __global__ void qsa_index_commit_tail(const bf* qk, bf* cache, int heads, int dim,
+                                                 int ratio, int start, int rows) {
+    commit_tail(qk,cache,heads,dim,ratio,start,rows,nullptr,nullptr);
+}
+
+extern "C" __global__ void qsa_index_commit_tail_mrope(const bf* qk, bf* cache, int heads,
+        int dim, int ratio, int start, int rows, const int* offsets, int* anchor) {
+    commit_tail(qk,cache,heads,dim,ratio,start,rows,offsets,anchor);
 }
 
 // One warp per visible group. Rows for which all groups fit need no scores.

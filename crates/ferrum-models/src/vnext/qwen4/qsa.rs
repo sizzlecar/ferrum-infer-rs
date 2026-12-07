@@ -1,6 +1,21 @@
 use super::*;
 
 impl EdgeBuilder {
+    fn append_mrope(
+        &self,
+        config: &Qwen4DecoderConfig,
+        inputs: &mut Vec<ProgramValueId>,
+        attrs: &mut BTreeMap<AttributeId, SemanticValue>,
+    ) -> std::result::Result<(), VNextError> {
+        if let Some(offsets) = &self.mrope_offsets {
+            inputs.push(offsets.clone());
+            let [_, height, width] = config.mrope_section();
+            for (name, n) in [("mrope_height_pairs", height), ("mrope_width_pairs", width)] {
+                attrs.insert(AttributeId::new(name)?, SemanticValue::Unsigned(n));
+            }
+        }
+        Ok(())
+    }
     /// When all complete groups fit the indexer budget, their ranking cannot
     /// exclude a single causal key. The admitted limit includes decode history.
     pub(super) fn qsa(
@@ -105,6 +120,16 @@ impl EdgeBuilder {
         } else {
             QSA_WITHIN_BUDGET_BF16_OPERATION_ID
         };
+        self.append_mrope(config, &mut inputs, &mut attrs)?;
+        let operation = if self.mrope_offsets.is_some() {
+            if context > t.indexer_budget {
+                QsaMropeOp::Indexed.operation_id()
+            } else {
+                QsaMropeOp::WithinBudget.operation_id()
+            }
+        } else {
+            operation
+        };
         let block = value(&format!("layer.{layer}.attention.block"))?;
         self.nodes.push(node(
             &format!("layer.{layer}.qsa"),
@@ -191,10 +216,27 @@ impl EdgeBuilder {
             SemanticValue::Rational(config.rope_theta),
         );
         let mask = value(&format!("layer.{layer}.qsa.selected_groups"))?;
+        self.append_mrope(config, &mut inputs, &mut attrs)?;
+        let operation = if self.mrope_offsets.is_some() {
+            let anchor = value(&format!("layer.{layer}.state.index_group_start_mrope"))?;
+            self.states.push(StateSpec {
+                id: StateId::new(format!("state.layer.{layer}.index_group_start_mrope"))?,
+                value_id: anchor.clone(),
+                tensor: tensor(vec![3], ElementType::I32),
+                lifetime: StateLifetime::Sequence,
+                capacity_demand: StateCapacityDemand::FixedPerScope,
+                initialization: StateInitialization::Zero,
+                checkpoint: StateCheckpointCapability::Unsupported,
+            });
+            inputs.push(anchor);
+            QsaMropeOp::SelectGroups.operation_id()
+        } else {
+            QSA_INDEX_SELECT_BF16_OPERATION_ID
+        };
         self.push_with_dimension(
             node(
                 &format!("layer.{layer}.qsa_index"),
-                QSA_INDEX_SELECT_BF16_OPERATION_ID,
+                operation,
                 inputs,
                 vec![mask.clone()],
                 attrs,

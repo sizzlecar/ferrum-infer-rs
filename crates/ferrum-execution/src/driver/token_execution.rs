@@ -126,9 +126,11 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
         input.validate()?;
         match (&self.io.causal_inputs, &causal_inputs, &self.managed_io) {
             (None, None, _) => (),
-            (Some(expected), Some(actual), Some(managed)) if expected.schema == *actual.schema()
+            (Some(expected), None, None) if expected.schema.has_zero_default() && self.vision_encoder.is_some() => (),
+            (Some(expected), Some(actual), managed) if expected.schema == *actual.schema()
                 && actual.maximum_tokens() == input.maximum_sequence_tokens => {
-                    actual.validate_host(&managed.host)?;
+                    let host = managed.as_ref().map(|io| &io.host).unwrap_or_else(|| actual.host());
+                    actual.validate_host(host)?;
                 },
             _ => return Err(FerrumError::request_validation("causal admission is missing its exact compiled schema, maximum extent or original managed input owner")),
         }

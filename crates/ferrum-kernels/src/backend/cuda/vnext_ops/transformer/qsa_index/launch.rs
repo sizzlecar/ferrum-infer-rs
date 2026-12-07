@@ -52,6 +52,14 @@ pub(super) fn batch(
         let qk = qk_base + seq.offset * g.features as u64 * 2;
         let cache = b[seq.buffers + 1].device_ptr();
         let mask = b[seq.buffers + 2].device_ptr();
+        let (offsets, anchor) = if g.mrope.is_some() {
+            (
+                b[seq.buffers + 3].device_ptr(),
+                b[seq.buffers + 4].device_ptr(),
+            )
+        } else {
+            (0, 0)
+        };
         if !packed {
             launch_gemm_bf16(
                 blas,
@@ -77,6 +85,9 @@ pub(super) fn batch(
                 .arg(&seq.start)
                 .arg(&g.theta)
                 .arg(&g.eps);
+            if let Some([height, width]) = &g.mrope {
+                k.arg(&offsets).arg(&anchor).arg(height).arg(width);
+            }
             unsafe { k.launch(grid(new_groups as u64)?) }
                 .map_err(|e| CudaDeviceRuntimeError::driver("QSA index group pooling", e))?;
         }
@@ -90,6 +101,9 @@ pub(super) fn batch(
                 .arg(&g.ratio)
                 .arg(&seq.start)
                 .arg(&seq.rows);
+            if g.mrope.is_some() {
+                k.arg(&offsets).arg(&anchor);
+            }
             unsafe { k.launch(grid(tail as u64)?) }
                 .map_err(|e| CudaDeviceRuntimeError::driver("QSA index raw key tail", e))?;
         }
@@ -99,6 +113,7 @@ pub(super) fn batch(
             let first = seq.rows - scored;
             let first_position = seq.start + first;
             let qk_first = qk + first as u64 * g.features as u64 * 2;
+            let first_offsets = offsets + first as u64 * 12;
             let mut prepare = s.launch_builder(&k.queries);
             prepare
                 .arg(&qk_first)
@@ -109,6 +124,9 @@ pub(super) fn batch(
                 .arg(&first_position)
                 .arg(&g.theta)
                 .arg(&g.eps);
+            if let Some([height, width]) = &g.mrope {
+                prepare.arg(&first_offsets).arg(height).arg(width);
+            }
             unsafe { prepare.launch(grid(scored as u64 * g.heads as u64)?) }.map_err(|e| {
                 CudaDeviceRuntimeError::driver("QSA index query normalization and RoPE", e)
             })?;

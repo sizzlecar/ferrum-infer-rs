@@ -209,6 +209,7 @@ fn causal_inputs_exact_segments_keep_original_owner_and_source_offsets_after_req
         })
         .unwrap();
     let binding = ResolvedInputs {
+        masked_by: BTreeMap::new(),
         schema,
         ports: BTreeMap::from([(
             id("input.table"),
@@ -495,4 +496,46 @@ fn materialize_rows_respects_scope_capacity_and_refunds_failed_and_completed_cop
     assert_eq!(account.usage().unwrap().committed_bytes(), persistent);
     drop(request);
     assert_eq!(account.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
+fn ordinary_text_wave_skips_visual_rows_guarded_by_its_zero_mask() {
+    let mask = id("input.mask");
+    let visual = id("input.visual");
+    let schema = CausalInputSchema::new(vec![
+        CausalTokenInputSpec {
+            value_id: mask.clone(),
+            element_type: ElementType::U8,
+            row_dimensions: vec![],
+            storage: CausalTokenInputStorage::ZeroOutsideSegments,
+        },
+        CausalTokenInputSpec {
+            value_id: visual.clone(),
+            element_type: ElementType::Bf16,
+            row_dimensions: vec![2048],
+            storage: CausalTokenInputStorage::ZeroOutsideSegments,
+        },
+    ])
+    .unwrap()
+    .with_zero_default()
+    .unwrap();
+    let port = |ordinal| InputPort {
+        node: NodeId::new("node.select").unwrap(),
+        ordinal,
+    };
+    let binding = ResolvedInputs {
+        schema,
+        ports: BTreeMap::from([
+            (mask.clone(), vec![port(2)]),
+            (visual.clone(), vec![port(1)]),
+        ]),
+        masked_by: BTreeMap::from([(visual, mask)]),
+    };
+    // The full visual operand needs 4 MiB and cannot fit in this 1 MiB host.
+    let uploads = binding
+        .ordinary_uploads(None, &host(1), 0..1024, 0)
+        .unwrap();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].input_ordinal(), 2);
+    assert_eq!(uploads[0].bytes(), &[0; 1024]);
 }

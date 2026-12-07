@@ -48,6 +48,11 @@
 mod convrot_output;
 pub use convrot_output::ConvRotOutputPolicy;
 pub mod builder;
+#[cfg(any(
+    feature = "cuda",
+    all(feature = "metal", any(target_os = "macos", target_os = "ios"))
+))]
+mod causal_vision;
 pub mod continuous_engine;
 mod executor_binding;
 pub mod image_generation;

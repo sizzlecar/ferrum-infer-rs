@@ -269,6 +269,7 @@ pub struct SequenceState {
     pub request_id: RequestId,
     /// Original request — kept for re-submission after preemption.
     pub original_request: InferenceRequest,
+    pub(super) causal_inputs: Option<Arc<ferrum_execution::CausalRequestInputs>>,
     pub input_tokens: Vec<TokenId>,
     pub generated_tokens: Vec<TokenId>,
     pub(super) qwen4_channels: Option<ferrum_types::Qwen4OutputChannels>,
@@ -595,6 +596,7 @@ impl SequenceState {
         Ok(Self {
             request_id: request.id.clone(),
             original_request: request.clone(),
+            causal_inputs: None,
             input_tokens,
             generated_tokens: Vec::new(),
             qwen4_channels,

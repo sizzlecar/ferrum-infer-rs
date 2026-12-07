@@ -22,14 +22,23 @@ pub(super) fn check_vision_declaration(v: &Value) -> Result<(), VNextError> {
     if !matches!(
         v.get("model_type").and_then(Value::as_str),
         Some("qwen3_vl" | "qwen3_vl_vision")
-    ) || v
-        .get("dtype")
+    ) {
+        return Err(invalid(
+            "vision_config",
+            "requires a Qwen3VL vision declaration",
+        ));
+    }
+    check_bf16_vision_arithmetic(v)
+}
+
+pub(super) fn check_bf16_vision_arithmetic(v: &Value) -> Result<(), VNextError> {
+    if v.get("dtype")
         .is_some_and(|dtype| dtype.as_str() != Some("bfloat16"))
         || v.get("hidden_act").and_then(Value::as_str) != Some("gelu_pytorch_tanh")
     {
         return Err(invalid(
             "vision_config",
-            "requires Qwen3VL vision with tanh-GELU blocks and no conflicting dtype declaration",
+            "requires tanh-GELU vision blocks and no conflicting dtype declaration",
         ));
     }
     check_axial_declaration(v)

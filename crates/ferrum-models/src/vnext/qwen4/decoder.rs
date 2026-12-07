@@ -29,6 +29,26 @@ impl EdgeBuilder {
                 ),
             ]),
         )?);
+        let embedding = if self.mrope_offsets.is_some() {
+            let selected = value("visual_embedding")?;
+            self.nodes.push(node(
+                "visual_embedding_select",
+                ROW_SELECT_BF16_OPERATION_ID,
+                vec![
+                    embedding,
+                    ProgramValueId::new("value.input.visual_rows")?,
+                    ProgramValueId::new("value.input.visual_replace_mask")?,
+                ],
+                vec![selected.clone()],
+                BTreeMap::from([(
+                    AttributeId::new("hidden_size")?,
+                    SemanticValue::Unsigned(hidden),
+                )]),
+            )?);
+            selected
+        } else {
+            embedding
+        };
         self.push_with_dimension(
             node(
                 "expand",
@@ -129,7 +149,7 @@ impl Qwen4DecoderConfig {
         {
             return Err(invalid("decoder context exceeds the QSA indexer budget"));
         }
-        self.build_decoder(maximum_tokens, moe_weights)
+        self.build_decoder(maximum_tokens, moe_weights, false)
             .map_err(invalid)
     }
 
@@ -143,7 +163,19 @@ impl Qwen4DecoderConfig {
         if maximum_tokens == 0 || maximum_tokens > self.maximum_sequence_tokens() {
             return Err(invalid("decoder context exceeds Qwen4 position range"));
         }
-        self.build_decoder(maximum_tokens, moe_weights)
+        self.build_decoder(maximum_tokens, moe_weights, false)
+            .map_err(invalid)
+    }
+
+    pub fn decoder_with_vision(
+        &self,
+        maximum_tokens: u64,
+        moe_weights: Qwen4MoeWeights,
+    ) -> Result<Qwen4EdgeProgram> {
+        if maximum_tokens == 0 || maximum_tokens > self.maximum_sequence_tokens() {
+            return Err(invalid("decoder context exceeds Qwen4 position range"));
+        }
+        self.build_decoder(maximum_tokens, moe_weights, true)
             .map_err(invalid)
     }
 
@@ -151,11 +183,24 @@ impl Qwen4DecoderConfig {
         &self,
         maximum_tokens: u64,
         moe_weights: Qwen4MoeWeights,
+        visual: bool,
     ) -> std::result::Result<Qwen4EdgeProgram, VNextError> {
         let ids = ProgramValueId::new("value.input.token_ids")?;
         let mut inputs = vec![ids.clone()];
         let mut conditioning = std::collections::BTreeSet::new();
         let mut builder = EdgeBuilder::default();
+        if visual {
+            let offsets = ProgramValueId::new("value.input.qwen4_mrope_offsets")?;
+            for input in [
+                ProgramValueId::new("value.input.visual_rows")?,
+                ProgramValueId::new("value.input.visual_replace_mask")?,
+                offsets.clone(),
+            ] {
+                inputs.push(input.clone());
+                conditioning.insert(input);
+            }
+            builder.mrope_offsets = Some(offsets);
+        }
         let mut streams = builder.embedding(self, ids.clone())?;
         for (layer, attention) in self.layers().iter().enumerate() {
             if self.has_ple(layer) {
