@@ -14,8 +14,8 @@ __device__ __forceinline__ float2 accumulate_pair(uint32_t x, uint32_t w, float2
 }
 
 extern "C" __global__ void dense_gemv_bf16_warp(
-    const uint4* __restrict__ x, const uint4* __restrict__ w,
-    __nv_bfloat16* __restrict__ y, int outputs, int inputs) {
+    const uint4* __restrict__ x, const uint4* w,
+    __nv_bfloat16* y, int outputs, int inputs) {
     constexpr int Lanes = 32;
     const int row = blockIdx.x * (blockDim.x / Lanes) + threadIdx.x / Lanes;
     const unsigned mask = __ballot_sync(0xffffffffu, row < outputs);
