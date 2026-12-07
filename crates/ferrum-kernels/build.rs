@@ -61,6 +61,7 @@ const CORE_PTX_KERNELS: &[&str] = &[
     "kernels/residual_add.cu",
     "kernels/hyper_connection.cu",
     "kernels/routed_shared_bf16.cu",
+    "kernels/routed_grouped_nvfp4.cu",
     "kernels/ple_inject.cu",
     "kernels/qsa_index.cu",
     "kernels/mxfp8_round.cu",
@@ -1566,6 +1567,16 @@ fn compile_core_ptx(out_dir: &Path, native_build_cache: Option<&CudaNativeBuildC
     for kernel in CORE_PTX_KERNELS {
         let start = Instant::now();
         let mut flags = flags.clone();
+        let native_nvfp4 = *kernel == "kernels/routed_grouped_nvfp4.cu"
+            && matches!(compute_cap.as_str(), "120" | "121");
+        let arch = if native_nvfp4 {
+            println!("cargo:rustc-env=FERRUM_ROUTED_NVFP4_COMPUTE_CAP={compute_cap}");
+            flags.push("-DFERRUM_HAS_NVFP4_MMA".into());
+            flags.push(format!("--gpu-architecture=sm_{compute_cap}a"));
+            format!("sm_{compute_cap}a")
+        } else {
+            format!("sm_{compute_cap}")
+        };
         // Exact dequantization, residual sums and token selection must retain
         // IEEE subnormals and division rounding. Include this policy in both
         // the cache identity and the actual compiler invocation.
@@ -1576,6 +1587,7 @@ fn compile_core_ptx(out_dir: &Path, native_build_cache: Option<&CudaNativeBuildC
                 | "kernels/residual_add.cu"
                 | "kernels/hyper_connection.cu"
                 | "kernels/routed_shared_bf16.cu"
+                | "kernels/routed_grouped_nvfp4.cu"
                 | "kernels/ple_inject.cu" | "kernels/qsa_index.cu" | "kernels/mxfp8_round.cu"
                 | "kernels/argmax_rows.cu"
                 | "kernels/vnext_bf16_silu.cu"
@@ -1664,7 +1676,7 @@ fn compile_core_ptx(out_dir: &Path, native_build_cache: Option<&CudaNativeBuildC
                 );
                 let mut command = std::process::Command::new(&nvcc);
                 command
-                    .arg(format!("--gpu-architecture=sm_{compute_cap}"))
+                    .arg(format!("--gpu-architecture={arch}"))
                     .arg("--ptx")
                     .args(["--default-stream", "per-thread"])
                     .args([
@@ -1675,6 +1687,9 @@ fn compile_core_ptx(out_dir: &Path, native_build_cache: Option<&CudaNativeBuildC
                     .arg("--expt-relaxed-constexpr")
                     .arg("-std=c++17")
                     .arg("-O3");
+                if native_nvfp4 {
+                    command.arg("-DFERRUM_HAS_NVFP4_MMA");
+                }
                 if precise_math {
                     command.arg("--fmad=false");
                 } else {

@@ -47,6 +47,11 @@ struct Kernels {
     project: CudaFunction,
     group_routes: CudaFunction,
     project_grouped: CudaFunction,
+    group_pairs: CudaFunction,
+    project_pairs: CudaFunction,
+    group_native: CudaFunction,
+    quant_raw: CudaFunction,
+    native: Option<CudaFunction>,
     combine: CudaFunction,
 }
 struct Provider {
@@ -67,6 +72,37 @@ pub(in crate::backend::cuda::vnext_ops) fn providers(
             .load_function(name)
             .map_err(|e| CudaDeviceRuntimeError::driver("load routed MoE kernel", e))
     };
+    // Architecture-specific PTX can run only on its matching device. The
+    // generic module supplies the portable projection for every other build.
+    let native = if let Some(target) = option_env!("FERRUM_ROUTED_NVFP4_COMPUTE_CAP") {
+        use cudarc::driver::sys::CUdevice_attribute::{
+            CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+            CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+        };
+        let attr = |kind| {
+            runtime
+                .context()
+                .attribute(kind)
+                .map_err(|e| CudaDeviceRuntimeError::driver("query NVFP4 device architecture", e))
+        };
+        let major = attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
+        let minor = attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+        if (major * 10 + minor).to_string() == target {
+            let module = runtime
+                .context()
+                .load_module(Ptx::from_src(crate::ptx::ROUTED_GROUPED_NVFP4))
+                .map_err(|e| {
+                    CudaDeviceRuntimeError::driver("load native routed NVFP4 module", e)
+                })?;
+            Some(module.load_function("qmoe_nvfp4_grouped").map_err(|e| {
+                CudaDeviceRuntimeError::driver("load native routed NVFP4 projection", e)
+            })?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let kernels = Arc::new(Kernels {
         topk: load("qmoe_topk")?,
         swiglu: load("qmoe_swiglu")?,
@@ -74,6 +110,11 @@ pub(in crate::backend::cuda::vnext_ops) fn providers(
         project: load("qmoe_project")?,
         group_routes: load("qmoe_group_routes")?,
         project_grouped: load("qmoe_project_grouped")?,
+        group_pairs: load("qmoe_group_routes2")?,
+        project_pairs: load("qmoe_project_pairs")?,
+        group_native: load("qmoe_group_routes8")?,
+        quant_raw: load("qmoe_quant_raw")?,
+        native,
         combine: load("qmoe_combine")?,
     });
     [
@@ -103,6 +144,7 @@ pub(in crate::backend::cuda::vnext_ops) fn providers(
                 include_bytes!("routed_shared_bf16.rs"),
                 include_bytes!("routed_shared_bf16/launch.rs"),
                 crate::ptx::ROUTED_SHARED_BF16.as_bytes(),
+                crate::ptx::ROUTED_GROUPED_NVFP4.as_bytes(),
                 weights.id().as_bytes(),
             ]),
         )?
@@ -205,24 +247,41 @@ impl Geometry {
     fn bytes_per_token(self) -> Result<u64, String> {
         Ok(launch::Scratch::new(self, 1, 0)?.end)
     }
-    fn grouped_tiles(self, tokens: i32) -> Option<i32> {
+    fn grouped_tiles(self, tokens: i32, native: bool) -> Option<(RouteGroup, i32)> {
         let routes = i64::from(tokens) * i64::from(self.k);
         let experts = i64::from(self.e);
-        // Short batches rarely reuse a selected expert. Keep the single-route
-        // projection for these and for geometries outside the grouping CTA.
-        if self.weights != Weights::Packed || experts > 256 || routes < 4 * experts {
+        if self.weights != Weights::Packed
+            || experts > 256
+            || tokens < 2
+            || routes < (experts + 3) / 4
+        {
             return None;
         }
-        // Each expert can add at most 15 empty slots. After top-k, the router
-        // logits are dead: reuse that space for one owner plus 16 IDs per tile.
-        let slots = routes.checked_add(15 * experts)?;
-        let tiles = slots / 16;
+        let layout = if routes < 4 * experts {
+            RouteGroup::Pairs
+        } else if native && self.h % 64 == 0 && self.i % 64 == 0 {
+            RouteGroup::Native
+        } else {
+            RouteGroup::Mma16
+        };
+        let size = layout as i64;
+        // Reuse the dead router logits for the directory. Only a nonempty
+        // expert adds padding, with at most size-1 slots per expert.
+        let slots = routes.checked_add((size - 1) * experts.min(routes))?;
+        let tiles = slots / size;
         let router_bytes = i64::from(tokens) * ((experts * 2 + 15) & !15);
-        if slots > i64::from(i32::MAX) - 256 || tiles * 17 * 4 > router_bytes {
+        if slots > i64::from(i32::MAX) - 256 || tiles * (size + 1) * 4 > router_bytes {
             return None;
         }
-        i32::try_from(tiles).ok()
+        Some((layout, i32::try_from(tiles).ok()?))
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteGroup {
+    Pairs = 2,
+    Native = 8,
+    Mma16 = 16,
 }
 
 impl OperationResourceEstimator for Provider {
@@ -389,7 +448,7 @@ impl Provider {
                 } else {
                     11
                 };
-                base + u64::from(g.grouped_tiles(n).is_some())
+                base + u64::from(g.grouped_tiles(n, self.kernels.native.is_some()).is_some())
             })
             .sum();
         CudaDeviceCommand::replayable_operation_with_blas(
