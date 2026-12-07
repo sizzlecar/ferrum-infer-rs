@@ -135,6 +135,13 @@ fn selected_experts_and_shared_swiglu_match_scalar_reference() {
         swiglu: load("qmoe_swiglu"),
         quant: load("qmoe_quant"),
         project: load("qmoe_project"),
+        group_routes: load("qmoe_group_routes"),
+        project_grouped: load("qmoe_project_grouped"),
+        group_pairs: load("qmoe_group_routes2"),
+        project_pairs: load("qmoe_project_pairs"),
+        group_native: load("qmoe_group_routes8"),
+        quant_raw: load("qmoe_quant_raw"),
+        native: None,
         combine: load("qmoe_combine"),
     };
     for weights in [Weights::Dense, Weights::Packed] {
