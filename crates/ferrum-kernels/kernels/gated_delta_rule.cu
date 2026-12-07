@@ -1,5 +1,6 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "gated_delta_decode128.cuh"
 
 static __device__ __forceinline__ float ferrum_gdr_load_value(const float* ptr,
                                                               int idx) {

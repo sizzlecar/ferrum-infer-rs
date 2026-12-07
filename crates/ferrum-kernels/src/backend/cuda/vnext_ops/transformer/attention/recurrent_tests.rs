@@ -608,3 +608,4 @@ mod candidate_scan_tests;
 mod gated_norm_fusion;
 
 mod chunk32;
+mod decode128;

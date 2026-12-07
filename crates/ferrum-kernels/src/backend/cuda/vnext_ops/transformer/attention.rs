@@ -124,6 +124,7 @@ struct AttentionFunctions {
     chunked_scan: Option<chunked_scan::Functions>,
     delta: CudaFunction,
     delta_tiled: CudaFunction,
+    delta_decode128: Option<CudaFunction>,
     delta_interleaved: CudaFunction,
     delta_tiled_interleaved: CudaFunction,
     gated_norm: CudaFunction,
@@ -620,6 +621,15 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
                 DELTA_TILED_FUNCTION,
                 "attention tiled delta",
             )?,
+            delta_decode128: bf16
+                .then(|| {
+                    load_function(
+                        &delta_module,
+                        "vnext_gated_delta_decode128_f32_indirect",
+                        "attention K128 decode",
+                    )
+                })
+                .transpose()?,
             delta_interleaved: load_function(
                 &delta_module,
                 DELTA_INTERLEAVED_FUNCTION,
@@ -4061,7 +4071,15 @@ fn launch_delta_with_candidates(
             "attention delta batch is not positive",
         ));
     }
-    let function = if candidate_binding.is_some() {
+    let decode128 = functions.delta_decode128.as_ref().filter(|_| {
+        shape.tiled_delta
+            && candidate_binding.is_none()
+            && tokens == batch
+            && (4..=32).contains(&batch)
+    });
+    let function = if let Some(decode) = decode128 {
+        decode
+    } else if candidate_binding.is_some() {
         let candidates = functions.candidates.as_ref().ok_or_else(|| {
             CudaDeviceRuntimeError::contract("candidate delta kernels are unavailable")
         })?;
@@ -4108,35 +4126,36 @@ fn launch_delta_with_candidates(
     for dimension in &dimensions {
         builder.arg(dimension);
     }
-    let grid_dim = if shape.tiled_delta {
+    let interleaved =
+        i32::from(shape.value_head_mapping == GatedDeltaValueHeadMapping::InterleavedByKeyHead);
+    let (grid_dim, threads) = if decode128.is_some() {
+        builder.arg(&shape.scale).arg(&interleaved);
+        ((16, shape.value_heads as u32, batch as u32), 128)
+    } else if shape.tiled_delta {
         builder.arg(&shape.scale);
         (
-            (shape.value_head_dim as u32).div_ceil(16),
-            shape.value_heads as u32,
-            batch as u32,
+            (
+                (shape.value_head_dim as u32).div_ceil(16),
+                shape.value_heads as u32,
+                batch as u32,
+            ),
+            256,
         )
     } else {
         builder.arg(&use_qk_l2norm);
         builder.arg(&shape.scale);
-        (shape.value_heads as u32, batch as u32, 1)
+        (
+            (shape.value_heads as u32, batch as u32, 1),
+            shape.value_head_dim.min(256) as u32,
+        )
     };
-    let interleaved =
-        i32::from(shape.value_head_mapping == GatedDeltaValueHeadMapping::InterleavedByKeyHead);
     if let Some(ref pointer) = candidate_binding {
         builder.arg(pointer).arg(&interleaved);
     }
     unsafe {
         builder.launch(LaunchConfig {
             grid_dim,
-            block_dim: (
-                if shape.tiled_delta {
-                    256
-                } else {
-                    shape.value_head_dim.min(256) as u32
-                },
-                1,
-                1,
-            ),
+            block_dim: (threads, 1, 1),
             shared_mem_bytes: 0,
         })
     }

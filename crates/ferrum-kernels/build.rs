@@ -108,6 +108,7 @@ const CORE_PTX_KERNELS: &[&str] = &[
 
 const CORE_PTX_HEADERS: &[&str] = &[
     "kernels/common.cuh",
+    "kernels/gated_delta_decode128.cuh",
     "kernels/vnext_causal_attention_impl.cuh",
     "kernels/paged_varlen_attention_vllm_impl.cuh",
     "kernels/paged_decode_bf16_256.cuh",
