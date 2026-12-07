@@ -46,6 +46,7 @@ pub(crate) fn create(
     source: Arc<Qwen4VisionSource>,
     device: &ferrum_types::Device,
     device_bytes: u64,
+    parent: DeviceDescriptor,
 ) -> Result<Arc<dyn CausalVisionEncoder>> {
     match device {
         #[cfg(feature = "cuda")]
@@ -55,9 +56,7 @@ pub(crate) fn create(
                     cuda_tensor_runtime_config, cuda_vnext_tensor_providers,
                     CudaTensorOperation as Op,
                 },
-                vnext_runtime::{
-                    CudaDeviceRuntime, CudaMemoryUtilization, CudaTensorRuntimeAutoConfig,
-                },
+                vnext_runtime::{CudaDeviceRuntime, CudaTensorRuntimeConfig},
             };
             let ordinal = *ordinal;
             Ok(Arc::new(Encoder::new(
@@ -69,18 +68,20 @@ pub(crate) fn create(
                     let id =
                         DeviceId::new(format!("device.cuda.{ordinal}")).map_err(device_error)?;
                     let runtime = Arc::new(
-                        CudaDeviceRuntime::new_tensor_eager_auto(CudaTensorRuntimeAutoConfig {
-                            device: cuda_tensor_runtime_config(ordinal, id)
-                                .map_err(device_error)?,
-                            utilization: CudaMemoryUtilization::new(1.0).map_err(device_error)?,
-                            maximum_memory_bytes: Some(device_bytes),
-                            bootstrap_memory_bytes: 64 << 20,
-                            stream_memory_bytes: 4 << 20,
-                            maximum_streams: 1,
-                            maximum_in_flight_per_stream: 1,
-                            maximum_commands_per_submission: 4096,
-                            opaque_memory_profile: "qwen.vl.bf16.image.v1".into(),
-                        })
+                        CudaDeviceRuntime::new_tensor_component(
+                            CudaTensorRuntimeConfig {
+                                device: cuda_tensor_runtime_config(ordinal, id)
+                                    .map_err(device_error)?,
+                                usable_memory_bytes: device_bytes,
+                                bootstrap_memory_bytes: 64 << 20,
+                                stream_memory_bytes: 4 << 20,
+                                maximum_streams: 1,
+                                maximum_in_flight_per_stream: 1,
+                                maximum_commands_per_submission: 4096,
+                                opaque_memory_profile: "qwen.vl.bf16.image.v1".into(),
+                            },
+                            &parent,
+                        )
                         .map_err(device_error)?,
                     );
                     let providers = cuda_vnext_tensor_providers(
@@ -119,16 +120,19 @@ pub(crate) fn create(
                 Box::new(move || {
                     let id = DeviceId::new("device.metal.0").map_err(device_error)?;
                     let runtime = Arc::new(
-                        MetalDeviceRuntime::new_tensor_eager(MetalTensorRuntimeConfig {
-                            device: metal_tensor_runtime_config(id).map_err(device_error)?,
-                            usable_memory_bytes: device_bytes,
-                            bootstrap_memory_bytes: 64 << 20,
-                            stream_memory_bytes: 4 << 20,
-                            maximum_streams: 1,
-                            maximum_in_flight_per_stream: 1,
-                            maximum_commands_per_submission: 4096,
-                            opaque_memory_profile: "qwen.vl.bf16.image.v1".into(),
-                        })
+                        MetalDeviceRuntime::new_tensor_component(
+                            MetalTensorRuntimeConfig {
+                                device: metal_tensor_runtime_config(id).map_err(device_error)?,
+                                usable_memory_bytes: device_bytes,
+                                bootstrap_memory_bytes: 64 << 20,
+                                stream_memory_bytes: 4 << 20,
+                                maximum_streams: 1,
+                                maximum_in_flight_per_stream: 1,
+                                maximum_commands_per_submission: 4096,
+                                opaque_memory_profile: "qwen.vl.bf16.image.v1".into(),
+                            },
+                            &parent,
+                        )
                         .map_err(device_error)?,
                     );
                     let providers = metal_tensor_providers(

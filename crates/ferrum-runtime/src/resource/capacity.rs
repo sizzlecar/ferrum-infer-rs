@@ -80,6 +80,39 @@ impl DeviceCapacityOwner {
         })
     }
 
+    pub fn open_for_component(
+        component: &DeviceDescriptor,
+        parent: &DeviceDescriptor,
+        usable_bytes: u64,
+    ) -> Result<Self, VNextError> {
+        component.validate()?;
+        if component.id != parent.id
+            || component.class != parent.class
+            || component.ordinal != parent.ordinal
+            || component.total_memory_bytes != parent.total_memory_bytes
+        {
+            return Err(invalid_resource(
+                "component and parent capacity descriptors identify different physical devices",
+            ));
+        }
+        Self::open(parent, usable_bytes)
+    }
+
+    pub(super) fn account_for_descriptor(
+        &self,
+        device: &DeviceDescriptor,
+    ) -> Result<Arc<DeviceCapacityAccount>, VNextError> {
+        let account = &self.budget.account;
+        if account.device_id != device.id
+            || account.device_capacity_bytes != device.total_memory_bytes
+        {
+            return Err(invalid_resource(
+                "runtime provided a different physical device capacity account",
+            ));
+        }
+        Ok(Arc::clone(account))
+    }
+
     /// Reserves before native creation. A zero-byte reservation retains the
     /// budget identity and ceiling without creating a fictitious device claim.
     ///

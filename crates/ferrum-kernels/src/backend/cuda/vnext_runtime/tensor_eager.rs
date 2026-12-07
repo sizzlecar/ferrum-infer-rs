@@ -76,7 +76,7 @@ pub(super) struct TensorEagerState {
     // Bootstrap may retain the provisional owner. Drop its claim before the
     // final lower ceiling, which must govern all native owners until cleanup.
     _bootstrap: DeviceCapacityRetention,
-    capacity: DeviceCapacityOwner,
+    pub(super) capacity: DeviceCapacityOwner,
     memory_observation: Option<CudaTensorMemoryObservation>,
     stream_bytes: u64,
     maximum_streams: usize,
@@ -424,7 +424,7 @@ impl CudaDeviceRuntime {
         config: CudaTensorRuntimeConfig,
         options: CudaTensorRuntimeOptions,
     ) -> Result<Self, CudaDeviceRuntimeError> {
-        Self::new_tensor_eager_with_observation(config, None, None, options)
+        Self::new_tensor_eager_with_observation(config, None, None, options, None)
     }
 
     pub fn new_tensor_eager_auto_with_options(
@@ -438,7 +438,13 @@ impl CudaDeviceRuntime {
         config: CudaTensorAndCausalRuntimeConfig,
         options: CudaTensorRuntimeOptions,
     ) -> Result<Self, CudaDeviceRuntimeError> {
-        Self::new_tensor_eager_with_observation(config.tensor, None, Some(config.causal), options)
+        Self::new_tensor_eager_with_observation(
+            config.tensor,
+            None,
+            Some(config.causal),
+            options,
+            None,
+        )
     }
 
     pub fn new_tensor_and_causal_eager_auto_with_options(
@@ -483,6 +489,7 @@ impl CudaDeviceRuntime {
             Some((policy, total)),
             causal,
             options,
+            None,
         )
     }
 
@@ -492,11 +499,25 @@ impl CudaDeviceRuntime {
             .and_then(|state| state.memory_observation.as_ref())
     }
 
+    pub fn new_tensor_component(
+        config: CudaTensorRuntimeConfig,
+        parent: &DeviceDescriptor,
+    ) -> Result<Self, CudaDeviceRuntimeError> {
+        Self::new_tensor_eager_with_observation(
+            config,
+            None,
+            None,
+            CudaTensorRuntimeOptions::default(),
+            Some(parent),
+        )
+    }
+
     fn new_tensor_eager_with_observation(
         mut config: CudaTensorRuntimeConfig,
         automatic: Option<(AutoMemoryPolicy, u64)>,
         causal: Option<CudaDenseF16CausalProfile>,
         options: CudaTensorRuntimeOptions,
+        parent: Option<&DeviceDescriptor>,
     ) -> Result<Self, CudaDeviceRuntimeError> {
         options.native_lane_reuse.validate(config.maximum_streams)?;
         options.native_allocation_reuse.validate()?;
@@ -688,8 +709,12 @@ impl CudaDeviceRuntime {
             capabilities: config.device.capabilities.clone(),
             dynamic_storage_profiles: config.device.dynamic_storage_profiles.clone(),
         };
-        let capacity = DeviceCapacityOwner::open(&descriptor, config.usable_memory_bytes)
-            .map_err(CudaDeviceRuntimeError::capacity)?;
+        let capacity = DeviceCapacityOwner::open_for_component(
+            &descriptor,
+            parent.unwrap_or(&descriptor),
+            config.usable_memory_bytes,
+        )
+        .map_err(CudaDeviceRuntimeError::capacity)?;
         let bootstrap = capacity
             .reserve(
                 DeviceOpaqueMemoryKind::Bootstrap,

@@ -1272,7 +1272,8 @@ fn create_registered_program_executor(
                     Some(&mut optional_q8_composition),
                 )?;
                 let executor = if let Some(source) = prepared.vision_source() {
-                    executor.with_vision_encoder(crate::causal_vision::create(source.clone(), &config.device, visual_capacity)?)
+                    let encoder = crate::causal_vision::create(source.clone(), &config.device, visual_capacity, executor.device_descriptor().clone())?;
+                    executor.with_vision_encoder(encoder)
                 } else { executor };
                 info!(
                     resolved_plan_fingerprint = executor
@@ -1338,7 +1339,8 @@ fn create_registered_program_executor(
                 None,
             )?;
             let executor = if let Some(source) = prepared.vision_source() {
-                executor.with_vision_encoder(crate::causal_vision::create(source.clone(), &config.device, visual_capacity)?)
+                let encoder = crate::causal_vision::create(source.clone(), &config.device, visual_capacity, executor.device_descriptor().clone())?;
+                    executor.with_vision_encoder(encoder)
             } else { executor };
             info!(
                 resolved_plan_fingerprint = executor

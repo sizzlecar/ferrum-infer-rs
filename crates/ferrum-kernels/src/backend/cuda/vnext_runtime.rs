@@ -4937,6 +4937,10 @@ impl DeviceRuntime for CudaDeviceRuntime {
     type Fence = CudaDeviceFence;
     type Error = CudaDeviceRuntimeError;
 
+    fn device_capacity_owner(&self) -> Option<&ferrum_runtime::DeviceCapacityOwner> {
+        self.tensor_eager.as_ref().map(|state| &state.capacity)
+    }
+
     fn descriptor(&self) -> &DeviceDescriptor {
         &self.descriptor
     }

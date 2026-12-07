@@ -4836,6 +4836,10 @@ impl<R: DeviceRuntime> Drop for VNextStartupSequenceGuard<'_, R> {
 }
 
 impl<R: DeviceRuntime> ProgramExecutor<R> {
+    pub fn device_descriptor(&self) -> &ferrum_runtime::DeviceDescriptor {
+        self.runtime.descriptor()
+    }
+
     pub fn with_vision_encoder(
         mut self,
         encoder: Arc<dyn crate::causal_vision::CausalVisionEncoder>,
