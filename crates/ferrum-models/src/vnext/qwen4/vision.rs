@@ -29,6 +29,7 @@ pub struct Qwen4VisionSource {
     archive: Arc<SafetensorsArchive>,
     architecture: Qwen3VLVisionArchitecture,
     processor_file: PathBuf,
+    video_processor_file: Option<PathBuf>,
     processor: OnceLock<Qwen3VLVisionImageProcessor>,
     maximum_image_rows: u64,
 }
@@ -84,6 +85,8 @@ impl Qwen4VisionSource {
         })
         .collect::<Result<Vec<_>>>()?;
         let schema = CausalInputSchema::new(specs)?.with_zero_default()?;
+        let video_processor_file = sources.semantic_root().join("video_preprocessor_config.json");
+        let video_processor_file = video_processor_file.is_file().then_some(video_processor_file);
         Ok(Some(Self {
             token_ids,
             schema,
@@ -91,6 +94,7 @@ impl Qwen4VisionSource {
             archive,
             processor_file: sources.semantic_root().join("preprocessor_config.json"),
             processor: OnceLock::new(),
+            video_processor_file,
             maximum_image_rows: maximum_context,
         }))
     }
@@ -100,6 +104,10 @@ impl Qwen4VisionSource {
     }
     pub fn causal_input_schema(&self) -> &CausalInputSchema {
         &self.schema
+    }
+
+    pub fn supports_video(&self) -> bool {
+        self.video_processor_file.is_some()
     }
 
     pub fn image_plan(&self, width: u32, height: u32) -> Result<Qwen3VLVisionImagePlan> {
