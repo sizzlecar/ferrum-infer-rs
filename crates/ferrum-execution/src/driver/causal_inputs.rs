@@ -561,6 +561,30 @@ impl ResolvedInputs {
             masked_by,
         })
     }
+    pub(super) fn ordinary_wave_uploads<'a>(
+        &self,
+        fallback_host: Option<&HostMemoryAccount>,
+        rows: impl Iterator<Item = (Option<&'a CausalRequestInputs>, Range<u64>)>,
+    ) -> Result<Vec<SubmissionWaveInputUpload>> {
+        let mut uploads = Vec::new();
+        for (index, (inputs, range)) in rows.enumerate() {
+            let host = inputs
+                .map(CausalRequestInputs::host)
+                .or(fallback_host)
+                .ok_or_else(|| FerrumError::internal("causal inputs lack host storage"))?;
+            let participant = u32::try_from(index)
+                .map_err(|_| FerrumError::backend("causal participant index overflows"))?;
+            uploads.extend(self.ordinary_uploads(inputs, host, range, participant)?);
+        }
+        // The runtime packs consecutive rows of a single input port into one copy.
+        // Stable grouping retains each port's participant and segment order.
+        uploads.sort_by(|left, right| {
+            left.node_id()
+                .cmp(right.node_id())
+                .then_with(|| left.input_ordinal().cmp(&right.input_ordinal()))
+        });
+        Ok(uploads)
+    }
     /// Ordinary product sampling uses the same immutable per-sequence rows as
     /// managed execution, without changing how sampling logits are returned.
     pub(super) fn ordinary_uploads(

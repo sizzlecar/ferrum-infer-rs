@@ -105,23 +105,15 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 .collect::<Result<Vec<_>>>()
         }?;
         if let Some(binding) = &self.io.causal_inputs {
-            for (index, participant) in participants.iter().enumerate() {
-                let inputs = participant.sequence.causal_inputs.as_deref();
-                let host = inputs
-                    .map(CausalRequestInputs::host)
-                    .or_else(|| self.vision_encoder.as_ref().map(|encoder| encoder.host()))
-                    .ok_or_else(|| FerrumError::internal("causal inputs lack host storage"))?;
-                uploads.extend(
-                    binding.ordinary_uploads(
-                        inputs,
-                        host,
+            uploads.extend(binding.ordinary_wave_uploads(
+                self.vision_encoder.as_ref().map(|encoder| encoder.host()),
+                participants.iter().map(|participant| {
+                    (
+                        participant.sequence.causal_inputs.as_deref(),
                         participant.span.immediate_token_range(),
-                        u32::try_from(index).map_err(|_| {
-                            FerrumError::backend("causal participant index overflows")
-                        })?,
-                    )?,
-                );
-            }
+                    )
+                }),
+            )?);
         }
         if !self.io.history_inputs.is_empty() {
             for (index, participant) in participants.iter().enumerate() {

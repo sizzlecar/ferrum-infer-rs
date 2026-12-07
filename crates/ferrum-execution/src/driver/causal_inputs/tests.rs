@@ -539,3 +539,91 @@ fn ordinary_text_wave_skips_visual_rows_guarded_by_its_zero_mask() {
     assert_eq!(uploads[0].input_ordinal(), 2);
     assert_eq!(uploads[0].bytes(), &[0; 1024]);
 }
+
+#[test]
+fn ordinary_wave_groups_each_consumer_and_preserves_mixed_media_bytes_after_release() {
+    let account = host(1);
+    let mut specs = schema().specs;
+    for spec in &mut specs {
+        spec.storage = CausalTokenInputStorage::ZeroOutsideSegments;
+    }
+    let schema = CausalInputSchema::new(specs)
+        .unwrap()
+        .with_zero_default()
+        .unwrap();
+    let port = |node, ordinal| InputPort {
+        node: NodeId::new(node).unwrap(),
+        ordinal,
+    };
+    let binding = ResolvedInputs {
+        schema: schema.clone(),
+        ports: BTreeMap::from([
+            (id("input.mask"), vec![port("select", 2)]),
+            (id("input.features"), vec![port("select", 1)]),
+            (
+                id("input.rotary"),
+                vec![port("first", 4), port("second", 9)],
+            ),
+        ]),
+        masked_by: BTreeMap::from([(id("input.features"), id("input.mask"))]),
+    };
+    let media = CausalRequestInputs::new(
+        &account,
+        &schema,
+        3,
+        vec![
+            CausalTokenInput::new(
+                id("input.features"),
+                vec![
+                    CausalInputSegment::new(1, 1, bytes(&account, &halfs(&[0.5, -0.75]))).unwrap(),
+                ],
+            ),
+            CausalTokenInput::new(
+                id("input.mask"),
+                vec![CausalInputSegment::new(1, 1, bytes(&account, &[1])).unwrap()],
+            ),
+            CausalTokenInput::new(
+                id("input.rotary"),
+                vec![CausalInputSegment::new(1, 1, bytes(&account, &halfs(&[2.0]))).unwrap()],
+            ),
+        ],
+    )
+    .unwrap();
+    let uploads = binding
+        .ordinary_wave_uploads(
+            Some(&account),
+            [(None, 4..5), (Some(&media), 0..2), (None, 7..8)].into_iter(),
+        )
+        .unwrap();
+    drop(media);
+    assert_eq!(account.usage().unwrap().allocated_bytes(), 0);
+    let groups = uploads
+        .chunk_by(|a, b| a.node_id() == b.node_id() && a.input_ordinal() == b.input_ordinal())
+        .collect::<Vec<_>>();
+    assert_eq!(groups.len(), 4);
+    for group in groups {
+        let participants = group
+            .iter()
+            .map(|u| u.participant_index())
+            .collect::<Vec<_>>();
+        match group[0].input_ordinal() {
+            1 => {
+                assert_eq!(participants, [1]);
+                assert_eq!(group[0].bytes(), halfs(&[0.0, 0.0, 0.5, -0.75]));
+            }
+            2 => {
+                assert_eq!(participants, [0, 1, 2]);
+                assert_eq!(group[0].bytes(), [0]);
+                assert_eq!(group[1].bytes(), [0, 1]);
+                assert_eq!(group[2].bytes(), [0]);
+            }
+            4 | 9 => {
+                assert_eq!(participants, [0, 1, 2]);
+                assert_eq!(group[0].bytes(), halfs(&[0.0]));
+                assert_eq!(group[1].bytes(), halfs(&[0.0, 2.0]));
+                assert_eq!(group[2].bytes(), halfs(&[0.0]));
+            }
+            ordinal => panic!("unexpected input ordinal {ordinal}"),
+        }
+    }
+}
