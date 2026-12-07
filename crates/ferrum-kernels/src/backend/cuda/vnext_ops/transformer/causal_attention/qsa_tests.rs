@@ -29,6 +29,39 @@ fn qsa_admits_only_complete_history_within_the_indexer_budget() {
 }
 
 #[test]
+fn portable_qsa_batches_single_token_decode_at_the_qualified_head_width() {
+    let mut attrs = attributes(4096, 4096);
+    for (name, value) in [
+        ("head_dim", 256),
+        ("query_features", 4096),
+        ("query_projection_features", 8192),
+        ("kv_features", 512),
+    ] {
+        attrs.insert(
+            AttributeId::new(name).unwrap(),
+            SemanticValue::Unsigned(value),
+        );
+    }
+    let shape = CausalAttentionShape::from_attributes_for(
+        &attrs,
+        CausalAttentionSemantics::QsaWithinBudget,
+    )
+    .unwrap();
+    let path = |active, prefix| {
+        CausalAttentionKernelPath::select(AttentionExecutionPolicy::Portable, shape, active, prefix)
+            .unwrap()
+    };
+    assert_eq!(path(1, 137), CausalAttentionKernelPath::QsaDecode256);
+    assert_eq!(path(1, 2048), CausalAttentionKernelPath::QsaDecode256);
+    assert_ne!(path(1, 2049), CausalAttentionKernelPath::QsaDecode256);
+    assert_ne!(path(2, 137), CausalAttentionKernelPath::QsaDecode256);
+    assert_eq!(
+        physical_dispatch_count([path(1, 32), path(1, 137)], true, false, true, None),
+        9
+    );
+}
+
+#[test]
 fn indexed_qsa_dispatches_the_mask_reader_for_prefill_and_decode() {
     let mut attrs = attributes(4096, 2048);
     for (name, value) in [("indexer_compress_ratio", 4), ("indexer_mask_words", 32)] {

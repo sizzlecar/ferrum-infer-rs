@@ -17,6 +17,9 @@ use super::{
 pub struct DefinedProductionModel {
     history_inputs: Vec<ferrum_execution::TokenHistoryInput>,
     vision: Option<Arc<super::qwen4::Qwen4VisionSource>>,
+    }
+
+    host_weight_ranges: super::source::HostWeightRanges,
     definition: ModelFamilyDefinition,
     registration: Arc<dyn ModelFamilyRegistration>,
     weights: Arc<dyn WeightComponentSource>,
@@ -53,6 +56,9 @@ impl DefinedProductionModel {
         Ok(Self {
             history_inputs: Vec::new(),
             vision: None,
+    }
+
+            host_weight_ranges: Default::default(),
             definition,
             registration: Arc::new(registration),
             weights: Arc::new(weights),
@@ -64,8 +70,10 @@ impl DefinedProductionModel {
     pub(super) fn with_token_history_inputs(
         mut self,
         history_inputs: Vec<ferrum_execution::TokenHistoryInput>,
+        host_weight_ranges: super::source::HostWeightRanges,
     ) -> Self {
         self.history_inputs = history_inputs;
+        self.host_weight_ranges = host_weight_ranges;
         self
     }
 
@@ -79,6 +87,19 @@ impl DefinedProductionModel {
 
     pub fn vision_source(&self) -> Option<&Arc<super::qwen4::Qwen4VisionSource>> {
         self.vision.as_ref()
+    }
+
+    /// Release clean fingerprint pages while preserving file-backed tables
+    /// used during inference. Returns whether any checkpoint ranges were retained.
+    #[cfg(target_os = "linux")]
+    pub fn advise_unused_weight_fingerprints(&self) -> bool {
+        self.sources
+            .advise_unused_weight_ranges(&self.host_weight_ranges);
+        !self.host_weight_ranges.is_empty()
+    }
+
+    pub fn estimated_device_weight_bytes(&self) -> Result<u64> {
+        self.descriptor.estimated_device_weight_bytes(&self.sources)
     }
 
     pub fn definition(&self) -> &ModelFamilyDefinition {

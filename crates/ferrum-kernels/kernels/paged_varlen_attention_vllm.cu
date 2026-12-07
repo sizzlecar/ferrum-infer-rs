@@ -15,6 +15,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <stdint.h>
+#include <math_constants.h>
 
 #define WARP_SIZE 32
 #define VLLM_X 8  // 16 / sizeof(half)
@@ -36,6 +37,7 @@ __device__ __forceinline__ CausalScalar causal_round(float x) { return __float2b
 #define paged_varlen_attn_vllm_tiled_q4_f16 paged_varlen_attn_vllm_tiled_q4_bf16
 #define vnext_paged_varlen_attn_vllm_tiled_q4_addressed_f16 vnext_paged_varlen_attn_vllm_tiled_q4_addressed_bf16
 #include "paged_varlen_attention_vllm_impl.cuh"
+#include "paged_decode_bf16_256.cuh"
 #undef paged_varlen_attn_vllm_f16
 #undef vnext_paged_varlen_attn_vllm_addressed_f16
 #undef paged_varlen_attn_vllm_tiled_q4_f16
