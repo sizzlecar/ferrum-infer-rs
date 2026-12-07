@@ -16,6 +16,7 @@ use ferrum_runtime::{
 pub(in crate::backend::cuda) fn capabilities() -> impl Iterator<Item = &'static str> {
     [
         TOKEN_EMBEDDING_BF16_CAPABILITY_ID,
+        ferrum_runtime::ROW_SELECT_BF16_CAPABILITY_ID,
         LAST_TOKEN_DENSE_LINEAR_BF16_CAPABILITY_ID,
         LAST_TOKEN_MASKED_ARGMAX_BF16_CAPABILITY_ID,
         GATED_DELTA_SIGMOID_BLOCK_BF16_CAPABILITY_ID,
@@ -50,6 +51,7 @@ pub(super) fn install(
 ) -> Result<(), CudaDeviceRuntimeError> {
     for contract in [
         token_embedding_bf16_contract(),
+        ferrum_runtime::row_select_bf16_contract(),
         last_token_dense_linear_bf16_contract(),
         last_token_masked_argmax_bf16_contract(),
         gated_delta_sigmoid_block_bf16_contract(),
@@ -72,6 +74,9 @@ pub(super) fn install(
         runtime,
         TokenPrecision::Bf16,
     )?));
+    providers.push(Box::new(
+        transformer::CudaVisualRowSelectF16Provider::new_bf16(runtime)?,
+    ));
     providers.push(Box::new(CudaLastTokenDenseLinearProvider::with_precision(
         runtime,
         TokenPrecision::Bf16,
