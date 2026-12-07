@@ -5106,7 +5106,10 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 checkpoint_selection.is_some(),
             )?;
         }
-        if io.causal_inputs.is_some()
+        if io
+            .causal_inputs
+            .as_ref()
+            .is_some_and(|inputs| !inputs.schema.has_zero_default())
             && config.device_reusable_execution_enabled
             && !config.supports_causal_input_replay()
         {
@@ -7528,6 +7531,21 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
         }
     }
 
+    /// Optional media rows may introduce transfers absent from a text capture.
+    /// Keep ordinary text batches eligible for the configured replay policy.
+    fn wave_has_optional_conditioning(
+        &self,
+        participants: &[VNextExecutionParticipant<'_, R>],
+    ) -> bool {
+        self.io
+            .causal_inputs
+            .as_ref()
+            .is_some_and(|inputs| inputs.schema.has_zero_default())
+            && participants
+                .iter()
+                .any(|participant| participant.sequence.causal_inputs.is_some())
+    }
+
     fn dispatch_participant_wave(
         &self,
         participants: &[VNextExecutionParticipant<'_, R>],
@@ -7598,13 +7616,20 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 phase: phase_timing,
             };
             let device_timing_mode = self.device_timing_mode();
-            let replay_wave = !self.device_reusable_execution_decode_only
-                || matches!(kind, VNextExecutionWaveKind::Decode);
-            let execution_policy = submission_execution_policy_for_wave(
-                device_timing_mode,
-                self.device_reusable_execution_decode_only,
-                kind,
-            );
+            let optional_conditioning = self.wave_has_optional_conditioning(participants);
+            let replay_wave = !optional_conditioning
+                && (!self.device_reusable_execution_decode_only
+                    || matches!(kind, VNextExecutionWaveKind::Decode));
+            let execution_policy =
+                if optional_conditioning && device_timing_mode != DeviceTimingMode::Verification {
+                    SubmissionExecutionPolicy::eager()
+                } else {
+                    submission_execution_policy_for_wave(
+                        device_timing_mode,
+                        self.device_reusable_execution_decode_only,
+                        kind,
+                    )
+                };
             let mut reusable_catalog_miss = None;
             let catalog_snapshot = self.reusable_execution_catalog.read().clone();
             let catalog = catalog_snapshot.as_deref();
@@ -8064,12 +8089,13 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                     batch,
                     spans,
                     kind,
-                    output_roles.iter().all(|role| {
-                        matches!(
-                            role.logits_policy(),
-                            Some(LogitsReturnPolicy::GreedyArgmax { .. })
-                        )
-                    }),
+                    !self.wave_has_optional_conditioning(&participants)
+                        && output_roles.iter().all(|role| {
+                            matches!(
+                                role.logits_policy(),
+                                Some(LogitsReturnPolicy::GreedyArgmax { .. })
+                            )
+                        }),
                 )
                 .map_err(WaveFailure::not_submitted)?
             {

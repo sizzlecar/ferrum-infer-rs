@@ -339,7 +339,8 @@ impl<R: DeviceRuntime> RuntimeComposition<R> {
         if causal_inputs.is_some()
             && (checkpoint_selection.is_some()
                 || (config.device_reusable_execution_enabled
-                    && !config.supports_causal_input_replay()))
+                    && !config.supports_causal_input_replay()
+                    && !causal_inputs.is_some_and(CausalInputSchema::has_zero_default)))
         {
             return Err(FerrumError::unsupported(
                 "causal conditioning requires no checkpoint capture and either eager or on-demand decode-only execution",

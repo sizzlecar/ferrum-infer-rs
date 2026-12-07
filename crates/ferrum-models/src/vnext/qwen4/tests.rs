@@ -421,7 +421,7 @@ fn vision_qsa_profiles_cover_both_dense_and_indexed_kv_consumers() {
         Qwen4DecoderConfig::from_hf_config(&serde_json::to_vec(&hf_config()).unwrap()).unwrap();
     for tokens in [config.indexer_budget(), config.indexer_budget() + 1] {
         let graph = config
-            .decoder_with_vision(tokens, Qwen4MoeWeights::ModelOptNvfp4)
+            .decoder_with_vision(tokens, Qwen4MoeWeights::Bf16)
             .unwrap();
         for profile in graph.numerical_profiles().unwrap().profiles() {
             profile.validate_program(&graph.program).unwrap();
