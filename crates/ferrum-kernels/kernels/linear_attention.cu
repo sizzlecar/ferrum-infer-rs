@@ -2135,9 +2135,9 @@ extern "C" __global__ void gated_rms_norm_bf16_z_f32_weight(
   gated_rms_norm_impl<__nv_bfloat16, float>(core, z, weight, out, rows, dim, eps);
 }
 
-template <bool SigmoidGate>
+template <bool SigmoidGate, typename Core>
 static __device__ void gated_rms_to_bf16_impl(
-    const float* __restrict__ core,
+    const Core* __restrict__ core,
     const __nv_bfloat16* __restrict__ z,
     const float* __restrict__ weight,
     __nv_bfloat16* __restrict__ out,
@@ -2150,7 +2150,8 @@ static __device__ void gated_rms_to_bf16_impl(
 
   float sum_sq = 0.0f;
   for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-    const float x = SigmoidGate ? ferrum_round_bf16(core[base + d]) : core[base + d];
+    const float value = ferrum_load_value(core, base + d);
+    const float x = SigmoidGate ? ferrum_round_bf16(value) : value;
     sum_sq += x * x;
   }
 
@@ -2166,7 +2167,7 @@ static __device__ void gated_rms_to_bf16_impl(
   const float inv = rsqrtf(shared[0] / static_cast<float>(dim) + eps);
   for (int d = threadIdx.x; d < dim; d += blockDim.x) {
     const float gate = ferrum_load_value(z, base + d);
-    const float x = core[base + d];
+    const float x = ferrum_load_value(core, base + d);
     if (SigmoidGate) {
       const float normalized = ferrum_round_bf16(ferrum_round_bf16(x) * inv);
       const float scaled = ferrum_round_bf16(normalized * weight[d]);
@@ -2284,6 +2285,21 @@ extern "C" __global__ void gated_delta_unpack_bf16_prefill(
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < (size_t)rows * 4096) out[i] = __bfloat162float(values[i]);
   constexpr size_t state_size = 32 * 128 * 128;
+  if (i < (size_t)sequences * state_size) {
+    float* destination = reinterpret_cast<float*>(state_bindings[2 * (i / state_size) + 1]);
+    destination[i % state_size] = state[i];
+  }
+}
+
+// Each CTA normalizes one 128-wide value head. Its lanes also commit the
+// corresponding linear portion of the final states to the bound sequences.
+extern "C" __global__ void gated_delta_finish_sigmoid_bf16_prefill(
+    const __nv_bfloat16* values, const float* state,
+    const unsigned long long* state_bindings, const __nv_bfloat16* z,
+    const float* weight, __nv_bfloat16* out, int rows, int sequences, float eps) {
+  gated_rms_to_bf16_impl<true>(values, z, weight, out, rows * 32, 128, eps);
+  constexpr size_t state_size = 32 * 128 * 128;
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < (size_t)sequences * state_size) {
     float* destination = reinterpret_cast<float*>(state_bindings[2 * (i / state_size) + 1]);
     destination[i % state_size] = state[i];

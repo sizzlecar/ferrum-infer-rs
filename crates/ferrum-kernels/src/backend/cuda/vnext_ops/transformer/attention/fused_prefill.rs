@@ -19,6 +19,7 @@ pub(super) struct Functions {
     pack: CudaFunction,
     norm_pack: CudaFunction,
     unpack: CudaFunction,
+    gated_output: CudaFunction,
     sms: u32,
 }
 
@@ -88,6 +89,13 @@ pub(super) struct Run {
     rows: u64,
     first_sequence: usize,
     sequences: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GatedOutput {
+    pub z: u64,
+    pub weight: u64,
+    pub destination: u64,
 }
 
 pub(super) fn supports_shape(shape: CudaAttentionShape) -> bool {
@@ -173,6 +181,11 @@ impl Functions {
                 "gated_delta_unpack_bf16_prefill",
                 "unpack fused GDN outputs",
             )?,
+            gated_output: load_function(
+                natural,
+                "gated_delta_finish_sigmoid_bf16_prefill",
+                "normalize fused GDN output and commit its state",
+            )?,
         })
     }
 
@@ -188,6 +201,7 @@ impl Functions {
         core: u64,
         scratch: u64,
         normalize_in_pack: bool,
+        gated_output: Option<GatedOutput>,
     ) -> Result<(), CudaDeviceRuntimeError> {
         // The enclosing packed wave has already validated its i32 row and batch limits.
         let t = run.rows;
@@ -300,6 +314,31 @@ impl Functions {
             })
         }
         .map_err(|e| CudaDeviceRuntimeError::driver("run fused BF16 GDN prefill", e))?;
+        if let Some(output) = gated_output {
+            let offset = run.first_row * 4096 * 2;
+            let z = scratch_pointer(output.z, offset)?;
+            let destination = scratch_pointer(output.destination, offset)?;
+            let mut finish = stream.launch_builder(&self.gated_output);
+            finish
+                .arg(&packed[3])
+                .arg(&k)
+                .arg(&bindings)
+                .arg(&z)
+                .arg(&output.weight)
+                .arg(&destination)
+                .arg(&rows)
+                .arg(&sequences)
+                .arg(&shape.epsilon);
+            unsafe {
+                finish.launch(LaunchConfig {
+                    grid_dim: (words as u32, 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(|e| CudaDeviceRuntimeError::driver("commit gated BF16 GDN prefill", e))?;
+            return Ok(());
+        }
         let mut unpack = stream.launch_builder(&self.unpack);
         unpack
             .arg(&packed[3])

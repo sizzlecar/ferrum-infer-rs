@@ -1756,6 +1756,10 @@ struct AttentionLaunch {
 }
 
 impl AttentionLaunch {
+    fn gates_bf16_prefill_output(&self) -> bool {
+        self.fused_gated_norm && self.normalizes_in_bf16_pack()
+    }
+
     fn normalizes_in_bf16_pack(&self) -> bool {
         #[cfg(ferrum_native_flashinfer_gdn)]
         {
@@ -2666,7 +2670,9 @@ fn encode_attention(
             .i32(launch.batch_i32)
             .u64(launch.tokens)
             .i32(launch.tokens_i32);
-        replay_key = replay_key.boolean(launch.fused_gated_norm);
+        replay_key = replay_key
+            .boolean(launch.fused_gated_norm)
+            .boolean(launch.gates_bf16_prefill_output());
     }
     let logical_compute_dispatches = launches.iter().try_fold(0_u64, |total, launch| {
         // The BF16 recurrent scan packs inputs and commits outputs around one
@@ -2693,6 +2699,8 @@ fn encode_attention(
                 + bf16_extra,
         )
         .ok_or("GDN dispatch count overflow")?
+        .checked_sub(u64::from(launch.gates_bf16_prefill_output()))
+        .ok_or("GDN gated output dispatch count underflow")?
         .checked_add(
             q8act
                 .as_ref()
@@ -3292,6 +3300,14 @@ fn enqueue_attention(
             let fused = functions.bf16_prefill.as_ref().ok_or_else(|| {
                 CudaDeviceRuntimeError::contract("fused GDN prefill is unavailable")
             })?;
+            let gated_output =
+                launch
+                    .gates_bf16_prefill_output()
+                    .then(|| fused_prefill::GatedOutput {
+                        z,
+                        weight: regions[shared.norm].device_ptr(),
+                        destination: gated,
+                    });
             for run in &launch.fused_runs {
                 fused.launch(
                     stream,
@@ -3303,6 +3319,7 @@ fn enqueue_attention(
                     core,
                     qkvzba,
                     normalize_in_pack,
+                    gated_output,
                 )?;
             }
         }
@@ -3350,17 +3367,21 @@ fn enqueue_attention(
             )?;
         }
     }
-    let projection_input = launch_gated_norm_epilogue(
-        stream,
-        functions,
-        core,
-        z,
-        regions[shared.norm].device_ptr(),
-        gated,
-        launch.tokens,
-        cuda,
-        launch.fused_gated_norm,
-    )?;
+    let projection_input = if launch.gates_bf16_prefill_output() {
+        gated
+    } else {
+        launch_gated_norm_epilogue(
+            stream,
+            functions,
+            core,
+            z,
+            regions[shared.norm].device_ptr(),
+            gated,
+            launch.tokens,
+            cuda,
+            launch.fused_gated_norm,
+        )?
+    };
     if let SharedProjectionWeight::Mxfp8 { values, scales } = shared.output {
         // The recurrence has consumed QKVZBA and F32 value scratch. Their per-token
         // reservations provide at least K bytes of coefficients and 4*K scale bytes
