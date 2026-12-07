@@ -10,6 +10,7 @@ use ferrum_runtime::{
     WeightSchema, GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID,
 };
 use std::collections::{BTreeMap, BTreeSet};
+mod qkvzba;
 const SCALE_SUFFIX: &str = ".mxfp8_ue8m0_tiles";
 
 fn invalid(reason: impl Into<String>) -> VNextError {
@@ -92,7 +93,7 @@ fn candidates(family: &PreparedModelFamily) -> Result<BTreeMap<WeightId, WeightI
     Ok(candidates)
 }
 pub fn eligible(family: &PreparedModelFamily) -> Result<bool, VNextError> {
-    Ok(!candidates(family)?.is_empty())
+    Ok(!candidates(family)?.is_empty() || !qkvzba::candidates(family)?.is_empty())
 }
 fn scales_id(id: &WeightId) -> Result<WeightId, VNextError> {
     WeightId::new(format!("{}{SCALE_SUFFIX}", id.as_str()))
@@ -118,7 +119,6 @@ pub fn apply_schema(
             .iter_mut()
             .find(|c| &c.id == source)
             .ok_or_else(|| invalid("missing GDN MXFP8 component"))?;
-        let id = scales_id(source)?;
         let [n, k] = component.dimensions.as_slice() else {
             return Err(invalid("expected a 2D GDN MXFP8 matrix"));
         };
@@ -127,53 +127,72 @@ pub fn apply_schema(
             .external_names
             .pop()
             .ok_or_else(|| invalid("missing GDN MXFP8 scale"))?;
-        component.role = WeightComponentRole::PackedValues;
-        component.encoding = WeightEncoding::Quantized(QuantizationSpec {
-            format_id: QuantizationFormatId::new(FORMAT)?,
-            bits_per_weight: 8,
-            grouping: QuantizationGrouping::fixed(32),
-            packing: QuantizationPacking::Tiled,
-            scale_type: ElementType::U8,
-            zero_point_type: None,
-        });
-        schema.components.push(WeightComponentSpec {
-            id: id.clone(),
-            role: WeightComponentRole::Scales,
-            external_names: vec![scale],
-            dimensions: vec![n, k / 32],
-            encoding: WeightEncoding::Dense {
-                element_type: ElementType::U8,
-            },
-            required: true,
-        });
-        tensor.physical_layout = PhysicalWeightLayout::Quantized {
-            packed_values: PhysicalWeightComponentBinding::exact_contiguous(source.clone()),
-            packed_dimensions: vec![n, k],
-            scales: PhysicalWeightComponentBinding::exact_contiguous(id),
-            zero_points: None,
-            zero_point_packed_dimensions: None,
-            axis_indices: None,
-            permutation: None,
-            codebook: None,
-            group_axis: 1,
-            group_padding: PhysicalWeightPadding::Exact,
-        };
+        let (layout, scales) = compact(component, n, k, vec![scale])?;
+        schema.components.push(scales);
+        tensor.physical_layout = layout;
     }
-    Ok(!weights.is_empty())
+    let qkvz = qkvzba::apply(family, schema)?;
+    Ok(!weights.is_empty() || qkvz)
+}
+fn compact(
+    component: &mut WeightComponentSpec,
+    n: u64,
+    k: u64,
+    scale_names: Vec<String>,
+) -> Result<(PhysicalWeightLayout, WeightComponentSpec), VNextError> {
+    let id = scales_id(&component.id)?;
+    component.role = WeightComponentRole::PackedValues;
+    component.encoding = WeightEncoding::Quantized(QuantizationSpec {
+        format_id: QuantizationFormatId::new(FORMAT)?,
+        bits_per_weight: 8,
+        grouping: QuantizationGrouping::fixed(32),
+        packing: QuantizationPacking::Tiled,
+        scale_type: ElementType::U8,
+        zero_point_type: None,
+    });
+    let scales = WeightComponentSpec {
+        id: id.clone(),
+        role: WeightComponentRole::Scales,
+        external_names: scale_names,
+        dimensions: vec![n, k / 32],
+        encoding: WeightEncoding::Dense {
+            element_type: ElementType::U8,
+        },
+        required: true,
+    };
+    let layout = PhysicalWeightLayout::Quantized {
+        packed_values: PhysicalWeightComponentBinding::exact_contiguous(component.id.clone()),
+        packed_dimensions: vec![n, k],
+        scales: PhysicalWeightComponentBinding::exact_contiguous(id),
+        zero_points: None,
+        zero_point_packed_dimensions: None,
+        axis_indices: None,
+        permutation: None,
+        codebook: None,
+        group_axis: 1,
+        group_padding: PhysicalWeightPadding::Exact,
+    };
+    Ok((layout, scales))
 }
 
 pub fn component_source_map(
     family: &PreparedModelFamily,
 ) -> Result<BTreeMap<WeightId, WeightId>, VNextError> {
-    candidates(family)?
+    let mut map = candidates(family)?
         .into_values()
         .map(|id| Ok((scales_id(&id)?, id)))
-        .collect()
+        .collect::<Result<BTreeMap<_, _>, VNextError>>()?;
+    for (id, _) in qkvzba::candidates(family)?.into_values() {
+        map.insert(qkvzba::ba_id(&id)?, id.clone());
+        map.insert(scales_id(&id)?, id);
+    }
+    Ok(map)
 }
 
 pub fn is_gdn_component(input: &WeightComponentSpec, output: &WeightComponentSpec) -> bool {
     matches!(&output.encoding,WeightEncoding::Quantized(q) if q.format_id.as_str()==FORMAT)
         || (output.id.as_str().strip_suffix(SCALE_SUFFIX) == Some(input.id.as_str()))
+        || qkvzba::is_ba(input, output)
 }
 pub fn convert<'a>(
     source: &'a dyn WeightComponentSource,
@@ -188,16 +207,29 @@ pub fn convert<'a>(
     if *input == out {
         return source.component(input);
     }
-    let [values, scales] = input.external_names.as_slice() else {
+    let names = &out.external_names;
+    let (is_values, is_scales, is_ba) = if let [v, s] = input.external_names.as_slice() {
+        (
+            names.as_slice() == std::slice::from_ref(v),
+            names.as_slice() == std::slice::from_ref(s),
+            false,
+        )
+    } else if let Some((values, scales, ba)) = qkvzba::regions(input) {
+        (
+            names.iter().eq(values),
+            names.iter().eq(scales),
+            names.iter().eq(ba),
+        )
+    } else {
         return Err(invalid(
-            "MXFP8 materialization requires matrix and scale sources",
+            "MXFP8 requires declared projection matrix and scale sources",
         ));
     };
-    let is_values =
-        out.id == input.id && out.external_names.as_slice() == std::slice::from_ref(values);
-    let is_scales = out.id == scales_id(&input.id)?
-        && out.external_names.as_slice() == std::slice::from_ref(scales);
-    if !is_values && !is_scales {
+    if is_ba && qkvzba::is_ba(input, out) {
+        return source.component(out);
+    }
+    let is_values = is_values && out.id == input.id;
+    if !is_values && !(is_scales && out.id == scales_id(&input.id)?) {
         return Err(invalid("MXFP8 materialization source mismatch"));
     }
     let raw = source.component(out)?;

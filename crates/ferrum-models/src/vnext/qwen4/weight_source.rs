@@ -37,6 +37,25 @@ impl WeightComponentSource for Qwen4WeightSource {
         {
             return self.mxfp8_projection(component);
         }
+        if component.external_names.len() > 1 {
+            if matches!(&component.encoding, WeightEncoding::Quantized(spec)
+                if spec.format_id.as_str()==ferrum_kernels::mxfp8_materializer::FORMAT)
+            {
+                return self.concat_compact_mxfp8(component);
+            }
+            if component.role == ferrum_runtime::WeightComponentRole::Scales
+                && component.encoding
+                    == (WeightEncoding::Dense {
+                        element_type: ElementType::U8,
+                    })
+                && self
+                    .archive
+                    .tensor(&component.external_names[0])
+                    .is_ok_and(|t| t.dtype() == Dtype::U8)
+            {
+                return self.archive.component(component);
+            }
+        }
         if let [name] = component.external_names.as_slice() {
             let is_mxfp8_values = matches!(&component.encoding, WeightEncoding::Quantized(spec)
                 if spec.format_id.as_str() == ferrum_kernels::mxfp8_materializer::FORMAT);

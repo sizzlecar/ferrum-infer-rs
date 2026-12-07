@@ -18,6 +18,59 @@ fn values() -> &'static [f32; 256] {
 }
 
 impl Qwen4WeightSource {
+    /// Keep QKV and Z in one coefficient matrix. The B/A rows have a separate
+    /// BF16 component so they can be multiplied by the unquantized input.
+    pub(super) fn concat_compact_mxfp8<'s>(
+        &'s self,
+        c: &WeightComponentSpec,
+    ) -> Result<WeightComponentPayload<'s>, VNextError> {
+        let invalid = |reason: &str| VNextError::InvalidExecutionPlan {
+            reason: format!("{}: {reason}", c.id),
+        };
+        let [rows, width] = c.dimensions.as_slice() else {
+            return Err(invalid("expected a matrix for MXFP8 row concatenation"));
+        };
+        let len = usize::try_from(c.physical_bytes()?)
+            .map_err(|_| invalid("MXFP8 matrix exceeds host memory"))?;
+        let mut data = Vec::with_capacity(len);
+        let mut files = Vec::with_capacity(c.external_names.len());
+        let mut total = 0u64;
+        for name in &c.external_names {
+            let source = self
+                .archive
+                .tensor(name)
+                .map_err(|e| invalid(&e.to_string()))?;
+            let [n, k] = source.shape() else {
+                return Err(invalid("MXFP8 source is not a matrix"));
+            };
+            if width != k {
+                return Err(invalid("MXFP8 source input widths differ"));
+            }
+            total = total
+                .checked_add(*n)
+                .filter(|v| v <= rows)
+                .ok_or_else(|| invalid("MXFP8 source row count exceeds shape"))?;
+            let input = WeightComponentSpec {
+                external_names: vec![name.clone()],
+                dimensions: vec![*n, *k],
+                ..c.clone()
+            };
+            let payload = self.component(&input)?;
+            data.extend_from_slice(payload.bytes());
+            files.extend_from_slice(payload.source_files());
+        }
+        if total != *rows {
+            return Err(invalid("MXFP8 source rows do not cover the projection"));
+        }
+        WeightComponentPayload::from_ordered_sources(
+            c,
+            c.external_names.clone(),
+            files,
+            c.dimensions.clone(),
+            ElementType::U8,
+            data,
+        )
+    }
     pub(super) fn mxfp8_projection<'s>(
         &'s self,
         c: &WeightComponentSpec,

@@ -14,6 +14,25 @@ pub(super) fn components(value: &ResolvedValueBinding) -> Result<Option<[&Weight
     {
         return Ok(None);
     }
+    if weight.components().len() != 2
+        || value.tensor().element_type() != ElementType::Bf16
+        || value.tensor().layout() != &ResolvedTensorLayout::Contiguous
+    {
+        return Err("MXFP8 requires two components and a contiguous logical BF16 matrix".into());
+    }
+    leaf_components(
+        weight,
+        weight.physical_layout(),
+        value.tensor().dimensions(),
+    )
+    .map(Some)
+}
+
+pub(super) fn leaf_components<'a>(
+    weight: &'a ferrum_runtime::ResolvedWeightBinding,
+    layout: &PhysicalWeightLayout,
+    dimensions: &[u64],
+) -> Result<[&'a WeightId; 2], String> {
     let PhysicalWeightLayout::Quantized {
         packed_values,
         packed_dimensions,
@@ -25,21 +44,18 @@ pub(super) fn components(value: &ResolvedValueBinding) -> Result<Option<[&Weight
         codebook: None,
         group_axis: 1,
         group_padding: PhysicalWeightPadding::Exact,
-    } = weight.physical_layout()
+    } = layout
     else {
         return Err("invalid MXFP8 physical layout".into());
     };
-    let [n, k] = value.tensor().dimensions() else {
+    let [n, k] = dimensions else {
         return Err("MXFP8 requires a matrix".into());
     };
     if *n == 0
         || *k == 0
         || n % 128 != 0
         || k % 128 != 0
-        || (value.tensor().element_type() != ElementType::Bf16
-            || value.tensor().layout() != &ResolvedTensorLayout::Contiguous)
-        || packed_dimensions != value.tensor().dimensions()
-        || weight.components().len() != 2
+        || packed_dimensions != dimensions
         || [packed_values, scales]
             .iter()
             .any(|c| c.storage != PhysicalStorageLayout::exact_contiguous())
@@ -70,7 +86,7 @@ pub(super) fn components(value: &ResolvedValueBinding) -> Result<Option<[&Weight
     {
         return Err("MXFP8 component encodings differ from group-32 E4M3/UE8M0".into());
     }
-    Ok(Some([packed.component_id(), scale.component_id()]))
+    Ok([packed.component_id(), scale.component_id()])
 }
 
 pub(super) fn shared_regions(
@@ -78,21 +94,48 @@ pub(super) fn shared_regions(
     ordinal: u32,
     dimensions: &[u64],
 ) -> Result<Option<[CudaBufferRegion; 2]>, String> {
-    let get=|participant:&OperationInvocation<'_,CudaDeviceBuffer>|->Result<Option<[CudaBufferRegion;2]>,String>{
-        let bound=binding(participant.bindings(),ResolvedValueRole::Input,ordinal)?;
-        let Some([packed,scales])=components(bound)? else {return Ok(None)};
-        if bound.tensor().dimensions()!=dimensions {return Err("MXFP8 projection shape mismatch".into())}
-        let bytes=dimensions.iter().try_fold(1u64,|a,&b|a.checked_mul(b)).ok_or("MXFP8 matrix extent overflows")?;
-        let retain=|id:&WeightId,bytes:u64|{
-            let storage=bound.storage().components().iter().find(|c|c.component_id()==Some(id))
-                .ok_or("missing MXFP8 resolved storage")?;
-            if storage.length_bytes()!=bytes || storage.element_type()!=ElementType::U8 {
-                return Err("MXFP8 storage extent or element type mismatch".into())
-            }
-            super::super::tensor_storage::component(participant,storage,16)
+    shared(invocation, |part| {
+        let bound = binding(part.bindings(), ResolvedValueRole::Input, ordinal)?;
+        let Some([packed, scales]) = components(bound)? else {
+            return Ok(None);
         };
-        Ok(Some([retain(packed,bytes)?,retain(scales,bytes/32)?]))
-    };
+        if bound.tensor().dimensions() != dimensions {
+            return Err("MXFP8 projection shape mismatch".into());
+        }
+        let bytes = dimensions
+            .iter()
+            .try_fold(1u64, |a, &b| a.checked_mul(b))
+            .ok_or("MXFP8 matrix extent overflows")?;
+        Ok(Some([
+            retain(part, bound, packed, ElementType::U8, bytes)?,
+            retain(part, bound, scales, ElementType::U8, bytes / 32)?,
+        ]))
+    })
+}
+pub(super) fn retain(
+    part: &OperationInvocation<'_, CudaDeviceBuffer>,
+    value: &ResolvedValueBinding,
+    id: &WeightId,
+    ty: ElementType,
+    bytes: u64,
+) -> Result<CudaBufferRegion, String> {
+    let storage = value
+        .storage()
+        .components()
+        .iter()
+        .find(|c| c.component_id() == Some(id))
+        .ok_or("missing MXFP8 resolved storage")?;
+    if storage.element_type() != ty || storage.length_bytes() != bytes {
+        return Err("MXFP8 storage extent or element type mismatch".into());
+    }
+    super::super::tensor_storage::component(part, storage, 16)
+}
+pub(super) fn shared<const N: usize>(
+    invocation: &BatchedOperationInvocation<'_, CudaDeviceBuffer>,
+    get: impl Fn(
+        &OperationInvocation<'_, CudaDeviceBuffer>,
+    ) -> Result<Option<[CudaBufferRegion; N]>, String>,
+) -> Result<Option<[CudaBufferRegion; N]>, String> {
     let Some(pair) = get(&invocation.participants()[0])? else {
         return Ok(None);
     };

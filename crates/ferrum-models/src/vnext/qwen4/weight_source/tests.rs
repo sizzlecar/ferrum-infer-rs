@@ -179,3 +179,91 @@ fn compact_gdn_preserves_e4m3_and_swizzles_group_scales() {
     }
     assert_eq!(physical.bytes(), expected);
 }
+
+#[test]
+fn compact_qkvz_keeps_ba_as_unmodified_bf16_rows() {
+    use ferrum_kernels::mxfp8_materializer::{convert, FORMAT};
+    use ferrum_runtime::{
+        QuantizationFormatId, QuantizationGrouping, QuantizationPacking, QuantizationSpec,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (q, z, k) = (128, 128, 128);
+    let qcodes = vec![0x38; q * k];
+    let zcodes = vec![0xb8; z * k];
+    let qscales = vec![125; q * k / 32];
+    let zscales = vec![129; z * k / 32];
+    let b: Vec<_> = (0..k)
+        .flat_map(|i| bf16::from_f32(i as f32 / 7.).to_le_bytes())
+        .collect();
+    let a: Vec<_> = (0..k)
+        .flat_map(|i| bf16::from_f32(-1. - i as f32 / 11.).to_le_bytes())
+        .collect();
+    let names = [
+        "q.weight",
+        "q.weight_scale",
+        "z.weight",
+        "z.weight_scale",
+        "b.weight",
+        "a.weight",
+    ];
+    let tensors = BTreeMap::from([
+        (
+            names[0],
+            TensorView::new(Dtype::F8_E4M3, vec![q, k], &qcodes).unwrap(),
+        ),
+        (
+            names[1],
+            TensorView::new(Dtype::U8, vec![q, k / 32], &qscales).unwrap(),
+        ),
+        (
+            names[2],
+            TensorView::new(Dtype::F8_E4M3, vec![z, k], &zcodes).unwrap(),
+        ),
+        (
+            names[3],
+            TensorView::new(Dtype::U8, vec![z, k / 32], &zscales).unwrap(),
+        ),
+        (
+            names[4],
+            TensorView::new(Dtype::BF16, vec![1, k], &b).unwrap(),
+        ),
+        (
+            names[5],
+            TensorView::new(Dtype::BF16, vec![1, k], &a).unwrap(),
+        ),
+    ]);
+    serialize_to_file(tensors, &None, &dir.path().join("model.safetensors")).unwrap();
+    let source = Qwen4WeightSource::new(Arc::new(SafetensorsArchive::open(dir.path()).unwrap()));
+    let original = spec(&names, &[(q + z + 2) as u64, k as u64], ElementType::Bf16);
+    let mut values = spec(
+        &[names[0], names[2]],
+        &[(q + z) as u64, k as u64],
+        ElementType::U8,
+    );
+    values.role = WeightComponentRole::PackedValues;
+    values.encoding = WeightEncoding::Quantized(QuantizationSpec {
+        format_id: QuantizationFormatId::new(FORMAT).unwrap(),
+        bits_per_weight: 8,
+        grouping: QuantizationGrouping::fixed(32),
+        packing: QuantizationPacking::Tiled,
+        scale_type: ElementType::U8,
+        zero_point_type: None,
+    });
+    let mut scales = spec(
+        &[names[1], names[3]],
+        &[(q + z) as u64, (k / 32) as u64],
+        ElementType::U8,
+    );
+    scales.id = WeightId::new(format!("{}.mxfp8_ue8m0_tiles", original.id)).unwrap();
+    scales.role = WeightComponentRole::Scales;
+    let mut ba = spec(&[names[4], names[5]], &[2, k as u64], ElementType::Bf16);
+    ba.id = WeightId::new(format!("{}.bf16_ba", original.id)).unwrap();
+    for (out, expected) in [
+        (&values, [qcodes, zcodes].concat()),
+        (&scales, [qscales, zscales].concat()),
+        (&ba, [b, a].concat()),
+    ] {
+        let p = convert(&source, &[&original], out).unwrap();
+        assert_eq!(p.bytes(), expected);
+    }
+}

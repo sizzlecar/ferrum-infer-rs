@@ -65,6 +65,7 @@ use crate::marlin_fp8_materializer::{
 };
 
 mod candidate_scan;
+mod mxfp8_qkvzba;
 mod native_projection;
 mod precision;
 pub(in crate::backend::cuda::vnext_ops) mod segment_bindings;
@@ -326,6 +327,7 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
                 include_bytes!("mxfp8.rs").as_slice(),
                 include_bytes!("mxfp8_lt.rs").as_slice(),
                 include_bytes!("mxfp8_weights.rs").as_slice(),
+                include_bytes!("attention/mxfp8_qkvzba.rs").as_slice(),
                 crate::ptx::MXFP8_ROUND.as_bytes(),
             ]);
         }
@@ -1745,6 +1747,11 @@ struct SharedRegions {
 
 #[derive(Debug, Clone)]
 enum SharedProjectionWeight {
+    Mxfp8Qkvzba {
+        values: usize,
+        scales: usize,
+        ba: usize,
+    },
     Mxfp8 {
         values: usize,
         scales: usize,
@@ -1803,6 +1810,7 @@ impl SharedProjectionWeight {
             Self::F16 { .. } => "f16",
             Self::Bf16 { .. } => "bf16",
             Self::Mxfp8 { .. } => "mxfp8-group32",
+            Self::Mxfp8Qkvzba { .. } => "mxfp8-qkvz-bf16-ba",
             Self::Native { .. } => "native-compressed",
             #[cfg(feature = "vllm-marlin")]
             Self::MarlinFp8 { .. } => "marlin-fp8",
@@ -1815,7 +1823,10 @@ impl SharedProjectionWeight {
 
     fn dispatch_count(&self, rows: u64) -> Result<u64, String> {
         match *self {
-            Self::F16 { .. } | Self::Bf16 { .. } | Self::Mxfp8 { .. } => Ok(1),
+            Self::F16 { .. }
+            | Self::Bf16 { .. }
+            | Self::Mxfp8 { .. }
+            | Self::Mxfp8Qkvzba { .. } => Ok(1),
             Self::Native { ref parts, .. } => {
                 native_projection::dispatch_count(weights::dispatches(parts) as usize, rows)
             }
@@ -1843,9 +1854,11 @@ impl SharedProjectionWeight {
 
     fn marlin_workspace_zero_count(&self) -> Result<u64, String> {
         match *self {
-            Self::F16 { .. } | Self::Bf16 { .. } | Self::Mxfp8 { .. } | Self::Native { .. } => {
-                Ok(0)
-            }
+            Self::F16 { .. }
+            | Self::Bf16 { .. }
+            | Self::Mxfp8 { .. }
+            | Self::Mxfp8Qkvzba { .. }
+            | Self::Native { .. } => Ok(0),
             #[cfg(feature = "vllm-marlin")]
             Self::MarlinFp8 { .. } => Ok(1),
             #[cfg(feature = "vllm-marlin")]
@@ -1876,7 +1889,10 @@ impl SharedProjectionWeight {
     ) -> CudaCommandReplayKeyBuilder {
         replay_key = replay_key.bytes(self.replay_tag().as_bytes());
         match *self {
-            Self::F16 { .. } | Self::Bf16 { .. } | Self::Mxfp8 { .. } => replay_key,
+            Self::F16 { .. }
+            | Self::Bf16 { .. }
+            | Self::Mxfp8 { .. }
+            | Self::Mxfp8Qkvzba { .. } => replay_key,
             Self::Native {
                 first_region,
                 ref parts,
@@ -2091,6 +2107,7 @@ fn encode_attention(
             &invocation,
             ports.qkvzba,
             &[shape.qkvzba_features, shape.hidden_size],
+            shape.mxfp8.then_some(shape.qkvz_features),
             precision.activation(),
         )?,
         conv: push_shared_weight(
@@ -2122,6 +2139,7 @@ fn encode_attention(
             &invocation,
             ports.output,
             &[shape.hidden_size, shape.value_features],
+            None,
             precision.activation(),
         )?,
         scratch: {
@@ -2987,40 +3005,71 @@ fn enqueue_attention(
         None
     };
     if let Some(mx) = mx {
-        let SharedProjectionWeight::Bf16 { region } = &shared.qkvzba else {
-            return Err(CudaDeviceRuntimeError::contract(
-                "expected expanded BF16 GDN projection weight",
-            ));
-        };
-        mx.round(
-            stream,
-            input,
-            normalized,
-            launch.tokens_i32,
-            cuda.hidden_size,
-        )?;
         let packed = checked_i32(shape.qkvzba_features, "GDN output stride")
             .map_err(CudaDeviceRuntimeError::contract)?;
         let qkvz = checked_i32(shape.qkvz_features, "GDN QKVZ width")
             .map_err(CudaDeviceRuntimeError::contract)?;
-        let weights = regions[*region].device_ptr();
-        // B and A have ordinary BF16 coefficients and use the original input.
-        // The two strided GEMMs fill adjacent columns of one row-major output.
-        functions.bf16_gemv.project(
-            stream,
-            blas,
-            normalized,
-            weights,
-            qkvzba,
-            launch.tokens_i32,
-            qkvz,
-            cuda.hidden_size,
-            packed,
-            "MXFP8 GDN QKVZ projection",
-        )?;
-        let ba_weight = weights
-            .checked_add(shape.qkvz_features * shape.hidden_size * 2)
-            .ok_or_else(|| CudaDeviceRuntimeError::contract("GDN BA weight pointer overflow"))?;
+        let ba_weight = match &shared.qkvzba {
+            SharedProjectionWeight::Bf16 { region } => {
+                let weight = regions[*region].device_ptr();
+                mx.round(
+                    stream,
+                    input,
+                    normalized,
+                    launch.tokens_i32,
+                    cuda.hidden_size,
+                )?;
+                functions.bf16_gemv.project(
+                    stream,
+                    blas,
+                    normalized,
+                    weight,
+                    qkvzba,
+                    launch.tokens_i32,
+                    qkvz,
+                    cuda.hidden_size,
+                    packed,
+                    "MXFP8 GDN QKVZ projection",
+                )?;
+                weight
+                    .checked_add(shape.qkvz_features * shape.hidden_size * 2)
+                    .ok_or_else(|| {
+                        CudaDeviceRuntimeError::contract("GDN BA weight pointer overflow")
+                    })?
+            }
+            SharedProjectionWeight::Mxfp8Qkvzba { values, scales, ba } => {
+                // Normalization scratch is at least K BF16s/token. Until the recurrence starts,
+                // value scratch has 4*V bytes/token; native selection requires V >= K.
+                if shape.value_features < shape.hidden_size {
+                    return Err(CudaDeviceRuntimeError::contract(
+                        "MXFP8 activation scales exceed GDN value scratch",
+                    ));
+                }
+                let activation = [normalized, value];
+                mx.pack(
+                    stream,
+                    input,
+                    activation,
+                    launch.tokens_i32,
+                    cuda.hidden_size,
+                )?;
+                mx.project_packed(
+                    stream,
+                    [regions[*values].device_ptr(), regions[*scales].device_ptr()],
+                    activation,
+                    qkvzba,
+                    [launch.tokens_i32, qkvz, cuda.hidden_size],
+                    packed,
+                )?;
+                regions[*ba].device_ptr()
+            }
+            _ => {
+                return Err(CudaDeviceRuntimeError::contract(
+                    "invalid MXFP8 GDN QKVZBA physical layout",
+                ))
+            }
+        };
+        // B and A have original BF16 coefficients and consume the original input.
         let ba_output = qkvzba
             .checked_add(shape.qkvz_features * 2)
             .ok_or_else(|| CudaDeviceRuntimeError::contract("GDN BA output pointer overflow"))?;
@@ -3338,9 +3387,11 @@ fn launch_attention_projection(
                 .transpose()?
                 .unwrap_or(0),
         ),
-        SharedProjectionWeight::Mxfp8 { .. } => Err(CudaDeviceRuntimeError::contract(
-            "MXFP8 GDN requires the group-scaled projection launcher",
-        )),
+        SharedProjectionWeight::Mxfp8 { .. } | SharedProjectionWeight::Mxfp8Qkvzba { .. } => {
+            Err(CudaDeviceRuntimeError::contract(
+                "MXFP8 GDN requires the group-scaled projection launcher",
+            ))
+        }
         SharedProjectionWeight::F16 { region } => launch_gemm_f16(
             blas,
             input,
@@ -4679,12 +4730,17 @@ fn validate_projection_weights(
     ports: [u32; 2],
     allow: bool,
 ) -> Result<(), String> {
-    if allow
-        && support == ProjectionWeightSupport::DenseBf16
-        && super::mxfp8_weights::components(binding(values, ResolvedValueRole::Input, ports[1])?)?
-            .is_some()
-    {
-        return support.validate_values(values, &ports[..1]);
+    if allow && support == ProjectionWeightSupport::DenseBf16 {
+        if mxfp8_qkvzba::components(binding(values, ResolvedValueRole::Input, ports[0])?)?.is_none()
+        {
+            support.validate_values(values, &ports[..1])?;
+        }
+        if super::mxfp8_weights::components(binding(values, ResolvedValueRole::Input, ports[1])?)?
+            .is_none()
+        {
+            support.validate_values(values, &ports[1..])?;
+        }
+        return Ok(());
     }
     support.validate_values(values, &ports)
 }
@@ -4694,6 +4750,7 @@ fn push_shared_projection_weight(
     invocation: &BatchedOperationInvocation<'_, CudaDeviceBuffer>,
     ordinal: u32,
     logical_dimensions: &[u64],
+    qkvz: Option<u64>,
     activation: ElementType,
 ) -> Result<SharedProjectionWeight, String> {
     let [expected_output_features, expected_input_features] = logical_dimensions else {
@@ -4702,6 +4759,17 @@ fn push_shared_projection_weight(
         ));
     };
     if activation == ElementType::Bf16 {
+        if let Some(q) = qkvz {
+            if let Some(parts) = mxfp8_qkvzba::shared(invocation, ordinal, q, logical_dimensions)? {
+                let values = regions.len();
+                regions.extend(parts);
+                return Ok(SharedProjectionWeight::Mxfp8Qkvzba {
+                    values,
+                    scales: values + 1,
+                    ba: values + 2,
+                });
+            }
+        }
         if let Some(pair) =
             super::mxfp8_weights::shared_regions(invocation, ordinal, logical_dimensions)?
         {
