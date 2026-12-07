@@ -158,6 +158,7 @@ impl NativeLayout {
             } else {
                 "weight-layout.cuda.gdn-mxfp8"
             })?;
+            schema.normalize();
             schema.validate(family.program().family_id())?;
         }
         Ok(schema)

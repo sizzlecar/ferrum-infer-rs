@@ -201,7 +201,8 @@ impl ModelWeights {
 }
 
 impl WeightSchema {
-    pub(crate) fn normalize(&mut self) {
+    /// Canonical order used for execution-plan fingerprints and materializer revalidation.
+    pub fn normalize(&mut self) {
         self.components
             .sort_by(|left, right| left.id.cmp(&right.id));
         for tensor in &mut self.tensors {
