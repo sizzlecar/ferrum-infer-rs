@@ -9387,6 +9387,7 @@ impl<R: DeviceRuntime> ModelExecutor for ProgramExecutor<R> {
                 &self.plan_resources,
                 self.resolved_plan.execution_plan().payload().memory(),
                 self.pool_preparation,
+                self.runtime.prefers_prepared_contiguous_scratch(),
                 self.maximum_model_tokens,
                 self.policy.maximum_scheduled_tokens().map_err(|error| {
                     FerrumError::config(format!("runtime pool preparation token bound: {error}"))

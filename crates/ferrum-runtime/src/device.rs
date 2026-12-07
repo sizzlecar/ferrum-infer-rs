@@ -4289,6 +4289,12 @@ pub trait DeviceRuntime: Send + Sync + 'static {
         None
     }
 
+    /// Whether concurrent native operations benefit from keeping their maximum
+    /// contiguous scratch view available before the first scheduled wave.
+    fn prefers_prepared_contiguous_scratch(&self) -> bool {
+        false
+    }
+
     /// Observe physical capacity before starting a new idle-stage allocation.
     /// Backends may drain their allocation/free stream, but must not release
     /// live owners. Unsupported backends leave planning to the managed ledger.

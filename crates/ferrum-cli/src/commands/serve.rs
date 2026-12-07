@@ -182,7 +182,7 @@ pub struct ServeCommand {
     #[arg(long, value_enum)]
     pub sequence_backing_growth: Option<crate::commands::SequenceBackingGrowthArg>,
     /// Prepare physical pools before readiness if the compiled workload fits:
-    /// on-demand (default) or within-budget. Admission limits remain unchanged.
+    /// auto (default), on-demand or within-budget. Admission limits remain unchanged.
     #[arg(long, value_parser = ferrum_types::RuntimePoolPreparation::parse_runtime_value)]
     pub runtime_pool_preparation: Option<ferrum_types::RuntimePoolPreparation>,
     /// Q4_K MMVQ weight decode (default: baseline). Shared M8 requires a CUDA plan runtime.

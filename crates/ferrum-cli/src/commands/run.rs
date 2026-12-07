@@ -1042,7 +1042,7 @@ pub struct RunCommand {
     /// Paged-group4 uses free backing; paged-group4-grow-only may also grow pools without reclaiming.
     #[arg(long, value_enum)]
     pub sequence_backing_growth: Option<crate::commands::SequenceBackingGrowthArg>,
-    /// Physical pool preparation: on-demand (default) or within-budget.
+    /// Physical pool preparation: auto (default), on-demand or within-budget.
     #[arg(long, value_parser = ferrum_types::RuntimePoolPreparation::parse_runtime_value)]
     pub runtime_pool_preparation: Option<ferrum_types::RuntimePoolPreparation>,
     /// Q4_K MMVQ weight decode (default: baseline). Shared M8 requires a CUDA plan runtime.

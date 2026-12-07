@@ -4949,6 +4949,10 @@ impl DeviceRuntime for CudaDeviceRuntime {
         self.attention_execution_policy
     }
 
+    fn prefers_prepared_contiguous_scratch(&self) -> bool {
+        self.tensor_eager.is_none() && self.context.has_async_alloc()
+    }
+
     fn memory_availability(
         &self,
     ) -> Result<Option<ferrum_runtime::DeviceMemoryAvailability>, Self::Error> {

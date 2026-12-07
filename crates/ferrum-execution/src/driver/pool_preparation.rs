@@ -7,18 +7,52 @@ pub(super) fn prepare<R: DeviceRuntime>(
     resources: &Arc<PlanRuntimeResources<R>>,
     memory: &MemoryPlan,
     mode: ferrum_types::RuntimePoolPreparation,
+    prepare_contiguous_scratch: bool,
     context_tokens: usize,
     step_tokens: u64,
 ) -> Result<()> {
-    if mode == ferrum_types::RuntimePoolPreparation::OnDemand {
+    use ferrum_types::RuntimePoolPreparation;
+    let scratch_only = mode == RuntimePoolPreparation::Auto;
+    if mode == RuntimePoolPreparation::OnDemand
+        || (scratch_only
+            && (!prepare_contiguous_scratch
+                || memory.maximum_active_sequences() < 2
+                || step_tokens < 2))
+    {
         return Ok(());
     }
+    let scratch_pools = if scratch_only {
+        let pools: BTreeSet<_> = memory
+            .dynamic_pools()
+            .iter()
+            .filter(|pool| {
+                let key = pool.compatibility();
+                pool.minimum_invocation_peak_bytes() > 0
+                    && key.usage() == BufferUsage::Scratch
+                    && key.element_type() == ElementType::U8
+                    && key.profile().allocator()
+                        == ferrum_runtime::DynamicStorageAllocator::LinearArena
+                    && key.profile().view() == ferrum_runtime::DynamicStorageView::Contiguous
+            })
+            .map(|pool| pool.pool_id())
+            .collect();
+        if pools.is_empty() {
+            return Ok(());
+        }
+        Some(pools)
+    } else {
+        None
+    };
     let context = u64::try_from(context_tokens)
         .map_err(|_| FerrumError::config("pool preparation context exceeds u64"))?;
-    let targets = memory
+    // Automatic preparation considers a shallow concurrent prefill, where the
+    // maximum step can occur as soon as the first request chunk is admitted.
+    // Sequence pages continue to be charged as their actual frontiers advance.
+    let frontier = if scratch_only { 1 } else { context };
+    let mut targets = memory
         .startup_workload_pool_bytes(
             context,
-            context,
+            frontier,
             memory.maximum_active_sequences(),
             step_tokens,
         )
@@ -40,11 +74,16 @@ pub(super) fn prepare<R: DeviceRuntime>(
             "compiled pool preparation exceeds budget; retaining on-demand growth");
         return Ok(());
     }
+    // Request, sequence and pageable KV pools retain their normal growth policy.
+    // The computed wave includes workspace reserved by startup graph captures.
+    if let Some(pools) = scratch_pools {
+        targets.retain(|id, _| pools.contains(id));
+    }
     let phase = StartupPhaseTimer::start("dynamic_pool_preparation");
     match resources.ensure_pool_residency(targets) {
         Ok(receipt) => {
             tracing::info!(target: "ferrum.runtime.pool_preparation",
-                outcome = "prepared", requested_total_bytes = requested_total,
+                outcome = "prepared", mode = mode.as_runtime_value(), requested_total_bytes = requested_total,
                 growths = ?receipt.growths(),
                 "compiled physical pool capacity prepared before readiness");
         }

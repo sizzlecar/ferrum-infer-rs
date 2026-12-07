@@ -2769,7 +2769,7 @@ impl FerrumConfigBuilder {
                 None,
             ),
         };
-        if mode != crate::RuntimePoolPreparation::OnDemand
+        if mode == crate::RuntimePoolPreparation::WithinBudget
             && self.execution_planning_model != ExecutionPlanningModel::CompiledPlan
         {
             return Err(invalid(
@@ -2781,7 +2781,7 @@ impl FerrumConfigBuilder {
             mode.as_runtime_value(),
             source,
             source_key,
-            ["on-demand", "within-budget"],
+            ["auto", "on-demand", "within-budget"],
             Vec::new(),
             vec![
                 RuntimeConfigEffect::Performance,
@@ -7807,6 +7807,7 @@ mod tests {
             ExecutionPlanningModel::ExecutorManaged,
         ] {
             for mode in [
+                crate::RuntimePoolPreparation::Auto,
                 crate::RuntimePoolPreparation::OnDemand,
                 crate::RuntimePoolPreparation::WithinBudget,
             ] {
@@ -7817,7 +7818,7 @@ mod tests {
                 )]))
                 .with_execution_planning_model(authority);
                 let result = builder.resolve();
-                let supported = mode == crate::RuntimePoolPreparation::OnDemand
+                let supported = mode != crate::RuntimePoolPreparation::WithinBudget
                     || authority == ExecutionPlanningModel::CompiledPlan;
                 assert_eq!(result.is_ok(), supported, "{result:?}");
                 if let Ok(resolved) = result {

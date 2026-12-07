@@ -411,7 +411,10 @@ pub const RUNTIME_POOL_PREPARATION_CONFIG_KEY: &str = "FERRUM_RUNTIME_POOL_PREPA
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimePoolPreparation {
+    /// Prepare contiguously addressed invocation scratch on runtimes with a costly
+    /// native allocation path when the compiled plan admits concurrent work.
     #[default]
+    Auto,
     OnDemand,
     /// Prepare the compiled maximum workload if the whole target fits. Capacity
     /// pressure before native allocation keeps ordinary on-demand operation.
@@ -421,6 +424,7 @@ pub enum RuntimePoolPreparation {
 impl RuntimePoolPreparation {
     pub const fn as_runtime_value(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::OnDemand => "on-demand",
             Self::WithinBudget => "within-budget",
         }
@@ -428,9 +432,12 @@ impl RuntimePoolPreparation {
 
     pub fn parse_runtime_value(raw: &str) -> std::result::Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
             "on-demand" => Ok(Self::OnDemand),
             "within-budget" => Ok(Self::WithinBudget),
-            _ => Err(format!("expected on-demand or within-budget; got {raw:?}")),
+            _ => Err(format!(
+                "expected auto, on-demand or within-budget; got {raw:?}"
+            )),
         }
     }
 
@@ -3267,7 +3274,7 @@ mod tests {
         let mut engine = EngineConfig::default();
         assert_eq!(
             engine.runtime.pool_preparation,
-            RuntimePoolPreparation::OnDemand
+            RuntimePoolPreparation::Auto
         );
         let mut legacy = serde_json::to_value(&engine.runtime).unwrap();
         legacy.as_object_mut().unwrap().remove("pool_preparation");
@@ -3275,10 +3282,11 @@ mod tests {
             serde_json::from_value::<RuntimeKnobs>(legacy)
                 .unwrap()
                 .pool_preparation,
-            RuntimePoolPreparation::OnDemand
+            RuntimePoolPreparation::Auto
         );
         for source in [RuntimeConfigSource::ConfigFile, RuntimeConfigSource::Cli] {
             for mode in [
+                RuntimePoolPreparation::Auto,
                 RuntimePoolPreparation::OnDemand,
                 RuntimePoolPreparation::WithinBudget,
             ] {
