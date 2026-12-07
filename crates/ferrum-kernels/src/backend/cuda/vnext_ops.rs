@@ -2266,6 +2266,10 @@ fn cuda_text_native_build_units() -> Vec<crate::native_ops::CudaNativeBuildUnit>
             crate::native_ops::flashinfer_xqa::compiled(),
             CudaNativeBuildUnit::FlashinferXqa,
         ),
+        (
+            cfg!(ferrum_native_flashinfer_gdn),
+            CudaNativeBuildUnit::FlashinferGdnPrefill,
+        ),
     ]
     .into_iter()
     .filter_map(|(enabled, unit)| enabled.then_some(unit))

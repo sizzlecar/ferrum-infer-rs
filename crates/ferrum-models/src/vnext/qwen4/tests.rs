@@ -257,6 +257,24 @@ fn production_registration_binds_checkpoint_and_token_history_before_execution()
         .unwrap();
     let prepared = defined.prepare(&profile).unwrap();
     let input = prepared.execution_input().unwrap();
+    let explicit = Qwen4MoeWeights::Bf16.bf16_gdn_profile_id().parse().unwrap();
+    let alternate = defined.prepare(&explicit).unwrap();
+    let alternate = alternate.execution_input().unwrap();
+    let ops = |program: &ferrum_runtime::ModelProgram| {
+        program
+            .blocks()
+            .iter()
+            .flat_map(|block| &block.nodes)
+            .map(|node| node.operation_id.to_string())
+            .collect::<Vec<_>>()
+    };
+    let mut expected = ops(input.family().program());
+    let gdn = expected
+        .iter_mut()
+        .find(|op| op.as_str() == ferrum_runtime::GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID)
+        .unwrap();
+    *gdn = ferrum_runtime::GATED_DELTA_SIGMOID_BLOCK_BF16_PREFILL_OPERATION_ID.into();
+    assert_eq!(ops(alternate.family().program()), expected);
     use ferrum_runtime::{QSA_INDEXED_BF16_OPERATION_ID, QSA_INDEX_SELECT_BF16_OPERATION_ID};
     let longer = registered
         .define_with_context(dir.path(), Some(11))
