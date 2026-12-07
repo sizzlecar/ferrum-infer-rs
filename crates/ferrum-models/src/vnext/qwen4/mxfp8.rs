@@ -53,7 +53,9 @@ impl EdgeBuilder {
                 GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID
                     | QSA_WITHIN_BUDGET_BF16_OPERATION_ID
                     | QSA_INDEXED_BF16_OPERATION_ID
-            ) {
+            ) || node.operation_id.as_str() == QsaMropeOp::WithinBudget.operation_id()
+                || node.operation_id.as_str() == QsaMropeOp::Indexed.operation_id()
+            {
                 node.attributes.insert(
                     AttributeId::new("projection_precision")?,
                     SemanticValue::Text("mxfp8_group32".into()),

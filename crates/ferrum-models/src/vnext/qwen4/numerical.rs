@@ -26,14 +26,17 @@ impl Qwen4EdgeProgram {
                     primary = node.outputs.first().cloned();
                     (None, None)
                 }
-                HYPER_CONNECTION_EXPAND_BF16_OPERATION_ID => (None, None),
+                HYPER_CONNECTION_EXPAND_BF16_OPERATION_ID | ROW_SELECT_BF16_OPERATION_ID => {
+                    (None, None)
+                }
                 LAST_TOKEN_MASKED_ARGMAX_BF16_OPERATION_ID => (Some(ElementType::F32), None),
                 _ => (Some(ElementType::F32), Some(ElementType::F32)),
             };
             let dtype = if matches!(
                 op,
                 LAST_TOKEN_MASKED_ARGMAX_BF16_OPERATION_ID | QSA_INDEX_SELECT_BF16_OPERATION_ID
-            ) {
+            ) || op == QsaMropeOp::SelectGroups.operation_id()
+            {
                 ElementType::U32
             } else {
                 ElementType::Bf16
@@ -54,7 +57,9 @@ impl Qwen4EdgeProgram {
             if matches!(
                 op,
                 QSA_WITHIN_BUDGET_BF16_OPERATION_ID | QSA_INDEXED_BF16_OPERATION_ID
-            ) {
+            ) || op == QsaMropeOp::WithinBudget.operation_id()
+                || op == QsaMropeOp::Indexed.operation_id()
+            {
                 let state = node
                     .inputs
                     .get(7)

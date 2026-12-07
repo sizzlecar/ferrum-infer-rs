@@ -62,6 +62,7 @@ fn node(
 
 #[derive(Default)]
 struct EdgeBuilder {
+    mrope_offsets: Option<ProgramValueId>,
     components: Vec<WeightComponentSpec>,
     tensors: Vec<WeightTensorSpec>,
     references: Vec<WeightReference>,
