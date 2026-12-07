@@ -69,6 +69,7 @@ mod q6_head;
 pub use q6_head::CudaQ6MmqF32LastTokenProvider;
 mod concat_columns_f16;
 mod dense_f16_causal;
+pub(super) mod residual_stream_decoder;
 mod selection;
 mod tail_two_greedy;
 pub use dense_f16_causal::{
@@ -1633,6 +1634,9 @@ pub fn cuda_vnext_capabilities() -> Result<BTreeSet<CapabilityId>, VNextError> {
             ferrum_runtime::LAST_TOKEN_DENSE_LINEAR_Q6_MMQ_F32_CAPABILITY_ID,
         )?);
     }
+    for id in residual_stream_decoder::capabilities() {
+        capabilities.insert(CapabilityId::new(id)?);
+    }
     for profile in [
         ferrum_runtime::Q8ActSwiGluProfile::Iq4Xs,
         ferrum_runtime::Q8ActSwiGluProfile::Q4KQ5KIq4Xs,
@@ -1984,6 +1988,9 @@ pub fn cuda_vnext_operation_registry(
         providers
     };
     let mut providers = providers;
+    if residual_stream_decoder::enabled(&runtime.descriptor().capabilities) {
+        residual_stream_decoder::install(runtime, &mut contracts, &mut providers)?;
+    }
     if runtime
         .descriptor()
         .capabilities

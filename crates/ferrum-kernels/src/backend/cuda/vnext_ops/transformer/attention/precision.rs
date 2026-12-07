@@ -12,6 +12,7 @@ use ferrum_runtime::{
 pub(super) enum AttentionPrecision {
     F16,
     Bf16,
+    Bf16SigmoidBlock,
     F32Master,
     CandidateF16,
     CandidateF32Master,
@@ -30,6 +31,7 @@ impl AttentionPrecision {
     pub(super) fn operation(self) -> &'static str {
         match self {
             Self::F16 => GATED_DELTA_RECURRENT_ATTENTION_OPERATION_ID,
+            Self::Bf16SigmoidBlock => ferrum_runtime::GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID,
             Self::Bf16 => ferrum_runtime::GATED_DELTA_RECURRENT_ATTENTION_BF16_OPERATION_ID,
             Self::CandidateF16 => ferrum_runtime::GATED_DELTA_CANDIDATE_SCAN_F16_OPERATION_ID,
             Self::CandidateF32Master => ferrum_runtime::GATED_DELTA_CANDIDATE_SCAN_F32_MASTER_OPERATION_ID,
@@ -49,6 +51,7 @@ impl AttentionPrecision {
     pub(super) fn contract(self) -> Result<StandardOperationContract, VNextError> {
         match self {
             Self::F16 => gated_delta_recurrent_attention_contract(),
+            Self::Bf16SigmoidBlock => ferrum_runtime::gated_delta_sigmoid_block_bf16_contract(),
             Self::Bf16 => ferrum_runtime::gated_delta_recurrent_attention_bf16_contract(),
             Self::CandidateF16 => ferrum_runtime::gated_delta_candidate_scan_f16_contract(),
             Self::CandidateF32Master => ferrum_runtime::gated_delta_candidate_scan_f32_master_contract(),
@@ -68,6 +71,7 @@ impl AttentionPrecision {
     pub(super) fn capability(self) -> &'static str {
         match self {
             Self::F16 => GATED_DELTA_RECURRENT_ATTENTION_F16_CAPABILITY_ID,
+            Self::Bf16SigmoidBlock => ferrum_runtime::GATED_DELTA_SIGMOID_BLOCK_BF16_CAPABILITY_ID,
             Self::Bf16 => ferrum_runtime::GATED_DELTA_RECURRENT_ATTENTION_BF16_CAPABILITY_ID,
             Self::CandidateF16 => ferrum_runtime::GATED_DELTA_CANDIDATE_SCAN_F16_CAPABILITY_ID,
             Self::CandidateF32Master => ferrum_runtime::GATED_DELTA_CANDIDATE_SCAN_F32_MASTER_CAPABILITY_ID,
@@ -87,6 +91,7 @@ impl AttentionPrecision {
     pub(super) fn provider(self) -> &'static str {
         match self {
             Self::F16 => "provider.cuda.gated_delta_recurrent_attention.f16",
+            Self::Bf16SigmoidBlock => "provider.cuda.gated_delta.sigmoid_block.bf16",
             Self::Bf16 => "provider.cuda.gated_delta_recurrent_attention.bf16",
             Self::CandidateF16 => "provider.cuda.gated_delta_candidate_scan.f16",
             Self::CandidateF32Master => "provider.cuda.gated_delta_candidate_scan.f32-master",
@@ -110,6 +115,7 @@ impl AttentionPrecision {
     pub(super) fn estimator(self) -> &'static str {
         match self {
             Self::F16 => "resource-estimator.cuda.gated_delta_recurrent_attention.f16",
+            Self::Bf16SigmoidBlock => "resource-estimator.cuda.gated_delta.sigmoid_block.bf16",
             Self::Bf16 => "resource-estimator.cuda.gated_delta_recurrent_attention.bf16",
             Self::CandidateF16 => "resource-estimator.cuda.gated_delta_candidate_scan.f16",
             Self::CandidateF32Master => "resource-estimator.cuda.gated_delta_candidate_scan.f32-master",
@@ -128,7 +134,7 @@ impl AttentionPrecision {
 
     pub(super) fn hidden(self) -> ElementType {
         match self {
-            Self::Bf16 => ElementType::Bf16,
+            Self::Bf16 | Self::Bf16SigmoidBlock => ElementType::Bf16,
             Self::F16 | Self::CandidateF16 => ElementType::F16,
             Self::F32Master
             | Self::CandidateF32Master
@@ -146,7 +152,7 @@ impl AttentionPrecision {
 
     pub(super) fn norm(self) -> &'static str {
         match self {
-            Self::Bf16 => "rms_norm_bf16",
+            Self::Bf16 | Self::Bf16SigmoidBlock => "rms_norm_bf16",
             Self::F16 | Self::CandidateF16 => "rms_norm_f16",
             Self::F32Master
             | Self::CandidateF32Master
@@ -164,7 +170,7 @@ impl AttentionPrecision {
 
     pub(super) fn residual(self) -> &'static str {
         match self {
-            Self::Bf16 => "residual_add_bf16",
+            Self::Bf16 | Self::Bf16SigmoidBlock => "residual_add_bf16",
             Self::F16 | Self::CandidateF16 => "residual_add_f16",
             Self::F32Master
             | Self::CandidateF32Master
@@ -183,10 +189,29 @@ impl AttentionPrecision {
     /// Projection, convolution history and gate storage share the real 16-bit ABI.
     /// F32 master variants retain their existing F16 internal representation.
     pub(super) fn activation(self) -> ElementType {
-        if matches!(self, Self::Bf16) {
+        if matches!(self, Self::Bf16 | Self::Bf16SigmoidBlock) {
             ElementType::Bf16
         } else {
             ElementType::F16
+        }
+    }
+
+    pub(super) fn sigmoid_block(self) -> bool {
+        matches!(self, Self::Bf16SigmoidBlock)
+    }
+
+    pub(super) fn inputs(self) -> RecurrentInputs {
+        let qkvzba = if self.sigmoid_block() { 1 } else { 2 };
+        RecurrentInputs {
+            input_norm: (!self.sigmoid_block()).then_some(1),
+            qkvzba,
+            conv: qkvzba + 1,
+            a_log: qkvzba + 2,
+            dt_bias: qkvzba + 3,
+            norm: qkvzba + 4,
+            output: qkvzba + 5,
+            conv_state: qkvzba + 6,
+            delta_state: qkvzba + 7,
         }
     }
 
@@ -236,5 +261,24 @@ impl AttentionPrecision {
 
     pub(super) fn q8act(self) -> bool {
         matches!(self, Self::F32MasterQ8Act)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RecurrentInputs {
+    pub input_norm: Option<u32>,
+    pub qkvzba: u32,
+    pub conv: u32,
+    pub a_log: u32,
+    pub dt_bias: u32,
+    pub norm: u32,
+    pub output: u32,
+    pub conv_state: u32,
+    pub delta_state: u32,
+}
+
+impl RecurrentInputs {
+    pub fn projections(self) -> [u32; 2] {
+        [self.qkvzba, self.output]
     }
 }

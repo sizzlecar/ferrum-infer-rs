@@ -350,6 +350,10 @@ pub struct BenchRepeatMetrics {
     pub itl_eligibility_counts: ItlEligibilityCounts,
     pub ttft_ms: RepeatPercentiles,
     pub tpot_ms: RepeatPercentiles,
+    /// Wall-clock time from first to last visible text divided by usage tokens
+    /// after the first. Older reports may carry only terminal-based TPOT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_visible_tpot: Option<sse_text_event_gap::LastVisibleTpot>,
     pub itl_ms: RepeatPercentiles,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sse_text_event_gap_ms: Option<RepeatPercentiles>,
@@ -806,6 +810,9 @@ fn build_repeat_metrics(run: &RunRecord, repeat: u32, slo: &Slo) -> BenchRepeatM
         itl_eligibility_counts,
         ttft_ms: repeat_percentiles(&ttft),
         tpot_ms: repeat_percentiles(&tpot),
+        last_visible_tpot: Some(sse_text_event_gap::LastVisibleTpot::for_records(
+            &run.records,
+        )),
         itl_ms: repeat_percentiles(&itl),
         sse_text_event_gap_ms,
         sse_text_event_gap_evidence,

@@ -67,7 +67,14 @@ pub(super) fn inspect_snapshot(
         requirements.metadata()
     };
     for filename in required_metadata {
-        let file = path.join(filename);
+        let file = if *filename == "tokenizer.json" {
+            path.join(
+                ferrum_models::vnext::source::ProductTokenizerFormat::from_directory(path)?
+                    .filename(),
+            )
+        } else {
+            path.join(filename)
+        };
         match std::fs::metadata(&file) {
             Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {}
             Ok(metadata) if !metadata.is_file() => {
@@ -240,7 +247,8 @@ fn nonempty_file(path: &Path) -> bool {
 }
 
 fn has_tokenizer_assets(path: &Path) -> bool {
-    nonempty_file(&path.join("tokenizer.json"))
+    ferrum_models::vnext::source::ProductTokenizerFormat::from_directory(path)
+        .is_ok_and(|format| nonempty_file(&path.join(format.filename())))
         || nonempty_file(&path.join("tokenizer.model"))
         || (nonempty_file(&path.join("vocab.json")) && nonempty_file(&path.join("merges.txt")))
 }

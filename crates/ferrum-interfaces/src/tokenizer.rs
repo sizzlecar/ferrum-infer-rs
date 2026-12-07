@@ -14,6 +14,44 @@ pub trait Tokenizer: Send + Sync {
     /// Encode text to token IDs
     fn encode(&self, text: &str, add_special: bool) -> Result<Vec<TokenId>>;
 
+    /// Encode a native protocol's independent BPE segments. Control-looking
+    /// text supplied by the client is encoded with special recognition off.
+    fn encode_prompt_segments(
+        &self,
+        text: &str,
+        segments: &[ferrum_types::PromptTokenSegment],
+    ) -> Result<Vec<TokenId>> {
+        let mut start = 0;
+        let mut ids = Vec::new();
+        for segment in segments {
+            let piece = text.get(start..segment.end).ok_or_else(|| {
+                ferrum_types::FerrumError::tokenizer("invalid native prompt segment boundary")
+            })?;
+            ids.extend(self.encode(piece, segment.allow_special)?);
+            start = segment.end;
+        }
+        if start != text.len() {
+            return Err(ferrum_types::FerrumError::tokenizer(
+                "native prompt segments do not cover prompt",
+            ));
+        }
+        Ok(ids)
+    }
+
+    fn encode_request(&self, request: &ferrum_types::InferenceRequest) -> Result<Vec<TokenId>> {
+        let Some(value) = request
+            .metadata
+            .get(ferrum_types::PROMPT_SEGMENTS_METADATA_KEY)
+        else {
+            return self.encode(&request.prompt, true);
+        };
+        let segments =
+            Vec::<ferrum_types::PromptTokenSegment>::deserialize(value).map_err(|e| {
+                ferrum_types::FerrumError::tokenizer(format!("invalid native prompt segments: {e}"))
+            })?;
+        self.encode_prompt_segments(&request.prompt, &segments)
+    }
+
     /// Decode token IDs to text
     fn decode(&self, tokens: &[TokenId], skip_special: bool) -> Result<String>;
 

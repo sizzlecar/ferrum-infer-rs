@@ -1,0 +1,395 @@
+//! Device-side expert selection. Both weight formats share the BF16 router
+//! and shared expert; the packed profile performs group-16 W4A4 projection.
+use super::*;
+use ferrum_runtime::{
+    routed_shared_nvfp4_moe_bf16_contract, routed_shared_swiglu_moe_bf16_contract,
+    ROUTED_SHARED_NVFP4_MOE_BF16_CAPABILITY_ID, ROUTED_SHARED_NVFP4_MOE_BF16_OPERATION_ID,
+    ROUTED_SHARED_SWIGLU_MOE_BF16_CAPABILITY_ID, ROUTED_SHARED_SWIGLU_MOE_BF16_OPERATION_ID,
+};
+use std::sync::Arc;
+mod launch;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Weights {
+    Dense,
+    Packed,
+}
+impl Weights {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Dense => ROUTED_SHARED_SWIGLU_MOE_BF16_OPERATION_ID,
+            Self::Packed => ROUTED_SHARED_NVFP4_MOE_BF16_OPERATION_ID,
+        }
+    }
+    fn shared_gate(self) -> u32 {
+        match self {
+            Self::Dense => 4,
+            Self::Packed => 14,
+        }
+    }
+    fn dtype(self, index: u32) -> ElementType {
+        if self == Self::Packed && (2..14).contains(&index) {
+            if (index - 2) % 4 < 2 {
+                ElementType::U8
+            } else {
+                ElementType::F32
+            }
+        } else {
+            ElementType::Bf16
+        }
+    }
+}
+
+struct Kernels {
+    topk: CudaFunction,
+    swiglu: CudaFunction,
+    quant: CudaFunction,
+    project: CudaFunction,
+    combine: CudaFunction,
+}
+struct Provider {
+    weights: Weights,
+    descriptor: OperationProviderDescriptor,
+    kernels: Arc<Kernels>,
+}
+
+pub(in crate::backend::cuda::vnext_ops) fn providers(
+    runtime: &CudaDeviceRuntime,
+) -> Result<Vec<Box<dyn OperationProvider<CudaDeviceRuntime>>>, CudaDeviceRuntimeError> {
+    let module = runtime
+        .context()
+        .load_module(Ptx::from_src(crate::ptx::ROUTED_SHARED_BF16.to_owned()))
+        .map_err(|e| CudaDeviceRuntimeError::driver("load routed MoE module", e))?;
+    let load = |name| {
+        module
+            .load_function(name)
+            .map_err(|e| CudaDeviceRuntimeError::driver("load routed MoE kernel", e))
+    };
+    let kernels = Arc::new(Kernels {
+        topk: load("qmoe_topk")?,
+        swiglu: load("qmoe_swiglu")?,
+        quant: load("qmoe_quant")?,
+        project: load("qmoe_project")?,
+        combine: load("qmoe_combine")?,
+    });
+    [
+        (
+            Weights::Dense,
+            routed_shared_swiglu_moe_bf16_contract(),
+            ROUTED_SHARED_SWIGLU_MOE_BF16_CAPABILITY_ID,
+        ),
+        (
+            Weights::Packed,
+            routed_shared_nvfp4_moe_bf16_contract(),
+            ROUTED_SHARED_NVFP4_MOE_BF16_CAPABILITY_ID,
+        ),
+    ]
+    .into_iter()
+    .map(|(weights, contract, cap)| {
+        let contract = contract.map_err(contract_error)?;
+        let suffix = weights.id().trim_start_matches("operation.");
+        let desc = provider_descriptor(
+            runtime,
+            &contract,
+            &format!("provider.cuda.{suffix}"),
+            cap,
+            &format!("resource-estimator.cuda.{suffix}"),
+            contiguous_bindings(weights.shared_gate() + 3),
+            implementation_fingerprint(&[
+                include_bytes!("routed_shared_bf16.rs"),
+                include_bytes!("routed_shared_bf16/launch.rs"),
+                crate::ptx::ROUTED_SHARED_BF16.as_bytes(),
+                weights.id().as_bytes(),
+            ]),
+        )?
+        .with_candidate_state_effects(
+            ferrum_runtime::ProviderCandidateStateEffects::PrefixCausal { ports: vec![] },
+        );
+        Ok(Box::new(Provider {
+            weights,
+            descriptor: desc,
+            kernels: kernels.clone(),
+        }) as Box<dyn OperationProvider<CudaDeviceRuntime>>)
+    })
+    .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Geometry {
+    h: i32,
+    e: i32,
+    k: i32,
+    i: i32,
+    s: i32,
+    normalize: bool,
+    weights: Weights,
+}
+
+impl Geometry {
+    fn new(
+        weights: Weights,
+        attrs: &BTreeMap<AttributeId, SemanticValue>,
+        values: &[ResolvedValueBinding],
+    ) -> Result<Self, String> {
+        let dimension = |name| {
+            let n = unsigned_attribute(attrs, name)?;
+            if n == 0 {
+                return Err(format!("zero MoE dimension {name}"));
+            }
+            checked_i32(n, name)
+        };
+        let normalize =
+            match attrs.get(&AttributeId::new("normalize_topk").map_err(|e| e.to_string())?) {
+                Some(SemanticValue::Bool(v)) => *v,
+                _ => return Err("missing normalize_topk".into()),
+            };
+        let g = Self {
+            h: dimension("hidden_size")?,
+            e: dimension("expert_count")?,
+            k: dimension("experts_per_token")?,
+            i: dimension("routed_intermediate_size")?,
+            s: dimension("shared_intermediate_size")?,
+            normalize,
+            weights,
+        };
+        if g.k > g.e
+            || g.s.checked_mul(2).is_none()
+            || (weights == Weights::Packed && (g.h % 16 != 0 || g.i % 16 != 0))
+        {
+            return Err("invalid routed or shared expert dimensions".into());
+        }
+        let (e, h, i, s) = (g.e as u64, g.h as u64, g.i as u64, g.s as u64);
+        use ResolvedValueRole::{Input, Output};
+        let rows = *binding(values, Input, 0)?
+            .tensor()
+            .dimensions()
+            .first()
+            .ok_or("missing token count")?;
+        let check = |role, index, expected: &[u64]| {
+            let b = binding(values, role, index)?;
+            if !typed_contiguous(b, weights.dtype(index)) || b.tensor().dimensions() != expected {
+                return Err(format!(
+                    "invalid MoE {role:?}[{index}] expected {expected:?} {:?}",
+                    weights.dtype(index)
+                ));
+            }
+            Ok(())
+        };
+        check(Input, 0, &[rows, h])?;
+        check(Output, 0, &[rows, h])?;
+        check(Input, 1, &[e, h])?;
+        match weights {
+            Weights::Dense => {
+                check(Input, 2, &[e, 2, i, h])?;
+                check(Input, 3, &[e, h, i])?;
+            }
+            Weights::Packed => {
+                for (index, rows, width) in [(2, i, h), (6, i, h), (10, h, i)] {
+                    check(Input, index, &[e, rows, width / 2])?;
+                    check(Input, index + 1, &[e, rows, width / 16])?;
+                    check(Input, index + 2, &[e])?;
+                    check(Input, index + 3, &[e])?;
+                }
+            }
+        }
+        let b = weights.shared_gate();
+        check(Input, b, &[1, h])?;
+        check(Input, b + 1, &[2, s, h])?;
+        check(Input, b + 2, &[h, s])?;
+        Ok(g)
+    }
+    fn bytes_per_token(self) -> Result<u64, String> {
+        Ok(launch::Scratch::new(self, 1, 0)?.end)
+    }
+}
+
+impl OperationResourceEstimator for Provider {
+    fn descriptor(&self) -> &OperationProviderDescriptor {
+        &self.descriptor
+    }
+    fn estimate_resources(
+        &self,
+        r: OperationResourceEstimateRequest<'_>,
+    ) -> Result<OperationResourceEstimate, VNextError> {
+        ensure_estimator_request(&self.descriptor, &r, self.weights.id())?;
+        let g = Geometry::new(self.weights, r.attributes(), r.values()).map_err(invalid_plan)?;
+        let scratch = ProviderWorkspaceRequirement::from_formula(
+            ProviderWorkspaceSizeFormula::tokens(g.bytes_per_token().map_err(invalid_plan)?)?,
+            VALUE_ALIGNMENT_BYTES,
+            ProviderWorkspaceScope::Invocation,
+            ProviderWorkspaceReusePolicy::OverwriteBeforeRead,
+            DynamicStorageRequirement::contiguous(),
+        )?;
+        Ok(estimate(
+            &self.descriptor,
+            r.input_fingerprint(),
+            Some(scratch),
+        ))
+    }
+}
+
+impl OperationProvider<CudaDeviceRuntime> for Provider {
+    fn reusable_execution_topology(
+        &self,
+        r: ReusableExecutionTopologyRequest<'_>,
+    ) -> Result<ReusableExecutionTopology, VNextError> {
+        let vals = r
+            .bindings()
+            .iter()
+            .map(|v| ReusableExecutionValueAddress::captured(v.role(), v.ordinal()))
+            .collect::<Vec<_>>();
+        Ok(
+            if r.reusable_address_scope(&vals, &[ReusableExecutionWorkspaceAddress::Scratch])?
+                .is_some()
+            {
+                ReusableExecutionTopology::Static
+            } else {
+                ReusableExecutionTopology::EagerBoundary
+            },
+        )
+    }
+    fn encode_selected(
+        &self,
+        inv: BatchedOperationInvocation<'_, CudaDeviceBuffer>,
+    ) -> Result<EncodedDeviceOperation<CudaDeviceCommand>, OperationFailure> {
+        let identity = inv.participants()[0].identity().clone();
+        self.encode(inv)
+            .map(EncodedDeviceOperation::compute)
+            .map_err(|m| provider_failure(identity, "cuda.routed_shared_bf16.encode", m))
+    }
+}
+
+impl Provider {
+    fn encode(
+        &self,
+        inv: BatchedOperationInvocation<'_, CudaDeviceBuffer>,
+    ) -> Result<CudaDeviceCommand, String> {
+        use ResolvedValueRole::{Input, Output};
+        ensure_invocation(&inv, self.weights.id())?;
+        let participants = inv.participants();
+        let first = &participants[0];
+        let g = Geometry::new(self.weights, first.attributes(), first.bindings())?;
+        for p in &participants[1..] {
+            if Geometry::new(self.weights, p.attributes(), p.bindings())? != g {
+                return Err("participants disagree on MoE geometry".into());
+            }
+        }
+        let n = inv.work_shape().immediate_tokens();
+        let count = checked_u32(participants.len() as u64, "MoE participants")?;
+        let per_token = g.bytes_per_token()?;
+        let scratch_size =
+            |tokens: u64| per_token.checked_mul(tokens).ok_or("MoE scratch overflow");
+        let last = self.weights.shared_gate() + 2;
+        let mut regions = Vec::new();
+        for idx in 1..=last {
+            regions.push(shared_full_region(
+                &inv,
+                Input,
+                idx,
+                self.weights.dtype(idx),
+            )?);
+        }
+        let input_packed = token_binding_is_packed(&inv, Input, 0)?;
+        let output_packed = token_binding_is_packed(&inv, Output, 0)?;
+        let scratch = if input_packed && output_packed {
+            shared_scratch_region(&inv, scratch_size(n)?).ok()
+        } else {
+            None
+        };
+        let packed = scratch.is_some();
+        let mut rows = Vec::new();
+        let mut key = CudaCommandReplayKeyBuilder::new(
+            self.descriptor.provider_implementation_fingerprint(),
+            self.weights.id(),
+        )
+        .i32(g.h)
+        .i32(g.e)
+        .i32(g.k)
+        .i32(g.i)
+        .i32(g.s)
+        .boolean(g.normalize)
+        .boolean(input_packed)
+        .boolean(output_packed)
+        .boolean(packed);
+        if let Some(scratch) = scratch {
+            rows.push(checked_i32(n, "MoE batch rows")?);
+            regions.extend([
+                shared_token_region(&inv, Input, 0, ElementType::Bf16, n)?,
+                shared_token_region(&inv, Output, 0, ElementType::Bf16, n)?,
+                scratch,
+            ]);
+            key = key.u64(n);
+        } else {
+            let ranges = inv.participant_token_ranges();
+            if ranges.len() != participants.len() {
+                return Err("missing MoE participant token ranges".into());
+            }
+            for (p, range) in participants.iter().zip(ranges) {
+                let tokens = range.immediate_tokens();
+                rows.push(checked_i32(tokens, "MoE participant rows")?);
+                let source = range.source_token_range().start;
+                let batch = range.immediate_token_range().start;
+                let input_start = if input_packed { batch } else { source };
+                let output_start = if output_packed { batch } else { source };
+                regions.extend([
+                    contiguous_token_region(
+                        p,
+                        binding(p.bindings(), Input, 0)?,
+                        ElementType::Bf16,
+                        input_start,
+                        tokens,
+                    )?,
+                    contiguous_token_region(
+                        p,
+                        binding(p.bindings(), Output, 0)?,
+                        ElementType::Bf16,
+                        output_start,
+                        tokens,
+                    )?,
+                    contiguous_scratch_region(p, scratch_size(tokens)?)?,
+                ]);
+                key = key.u64(input_start).u64(output_start).u64(tokens);
+            }
+        }
+        let form = if count == 1 {
+            DeviceBatchingForm::Scalar
+        } else if packed {
+            DeviceBatchingForm::Packed
+        } else {
+            DeviceBatchingForm::ParticipantLoop
+        };
+        let kernels = self.kernels.clone();
+        let dispatches = (if self.weights == Weights::Packed {
+            14u64
+        } else {
+            11u64
+        }) * rows.len() as u64;
+        CudaDeviceCommand::replayable_operation_with_blas(
+            self.weights.id(),
+            regions,
+            key.finish(),
+            move |stream, blas, b| {
+                // Slots match the operation input ordinals; slot zero is the token input.
+                let mut weights = [0u64; 17];
+                for (index, region) in b[..last as usize].iter().enumerate() {
+                    weights[index + 1] = region.device_ptr();
+                }
+                for (triplet, rows) in b[last as usize..].chunks_exact(3).zip(&rows) {
+                    let ports = launch::Ports {
+                        input: triplet[0].device_ptr(),
+                        output: triplet[1].device_ptr(),
+                        scratch: triplet[2].device_ptr(),
+                        scratch_bytes: triplet[2].length_bytes(),
+                    };
+                    launch::run(&kernels, stream, blas, &weights, ports, g, *rows)?;
+                }
+                Ok(())
+            },
+        )
+        .and_then(|c| c.with_work_attribution(form, count, n, dispatches, 0))
+        .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests;

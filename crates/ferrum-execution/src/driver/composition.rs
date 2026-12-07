@@ -331,13 +331,11 @@ impl<R: DeviceRuntime> RuntimeComposition<R> {
             engine_config.runtime.vnext_checkpoint_capture.as_ref(),
         )?;
         let family = prepared.family();
-        let language_io = match causal_inputs {
-            Some(inputs) => ProgramExecutor::<R>::resolve_language_io_ids_with_inputs(
-                family.program(),
-                Some(inputs),
-            )?,
-            None => ProgramExecutor::<R>::resolve_language_io_ids(family.program())?,
-        };
+        let language_io = ProgramExecutor::<R>::resolve_language_io_ids_with_inputs(
+            family.program(),
+            causal_inputs,
+            prepared.token_history_inputs(),
+        )?;
         if causal_inputs.is_some()
             && (checkpoint_selection.is_some()
                 || (config.device_reusable_execution_enabled
@@ -380,12 +378,14 @@ impl<R: DeviceRuntime> RuntimeComposition<R> {
                 tensor(vec![1], ElementType::F32),
             ),
         ]);
-        if let Some(schema) = causal_inputs {
-            for spec in schema.specs() {
-                let mut dimensions = vec![input_capacity];
-                dimensions.extend(&spec.row_dimensions);
-                input_tensors.insert(spec.value_id.clone(), tensor(dimensions, spec.element_type));
-            }
+        for spec in causal_inputs
+            .into_iter()
+            .flat_map(CausalInputSchema::specs)
+            .chain(language_io.history_inputs.iter().map(|input| &input.spec))
+        {
+            let mut dimensions = vec![input_capacity];
+            dimensions.extend(&spec.row_dimensions);
+            input_tensors.insert(spec.value_id.clone(), tensor(dimensions, spec.element_type));
         }
         let mut options = ProgramPlanCompileOptions::new(input_tensors)
             .map_err(|error| FerrumError::model(format!("vNext compile input: {error}")))?
@@ -405,6 +405,16 @@ impl<R: DeviceRuntime> RuntimeComposition<R> {
             &options,
         )
         .map_err(ProgramCompilationError::from_plan)?;
+        if !language_io.history_inputs.is_empty()
+            && compilation
+                .executable()
+                .execution_plan()
+                .requires_selected_prefix_commit()
+        {
+            return Err(FerrumError::unsupported(
+                "selected-prefix settlement requires immutable sequence conditioning; token-history inputs are generated per wave",
+            ).into());
+        }
         config
             .plan_observation
             .validate_compilation(family, &compilation)?;
@@ -802,6 +812,7 @@ impl<'a, R: DeviceRuntime> CompiledProgram<'a, R> {
             profile,
             work,
             self.language_io.causal_inputs.as_ref(),
+            self.language_io.history_inputs.iter(),
         )
     }
 }

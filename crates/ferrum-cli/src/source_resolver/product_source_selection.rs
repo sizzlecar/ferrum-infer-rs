@@ -5,6 +5,7 @@ use super::*;
 const SEMANTIC_FILES: &[&str] = &["config.json", "generation_config.json"];
 const TOKENIZER_FILES: &[&str] = &[
     "tokenizer.json",
+    "tiktoken.model",
     "tokenizer_config.json",
     "special_tokens_map.json",
     "chat_template.json",
@@ -46,7 +47,12 @@ fn ready(root: &Path, files: &[&str]) -> Result<bool> {
         if !files.contains(&required) {
             continue;
         }
-        match std::fs::metadata(root.join(required)) {
+        let filename = if required == "tokenizer.json" {
+            ferrum_models::vnext::source::ProductTokenizerFormat::from_directory(root)?.filename()
+        } else {
+            required
+        };
+        match std::fs::metadata(root.join(filename)) {
             Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {}
             Ok(_) => return Ok(false),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),

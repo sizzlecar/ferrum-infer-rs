@@ -2651,8 +2651,13 @@ async fn handle_chat_completions_sync(
             // here; malformed output must fail the response contract below.
             let stop_sequences = openai_request.stop.clone().unwrap_or_default();
             let content = strip_after_stop(&output_text, &stop_sequences);
-            let native_projected = request_chat_api.as_ref().zip(native_render_state).and_then(
-                |(request, started)| {
+            let qwen4 =
+                ferrum_types::Qwen4OutputChannels::from_metadata(&output.response().metadata);
+            let native_projected = request_chat_api
+                .as_ref()
+                .filter(|_| qwen4.is_none())
+                .zip(native_render_state)
+                .and_then(|(request, started)| {
                     ferrum_types::project_native_chat_output(
                         request,
                         model_output_protocol,
@@ -2660,9 +2665,13 @@ async fn handle_chat_completions_sync(
                         &content,
                         finish_reason,
                     )
-                },
-            );
-            let parsed_model_output = if let Some(projected) = native_projected.as_ref() {
+                });
+            let parsed_model_output = if let Some(channels) = qwen4 {
+                ParsedChatModelOutput {
+                    visible: channels.parsed(&content),
+                    harmony_response: None,
+                }
+            } else if let Some(projected) = native_projected.as_ref() {
                 ParsedChatModelOutput {
                     visible: projected.visible.clone(),
                     harmony_response: None,
@@ -2696,6 +2705,19 @@ async fn handle_chat_completions_sync(
                         _ if model_output_protocol == ModelOutputProtocol::HarmonyGptOss => {
                             parsed_model_output.harmony_response.clone()
                         }
+                        _ if qwen4.is_some() => qwen4
+                            .and_then(|channels| channels.tool_text(&content))
+                            .and_then(|tool_text| {
+                                ferrum_types::chat_api_response_from_generated_text(
+                                    request_chat_api.as_ref()?,
+                                    tool_text,
+                                    finish_reason,
+                                )
+                            })
+                            .map(|mut response| {
+                                response.message.content = parsed.content.clone();
+                                response
+                            }),
                         Some(ferrum_types::ApiResponse::Chat(chat_response)) => {
                             Some(chat_response.clone())
                         }
@@ -2712,7 +2734,8 @@ async fn handle_chat_completions_sync(
                         },
                     })
                     .flatten();
-            if native_projected.is_none()
+            if qwen4.is_none()
+                && native_projected.is_none()
                 && matches!(api_response, Some(ferrum_types::ApiResponse::Chat(_)))
             {
                 if let Some(response) = structured_chat_response.as_mut() {
@@ -3139,6 +3162,17 @@ fn convert_chat_request_with_template_model_and_default(
     let prompt = rendered_prompt.text;
     let prompt_opened_thinking = rendered_prompt.reasoning_prefill;
     let mut metadata = HashMap::new();
+    if !rendered_prompt.segments.is_empty() {
+        ferrum_types::Qwen4OutputChannels {
+            started_in_reasoning: prompt_opened_thinking,
+            ..Default::default()
+        }
+        .insert(&mut metadata);
+        metadata.insert(
+            ferrum_types::PROMPT_SEGMENTS_METADATA_KEY.into(),
+            serde_json::to_value(rendered_prompt.segments)?,
+        );
+    }
     metadata.insert(
         PROMPT_OPENED_REASONING_METADATA_KEY.to_string(),
         serde_json::Value::Bool(prompt_opened_thinking),
@@ -3353,9 +3387,23 @@ fn chat_template_options_for_request(
         }
     }
     options.reasoning_effort = request.reasoning_effort.or(extension_effort);
-    let effort_thinking = request
-        .reasoning_effort
-        .map(|effort| effort != ReasoningEffort::None);
+    let native_qwen4 = model_template.is_some_and(ModelChatTemplate::uses_native_qwen4);
+    if native_qwen4 {
+        options.preserve_thinking = kwargs
+            .and_then(|k| k.get("preserve_thinking"))
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| Error::invalid_request("preserve_thinking must be a boolean"))
+            })
+            .transpose()?;
+    }
+    let effort_thinking = if native_qwen4 {
+        options.reasoning_effort
+    } else {
+        request.reasoning_effort
+    }
+    .map(|effort| !matches!(effort, ReasoningEffort::Off | ReasoningEffort::None));
     if let (Some(explicit), Some(derived)) = (explicit_thinking, effort_thinking) {
         if explicit != derived {
             return Err(Error::invalid_request(

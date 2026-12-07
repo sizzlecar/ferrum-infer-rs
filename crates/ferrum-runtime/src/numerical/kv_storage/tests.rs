@@ -200,6 +200,18 @@ fn kv_storage_filter_preserves_qualification_and_never_substitutes_a_format() {
     .unwrap();
     assert_eq!(
         profiles
+            .default_kv_storage(&NumericalExecutionPolicy::Auto)
+            .unwrap(),
+        KvStorageFormat::F16
+    );
+    assert_eq!(
+        profiles
+            .default_kv_storage(&NumericalExecutionPolicy::Require(int8.id.clone()))
+            .unwrap(),
+        KvStorageFormat::Int8PerTokenHeadF32ScaleV1
+    );
+    assert_eq!(
+        profiles
             .candidates(&NumericalExecutionPolicy::Auto, KvStorageFormat::F16)
             .unwrap(),
         vec![&f16]

@@ -870,6 +870,13 @@ fn read_tokenizer_config_template(path: &Path) -> Option<ModelChatTemplate> {
 
 fn tokenizer_config_template_bytes(bytes: &[u8], origin: String) -> Option<ModelChatTemplate> {
     let value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    if value
+        .get("tokenizer_class")
+        .and_then(serde_json::Value::as_str)
+        == Some("Qwen4Tokenizer")
+    {
+        return Some(ModelChatTemplate::qwen4(origin));
+    }
     let template = template_value(&value)?;
     let mut t = ModelChatTemplate::new(template, origin);
     t.bos_token = token_value(&value, "bos_token");
@@ -1006,9 +1013,10 @@ pub fn find_cached_gguf(cache_dir: &Path, repo: &str, filename: &str) -> Option<
         })
 }
 
-const PRODUCT_SOURCE_FILES: [&str; 7] = [
+const PRODUCT_SOURCE_FILES: [&str; 8] = [
     "config.json",
     "tokenizer.json",
+    "tiktoken.model",
     "tokenizer_config.json",
     "special_tokens_map.json",
     "chat_template.json",
@@ -1019,7 +1027,8 @@ const PRODUCT_SOURCE_FILES: [&str; 7] = [
 fn is_complete_product_metadata_snapshot(path: &Path) -> Result<bool> {
     let missing =
         ferrum_models::hf_download::inspect_cached_metadata_selection(path, &PRODUCT_SOURCE_FILES)?;
-    for filename in ["config.json", "tokenizer.json"] {
+    let format = ferrum_models::vnext::source::ProductTokenizerFormat::from_directory(path)?;
+    for filename in ["config.json", format.filename()] {
         let file = path.join(filename);
         match std::fs::metadata(&file) {
             Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {}
@@ -1235,23 +1244,30 @@ pub struct ProductEngineInput {
 /// requests must name a declared profile; legacy sources cannot ignore them.
 pub fn define_registered_product_model(
     sources: Option<&Arc<ProductionModelSourceBundle>>,
-    policy: &ferrum_types::NumericalExecutionPolicy,
-    kv_dtype: ferrum_types::KvCacheDtype,
+    engine: &mut EngineConfig,
+    requested_kv_dtype: Option<&str>,
 ) -> Result<Option<Arc<ferrum_models::vnext::DefinedProductionModel>>> {
+    apply_kv_dtype_override(engine, requested_kv_dtype)?;
+    let policy = &engine.numerical_execution;
     if let Some(sources) = sources {
         if let ferrum_models::vnext::ProductionModelRegistration::Registered(registration) =
             ferrum_models::vnext::resolve_registered_model_from_sources(sources)?
         {
             let defined = registration.define_from_sources(Arc::clone(sources))?;
-            defined
-                .definition()
-                .numerical_profiles()
+            let profiles = defined.definition().numerical_profiles();
+            if requested_kv_dtype.is_none() {
+                engine.kv_cache.dtype = profiles
+                    .default_kv_storage(policy)
+                    .map_err(|e| FerrumError::config(e.to_string()))?
+                    .into();
+            }
+            profiles
                 .candidates(
                     policy,
-                    ferrum_types::KvStorageFormat::try_from(kv_dtype)
+                    ferrum_types::KvStorageFormat::try_from(engine.kv_cache.dtype)
                         .map_err(FerrumError::config)?,
                 )
-                .map_err(|error| FerrumError::config(error.to_string()))?;
+                .map_err(|e| FerrumError::config(e.to_string()))?;
             return Ok(Some(Arc::new(defined)));
         }
     }
@@ -1261,6 +1277,37 @@ pub fn define_registered_product_model(
         )));
     }
     Ok(None)
+}
+
+pub fn apply_kv_dtype_override(engine: &mut EngineConfig, raw: Option<&str>) -> Result<()> {
+    if let Some(value) = raw {
+        let dtype = ferrum_types::KvCacheDtype::parse(value).ok_or_else(|| {
+            FerrumError::config(format!(
+                "Unknown --kv-dtype value '{value}'. Accepts: fp16, bf16, int8, fp8."
+            ))
+        })?;
+        if dtype == ferrum_types::KvCacheDtype::Fp8 {
+            return Err(FerrumError::unsupported(
+                "FP8 KV cache requires a supported storage implementation",
+            ));
+        }
+        engine.kv_cache.dtype = dtype;
+    }
+    Ok(())
+}
+
+/// Startup policy and reported configuration must use the same inferred KV
+/// storage as the executor. User overrides already carry their own provenance.
+pub fn record_family_kv_default(snapshot: &mut RuntimeConfigSnapshot, engine: &EngineConfig) {
+    if engine.kv_cache.dtype != ferrum_types::KvCacheDtype::default()
+        && crate::runtime_env::runtime_snapshot_value(snapshot, "FERRUM_KV_DTYPE").is_none()
+    {
+        snapshot.upsert(
+            "FERRUM_KV_DTYPE",
+            engine.kv_cache.dtype.as_str(),
+            RuntimeConfigSource::Default,
+        );
+    }
 }
 
 /// Describe the source lease consumed by both product entrypoints, including
@@ -1846,6 +1893,56 @@ fn finalize_resolution(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires the Qwen4 ModelOpt source directory, tokenizer and checkpoint headers"]
+    fn defined_qwen4_source_loads_native_template_and_efforts() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("FERRUM_TEST_QWEN4_NVFP4_DIR").expect("FERRUM_TEST_QWEN4_NVFP4_DIR"),
+        );
+        let sources =
+            Arc::new(ferrum_models::vnext::open_registered_colocated_safetensors(&root).unwrap());
+        let mut engine = EngineConfig::default();
+        let defined = define_registered_product_model(Some(&sources), &mut engine, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(engine.kv_cache.dtype, ferrum_types::KvCacheDtype::Bf16);
+        let mut snapshot = RuntimeConfigSnapshot::default();
+        record_family_kv_default(&mut snapshot, &engine);
+        assert_eq!(
+            crate::runtime_env::runtime_snapshot_value(&snapshot, "FERRUM_KV_DTYPE"),
+            Some("bf16")
+        );
+        let profile = defined
+            .definition()
+            .numerical_profiles()
+            .auto_preference()
+            .first()
+            .unwrap()
+            .clone();
+        engine.numerical_execution = ferrum_types::NumericalExecutionPolicy::Require(profile);
+        assert!(
+            define_registered_product_model(Some(&sources), &mut engine, Some("fp16")).is_err()
+        );
+        assert!(
+            define_registered_product_model(Some(&sources), &mut engine, Some("bf16"))
+                .unwrap()
+                .is_some()
+        );
+        let resolved = super::load_defined_product_chat_template(&defined).unwrap();
+        assert!(resolved.uses_native_qwen4());
+        assert_eq!(resolved.template, ferrum_types::QWEN4_NATIVE_TEMPLATE);
+        assert_eq!(
+            resolved.reasoning_effort_support,
+            ferrum_types::qwen4_reasoning_efforts()
+        );
+        assert!(resolved
+            .validate_reasoning_effort(ferrum_types::ReasoningEffort::Medium)
+            .is_err());
+        assert!(resolved
+            .validate_reasoning_effort(ferrum_types::ReasoningEffort::XHigh)
+            .is_ok());
+    }
+
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 

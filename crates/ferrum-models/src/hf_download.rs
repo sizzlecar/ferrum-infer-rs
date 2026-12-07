@@ -54,7 +54,12 @@ const MODEL_FILES: &[&str] = &[
     "pytorch_model.bin",
     "pytorch_model.bin.index.json",
 ];
-const TOKENIZER_FILES: &[&str] = &["tokenizer.json", "tokenizer.model", "tokenizer_config.json"];
+const TOKENIZER_FILES: &[&str] = &[
+    "tokenizer.json",
+    "tokenizer.model",
+    "tiktoken.model",
+    "tokenizer_config.json",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HfDownloaderRuntimeEnv {

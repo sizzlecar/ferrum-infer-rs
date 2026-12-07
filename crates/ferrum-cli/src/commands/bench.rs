@@ -158,8 +158,13 @@ pub async fn execute(
     let model_sources = product_input.model_sources;
     let defined_model = crate::source_resolver::define_registered_product_model(
         model_sources.as_ref(),
-        &engine_config.numerical_execution,
-        engine_config.kv_cache.dtype,
+        &mut engine_config,
+        cmd.kv_dtype
+            .as_deref()
+            .or_else(|| {
+                crate::runtime_env::runtime_snapshot_value(&runtime_config, "FERRUM_KV_DTYPE")
+            })
+            .or(config.runtime.kv_dtype.as_deref()),
     )?;
     eprintln!("{}", format!("Ferrum Benchmark - {}", model_id).bold());
     eprintln!("{}", "=".repeat(60).dimmed());
@@ -197,11 +202,6 @@ pub async fn execute(
     engine_config
         .apply_runtime_config_snapshot(&runtime_config)
         .map_err(ferrum_types::FerrumError::config)?;
-    let effective_kv_dtype = cmd
-        .kv_dtype
-        .as_deref()
-        .or_else(|| crate::runtime_env::runtime_snapshot_value(&runtime_config, "FERRUM_KV_DTYPE"));
-    super::run::apply_kv_dtype_override(&mut engine_config, effective_kv_dtype)?;
     let engine = match (defined_model, model_sources) {
         (Some(prepared), _) => {
             ferrum_engine::create_defined_product_engine(engine_config, prepared).await?

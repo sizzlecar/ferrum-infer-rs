@@ -12,6 +12,7 @@ pub(super) struct TextSpan {
     pub(super) bytes: Range<usize>,
     pub(super) token: Option<TokenId>,
     pub(super) terminal: Option<FinishReason>,
+    pub(super) qwen4_channels: Option<ferrum_types::Qwen4OutputChannels>,
     pub(super) created_at: chrono::DateTime<chrono::Utc>,
     cost: usize,
     charged: Option<OutputChunk>,
@@ -198,6 +199,7 @@ impl OutputSender {
         let mut span = TextSpan {
             bytes,
             token: chunk.token,
+            qwen4_channels: ferrum_types::Qwen4OutputChannels::from_metadata(&chunk.metadata),
             terminal,
             created_at: chunk.created_at,
             cost,

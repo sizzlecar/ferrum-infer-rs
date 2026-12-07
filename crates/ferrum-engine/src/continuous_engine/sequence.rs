@@ -271,6 +271,9 @@ pub struct SequenceState {
     pub original_request: InferenceRequest,
     pub input_tokens: Vec<TokenId>,
     pub generated_tokens: Vec<TokenId>,
+    pub(super) qwen4_channels: Option<ferrum_types::Qwen4OutputChannels>,
+    qwen4_reasoning_close_id: Option<TokenId>,
+    qwen4_tool_call_id: Option<TokenId>,
     // One credit owner for this request's retained generated payload. All
     // mutable token/grammar/sampling state remains in this original state.
     pub(super) output_semantic: OutputSemanticLease,
@@ -585,11 +588,18 @@ impl SequenceState {
             .capture_engine_token_timing
             .then(|| SequenceTokenTiming::from_ingress(ingress))
             .transpose()?;
+        let qwen4_channels = ferrum_types::Qwen4OutputChannels::from_metadata(&request.metadata);
+        let native_tokenizer = tokenizer.as_deref().filter(|_| qwen4_channels.is_some());
+        let qwen4_reasoning_close_id = native_tokenizer.and_then(|tok| tok.token_id("</think>"));
+        let qwen4_tool_call_id = native_tokenizer.and_then(|tok| tok.token_id("<tool_call>"));
         Ok(Self {
             request_id: request.id.clone(),
             original_request: request.clone(),
             input_tokens,
             generated_tokens: Vec::new(),
+            qwen4_channels,
+            qwen4_reasoning_close_id,
+            qwen4_tool_call_id,
             output_semantic: output_session.try_reserve_semantic(0)?,
             output_accounting_error: None,
             pending_token_admission: None,
@@ -999,6 +1009,18 @@ impl SequenceState {
         // Acquire the whole growth before any mutable completion/grammar
         // state changes. A later error retains this credit until that state
         // really drops; it cannot claim those mutations were rolled back.
+        // The byte position is needed only at a real channel transition.
+        // Record it before committing any mutable grammar or sampling state.
+        let mut channels = self.qwen4_channels;
+        if let (Some(native), Some(tok)) = (channels.as_mut(), tokenizer) {
+            if native.started_in_reasoning && native.reasoning_close.is_none() {
+                if self.qwen4_reasoning_close_id == Some(token) {
+                    native.reasoning_close = Some(tok.decode(&self.generated_tokens, true)?.len());
+                }
+            } else if native.first_tool_call.is_none() && self.qwen4_tool_call_id == Some(token) {
+                native.first_tool_call = Some(tok.decode(&self.generated_tokens, true)?.len());
+            }
+        }
         self.output_semantic.try_grow(growth)?;
         self.accept_response_completion_token(tokenizer, token)?;
         if self.sampling_history.scope != SequenceSamplingHistoryScope::HiddenStructuredOutput {
@@ -1008,6 +1030,7 @@ impl SequenceState {
                 .entry(token)
                 .or_insert(0) += 1;
         }
+        self.qwen4_channels = channels;
         self.generated_tokens.push(token);
         match next_pending_utf8_bytes {
             Some(Ok(bytes)) => {

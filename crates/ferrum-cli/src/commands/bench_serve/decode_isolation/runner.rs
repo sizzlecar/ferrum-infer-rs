@@ -991,6 +991,7 @@ mod tests {
 
     fn prepared(warmups: usize) -> PreparedRun {
         let prompt = || PromptCase {
+            expected_prompt_tokens: None,
             output_budget: None,
             text: "test prompt".to_string(),
             input_tokens: 8,

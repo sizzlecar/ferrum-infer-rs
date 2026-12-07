@@ -1,6 +1,10 @@
 //! Request and response types for inference
 
 mod native_projection;
+mod qwen4_channels;
+pub use qwen4_channels::{
+    qwen4_reasoning_efforts, Qwen4OutputChannels, QWEN4_CHANNELS_KEY, QWEN4_NATIVE_TEMPLATE,
+};
 mod xml_parameter_schema;
 mod xml_tool_calls;
 
@@ -18,6 +22,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const PROMPT_TOKENS_METADATA_KEY: &str = "ferrum_prompt_tokens";
+/// Native chat encoders keep tokenization boundaries even when adjacent
+/// segments have the same policy. Offsets index the UTF-8 rendered prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTokenSegment {
+    pub end: usize,
+    pub allow_special: bool,
+}
+
+pub const PROMPT_SEGMENTS_METADATA_KEY: &str = "ferrum_prompt_token_segments";
 pub const DEFAULT_MAX_TOKENS_METADATA_KEY: &str = "ferrum_default_max_tokens";
 /// Actual rendered generation-suffix state, supplied by the prompt renderer.
 pub const PROMPT_OPENED_REASONING_METADATA_KEY: &str = "ferrum_prompt_opened_reasoning";

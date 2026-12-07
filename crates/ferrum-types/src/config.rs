@@ -1569,8 +1569,7 @@ pub enum KvCacheDtype {
     /// FP16 K/V — the validated production path on every backend.
     #[default]
     Fp16,
-    /// BF16 K/V — same memory cost as FP16, slightly different precision.
-    /// Marker only; no backend impl ships yet.
+    /// BF16 K/V for numerical profiles that declare BF16 storage.
     Bf16,
     /// INT8 K/V. The selected execution plan declares the scale and layout ABI;
     /// vNext uses per-token/head F32 scales, while legacy CUDA uses F16 scales.

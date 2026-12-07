@@ -174,7 +174,7 @@ pub(super) fn declare(
         SegmentBindingRegionRequest {
             selector: SegmentBindingRegionSelector::Value {
                 role: ResolvedValueRole::Input,
-                ordinal: 8,
+                ordinal: if shape.qsa { 7 } else { 8 },
                 component: None,
             },
             offset_bytes: 0,

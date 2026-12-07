@@ -313,7 +313,8 @@ extern "C" __global__ void vnext_causal_prepare_f16(
     const int value_rms_norm,
     const unsigned long long binding_slot_bytes,
     const CausalScalar* __restrict__ explicit_cos,
-    const CausalScalar* __restrict__ explicit_sin) {
+    const CausalScalar* __restrict__ explicit_sin,
+    const int qsa) {
   const int participant = blockIdx.z;
   if (binding_slot_bytes != 0) {
     control = vnext_participant_control(
@@ -391,15 +392,21 @@ extern "C" __global__ void vnext_causal_prepare_f16(
   sum_squares = warp_reduce_sum(sum_squares);
   const float norm_scale = rsqrtf(sum_squares / (float)head_dim + epsilon);
   const int half_rope = rope_dim / 2;
+  // QSA stores the zero-centered Q/K norm coefficient directly in BF16.
+  // Round the normalized Q/K before the separate partial rotary operation.
+  auto normalized = [&](int channel) {
+    float x = causal_float(source[channel]) * norm_scale;
+    float coefficient = causal_float(weight[channel]);
+    return qsa ? causal_float(causal_round(x * (1.0f + coefficient)))
+               : x * coefficient;
+  };
 
   if (rope_interleaved != 0) {
     for (int pair = lane; pair < half_rope; pair += VNEXT_WARP_SIZE) {
       const int low = 2 * pair;
       const int high = low + 1;
-      const float x0 = causal_float(source[low]) * norm_scale *
-                       causal_float(weight[low]);
-      const float x1 = causal_float(source[high]) * norm_scale *
-                       causal_float(weight[high]);
+      const float x0 = normalized(low);
+      const float x1 = normalized(high);
       const float exponent =
           -(2.0f * pair) / (float)rope_frequency_denominator;
       const float angle =
@@ -407,6 +414,10 @@ extern "C" __global__ void vnext_causal_prepare_f16(
       float sine = 0.0f;
       float cosine = 0.0f;
       sincosf(angle, &sine, &cosine);
+      if (qsa) {
+        cosine = causal_float(causal_round(cosine));
+        sine = causal_float(causal_round(sine));
+      }
       vnext_store_prepared_value(
           query, page_pointers, page_count, page_elements, kv_layout, is_query,
           packed_token, absolute_position, head, low, query_heads, kv_heads,
@@ -423,10 +434,8 @@ extern "C" __global__ void vnext_causal_prepare_f16(
       // partial RoPE splits the active prefix, while proportional RoPE
       // splits the full head with inactive frequencies left unrotated.
       const int high = pair + rope_pair_offset;
-      const float x0 = causal_float(source[low]) * norm_scale *
-                       causal_float(weight[low]);
-      const float x1 = causal_float(source[high]) * norm_scale *
-                       causal_float(weight[high]);
+      const float x0 = normalized(low);
+      const float x1 = normalized(high);
       const float exponent =
           -(2.0f * pair) / (float)rope_frequency_denominator;
       const float angle =
@@ -440,6 +449,10 @@ extern "C" __global__ void vnext_causal_prepare_f16(
         sine = causal_float(explicit_sin[(long long)token * half_rope + pair]);
       } else {
         sincosf(angle, &sine, &cosine);
+      }
+      if (qsa) {
+        cosine = causal_float(causal_round(cosine));
+        sine = causal_float(causal_round(sine));
       }
       vnext_store_prepared_value(
           query, page_pointers, page_count, page_elements, kv_layout, is_query,
@@ -461,8 +474,7 @@ extern "C" __global__ void vnext_causal_prepare_f16(
     if (rotated) {
       continue;
     }
-    const float value = causal_float(source[dim]) * norm_scale *
-                        causal_float(weight[dim]);
+    const float value = normalized(dim);
     vnext_store_prepared_value(
         query, page_pointers, page_count, page_elements, kv_layout, is_query,
         packed_token, absolute_position, head, dim, query_heads, kv_heads,

@@ -789,8 +789,11 @@ pub(crate) fn resolve_model_plan_with_registry(
         .sha256
         .clone();
     let tokenizer_sha256 = sources
-        .fingerprint(ModelArtifactSourceRole::Tokenizer, "tokenizer.json")
-        .ok_or_else(|| FerrumError::internal("tokenizer.json fingerprint was lost"))?
+        .fingerprint(
+            ModelArtifactSourceRole::Tokenizer,
+            sources.tokenizer_filename(),
+        )
+        .ok_or_else(|| FerrumError::internal("tokenizer source fingerprint was lost"))?
         .sha256
         .clone();
     let original_sources = sources.original_sources().clone();
@@ -830,9 +833,9 @@ pub(crate) fn resolve_model_plan_with_registry(
         prepared_family: family.clone(),
         numerical_execution: numerical_execution.clone(),
         tokenizer: TokenizerDescriptor {
-            tokenizer_id: TokenizerId::new("tokenizer.huggingface.json")
+            tokenizer_id: TokenizerId::new(sources.tokenizer_format().descriptor_id())
                 .map_err(|error| FerrumError::tokenizer(error.to_string()))?,
-            source_file: "tokenizer.json".to_owned(),
+            source_file: sources.tokenizer_filename().to_owned(),
             sha256: tokenizer_sha256,
             vocabulary_size: prepared.descriptor().vocabulary_size() as u64,
         },

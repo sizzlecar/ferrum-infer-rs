@@ -1,3 +1,5 @@
+mod qwen4;
+
 use crate::openai::{
     AssistantMessagePhase, ChatFunction, ChatMessage, ChatTool, FunctionCallChoice, MessageRole,
     ToolChoice,
@@ -17,6 +19,7 @@ pub use ferrum_types::{ModelReasoningProtocol, ReasoningEffort, ReasoningEffortS
 /// Model-provided chat template, usually from GGUF or Hugging Face metadata.
 #[derive(Clone, Debug)]
 pub struct ModelChatTemplate {
+    native_qwen4: bool,
     pub template: String,
     pub source: String,
     pub bos_token: Option<String>,
@@ -33,6 +36,7 @@ impl ModelChatTemplate {
     pub fn new(template: impl Into<String>, source: impl Into<String>) -> Self {
         let template = template.into();
         let mut model_template = Self {
+            native_qwen4: false,
             tool_call_protocol: tool_call_protocol_for_template(&template),
             output_protocol: ModelOutputProtocol::Text,
             template,
@@ -55,6 +59,26 @@ impl ModelChatTemplate {
         model_template
     }
 
+    /// The model declares this Rust-rendered protocol through tokenizer_class.
+    pub fn qwen4(source: String) -> Self {
+        Self {
+            template: ferrum_types::QWEN4_NATIVE_TEMPLATE.into(),
+            source,
+            native_qwen4: true,
+            bos_token: None,
+            eos_token: Some("<|im_end|>".into()),
+            tool_call_protocol: ApiToolCallProtocol::FunctionParameterXml,
+            output_protocol: ModelOutputProtocol::Text,
+            reasoning_protocol: ModelReasoningProtocol::PromptOpened,
+            reasoning_default_enabled: true,
+            reasoning_effort_support: ferrum_types::qwen4_reasoning_efforts(),
+        }
+    }
+
+    pub fn uses_native_qwen4(&self) -> bool {
+        self.native_qwen4
+    }
+
     pub fn reasoning_enabled(&self, requested: Option<bool>) -> bool {
         self.reasoning_protocol.supports_reasoning()
             && requested.unwrap_or(self.reasoning_default_enabled)
@@ -73,6 +97,9 @@ impl ModelChatTemplate {
     /// Observe an actual template switch. Reasoning output alone does not prove
     /// that `enable_thinking` can disable it (an always-open template cannot).
     pub fn supports_thinking_control(&self) -> bool {
+        if self.native_qwen4 {
+            return true;
+        }
         let Some((opening, closing)) = model_reasoning_markers(self.output_protocol) else {
             return false;
         };
@@ -103,6 +130,9 @@ impl ModelChatTemplate {
     /// bytes, then probe reasoning with that protocol's actual delimiters.
     pub fn set_output_protocol(&mut self, protocol: ModelOutputProtocol) {
         self.output_protocol = protocol;
+        if self.native_qwen4 {
+            return;
+        }
         let (reasoning_protocol, reasoning_default_enabled) = detect_model_reasoning_protocol(self);
         self.reasoning_protocol = reasoning_protocol;
         self.reasoning_default_enabled = reasoning_default_enabled;
@@ -220,6 +250,7 @@ fn model_template_emits_native_json_tools(template: &ModelChatTemplate) -> bool 
 pub struct ChatTemplateOptions {
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub preserve_thinking: Option<bool>,
     /// Clock seen by the template's `strftime_now` (Mistral-Small-3.2 and
     /// Llama-3.x inject "today's date" into the system prompt). `None` =
     /// local wall clock; golden tests pin the timestamp recorded at
@@ -231,7 +262,8 @@ pub struct ChatTemplateOptions {
 /// The rendered prompt and whether its assistant generation suffix already
 /// opened the model's reasoning envelope.
 #[derive(Clone, Debug)]
-pub(crate) struct RenderedPrompt {
+pub struct RenderedPrompt {
+    pub segments: Vec<ferrum_types::PromptTokenSegment>,
     pub text: String,
     pub reasoning_prefill: bool,
 }
@@ -240,6 +272,7 @@ impl RenderedPrompt {
     fn without_reasoning_prefill(text: String) -> Self {
         Self {
             text,
+            segments: Vec::new(),
             reasoning_prefill: false,
         }
     }
@@ -416,6 +449,20 @@ pub fn render_prompt_messages_with_options(
     )
 }
 
+/// Retain native BPE segments for execution and CLI context budgeting.
+pub fn render_prompt_for_inference(
+    messages: &[PromptMessage],
+    model_id: &str,
+    model_template: Option<&ModelChatTemplate>,
+    options: &ChatTemplateOptions,
+) -> ferrum_types::Result<RenderedPrompt> {
+    if let Some(template) = model_template.filter(|t| t.native_qwen4) {
+        return validate_rendered_prompt(template, qwen4::render(messages, options, None, None));
+    }
+    render_prompt_messages_with_options(messages, model_id, model_template, options)
+        .map(RenderedPrompt::without_reasoning_prefill)
+}
+
 fn render_prompt_messages_with_options_and_compatibility(
     messages: &[PromptMessage],
     model_id: &str,
@@ -581,6 +628,9 @@ fn render_model_template_with_prefill(
     function_call: Option<&FunctionCallChoice>,
     inspect_prefill: bool,
 ) -> std::result::Result<RenderedPrompt, minijinja::Error> {
+    if model_template.native_qwen4 {
+        return qwen4::render(messages, options, tools, functions);
+    }
     let mut fixed_options = options.clone();
     if inspect_prefill && fixed_options.now_override.is_none() {
         fixed_options.now_override = Some(chrono::Local::now().naive_local());
@@ -615,6 +665,7 @@ fn render_model_template_with_prefill(
             false
         };
         Ok(RenderedPrompt {
+            segments: Vec::new(),
             text,
             reasoning_prefill,
         })
@@ -879,6 +930,7 @@ fn render_reasoning_probe(
         &ChatTemplateOptions {
             enable_thinking,
             reasoning_effort: None,
+            preserve_thinking: None,
             now_override: now,
         },
         true,
@@ -920,6 +972,10 @@ fn python_style_tojson(
             minijinja::Error::new(minijinja::ErrorKind::BadSerialization, e.to_string())
         });
     }
+    python_json(&value)
+}
+
+fn python_json(value: &impl Serialize) -> Result<String, minijinja::Error> {
     struct PyFormatter;
     impl serde_json::ser::Formatter for PyFormatter {
         fn begin_object_key<W: ?Sized + std::io::Write>(
@@ -1347,6 +1403,9 @@ fn render_chat_prompt_with_tools_and_model_template_prefill_mode(
 /// that only handles `message.tool_calls` history from one that renders
 /// tool definitions).
 pub(crate) fn model_template_supports_tools(template: &ModelChatTemplate) -> bool {
+    if template.native_qwen4 {
+        return true;
+    }
     let src = template.template.as_bytes();
     let needle = b"tools";
     let mut start = 0;

@@ -75,6 +75,9 @@ pub use causal_inputs::{
 };
 mod determinism;
 mod input_uploads;
+mod token_history_inputs;
+use token_history_inputs::BoundTokenHistoryInput;
+pub use token_history_inputs::{TokenHistoryInput, TokenHistoryRows};
 mod managed_io;
 use managed_io::{ManagedCausalIo, ManagedWaveIo};
 pub use managed_io::{
@@ -1378,6 +1381,7 @@ impl VNextStartupPreparationState {
 
 #[derive(Debug, Clone)]
 struct VNextLanguageIoIds {
+    history_inputs: Vec<TokenHistoryInput>,
     causal_inputs: Option<CausalInputSchema>,
     token_input: ProgramValueId,
     token_mask_input: ProgramValueId,
@@ -1402,6 +1406,7 @@ fn is_language_masked_argmax_operation(operation_id: &str) -> bool {
 
 #[derive(Debug, Clone)]
 struct VNextIoBinding {
+    history_inputs: Vec<BoundTokenHistoryInput>,
     causal_inputs: Option<causal_inputs::ResolvedInputs>,
     input_node_id: NodeId,
     input_ordinal: u32,
@@ -4846,13 +4851,10 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 .is_ok()
     }
 
-    fn resolve_language_io_ids(program: &ModelProgram) -> Result<VNextLanguageIoIds> {
-        Self::resolve_language_io_ids_with_inputs(program, None)
-    }
-
     fn resolve_language_io_ids_with_inputs(
         program: &ModelProgram,
         causal_inputs: Option<&CausalInputSchema>,
+        history_inputs: &[TokenHistoryInput],
     ) -> Result<VNextLanguageIoIds> {
         let embedding_nodes = program
             .blocks()
@@ -4901,16 +4903,19 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
             repetition_offsets_input,
             repetition_penalty_input,
         ];
-        if let Some(schema) = causal_inputs {
+        let extra_inputs = causal_inputs
+            .into_iter()
+            .flat_map(CausalInputSchema::specs)
+            .chain(history_inputs.iter().map(|i| &i.spec))
+            .map(|s| &s.value_id)
+            .collect::<Vec<_>>();
+        if !extra_inputs.is_empty() {
             let checkpoint = program.checkpoint_inputs().ok_or_else(|| {
                 FerrumError::model("extra causal inputs require declared conditioning roles")
             })?;
-            let declared = schema
-                .specs()
-                .iter()
-                .map(|s| &s.value_id)
-                .collect::<BTreeSet<_>>();
-            if declared.iter().any(|id| expected_inputs.contains(id))
+            let declared = extra_inputs.iter().copied().collect::<BTreeSet<_>>();
+            if extra_inputs.len() != declared.len()
+                || declared.iter().any(|id| expected_inputs.contains(id))
                 || declared
                     != checkpoint
                         .conditioning_inputs()
@@ -4921,7 +4926,7 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                     "causal input schema differs from exact non-token conditioning roles",
                 ));
             }
-            expected_inputs.extend(schema.specs().iter().map(|s| &s.value_id));
+            expected_inputs.extend(extra_inputs);
         }
         if program.inputs().len() != expected_inputs.len()
             || expected_inputs
@@ -4943,6 +4948,7 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
             ));
         }
         Ok(VNextLanguageIoIds {
+            history_inputs: history_inputs.to_vec(),
             causal_inputs: causal_inputs.cloned(),
             token_input,
             token_mask_input: token_mask_input.clone(),
@@ -6275,6 +6281,11 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
         let token_mask_residency_eligible =
             Self::token_mask_residency_eligible(executable, token_mask_input);
         Ok(VNextIoBinding {
+            history_inputs: language_io
+                .history_inputs
+                .iter()
+                .map(|input| BoundTokenHistoryInput::resolve(executable, input))
+                .collect::<Result<_>>()?,
             causal_inputs: language_io
                 .causal_inputs
                 .as_ref()

@@ -104,6 +104,28 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 })
                 .collect::<Result<Vec<_>>>()
         }?;
+        if !self.io.history_inputs.is_empty() {
+            for (index, participant) in participants.iter().enumerate() {
+                let index = u32::try_from(index).map_err(|_| {
+                    FerrumError::backend("token-history input participant exceeds u32")
+                })?;
+                let range = participant.span.immediate_token_range();
+                let to_usize = |n| {
+                    usize::try_from(n).map_err(|_| {
+                        FerrumError::backend("token-history frontier exceeds host address space")
+                    })
+                };
+                let range = to_usize(range.start)?..to_usize(range.end)?;
+                for binding in &self.io.history_inputs {
+                    binding.legacy_uploads(
+                        &mut uploads,
+                        index,
+                        participant.tokens,
+                        range.clone(),
+                    )?;
+                }
+            }
+        }
         let token_mask_elements = u64::try_from(self.io.output_elements)
             .map_err(|_| FerrumError::backend("vNext token-mask length exceeds u64"))?;
         let token_mask_layout = HostTransferLayout::new(ElementType::U8, token_mask_elements)

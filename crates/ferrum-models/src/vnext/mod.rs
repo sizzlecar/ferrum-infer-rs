@@ -29,6 +29,7 @@ pub use managed_preparation::{ManagedProductionModel, ManagedProductionWeightSou
 mod numerical;
 pub mod qwen35;
 pub mod qwen3_moe;
+pub mod qwen4;
 pub mod source;
 #[cfg(test)]
 mod test_support;
@@ -54,6 +55,14 @@ struct ModelLoaderRegistration {
 }
 
 const MODEL_LOADERS: &[ModelLoaderRegistration] = &[
+    ModelLoaderRegistration {
+        external_metadata_ids: &[qwen4::EXTERNAL_METADATA_ID],
+        gguf_architectures: &[],
+        execution_kind: ProductionExecutionKind::CausalLanguage,
+        validate_semantic_config: qwen4::validate_semantic_config,
+        define: qwen4::define_from_sources,
+        create_family_registration: qwen4::family_registration,
+    },
     ModelLoaderRegistration {
         external_metadata_ids: &[gemma4::EXTERNAL_METADATA_ID],
         gguf_architectures: &[],
@@ -179,6 +188,7 @@ pub enum ProductionExecutionKind {
 pub struct CausalLanguageModelDescriptor {
     architecture: String,
     parameter_count: NonZeroU64,
+    device_weight_bytes: Option<u64>,
     hidden_size: NonZeroUsize,
     layer_count: NonZeroUsize,
     attention_head_count: NonZeroUsize,
@@ -259,6 +269,7 @@ impl CausalLanguageModelDescriptor {
         Ok(Self {
             architecture,
             parameter_count,
+            device_weight_bytes: None,
             hidden_size,
             layer_count,
             attention_head_count,
@@ -271,6 +282,21 @@ impl CausalLanguageModelDescriptor {
             reasoning_effort_support: ReasoningEffortSupport::Unknown,
             moe: None,
         })
+    }
+
+    pub(super) fn with_device_weight_bytes(mut self, bytes: u64) -> Self {
+        self.device_weight_bytes = Some(bytes);
+        self
+    }
+
+    fn estimated_device_weight_bytes(
+        &self,
+        sources: &ProductionModelSourceBundle,
+    ) -> ferrum_types::Result<u64> {
+        match self.device_weight_bytes {
+            Some(bytes) => Ok(bytes),
+            None => sources.weight_payload_bytes(),
+        }
     }
 
     pub fn with_output_protocol(mut self, output_protocol: ModelOutputProtocol) -> Self {
@@ -368,6 +394,7 @@ impl CausalLanguageModelDescriptor {
 /// from resolving a family from one model directory and loading bytes from
 /// another.
 pub struct PreparedProductionModel {
+    history_inputs: Vec<ferrum_execution::TokenHistoryInput>,
     family: PreparedModelFamily,
     weights: Arc<dyn WeightComponentSource>,
     descriptor: CausalLanguageModelDescriptor,
@@ -417,6 +444,7 @@ impl PreparedProductionModel {
         }
         Ok(Self {
             family,
+            history_inputs: Vec::new(),
             weights,
             descriptor,
             sources,
@@ -425,6 +453,14 @@ impl PreparedProductionModel {
 
     pub fn family(&self) -> &PreparedModelFamily {
         &self.family
+    }
+
+    pub(super) fn with_token_history_inputs(
+        mut self,
+        inputs: Vec<ferrum_execution::TokenHistoryInput>,
+    ) -> Self {
+        self.history_inputs = inputs;
+        self
     }
 
     pub fn weights(&self) -> &dyn WeightComponentSource {
@@ -475,6 +511,7 @@ impl PreparedProductionModel {
             self.sources.original_sources(),
             self.sources.resolved_sources(),
         )
+        .map(|prepared| prepared.with_token_history_inputs(&self.history_inputs))
     }
 
     pub fn product_source_identity(
@@ -505,7 +542,9 @@ impl PreparedProductionModel {
     /// scaled state (for example KV) remains under the plan/runtime capacity
     /// policy and is deliberately not double-counted here.
     pub fn model_capabilities(&self) -> ferrum_types::Result<ModelCapabilities> {
-        let estimated_weight_bytes = self.sources.weight_payload_bytes()?;
+        let estimated_weight_bytes = self
+            .descriptor
+            .estimated_device_weight_bytes(&self.sources)?;
         let recurrent_state_bytes_per_sequence = self
             .family
             .program()
@@ -602,6 +641,8 @@ fn moe_capabilities_from_program(
             matches!(
                 node.operation_id.as_str(),
                 ROUTED_SHARED_SWIGLU_MOE_OPERATION_ID
+                    | ferrum_runtime::ROUTED_SHARED_SWIGLU_MOE_BF16_OPERATION_ID
+                    | ferrum_runtime::ROUTED_SHARED_NVFP4_MOE_BF16_OPERATION_ID
                     | ROUTED_SWIGLU_MOE_OPERATION_ID
                     | GPT_OSS_ROUTED_CLAMPED_SWIGLU_MOE_OPERATION_ID
             )

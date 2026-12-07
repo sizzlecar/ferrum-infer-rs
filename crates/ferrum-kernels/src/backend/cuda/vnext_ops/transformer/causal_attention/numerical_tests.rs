@@ -9,6 +9,8 @@ use half::f16;
 mod explicit_batch_tests;
 #[path = "parallel_explicit_rope_tests.rs"]
 mod parallel_explicit_rope_tests;
+#[path = "qsa_tests.rs"]
+mod qsa_tests;
 
 fn runtime() -> CudaDeviceRuntime {
     CudaDeviceRuntime::new(

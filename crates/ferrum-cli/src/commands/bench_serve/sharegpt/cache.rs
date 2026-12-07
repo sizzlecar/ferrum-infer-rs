@@ -144,6 +144,7 @@ impl PreparedCache {
                     .prompts
                     .into_iter()
                     .map(|prompt| PromptCase {
+                        expected_prompt_tokens: None,
                         text: prompt.text,
                         input_tokens: prompt.input_tokens,
                         sha256: prompt.sha256,

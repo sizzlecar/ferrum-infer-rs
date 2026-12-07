@@ -13,9 +13,49 @@ use ferrum_runtime::{
 use ferrum_types::{FerrumError, Result};
 use sha2::{Digest, Sha256};
 
-const TOKENIZER_REQUIRED_FILES: &[&str] = &["tokenizer.json"];
+/// Tokenizer input format declared by the Hugging Face tokenizer metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProductTokenizerFormat {
+    HuggingFaceJson,
+    Qwen4Tiktoken,
+}
+
+impl ProductTokenizerFormat {
+    pub fn from_metadata(config: Option<&[u8]>) -> Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Metadata {
+            tokenizer_class: Option<String>,
+        }
+        let metadata: Option<Metadata> = config
+            .map(serde_json::from_slice)
+            .transpose()
+            .map_err(|e| FerrumError::tokenizer(format!("parse tokenizer_config.json: {e}")))?;
+        Ok(match metadata.and_then(|m| m.tokenizer_class).as_deref() {
+            Some("Qwen4Tokenizer") => Self::Qwen4Tiktoken,
+            _ => Self::HuggingFaceJson,
+        })
+    }
+
+    pub fn from_directory(root: &Path) -> Result<Self> {
+        let config = read_optional_file(&root.join("tokenizer_config.json"))?;
+        Self::from_metadata(config.as_deref())
+    }
+
+    pub fn filename(self) -> &'static str {
+        match self {
+            Self::HuggingFaceJson => "tokenizer.json",
+            Self::Qwen4Tiktoken => "tiktoken.model",
+        }
+    }
+
+    pub fn descriptor_id(self) -> &'static str {
+        match self {
+            Self::HuggingFaceJson => "tokenizer.huggingface.json",
+            Self::Qwen4Tiktoken => "tokenizer.qwen4.tiktoken",
+        }
+    }
+}
 const TOKENIZER_OPTIONAL_FILES: &[&str] = &[
-    "tokenizer_config.json",
     "generation_config.json",
     "special_tokens_map.json",
     "chat_template.json",
@@ -100,7 +140,8 @@ pub struct ProductionModelSourceBundle {
     resolved_sources: ResolvedModelSources,
     config_json: Arc<[u8]>,
     weight_config_json: Option<Arc<[u8]>>,
-    tokenizer_json: Arc<[u8]>,
+    tokenizer_format: ProductTokenizerFormat,
+    tokenizer_bytes: Arc<[u8]>,
     tokenizer_config_json: Option<Arc<[u8]>>,
     generation_config_json: Option<Arc<[u8]>>,
     chat_template_json: Option<Arc<[u8]>>,
@@ -121,7 +162,8 @@ impl fmt::Debug for ProductionModelSourceBundle {
                 "weight_config_json_bytes",
                 &self.weight_config_json.as_ref().map(|bytes| bytes.len()),
             )
-            .field("tokenizer_json_bytes", &self.tokenizer_json.len())
+            .field("tokenizer_format", &self.tokenizer_format)
+            .field("tokenizer_bytes", &self.tokenizer_bytes.len())
             .field(
                 "tokenizer_config_json_bytes",
                 &self.tokenizer_config_json.as_ref().map(|bytes| bytes.len()),
@@ -209,15 +251,23 @@ impl ProductionModelSourceBundle {
         }
 
         let semantic_files = vec![fingerprint_loaded_file("config.json", &config_json)?];
-        let tokenizer_files = fingerprint_named_files(
-            &tokenizer_root,
-            TOKENIZER_REQUIRED_FILES,
-            TOKENIZER_OPTIONAL_FILES,
-        )?;
-        let weight_files = fingerprint_weight_artifact(&weights, weight_config_json.as_deref())?;
-        let tokenizer_json = read_required_file(&tokenizer_root.join("tokenizer.json"))?;
         let tokenizer_config_json =
             read_optional_file(&tokenizer_root.join("tokenizer_config.json"))?;
+        let tokenizer_format =
+            ProductTokenizerFormat::from_metadata(tokenizer_config_json.as_deref())?;
+        let tokenizer_filename = tokenizer_format.filename();
+        let tokenizer_bytes = read_required_file(&tokenizer_root.join(tokenizer_filename))?;
+        let mut tokenizer_files =
+            fingerprint_named_files(&tokenizer_root, &[], TOKENIZER_OPTIONAL_FILES)?;
+        tokenizer_files.push(fingerprint_loaded_file(
+            tokenizer_filename,
+            &tokenizer_bytes,
+        )?);
+        if let Some(raw) = tokenizer_config_json.as_deref() {
+            tokenizer_files.push(fingerprint_loaded_file("tokenizer_config.json", raw)?);
+        }
+        tokenizer_files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        let weight_files = fingerprint_weight_artifact(&weights, weight_config_json.as_deref())?;
         let generation_config_json =
             read_optional_file(&tokenizer_root.join("generation_config.json"))?;
         let chat_template_json = read_optional_file(&tokenizer_root.join("chat_template.json"))?;
@@ -241,7 +291,8 @@ impl ProductionModelSourceBundle {
             resolved_sources,
             config_json,
             weight_config_json,
-            tokenizer_json,
+            tokenizer_format,
+            tokenizer_bytes,
             tokenizer_config_json,
             generation_config_json,
             chat_template_json,
@@ -280,7 +331,7 @@ impl ProductionModelSourceBundle {
     }
 
     pub fn tokenizer_file(&self) -> PathBuf {
-        self.tokenizer_root.join("tokenizer.json")
+        self.tokenizer_root.join(self.tokenizer_filename())
     }
 
     pub fn weights(&self) -> &ProductionWeightArtifact {
@@ -299,8 +350,22 @@ impl ProductionModelSourceBundle {
         &self.config_json
     }
 
-    pub fn tokenizer_json(&self) -> &[u8] {
-        &self.tokenizer_json
+    pub fn tokenizer_format(&self) -> ProductTokenizerFormat {
+        self.tokenizer_format
+    }
+
+    pub fn tokenizer_filename(&self) -> &'static str {
+        self.tokenizer_format.filename()
+    }
+
+    pub fn tokenizer_json(&self) -> Option<&[u8]> {
+        (self.tokenizer_format == ProductTokenizerFormat::HuggingFaceJson)
+            .then_some(&self.tokenizer_bytes)
+    }
+
+    pub fn qwen4_tiktoken_ranks(&self) -> Option<&[u8]> {
+        (self.tokenizer_format == ProductTokenizerFormat::Qwen4Tiktoken)
+            .then_some(&self.tokenizer_bytes)
     }
 
     /// Physical checkpoint metadata retained independently from the semantic
@@ -377,7 +442,11 @@ impl ProductionModelSourceBundle {
             .map_err(|error| FerrumError::model(error.to_string()))
         };
         let semantic_config = binding(ModelArtifactSourceRole::Semantic, "config.json", None)?;
-        let tokenizer = binding(ModelArtifactSourceRole::Tokenizer, "tokenizer.json", None)?;
+        let tokenizer = binding(
+            ModelArtifactSourceRole::Tokenizer,
+            self.tokenizer_filename(),
+            None,
+        )?;
         let template = binding(
             ModelArtifactSourceRole::Tokenizer,
             template_source_file,

@@ -202,6 +202,13 @@ fn run_request_metadata(
     model_template: Option<&ModelChatTemplate>,
 ) -> HashMap<String, serde_json::Value> {
     let mut metadata = HashMap::new();
+    if model_template.is_some_and(ModelChatTemplate::uses_native_qwen4) {
+        ferrum_types::Qwen4OutputChannels {
+            started_in_reasoning: prompt.ends_with("<think>"),
+            ..Default::default()
+        }
+        .insert(&mut metadata);
+    }
     if !has_unclosed_model_reasoning_block(protocol, prompt) {
         let mut forbidden = model_reasoning_markers(protocol)
             .map(|(_, closing)| vec![serde_json::Value::String(closing.to_string())])
@@ -225,6 +232,7 @@ fn run_request_metadata(
 
 #[derive(Debug, Clone)]
 struct RunPromptPlan {
+    segments: Vec<ferrum_types::PromptTokenSegment>,
     prompt: String,
     sampling_params: SamplingParams,
     prompt_token_ids: Option<Vec<u32>>,
@@ -241,8 +249,13 @@ struct RunPromptTokenization {
     token_count: Option<usize>,
 }
 
+enum RunTokenizer {
+    HuggingFace(tokenizers::Tokenizer),
+    Qwen4(ferrum_tokenizer::Qwen4Tokenizer),
+}
+
 struct RunBudget {
-    tokenizer: Option<tokenizers::Tokenizer>,
+    tokenizer: Option<RunTokenizer>,
     kv_capacity: Option<usize>,
     #[cfg(test)]
     prompt_token_id_mapper: Option<fn(&str) -> Vec<u32>>,
@@ -259,24 +272,42 @@ impl RunBudget {
         model_context_limit: Option<usize>,
     ) -> Result<Self> {
         let tokenizer = if let Some(path) = explicit_tokenizer {
-            Some(tokenizers::Tokenizer::from_file(path).map_err(|error| {
-                FerrumError::model(format!(
-                    "failed to load explicit tokenizer {}: {error}",
-                    path.display()
-                ))
-            })?)
-        } else if let Some(sources) = product_sources {
-            Some(
-                tokenizers::Tokenizer::from_bytes(sources.tokenizer_json()).map_err(|error| {
+            Some(RunTokenizer::HuggingFace(
+                tokenizers::Tokenizer::from_file(path).map_err(|error| {
                     FerrumError::model(format!(
-                        "failed to parse tokenizer from product source {}: {error}",
-                        sources.tokenizer_file().display()
+                        "failed to load explicit tokenizer {}: {error}",
+                        path.display()
                     ))
                 })?,
-            )
+            ))
+        } else if let Some(sources) = product_sources {
+            if let Some(ranks) = sources.qwen4_tiktoken_ranks() {
+                Some(RunTokenizer::Qwen4(
+                    ferrum_tokenizer::Qwen4Tokenizer::from_bytes(
+                        ranks,
+                        sources.tokenizer_config_json().ok_or_else(|| {
+                            FerrumError::tokenizer("missing Qwen4 tokenizer_config.json")
+                        })?,
+                        sources.generation_config_json(),
+                    )?,
+                ))
+            } else {
+                let bytes = sources
+                    .tokenizer_json()
+                    .ok_or_else(|| FerrumError::tokenizer("missing tokenizer.json"))?;
+                Some(RunTokenizer::HuggingFace(
+                    tokenizers::Tokenizer::from_bytes(bytes).map_err(|error| {
+                        FerrumError::model(format!(
+                            "failed to parse tokenizer from product source {}: {error}",
+                            sources.tokenizer_file().display()
+                        ))
+                    })?,
+                ))
+            }
         } else {
             discover_run_tokenizer_path(legacy_source_path)
                 .and_then(|path| tokenizers::Tokenizer::from_file(path).ok())
+                .map(RunTokenizer::HuggingFace)
         };
         let kv_capacity = ["FERRUM_MAX_MODEL_LEN", "FERRUM_KV_CAPACITY"]
             .into_iter()
@@ -295,37 +326,51 @@ impl RunBudget {
         })
     }
 
-    fn prompt_tokenization(&self, prompt: &str) -> RunPromptTokenization {
+    fn prompt_tokenization(
+        &self,
+        prompt: &str,
+        segments: &[ferrum_types::PromptTokenSegment],
+    ) -> Result<RunPromptTokenization> {
         #[cfg(test)]
         if let Some(mapper) = self.prompt_token_id_mapper {
             let token_ids = mapper(prompt);
-            return RunPromptTokenization {
+            return Ok(RunPromptTokenization {
                 token_count: Some(token_ids.len()),
                 token_ids: Some(token_ids),
-            };
+            });
         }
         #[cfg(test)]
         if let Some(counter) = self.prompt_token_counter {
-            return RunPromptTokenization {
+            return Ok(RunPromptTokenization {
                 token_ids: None,
                 token_count: Some(counter(prompt)),
-            };
+            });
         }
-        if let Some(encoding) = self
-            .tokenizer
-            .as_ref()
-            .and_then(|tok| tok.encode(prompt, true).ok())
-        {
-            let token_ids = encoding.get_ids().to_vec();
-            return RunPromptTokenization {
-                token_count: Some(token_ids.len()),
-                token_ids: Some(token_ids),
-            };
-        }
-        RunPromptTokenization {
-            token_ids: None,
-            token_count: None,
-        }
+        let token_ids = match &self.tokenizer {
+            Some(RunTokenizer::Qwen4(tok)) => {
+                use ferrum_tokenizer::Tokenizer;
+                let ids = if segments.is_empty() {
+                    tok.encode(prompt, true)?
+                } else {
+                    tok.encode_prompt_segments(prompt, segments)?
+                };
+                Some(ids.into_iter().map(|id| id.get()).collect::<Vec<_>>())
+            }
+            Some(RunTokenizer::HuggingFace(tok)) if segments.is_empty() => tok
+                .encode(prompt, true)
+                .ok()
+                .map(|enc| enc.get_ids().to_vec()),
+            _ if !segments.is_empty() => {
+                return Err(FerrumError::tokenizer(
+                    "native chat requires the model's native tokenizer",
+                ))
+            }
+            _ => None,
+        };
+        Ok(RunPromptTokenization {
+            token_count: token_ids.as_ref().map(Vec::len),
+            token_ids,
+        })
     }
 }
 
@@ -496,10 +541,14 @@ async fn collect_run_stream(
     let mut token_count = 0usize;
     let mut token_ids = Vec::new();
     let mut chunk_count = 0usize;
+    let mut qwen4_channels = None;
     let mut execution_evidence = None;
     while let Some(chunk) = stream.next().await {
         let output_chunk = chunk?;
         let chunk = output_chunk.chunk();
+        if let Some(native) = ferrum_types::Qwen4OutputChannels::from_metadata(&chunk.metadata) {
+            qwen4_channels = Some(native);
+        }
         let chunk_request_id = chunk.request_id.to_string();
         if chunk_request_id != expected_request_id {
             return Err(FerrumError::internal(format!(
@@ -559,6 +608,7 @@ async fn collect_run_stream(
     }
     require_run_terminal_reason(finish_reason)?;
     let data = StreamGenerationData {
+        qwen4_channels,
         request_id: request_id.unwrap_or(expected_id),
         raw_text,
         finish_reason,
@@ -588,11 +638,13 @@ async fn collect_run_text_stream(
     let first_token_indicator = &mut indicator.0;
     let mut request_id = None;
     let mut raw_text = String::new();
+    let mut qwen4_visible_sent = 0usize;
     let mut finish_reason = None;
     let mut latest_usage = None;
     let mut token_count = 0usize;
     let mut token_ids = Vec::new();
     let mut chunk_count = 0usize;
+    let mut qwen4_channels = None;
     let mut execution_evidence = None;
     while let Some(chunk) = stream.next().await {
         let output_chunk = match chunk {
@@ -603,6 +655,9 @@ async fn collect_run_text_stream(
             }
         };
         let chunk = output_chunk.chunk();
+        if let Some(native) = ferrum_types::Qwen4OutputChannels::from_metadata(&chunk.metadata) {
+            qwen4_channels = Some(native);
+        }
         if &chunk.request_id != expected_request_id {
             clear_first_token_indicator(first_token_indicator);
             return Err(FerrumError::internal(format!(
@@ -628,9 +683,18 @@ async fn collect_run_text_stream(
         if !chunk.text.is_empty() {
             semantic.try_grow(chunk.text.len())?;
             raw_text.push_str(&chunk.text);
-            let delta = output.delta(&raw_text, &chunk.text).inspect_err(|_| {
-                clear_first_token_indicator(first_token_indicator);
-            })?;
+            let delta = if let Some(channels) = qwen4_channels {
+                let (visible, _) = channels.visible(&raw_text);
+                let delta = visible
+                    .get(qwen4_visible_sent..)
+                    .ok_or_else(|| FerrumError::internal("Qwen4 visible output prefix changed"))?;
+                qwen4_visible_sent = visible.len();
+                Some(delta)
+            } else {
+                output.delta(&raw_text, &chunk.text).inspect_err(|_| {
+                    clear_first_token_indicator(first_token_indicator);
+                })?
+            };
             if let Some(delta) = delta {
                 print!("{delta}");
                 io::stdout().flush().ok();
@@ -671,6 +735,7 @@ async fn collect_run_text_stream(
         io::stdout().flush().ok();
     }
     let data = StreamGenerationData {
+        qwen4_channels,
         request_id: request_id.unwrap_or_else(|| expected_request_id.clone()),
         raw_text,
         finish_reason,
@@ -1036,9 +1101,8 @@ pub struct RunCommand {
     #[arg(long, conflicts_with = "unified_graph_lm_head_eager")]
     pub disable_unified_graph_lm_head_eager: bool,
 
-    /// KV cache storage: `fp16` (default) or `int8` on supported model/backend
-    /// combinations. INT8 uses separate per-token/head K/V scales; unsupported
-    /// combinations fail during planning. Also configurable as runtime.kv_dtype.
+    /// KV cache storage (fp16, bf16, or int8). The registered numerical profile
+    /// supplies the default. Also configurable as runtime.kv_dtype.
     #[arg(long, value_name = "DTYPE")]
     pub kv_dtype: Option<String>,
 
@@ -1208,18 +1272,14 @@ pub async fn execute(
     // Family candidates and startup sizing must see the same KV request as
     // the eventual executor; resolving it after model definition loses this
     // constraint when the numerical policy is Auto.
-    apply_kv_dtype_override(
+    let model_sources = product_input.model_sources;
+    let defined_model = crate::source_resolver::define_registered_product_model(
+        model_sources.as_ref(),
         &mut engine_config,
         crate::runtime_env::runtime_snapshot_value(
             &early_effective_runtime_config,
             "FERRUM_KV_DTYPE",
         ),
-    )?;
-    let model_sources = product_input.model_sources;
-    let defined_model = crate::source_resolver::define_registered_product_model(
-        model_sources.as_ref(),
-        &engine_config.numerical_execution,
-        engine_config.kv_cache.dtype,
     )?;
     let model_definition_for_config = if defined_model.is_none() {
         load_run_model_definition(&source, model_sources.as_deref()).await?
@@ -1293,6 +1353,7 @@ pub async fn execute(
     }
     let mut effective_runtime_config =
         run_effective_runtime_config(&runtime_config, &startup_cli_runtime_entries);
+    crate::source_resolver::record_family_kv_default(&mut effective_runtime_config, &engine_config);
     crate::layer_split_pipeline::insert_backend_option_from_runtime(
         &effective_runtime_config,
         &mut engine_config.backend.backend_options,
@@ -1383,11 +1444,6 @@ pub async fn execute(
     {
         engine_config.kv_cache.cache_type = ferrum_types::KvCacheType::Paged;
     }
-    let effective_kv_dtype = cmd
-        .kv_dtype
-        .as_deref()
-        .or_else(|| crate::runtime_env::runtime_snapshot_value(&runtime_config, "FERRUM_KV_DTYPE"));
-    apply_kv_dtype_override(&mut engine_config, effective_kv_dtype)?;
     let numerical_execution = engine_config.numerical_execution.clone();
     let feedback = crate::slo_product::ProductExecutionFeedback::prepare(&engine_config)?;
     let journals = crate::observability_product::ProductJournalSession::prepare(
@@ -1529,12 +1585,15 @@ pub async fn execute(
         let model_output_protocol = plan.sampling_params.model_output_protocol;
         let prompt_opened_thinking =
             has_unclosed_model_reasoning_block(model_output_protocol, &plan.prompt);
-        let metadata = run_request_metadata(
+        let mut metadata = run_request_metadata(
             &plan.prompt,
             &chat_template_options,
             model_output_protocol,
             model_chat_template.as_ref(),
         );
+        if !plan.segments.is_empty() {
+            metadata.insert(ferrum_types::PROMPT_SEGMENTS_METADATA_KEY.into(), serde_json::to_value(&plan.segments)?);
+        }
         let prompt_chars = plan.prompt.chars().count();
         let request_id = RequestId(Uuid::new_v4());
         let request_id_text = request_id.to_string();
@@ -1653,6 +1712,7 @@ pub async fn execute(
             .flatten();
         let memory = process_memory_observation_between(memory_before, memory_after.clone());
         let RunGenerationView {
+            qwen4_channels,
             request_id: response_request_id,
             raw_text,
             finish_reason,
@@ -1670,12 +1730,10 @@ pub async fn execute(
         let raw_response = display_response_text(&raw_text);
         let projection = RetainedRunProjection::new(
             generation.session(),
-            parse_run_model_output(
-                model_output_protocol,
-                &raw_response,
-                prompt_opened_thinking,
-                finish_reason,
-            )?,
+            match qwen4_channels {
+                Some(channels) => channels.parsed(raw_text),
+                None => parse_run_model_output(model_output_protocol, raw_response, prompt_opened_thinking, finish_reason)?,
+            },
         )?;
         let parsed = &projection.parsed;
         let content = display_response_text(&parsed.content);
@@ -1886,12 +1944,15 @@ pub async fn execute(
                 let prompt_token_ids = plan.prompt_token_ids;
                 let prompt_token_count = plan.prompt_tokens;
                 let prompt_chars = plan.prompt.chars().count();
-                let metadata = run_request_metadata(
+                let mut metadata = run_request_metadata(
                     &plan.prompt,
                     &chat_template_options,
                     model_output_protocol,
                     model_chat_template.as_ref(),
                 );
+                if !plan.segments.is_empty() {
+                    metadata.insert(ferrum_types::PROMPT_SEGMENTS_METADATA_KEY.into(), serde_json::to_value(&plan.segments)?);
+                }
                 let request_id = RequestId(Uuid::new_v4());
                 let expected_request_id = request_id.clone();
                 let request_id_text = request_id.to_string();
@@ -2031,6 +2092,7 @@ pub async fn execute(
                     .flatten();
                 let memory = process_memory_observation_between(memory_before, memory_after);
                 let RunGenerationView {
+            qwen4_channels,
                     request_id: response_request_id,
                     raw_text,
                     finish_reason,
@@ -2048,12 +2110,10 @@ pub async fn execute(
                 let raw_response = display_response_text(&raw_text);
                 let projection = RetainedRunProjection::new(
                     generation.session(),
-                    parse_run_model_output(
-                        model_output_protocol,
-                        &raw_response,
-                        prompt_opened_thinking,
-                        finish_reason,
-                    )?,
+                    match qwen4_channels {
+                        Some(channels) => channels.parsed(raw_text),
+                        None => parse_run_model_output(model_output_protocol, raw_response, prompt_opened_thinking, finish_reason)?,
+                    },
                 )?;
                 let parsed = &projection.parsed;
                 let clean_response = display_response_text(&parsed.content);
@@ -2065,6 +2125,8 @@ pub async fn execute(
 
                 let assistant_history = if raw_response.is_empty() {
                     None
+                } else if qwen4_channels.is_some() {
+                    Some(RunHistoryMessage::assistant_fields(generation.session(), raw_response, &parsed.content, parsed.reasoning.as_deref())?)
                 } else {
                     Some(RunHistoryMessage::assistant(
                         generation.session(),
@@ -2565,7 +2627,7 @@ fn build_run_prompt_plan(
         .unwrap_or(ModelOutputProtocol::Text);
 
     if cmd.no_context_shift {
-        let prompt = build_chat_prompt(
+        let rendered = build_chat_prompt_details(
             history,
             user_input,
             system,
@@ -2573,7 +2635,8 @@ fn build_run_prompt_plan(
             model_template,
             chat_template_options,
         )?;
-        let prompt_tokenization = budget.prompt_tokenization(&prompt);
+        let prompt = rendered.text;
+        let prompt_tokenization = budget.prompt_tokenization(&prompt, &rendered.segments)?;
         let prompt_tokens = prompt_tokenization.token_count;
         if !fits_kv_budget(&base_sampling, prompt_tokens, budget.kv_capacity) {
             return Err(FerrumError::invalid_request(format!(
@@ -2586,6 +2649,7 @@ fn build_run_prompt_plan(
 
         let sampling_params = sampling_params_for_prompt(base_sampling, &prompt);
         return Ok(RunPromptPlan {
+            segments: rendered.segments,
             prompt,
             sampling_params,
             prompt_token_ids: prompt_tokenization.token_ids,
@@ -2599,7 +2663,7 @@ fn build_run_prompt_plan(
 
     let mut history_start = 0usize;
     loop {
-        let prompt = build_chat_prompt(
+        let rendered = build_chat_prompt_details(
             &history[history_start..],
             user_input,
             system,
@@ -2607,12 +2671,14 @@ fn build_run_prompt_plan(
             model_template,
             chat_template_options,
         )?;
-        let prompt_tokenization = budget.prompt_tokenization(&prompt);
+        let prompt = rendered.text;
+        let prompt_tokenization = budget.prompt_tokenization(&prompt, &rendered.segments)?;
         let prompt_tokens = prompt_tokenization.token_count;
 
         let Some(kv_capacity) = budget.kv_capacity else {
             let sampling_params = sampling_params_for_prompt(base_sampling, &prompt);
             return Ok(RunPromptPlan {
+                segments: rendered.segments,
                 prompt,
                 sampling_params,
                 prompt_token_ids: prompt_tokenization.token_ids,
@@ -2626,6 +2692,7 @@ fn build_run_prompt_plan(
         let Some(prompt_tokens) = prompt_tokens else {
             let sampling_params = sampling_params_for_prompt(base_sampling, &prompt);
             return Ok(RunPromptPlan {
+                segments: rendered.segments,
                 prompt,
                 sampling_params,
                 prompt_token_ids: prompt_tokenization.token_ids,
@@ -2649,6 +2716,7 @@ fn build_run_prompt_plan(
             };
             let sampling_params = sampling_params_for_prompt(sampling_params, &prompt);
             return Ok(RunPromptPlan {
+                segments: rendered.segments,
                 prompt,
                 sampling_params,
                 prompt_token_ids: prompt_tokenization.token_ids,
@@ -2757,6 +2825,7 @@ pub fn select_device(backend: &str) -> Result<ferrum_types::Device> {
     crate::backend_selection::select_device(backend)
 }
 
+#[cfg(test)]
 fn build_chat_prompt(
     history: &[RunHistoryMessage],
     user_input: &str,
@@ -2765,6 +2834,25 @@ fn build_chat_prompt(
     model_template: Option<&ModelChatTemplate>,
     chat_template_options: &ChatTemplateOptions,
 ) -> Result<String> {
+    build_chat_prompt_details(
+        history,
+        user_input,
+        system,
+        model_id,
+        model_template,
+        chat_template_options,
+    )
+    .map(|prompt| prompt.text)
+}
+
+fn build_chat_prompt_details(
+    history: &[RunHistoryMessage],
+    user_input: &str,
+    system: Option<&str>,
+    model_id: &str,
+    model_template: Option<&ModelChatTemplate>,
+    chat_template_options: &ChatTemplateOptions,
+) -> Result<ferrum_server::chat_template::RenderedPrompt> {
     let mut messages = Vec::new();
     if let Some(sys) = system {
         messages.push(PromptMessage::new("system", sys));
@@ -2775,7 +2863,7 @@ fn build_chat_prompt(
         messages.push(message.prompt.clone());
     }
     messages.push(PromptMessage::new("user", user_input));
-    ferrum_server::chat_template::render_prompt_messages_with_options(
+    ferrum_server::chat_template::render_prompt_for_inference(
         &messages,
         model_id,
         model_template,
@@ -3096,45 +3184,6 @@ fn run_startup_auto_config(
         selected_kv_cache_layout,
         crate::startup::StartupUsage::SingleRequest,
     )
-}
-
-/// Apply the resolved `--kv-dtype` / runtime-config override to an engine
-/// config, validating syntax early. The registered numerical profiles and
-/// actual backend providers validate the requested FP16/INT8 combination.
-pub fn apply_kv_dtype_override(
-    engine_config: &mut ferrum_types::EngineConfig,
-    raw: Option<&str>,
-) -> ferrum_types::Result<()> {
-    use ferrum_types::KvCacheDtype;
-    let Some(raw) = raw else {
-        // No override → keep config default (FP16).
-        return Ok(());
-    };
-    let parsed = KvCacheDtype::parse(raw).ok_or_else(|| {
-        ferrum_types::FerrumError::config(format!(
-            "Unknown --kv-dtype value '{}'. Accepts: fp16, bf16, int8, fp8.",
-            raw
-        ))
-    })?;
-    match parsed {
-        KvCacheDtype::Fp16 => {
-            engine_config.kv_cache.dtype = KvCacheDtype::Fp16;
-            Ok(())
-        }
-        KvCacheDtype::Int8 => {
-            // This is a request, not proof that a backend supports the format.
-            // vNext must bind it into its numerical profile before compilation;
-            // the explicit legacy registry retains its own capability checks.
-            engine_config.kv_cache.dtype = KvCacheDtype::Int8;
-            Ok(())
-        }
-        KvCacheDtype::Fp8 => Err(ferrum_types::FerrumError::unsupported(
-            "FP8 KV cache: kernels not yet implemented. Tracked as PR D.",
-        )),
-        KvCacheDtype::Bf16 => Err(ferrum_types::FerrumError::unsupported(
-            "BF16 KV cache: marker only, no backend impl ships yet.",
-        )),
-    }
 }
 
 #[cfg(test)]
@@ -5373,7 +5422,7 @@ mod tests {
             &run_startup_cli_runtime_entries(&cmd, None),
         );
         let mut engine = ferrum_types::EngineConfig::default();
-        apply_kv_dtype_override(
+        crate::source_resolver::apply_kv_dtype_override(
             &mut engine,
             crate::runtime_env::runtime_snapshot_value(&requested, "FERRUM_KV_DTYPE"),
         )

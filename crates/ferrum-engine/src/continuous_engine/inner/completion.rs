@@ -573,6 +573,10 @@ impl EngineInner {
             let range = seq.streamed_text_len..visible.len();
             if !delta.is_empty() {
                 if let Some(sender) = sender {
+                    let mut metadata = HashMap::new();
+                    if let Some(channels) = seq.qwen4_channels {
+                        channels.insert(&mut metadata);
+                    }
                     let chunk = StreamChunk {
                         request_id: request_id.clone(),
                         text: delta.clone(),
@@ -580,7 +584,7 @@ impl EngineInner {
                         finish_reason: None,
                         usage: None,
                         created_at: chrono::Utc::now(),
-                        metadata: HashMap::new(),
+                        metadata,
                         api_response: None,
                         execution_evidence: None,
                     };
@@ -702,6 +706,10 @@ impl EngineInner {
                     .to_owned()
             }
         };
+        let mut metadata = HashMap::new();
+        if let Some(channels) = span.qwen4_channels {
+            channels.insert(&mut metadata);
+        }
         Ok(Some(StreamChunk {
             request_id: request_id.clone(),
             text,
@@ -709,7 +717,7 @@ impl EngineInner {
             finish_reason: None,
             usage: None,
             created_at: span.created_at,
-            metadata: HashMap::new(),
+            metadata,
             api_response: None,
             execution_evidence: None,
         }))
@@ -1230,6 +1238,9 @@ impl EngineInner {
                 let mut api_response = classified_api_response.take().or_else(|| {
                     // Declared native chat uses the same output projection as
                     // HTTP streaming; an authoritative grammar result wins.
+                    if seq.qwen4_channels.is_some() {
+                        return None;
+                    }
                     ferrum_types::api_response_from_generated_text(
                         &seq.original_request,
                         &text,
@@ -1272,6 +1283,10 @@ impl EngineInner {
                 }
 
                 let output_token_count = seq.generated_tokens.len();
+                let mut metadata = HashMap::new();
+                if let Some(channels) = seq.qwen4_channels {
+                    channels.insert(&mut metadata);
+                }
                 let mut response = InferenceResponse {
                     request_id: request_id.clone(),
                     text,
@@ -1280,7 +1295,7 @@ impl EngineInner {
                     usage: TokenUsage::new(prompt_token_count, output_token_count),
                     latency_ms: seq.start_time.elapsed().as_millis() as u64,
                     created_at: chrono::Utc::now(),
-                    metadata: HashMap::new(),
+                    metadata,
                     api_response: if terminal_error.is_none() {
                         api_response
                     } else {

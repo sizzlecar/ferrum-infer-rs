@@ -28,6 +28,9 @@ impl CausalPrecision {
     pub(super) fn provider_id(self, semantics: CausalAttentionSemantics) -> &'static str {
         match self {
             Self::F16 => semantics.provider_id(),
+            Self::Bf16 if semantics == CausalAttentionSemantics::QsaWithinBudget => {
+                semantics.provider_id()
+            }
             Self::Bf16 if semantics == CausalAttentionSemantics::ExplicitRope => {
                 "provider.cuda.causal_paged_attention.explicit-rope.bf16"
             }
@@ -42,6 +45,9 @@ impl CausalPrecision {
     pub(super) fn estimator_id(self, semantics: CausalAttentionSemantics) -> &'static str {
         match self {
             Self::F16 => semantics.estimator_id(),
+            Self::Bf16 if semantics == CausalAttentionSemantics::QsaWithinBudget => {
+                semantics.estimator_id()
+            }
             Self::Bf16 if semantics == CausalAttentionSemantics::ExplicitRope => {
                 "resource-estimator.cuda.causal_paged_attention.explicit-rope.bf16"
             }

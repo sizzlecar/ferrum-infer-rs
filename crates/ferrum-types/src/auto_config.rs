@@ -1883,12 +1883,17 @@ impl FerrumConfigBuilder {
             }
         }
         if let Some(dtype) = self.raw("FERRUM_KV_DTYPE") {
-            let dtype = dtype.to_ascii_lowercase();
+            let dtype = crate::KvCacheDtype::parse(dtype).ok_or_else(|| {
+                AutoConfigError::InvalidOverride {
+                    key: "FERRUM_KV_DTYPE".into(),
+                    reason: format!("unknown KV dtype {dtype}"),
+                }
+            })?;
             if !self
                 .hardware
                 .supported_kv_dtypes
                 .iter()
-                .any(|d| d == &dtype)
+                .any(|d| d == dtype.as_str())
             {
                 return self.invalid(
                     "FERRUM_KV_DTYPE",
@@ -1962,7 +1967,7 @@ impl FerrumConfigBuilder {
         {
             return Err(AutoConfigError::UnsupportedCombination {
                 selection: "attention_execution_policy".to_owned(),
-                reason: "native-adaptive attention does not implement the requested INT8 KV storage; use auto or portable".to_owned(),
+                reason: "native-adaptive attention requires FP16 KV storage; use auto or portable with the requested dtype".to_owned(),
             });
         }
         let native_adaptive_supported = self.is_cuda_backend()

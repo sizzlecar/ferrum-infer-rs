@@ -254,9 +254,8 @@ pub struct ServeCommand {
     #[arg(long, value_name = "N")]
     pub session_cache_max_tokens: Option<usize>,
 
-    /// KV cache storage: `fp16` (default) or `int8` on supported model/backend
-    /// combinations. INT8 uses separate per-token/head K/V scales; unsupported
-    /// combinations fail during planning. Also configurable as runtime.kv_dtype.
+    /// KV cache storage (fp16, bf16, or int8). The registered numerical profile
+    /// supplies the default. Also configurable as runtime.kv_dtype.
     #[arg(long, value_name = "DTYPE")]
     pub kv_dtype: Option<String>,
 
@@ -800,12 +799,11 @@ async fn run_serve_lifecycle(
         runtime_snapshot_value(&kv_runtime_snapshot, "FERRUM_KV_DTYPE"),
         config.runtime.kv_dtype.as_deref(),
     );
-    super::run::apply_kv_dtype_override(&mut product_engine_config, effective_kv_dtype)?;
     let model_sources = product_input.model_sources;
     let defined_model = crate::source_resolver::define_registered_product_model(
         model_sources.as_ref(),
-        &product_engine_config.numerical_execution,
-        product_engine_config.kv_cache.dtype,
+        &mut product_engine_config,
+        effective_kv_dtype,
     )?;
     let vnext_plan_owns_context_capacity = defined_model.is_some();
     let model_chat_template = match defined_model.as_deref() {
@@ -1082,6 +1080,7 @@ async fn run_serve_lifecycle(
         user_environment,
         startup_cli_runtime_entries,
     );
+    crate::source_resolver::record_family_kv_default(&mut runtime_config, &product_engine_config);
     if execution_planning_model == ferrum_types::ExecutionPlanningModel::ExecutorManaged {
         let entries = crate::gpu_mem_autosize::auto_size_runtime_entries(
             &source.local_path,
@@ -1201,7 +1200,6 @@ async fn run_serve_lifecycle(
             &startup_auto_config.runtime_config,
             &mut engine_config.backend.backend_options,
         )?;
-        super::run::apply_kv_dtype_override(&mut engine_config, effective_kv_dtype)?;
         let journals = crate::observability_product::ProductJournalSession::prepare(
             &product_observability,
             &engine_config,

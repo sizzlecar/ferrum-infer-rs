@@ -3564,6 +3564,14 @@ impl CudaDeviceRuntime {
         // the actual device support its SM80 MMA instructions.
         let major = context.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
             .map_err(|error| CudaDeviceRuntimeError::driver("MMA compute capability", error))?;
+        // The general runtime offers the BF16 decoder only on capable GPUs.
+        // Explicit bounded BF16 configurations retain their original hard check.
+        if major < 8 && super::vnext_ops::residual_stream_decoder::enabled(&config.capabilities) {
+            config.capabilities.retain(|id| {
+                !super::vnext_ops::residual_stream_decoder::capabilities()
+                    .any(|name| name == id.as_str())
+            });
+        }
         crate::backend::cuda_tensor_causal_policy::validate_causal_compute_capability(
             &config.capabilities,
             major,

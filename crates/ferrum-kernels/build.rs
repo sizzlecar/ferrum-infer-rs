@@ -58,6 +58,10 @@ const CORE_PTX_KERNELS: &[&str] = &[
     "kernels/rope.cu",
     "kernels/decode_attention.cu",
     "kernels/residual_add.cu",
+    "kernels/hyper_connection.cu",
+    "kernels/routed_shared_bf16.cu",
+    "kernels/ple_inject.cu",
+    "kernels/mxfp8_round.cu",
     "kernels/scaled_add_inplace.cu",
     "kernels/flash_decode_attention.cu",
     "kernels/paged_decode_attention.cu",
@@ -1567,6 +1571,9 @@ fn compile_core_ptx(out_dir: &Path, native_build_cache: Option<&CudaNativeBuildC
             *kernel,
             gguf::KERNEL
                 | "kernels/residual_add.cu"
+                | "kernels/hyper_connection.cu"
+                | "kernels/routed_shared_bf16.cu"
+                | "kernels/ple_inject.cu" | "kernels/mxfp8_round.cu"
                 | "kernels/argmax_rows.cu"
                 | "kernels/vnext_bf16_silu.cu"
         );

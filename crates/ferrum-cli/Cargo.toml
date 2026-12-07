@@ -36,6 +36,7 @@ ferrum-bench-core = { workspace = true }
 # ML dependencies
 candle-core = { workspace = true }
 tokenizers = { workspace = true }
+ferrum-tokenizer = { workspace = true }
 rand = { workspace = true }
 
 # CLI framework

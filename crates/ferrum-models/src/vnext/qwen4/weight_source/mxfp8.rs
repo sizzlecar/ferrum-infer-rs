@@ -1,0 +1,118 @@
+use super::*;
+use half::bf16;
+use std::sync::OnceLock;
+
+fn values() -> &'static [f32; 256] {
+    static VALUES: OnceLock<[f32; 256]> = OnceLock::new();
+    VALUES.get_or_init(|| {
+        std::array::from_fn(|code| {
+            let magnitude = ferrum_quantization::nvfp4::decode_e4m3_scale((code as u8) & 0x7f)
+                .unwrap_or(f32::NAN);
+            if code & 0x80 != 0 {
+                -magnitude
+            } else {
+                magnitude
+            }
+        })
+    })
+}
+
+impl Qwen4WeightSource {
+    pub(super) fn mxfp8_projection<'s>(
+        &'s self,
+        c: &WeightComponentSpec,
+    ) -> Result<WeightComponentPayload<'s>, VNextError> {
+        let invalid = |reason: &str| VNextError::InvalidExecutionPlan {
+            reason: format!("{}: {reason}", c.id),
+        };
+        let [expected_rows, width] = c.dimensions.as_slice() else {
+            return Err(invalid("expected MXFP8 row-major matrix"));
+        };
+        if *width == 0 || width % 32 != 0 {
+            return Err(invalid("MXFP8 rows require group-32 K"));
+        }
+        let size = usize::try_from(c.physical_bytes()?)
+            .map_err(|_| invalid("MXFP8 matrix exceeds address space"))?;
+        let mut output = Vec::with_capacity(size);
+        let mut files = Vec::with_capacity(c.external_names.len());
+        let mut names = c.external_names.iter().peekable();
+        let mut rows = 0u64;
+        while let Some(name) = names.next() {
+            let tensor = self
+                .archive
+                .tensor(name)
+                .map_err(|e| invalid(&e.to_string()))?;
+            let [n, k] = tensor.shape() else {
+                return Err(invalid(&format!("{name} is not a matrix")));
+            };
+            rows = rows
+                .checked_add(*n)
+                .filter(|x| *x <= *expected_rows)
+                .ok_or_else(|| invalid("too many projected rows"))?;
+            if k != width {
+                return Err(invalid("inconsistent projection input width"));
+            }
+            files.push(tensor.source_file().to_owned());
+            if tensor.dtype() == Dtype::BF16 {
+                output.extend_from_slice(tensor.bytes());
+                continue;
+            }
+            let scale_name = format!("{name}_scale");
+            if tensor.dtype() != Dtype::F8_E4M3 || names.next() != Some(&scale_name) {
+                return Err(invalid(&format!(
+                    "{name} must be followed by its E8M0 scale"
+                )));
+            }
+            let scale = self
+                .archive
+                .tensor(&scale_name)
+                .map_err(|e| invalid(&e.to_string()))?;
+            if scale.dtype() != Dtype::U8 || scale.shape() != [*n, *k / 32] {
+                return Err(invalid(&format!(
+                    "{scale_name} has invalid E8M0 group layout"
+                )));
+            }
+            files.push(scale.source_file().to_owned());
+            decode(tensor.bytes(), scale.bytes(), &mut output)
+                .map_err(|e| invalid(&format!("{name}: {e}")))?;
+        }
+        if rows != *expected_rows || output.len() != size {
+            return Err(invalid("source rows did not fill MXFP8 output matrix"));
+        }
+        WeightComponentPayload::from_ordered_sources(
+            c,
+            c.external_names.clone(),
+            files,
+            c.dimensions.clone(),
+            ElementType::Bf16,
+            output,
+        )
+    }
+}
+
+fn decode(weight: &[u8], scale: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
+    let values = values();
+    if scale.len().checked_mul(32) != Some(weight.len()) {
+        return Err("expected one E8M0 scale per 32 E4M3 codes");
+    }
+    for (&code, group) in scale.iter().zip(weight.chunks_exact(32)) {
+        if code == 255 {
+            return Err("NaN E8M0 scale");
+        }
+        // E8M0 0 denotes 2^-127; F32 exponent zero instead denotes subnormals.
+        let factor = if code == 0 {
+            f32::from_bits(1 << 22)
+        } else {
+            f32::from_bits(u32::from(code) << 23)
+        };
+        for &v in group {
+            let value = values[v as usize] * factor;
+            let stored = bf16::from_f32(value);
+            if !stored.is_finite() || stored.to_f32() != value {
+                return Err("weight is nonfinite or outside the exact BF16 representation");
+            }
+            out.extend_from_slice(&stored.to_le_bytes());
+        }
+    }
+    Ok(())
+}

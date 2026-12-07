@@ -84,8 +84,8 @@ fn legacy_source_identity_binds_actual_roles_and_retained_template() {
             let fixture = legacy_fixture(gguf, template_file);
             let defined = define_registered_product_model(
                 Some(&fixture.sources),
-                &ferrum_types::NumericalExecutionPolicy::default(),
-                ferrum_types::KvCacheDtype::Fp16,
+                &mut ferrum_types::EngineConfig::default(),
+                None,
             )
             .unwrap();
             assert!(defined.is_none(), "fixture must exercise the legacy path");

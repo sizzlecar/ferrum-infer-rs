@@ -34,6 +34,16 @@ impl std::fmt::Display for KvStorageFormat {
     }
 }
 
+impl From<KvStorageFormat> for crate::KvCacheDtype {
+    fn from(storage: KvStorageFormat) -> Self {
+        match storage {
+            KvStorageFormat::F16 => Self::Fp16,
+            KvStorageFormat::Bf16 => Self::Bf16,
+            KvStorageFormat::Int8PerTokenHeadF32ScaleV1 => Self::Int8,
+        }
+    }
+}
+
 impl TryFrom<crate::KvCacheDtype> for KvStorageFormat {
     type Error = String;
 

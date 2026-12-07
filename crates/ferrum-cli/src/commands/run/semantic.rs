@@ -28,12 +28,20 @@ impl RunHistoryMessage {
         protocol: ModelOutputProtocol,
         parsed: &ParsedReasoningResponse,
     ) -> Result<Self> {
-        let (content, reasoning) = match protocol {
-            ModelOutputProtocol::Text => (raw, None),
+        match protocol {
+            ModelOutputProtocol::Text => Self::assistant_fields(session, raw, raw, None),
             ModelOutputProtocol::HarmonyGptOss | ModelOutputProtocol::GemmaThought => {
-                (parsed.content.as_str(), parsed.reasoning.as_deref())
+                Self::assistant_fields(session, raw, &parsed.content, parsed.reasoning.as_deref())
             }
-        };
+        }
+    }
+
+    pub(super) fn assistant_fields(
+        session: &OutputSession,
+        raw: &str,
+        content: &str,
+        reasoning: Option<&str>,
+    ) -> Result<Self> {
         // Reserve both independent copies before cloning. The entry, rather
         // than a request-id side table, owns their credit until actual removal.
         let semantic = session.try_reserve_semantic(semantic_cost(&(
@@ -67,6 +75,7 @@ impl RunHistoryMessage {
 
 #[derive(Serialize)]
 pub(super) struct StreamGenerationData {
+    pub(super) qwen4_channels: Option<ferrum_types::Qwen4OutputChannels>,
     pub(super) request_id: RequestId,
     pub(super) raw_text: String,
     pub(super) finish_reason: Option<FinishReason>,
@@ -84,6 +93,7 @@ pub(super) fn stream_reservation(
     // Count fixed fields and empty containers once. Subsequent updates charge
     // only their own added content, never the already retained history.
     session.try_reserve_semantic(semantic_cost(&StreamGenerationData {
+        qwen4_channels: None,
         request_id: request_id.clone(),
         raw_text: String::new(),
         finish_reason: None,
@@ -104,6 +114,7 @@ pub(super) enum CollectedRunGeneration {
 }
 
 pub(super) struct RunGenerationView<'a> {
+    pub(super) qwen4_channels: Option<ferrum_types::Qwen4OutputChannels>,
     pub(super) request_id: &'a RequestId,
     pub(super) raw_text: &'a str,
     pub(super) finish_reason: Option<FinishReason>,
@@ -132,6 +143,9 @@ impl CollectedRunGeneration {
             Self::Response(output) => {
                 let response = output.response();
                 RunGenerationView {
+                    qwen4_channels: ferrum_types::Qwen4OutputChannels::from_metadata(
+                        &response.metadata,
+                    ),
                     request_id: &response.request_id,
                     raw_text: &response.text,
                     finish_reason: Some(response.finish_reason),
@@ -143,6 +157,7 @@ impl CollectedRunGeneration {
                 }
             }
             Self::Stream { data, .. } => RunGenerationView {
+                qwen4_channels: data.qwen4_channels,
                 request_id: &data.request_id,
                 raw_text: &data.raw_text,
                 finish_reason: data.finish_reason,

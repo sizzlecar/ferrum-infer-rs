@@ -219,7 +219,7 @@ pub(super) fn parse_hf_model_semantic_metadata_with_external_template(
     })
 }
 
-fn parse_special_tokens(
+pub(super) fn parse_special_tokens(
     model_config: &Value,
     tokenizer_config: &Value,
 ) -> Result<SpecialTokenMetadata, String> {
@@ -255,7 +255,7 @@ fn parse_special_tokens(
     })
 }
 
-fn parse_special_tokens_with_generation(
+pub(super) fn parse_special_tokens_with_generation(
     model_config: &Value,
     tokenizer_config: &Value,
     generation_config: &Map<String, Value>,

@@ -1,0 +1,328 @@
+use super::*;
+
+pub(super) struct Scratch {
+    ids: u64,
+    coeffs: u64,
+    router: u64,
+    shared_gate: u64,
+    shared_up: u64,
+    shared_act: u64,
+    shared_down: u64,
+    gate: u64,
+    up: u64,
+    down: u64,
+    packed: u64,
+    scales: u64,
+    pub(super) end: u64,
+}
+impl Scratch {
+    pub(super) fn new(g: Geometry, tokens: u64, base: u64) -> Result<Self, String> {
+        let (e, k, h, i, s) = (g.e as u64, g.k as u64, g.h as u64, g.i as u64, g.s as u64);
+        let mut cursor = base;
+        // Pad each region's per-token allowance. This keeps every cuBLAS
+        // destination aligned even for a single odd-sized expert/token batch.
+        let mut take = |dims: &[u64]| -> Result<u64, String> {
+            let start = cursor;
+            let n = dims
+                .iter()
+                .try_fold(1u64, |a, b| a.checked_mul(*b))
+                .and_then(|n| n.checked_add(15))
+                .and_then(|n| (n & !15).checked_mul(tokens))
+                .ok_or("MoE scratch size overflow")?;
+            cursor = cursor
+                .checked_add(n)
+                .ok_or("MoE scratch address overflow")?;
+            Ok(start)
+        };
+        let ids = take(&[k, 4])?;
+        let coeffs = take(&[k, 2])?;
+        let router = take(&[e, 2])?;
+        let shared_gate = take(&[2])?;
+        let shared_up = take(&[2, s, 2])?;
+        let shared_act = take(&[s, 2])?;
+        let shared_down = take(&[h, 2])?;
+        let gate = take(&[k, i, 2])?;
+        let up = take(&[k, i, 2])?;
+        let down = take(&[k, h, 2])?;
+        let (packed, scales) = if g.weights == Weights::Packed {
+            let w = h.max(i);
+            (take(&[k, w / 2])?, take(&[k, w / 16, 4])?)
+        } else {
+            (0, 0)
+        };
+        Ok(Self {
+            ids,
+            coeffs,
+            router,
+            shared_gate,
+            shared_up,
+            shared_act,
+            shared_down,
+            gate,
+            up,
+            down,
+            packed,
+            scales,
+            end: cursor,
+        })
+    }
+}
+
+type LaunchResult = Result<(), CudaDeviceRuntimeError>;
+
+fn grid(elements: u64, threads_per_element: u64) -> Result<LaunchConfig, CudaDeviceRuntimeError> {
+    let blocks = elements
+        .checked_mul(threads_per_element)
+        .map(|n| n.div_ceil(256))
+        .filter(|&n| n > 0 && n <= i32::MAX as u64)
+        .ok_or_else(|| CudaDeviceRuntimeError::contract("MoE launch grid exceeds device limits"))?;
+    Ok(LaunchConfig {
+        grid_dim: (blocks as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    })
+}
+
+fn swiglu(
+    stream: &CudaStream,
+    k: &Kernels,
+    gate: u64,
+    up: u64,
+    out: u64,
+    width: i32,
+    stride: u64,
+    count: u64,
+) -> LaunchResult {
+    let mut l = stream.launch_builder(&k.swiglu);
+    l.arg(&gate)
+        .arg(&up)
+        .arg(&out)
+        .arg(&width)
+        .arg(&stride)
+        .arg(&count);
+    unsafe { l.launch(grid(count, 1)?) }
+        .map_err(|e| CudaDeviceRuntimeError::driver("MoE SwiGLU", e))?;
+    Ok(())
+}
+
+struct Matrix {
+    values: u64,
+    block_scales: u64,
+    weight_global: u64,
+    input_global: u64,
+    expert_stride: u64,
+}
+impl Matrix {
+    fn dense(values: u64, stride: u64) -> Self {
+        Self {
+            values,
+            block_scales: 0,
+            weight_global: 0,
+            input_global: 0,
+            expert_stride: stride,
+        }
+    }
+    fn packed(weights: &[u64], base: usize, stride: u64) -> Self {
+        Self {
+            values: weights[base],
+            block_scales: weights[base + 1],
+            weight_global: weights[base + 2],
+            input_global: weights[base + 3],
+            expert_stride: stride,
+        }
+    }
+}
+
+struct ExpertProjection {
+    input: u64,
+    output: u64,
+    width: i32,
+    out_width: i32,
+    routes_per_input: i32,
+}
+impl ExpertProjection {
+    fn run(
+        &self,
+        stream: &CudaStream,
+        k: &Kernels,
+        s: &Scratch,
+        weights: Matrix,
+        routes: u64,
+        packed: bool,
+    ) -> LaunchResult {
+        let elements = routes * self.width as u64;
+        if packed {
+            let mut l = stream.launch_builder(&k.quant);
+            l.arg(&self.input)
+                .arg(&s.ids)
+                .arg(&weights.input_global)
+                .arg(&s.packed)
+                .arg(&s.scales)
+                .arg(&self.width)
+                .arg(&self.routes_per_input)
+                .arg(&elements);
+            unsafe { l.launch(grid(elements, 1)?) }.map_err(|e| {
+                CudaDeviceRuntimeError::driver("quantize selected expert activations", e)
+            })?;
+        }
+        let elements = routes * self.out_width as u64;
+        let packed = packed as i32;
+        let mut l = stream.launch_builder(&k.project);
+        l.arg(&self.input)
+            .arg(&s.ids)
+            .arg(&weights.values)
+            .arg(&weights.block_scales)
+            .arg(&weights.weight_global)
+            .arg(&s.packed)
+            .arg(&s.scales)
+            .arg(&self.output)
+            .arg(&packed)
+            .arg(&self.width)
+            .arg(&self.out_width)
+            .arg(&self.routes_per_input)
+            .arg(&weights.expert_stride)
+            .arg(&elements);
+        unsafe { l.launch(grid(elements, 32)?) }
+            .map_err(|e| CudaDeviceRuntimeError::driver("project selected experts", e))?;
+        Ok(())
+    }
+}
+
+pub(super) struct Ports {
+    pub(super) input: u64,
+    pub(super) output: u64,
+    pub(super) scratch: u64,
+    pub(super) scratch_bytes: u64,
+}
+
+pub(super) fn run(
+    k: &Kernels,
+    stream: &CudaStream,
+    blas: &CudaBlas,
+    b: &[u64],
+    ports: Ports,
+    g: Geometry,
+    rows: i32,
+) -> LaunchResult {
+    let n = rows as u64;
+    let routes = n * g.k as u64;
+    let base = g.weights.shared_gate() as usize;
+    let x = ports.input;
+    let y = ports.output;
+    let s = Scratch::new(g, n, ports.scratch).map_err(CudaDeviceRuntimeError::contract)?;
+    if s.end - ports.scratch > ports.scratch_bytes {
+        return Err(CudaDeviceRuntimeError::contract(
+            "insufficient admitted MoE scratch",
+        ));
+    }
+    launch_gemm_bf16(blas, x, b[1], s.router, rows, g.e, g.h, "MoE router")?;
+    let normalize = g.normalize as i32;
+    let mut l = stream.launch_builder(&k.topk);
+    l.arg(&s.router)
+        .arg(&s.ids)
+        .arg(&s.coeffs)
+        .arg(&g.e)
+        .arg(&g.k)
+        .arg(&normalize)
+        .arg(&rows);
+    unsafe { l.launch(grid(n, 32)?) }
+        .map_err(|e| CudaDeviceRuntimeError::driver("select top-k experts", e))?;
+    launch_gemm_bf16(
+        blas,
+        x,
+        b[base],
+        s.shared_gate,
+        rows,
+        1,
+        g.h,
+        "shared expert gate",
+    )?;
+    launch_gemm_bf16(
+        blas,
+        x,
+        b[base + 1],
+        s.shared_up,
+        rows,
+        2 * g.s,
+        g.h,
+        "shared expert gate/up",
+    )?;
+    swiglu(
+        stream,
+        k,
+        s.shared_up,
+        s.shared_up + g.s as u64 * 2,
+        s.shared_act,
+        g.s,
+        g.s as u64 * 2,
+        n * g.s as u64,
+    )?;
+    launch_gemm_bf16(
+        blas,
+        s.shared_act,
+        b[base + 2],
+        s.shared_down,
+        rows,
+        g.h,
+        g.s,
+        "shared expert down",
+    )?;
+
+    let size = g.i as u64 * g.h as u64;
+    let packed = g.weights == Weights::Packed;
+    let (gate, up, down) = if packed {
+        (
+            Matrix::packed(b, 2, size),
+            Matrix::packed(b, 6, size),
+            Matrix::packed(b, 10, size),
+        )
+    } else {
+        (
+            Matrix::dense(b[2], 2 * size),
+            Matrix::dense(b[2] + 2 * size, 2 * size),
+            Matrix::dense(b[3], size),
+        )
+    };
+    for (matrix, output) in [(gate, s.gate), (up, s.up)] {
+        ExpertProjection {
+            input: x,
+            output,
+            width: g.h,
+            out_width: g.i,
+            routes_per_input: g.k,
+        }
+        .run(stream, k, &s, matrix, routes, packed)?;
+    }
+    swiglu(
+        stream,
+        k,
+        s.gate,
+        s.up,
+        s.gate,
+        g.i,
+        g.i as u64,
+        routes * g.i as u64,
+    )?;
+    ExpertProjection {
+        input: s.gate,
+        output: s.down,
+        width: g.i,
+        out_width: g.h,
+        routes_per_input: 1,
+    }
+    .run(stream, k, &s, down, routes, packed)?;
+    let count = n * g.h as u64;
+    let mut l = stream.launch_builder(&k.combine);
+    l.arg(&s.down)
+        .arg(&s.coeffs)
+        .arg(&s.shared_down)
+        .arg(&s.shared_gate)
+        .arg(&y)
+        .arg(&g.k)
+        .arg(&g.h)
+        .arg(&count);
+    unsafe { l.launch(grid(count, 1)?) }.map_err(|e| {
+        CudaDeviceRuntimeError::driver("combine routed and gated shared experts", e)
+    })?;
+    Ok(())
+}

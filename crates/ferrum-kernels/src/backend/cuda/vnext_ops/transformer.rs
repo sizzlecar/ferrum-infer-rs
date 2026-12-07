@@ -64,6 +64,10 @@ use moe_weights::{
 
 mod attention;
 mod causal_attention;
+pub(super) mod hyper_connection;
+mod mxfp8;
+pub(super) mod ple_inject;
+pub(super) mod routed_shared_bf16;
 mod visual_row_select_f16;
 pub(super) use visual_row_select_f16::CudaVisualRowSelectF16Provider;
 #[cfg(test)]
@@ -4528,6 +4532,7 @@ pub(super) fn launch_gemm_f16(
         rows,
         out_features,
         in_features,
+        out_features,
         cudaDataType_t::CUDA_R_16F,
         operation,
     )
@@ -4551,6 +4556,7 @@ pub(super) fn launch_gemm_bf16(
         rows,
         out_features,
         in_features,
+        out_features,
         cudaDataType_t::CUDA_R_16BF,
         operation,
     )
@@ -4564,6 +4570,7 @@ fn launch_gemm_dense_16(
     rows: i32,
     out_features: i32,
     in_features: i32,
+    output_stride: i32,
     storage_type: cudaDataType_t,
     operation: &'static str,
 ) -> Result<(), CudaDeviceRuntimeError> {
@@ -4585,7 +4592,7 @@ fn launch_gemm_dense_16(
             &CUDA_GEMM_BETA_F32 as *const f32 as *const c_void,
             output as *mut c_void,
             storage_type,
-            out_features,
+            output_stride,
             // F16 storage with F32 accumulation uses COMPUTE_32F. The FAST_16F
             // mode instead permits down-converting F32 input/output matrices;
             // combining it with F16 storage is not a supported cuBLAS ABI tuple.

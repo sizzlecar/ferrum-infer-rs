@@ -4,7 +4,7 @@
 
 **2026-12-07 起点**　远端默认分支为 `main`，未发布 `master`。本计划按 `origin/main@dc117a90802a6390afd60fc0b6c6328b644ce423` 的生产代码制定。当前没有本目标的 5090 性能实测。先跑通真实模型，再优化端到端瓶颈。复用已有回归与 Rust 压测客户端，只为具体故障补必要测试。[主线快照](https://github.com/sizzlecar/ferrum-infer-rs/tree/dc117a90802a6390afd60fc0b6c6328b644ce423)
 
-**实施进度（2026-12-07）**　已接入官方分词和不超过 2048 token 的 40 层文本解码图。官方对话样例的 36 个 token ID 全部对齐。新增或修改的 6 个 CUDA 源文件已用 NVIDIA 12.9 工具链编译、汇编为 SM120 机器码。单卡首条真实回答、持续并发和延迟均待在 5090 上验证。两轮 ShareGPT 请求已冻结，Ferrum、vLLM 当前各完成 0/4 个正式档位。
+**实施进度（2026-12-07）**　正式模型加载入口已基于固定 NVFP4 快照的真实文件头和 PLE 配置，装配 40 层、246 个计算节点、1,211 组设备权重和一个主存 PLE 输入，当前文本上下文上限为 2048。其余张量使用稀疏占位，完整权重的首条回答待验。两轮 ShareGPT 各 74 条，Ferrum 的消息编码在 148 条请求上逐 token 与官方一致。6 个 CUDA 源文件已用 NVIDIA 12.9 工具链生成 SM120 机器码。指定跳板到目标 SSH 端口握手超时，Ferrum、vLLM 在 5090 上均为 0/4 档实测。
 
 ## 1. Qwen4 怎样接入 Ferrum 主线
 
@@ -28,6 +28,8 @@ Qwen4 的 35B 主体每 token 激活约 3B，另有约 20B 的 N-gram 嵌入表�
 | 权重 | 首选同源社区量化 `local-inference-lab/Qwen4-35B-A3B-NVFP4@2dcbb0bfb2aa3144d979d588ed01c97732aa5bee`。发布者给出约 23.4 GiB GPU 权重、19.1 GiB 主机 FP8 嵌入表和 vLLM 的 `modelopt_mixed` 配方。两端使用同一份文件，分别记录各层权重/激活、KV、稀疏索引精度和 PLE 表驻留位置。先验证 5090 实际装载和生成。 [量化快照与启动参数](https://huggingface.co/local-inference-lab/Qwen4-35B-A3B-NVFP4/blob/2dcbb0bfb2aa3144d979d588ed01c97732aa5bee/README.md) |
 | vLLM | 从官方 `vllm/vllm-openai:qwen4` 起步，锁定镜像索引 `sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286`，TP=1。先取得一条正确回答，再试推荐的 MTP、prefix cache 和合适的并发/批 token 上限。按独立预跑选出这张卡上可持续的生产配置后冻结。 [官方配方](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B) · [镜像身份](https://hub.docker.com/v2/repositories/vllm/vllm-openai/tags/qwen4) |
 | 容量与备选 | 量 GPU 空闲/峰值、主存 RSS、PLE、KV/索引、Gated DeltaNet 每序列状态与 workspace，在相同上下文和资源上限下逐步加并发。若首选在 SM120 上有算子或容量阻塞，记录具体失败，转试同一份 W4A16 routed experts + FP8 PLE 权重，再做两端基线。若采用额外 CPU offload，冻结双方可用核心、RAM 和放置策略并单列结果。vLLM 无合格基线时，性能结论为待测。 [W4A16 候选快照](https://huggingface.co/Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE/blob/ee8dacf40c7a45f43a4ede1843499e99cbfb09b1/README.md) |
+
+按本次已装配的图和固定 NVFP4 文件头计算，GPU 常驻权重为 **22.11 GiB**，包含 130 个 MXFP8 矩阵展开为 BF16 的空间。每条序列的 GDN 和 PLE 卷积状态分别为 64,389,120 B 和 147,456 B，另有每 token 20,480 B 的 BF16 KV。32 条序列均占满 2048 token 时，权重加这些状态合计 **25.29 GiB**。另需为激活、工作区、分页对齐以及 CUDA 运行时留显存。实际峰值和可同时解码的序列数由 5090 实测确定。
 
 运维沿用 `ssh -F ~/ferrum-handoffs/20261111-fastvideo-h3-5090/ssh-config fastvideo-5090`。用户已将 5090 专用于本目标，可在测量前记录并暂停竞争 GPU、CPU 或主存的既有服务，保存原状态与恢复命令，保留 SSH 链路。Ferrum、vLLM 在同卡交替运行，客户端在目标机访问 loopback，跳板只用于运维。本次只读核对已连到跳板，目标 SSH 握手超时，目标上的空闲显存、驱动、服务占用与镜像安装情况留到首次连通时实读。
 

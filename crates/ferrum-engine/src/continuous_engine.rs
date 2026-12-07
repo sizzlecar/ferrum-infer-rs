@@ -2429,7 +2429,7 @@ impl LlmInferenceEngine for ContinuousBatchEngine {
         let session = inner.output_budget.try_open_session()?;
         counter!("ferrum.engine.requests_total").increment(1);
 
-        let input_tokens = inner.tokenizer.encode(&request.prompt, true)?;
+        let input_tokens = inner.tokenizer.encode_request(&request)?;
         clamp_default_max_tokens_to_context(
             &mut request,
             input_tokens.len(),
@@ -2511,7 +2511,7 @@ impl LlmInferenceEngine for ContinuousBatchEngine {
         );
         let receiver_drop_wake = ClientReceiverDropWake::new(Arc::clone(&inner.work_notify));
 
-        let input_tokens = inner.tokenizer.encode(&request.prompt, true)?;
+        let input_tokens = inner.tokenizer.encode_request(&request)?;
         clamp_default_max_tokens_to_context(
             &mut request,
             input_tokens.len(),

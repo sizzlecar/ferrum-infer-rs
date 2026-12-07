@@ -11,6 +11,41 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Per-request time between the first and last visible text updates, divided
+/// by the number of output tokens following the first token.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LastVisibleTpot {
+    pub ms: Option<RepeatPercentiles>,
+    pub samples: usize,
+    pub one_token_requests: u32,
+    pub unknown_requests: u32,
+}
+
+impl LastVisibleTpot {
+    pub(crate) fn for_records(records: &[RequestRecord]) -> Self {
+        let mut values = Vec::new();
+        let mut one_token_requests = 0;
+        let mut unknown_requests = 0;
+        for record in records.iter().filter(|record| record.success) {
+            let timing = crate::client_slo::RequestTiming::from_record(record);
+            match timing.usage_output_tokens {
+                Some(1) if record.output_tokens == 1 => one_token_requests += 1,
+                Some(n) if n == record.output_tokens && n > 1 => match timing.tpot_ms() {
+                    Some(ms) => values.push(ms),
+                    None => unknown_requests += 1,
+                },
+                _ => unknown_requests += 1,
+            }
+        }
+        Self {
+            ms: (unknown_requests == 0 && !values.is_empty()).then(|| repeat_percentiles(&values)),
+            samples: values.len(),
+            one_token_requests,
+            unknown_requests,
+        }
+    }
+}
+
 /// Audit counts for one repeat, or summed over every repeat in a report.
 /// Diagnostic categories may overlap. Event/transport/usage diagnostics cover
 /// every SSE request, including failures; contributors include complete observed streams, even when they later fail.

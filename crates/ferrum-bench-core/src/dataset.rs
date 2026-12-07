@@ -57,6 +57,9 @@ pub struct ShareGptSelection {
     pub rng_seed: u64,
     /// SHA-256 of the canonical serialized samples below, in dispatch order.
     pub selection_sha256: String,
+    /// Frozen prompt-ID manifest matched to this repeat before dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_manifest_sha256: Option<String>,
     pub samples: Vec<ShareGptSample>,
 }
 

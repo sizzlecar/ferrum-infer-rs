@@ -430,9 +430,20 @@ impl ComponentFactory<Arc<dyn Tokenizer + Send + Sync>> for HuggingFaceTokenizer
             .decode_cache
             .validate()?;
         if let Some(sources) = config.model_sources.as_ref() {
+            if let Some(ranks) = sources.qwen4_tiktoken_ranks() {
+                return Ok(Arc::new(ferrum_tokenizer::Qwen4Tokenizer::from_bytes(
+                    ranks,
+                    sources.tokenizer_config_json().ok_or_else(|| {
+                        FerrumError::tokenizer("missing Qwen4 tokenizer_config.json")
+                    })?,
+                    sources.generation_config_json(),
+                )?));
+            }
             let tokenizer =
                 ferrum_tokenizer::implementations::HuggingFaceTokenizer::from_source_bytes(
-                    sources.tokenizer_json(),
+                    sources
+                        .tokenizer_json()
+                        .ok_or_else(|| FerrumError::tokenizer("missing tokenizer.json"))?,
                     sources.tokenizer_config_json(),
                     sources.generation_config_json(),
                 )

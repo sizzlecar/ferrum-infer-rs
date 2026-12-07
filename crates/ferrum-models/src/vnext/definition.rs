@@ -15,6 +15,7 @@ use super::{
 };
 
 pub struct DefinedProductionModel {
+    history_inputs: Vec<ferrum_execution::TokenHistoryInput>,
     definition: ModelFamilyDefinition,
     registration: Arc<dyn ModelFamilyRegistration>,
     weights: Arc<dyn WeightComponentSource>,
@@ -49,12 +50,21 @@ impl DefinedProductionModel {
             .causal_language()
             .map_err(|error| FerrumError::model(error.to_string()))?;
         Ok(Self {
+            history_inputs: Vec::new(),
             definition,
             registration: Arc::new(registration),
             weights: Arc::new(weights),
             descriptor,
             sources,
         })
+    }
+
+    pub(super) fn with_token_history_inputs(
+        mut self,
+        history_inputs: Vec<ferrum_execution::TokenHistoryInput>,
+    ) -> Self {
+        self.history_inputs = history_inputs;
+        self
     }
 
     pub fn definition(&self) -> &ModelFamilyDefinition {
@@ -102,6 +112,7 @@ impl DefinedProductionModel {
             self.descriptor.clone(),
             self.sources.clone(),
         )
+        .map(|prepared| prepared.with_token_history_inputs(self.history_inputs.clone()))
     }
 
     /// Conservative startup facts for the requested candidates. No placeholder
@@ -151,7 +162,9 @@ impl DefinedProductionModel {
             .stored_weight_schema()
             .map_err(|error| FerrumError::model(error.to_string()))?
             .quantization_formats();
-        let weight_bytes = self.sources.weight_payload_bytes()?;
+        let weight_bytes = self
+            .descriptor
+            .estimated_device_weight_bytes(&self.sources)?;
         Ok(ModelCapabilities {
             architecture: self.descriptor.architecture().to_owned(),
             quantization: (!formats.is_empty()).then(|| {

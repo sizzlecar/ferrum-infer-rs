@@ -7,7 +7,7 @@ mod build_error;
 pub use build_error::{ExecutorBuildError, ExecutorBuildResult};
 pub use driver::{
     CausalInputSchema, CausalInputSegment, CausalRequestInputs, CausalTokenInput,
-    CausalTokenInputSpec, CausalTokenInputStorage,
+    CausalTokenInputSpec, CausalTokenInputStorage, TokenHistoryInput, TokenHistoryRows,
 };
 
 pub mod component;

@@ -412,8 +412,57 @@ pub(super) struct PreparedInput {
 
 #[derive(Debug, Clone)]
 pub(super) struct InputPort {
-    node: NodeId,
-    ordinal: u32,
+    pub(super) node: NodeId,
+    pub(super) ordinal: u32,
+}
+impl InputPort {
+    pub(super) fn resolve(
+        executable: &impl ExecutablePlanView,
+        spec: &CausalTokenInputSpec,
+    ) -> Result<Vec<Self>> {
+        let mut found = Vec::new();
+        for node in executable.execution_plan().payload().nodes() {
+            for value in node
+                .values()
+                .iter()
+                .filter(|v| v.role() == ResolvedValueRole::Input && v.value_id() == &spec.value_id)
+            {
+                let dims = value.tensor().dimensions();
+                let projection = node
+                    .work()
+                    .token_projection(ResolvedValueRole::Input, value.ordinal());
+                if dims.is_empty()
+                    || dims[0] == 0
+                    || dims[1..] != spec.row_dimensions
+                    || value.tensor().element_type() != spec.element_type
+                    || !matches!(value.tensor().layout(), ResolvedTensorLayout::Contiguous)
+                    || value.access() != TensorAccess::Read
+                    || value.storage().components().len() != 1
+                    || value.usage() != BufferUsage::Activations
+                    || projection.is_none_or(|p| {
+                        p.axis() != 0
+                            || p.rank() as usize != dims.len()
+                            || p.canonical_extent() != dims[0]
+                            || p.value_id() != &spec.value_id
+                    })
+                {
+                    return Err(FerrumError::model(
+                        "compiled causal input differs from its token-scaled schema",
+                    ));
+                }
+                found.push(InputPort {
+                    node: node.id().clone(),
+                    ordinal: value.ordinal(),
+                });
+            }
+        }
+        if found.is_empty() {
+            return Err(FerrumError::model(
+                "causal input has no actual compiled consumer",
+            ));
+        }
+        Ok(found)
+    }
 }
 #[derive(Debug, Clone)]
 pub(super) struct ResolvedInputs {
@@ -427,45 +476,7 @@ impl ResolvedInputs {
     ) -> Result<Self> {
         let mut ports = BTreeMap::new();
         for spec in &schema.specs {
-            let mut found = Vec::new();
-            for node in executable.execution_plan().payload().nodes() {
-                for value in node.values().iter().filter(|v| {
-                    v.role() == ResolvedValueRole::Input && v.value_id() == &spec.value_id
-                }) {
-                    let dims = value.tensor().dimensions();
-                    let projection = node
-                        .work()
-                        .token_projection(ResolvedValueRole::Input, value.ordinal());
-                    if dims.is_empty()
-                        || dims[0] == 0
-                        || dims[1..] != spec.row_dimensions
-                        || value.tensor().element_type() != spec.element_type
-                        || !matches!(value.tensor().layout(), ResolvedTensorLayout::Contiguous)
-                        || value.access() != TensorAccess::Read
-                        || value.storage().components().len() != 1
-                        || value.usage() != BufferUsage::Activations
-                        || projection.is_none_or(|p| {
-                            p.axis() != 0
-                                || p.rank() as usize != dims.len()
-                                || p.canonical_extent() != dims[0]
-                                || p.value_id() != &spec.value_id
-                        })
-                    {
-                        return Err(FerrumError::model(
-                            "compiled causal input differs from its token-scaled schema",
-                        ));
-                    }
-                    found.push(InputPort {
-                        node: node.id().clone(),
-                        ordinal: value.ordinal(),
-                    });
-                }
-            }
-            if found.is_empty() {
-                return Err(FerrumError::model(
-                    "causal input has no actual compiled consumer",
-                ));
-            }
+            let found = InputPort::resolve(executable, spec)?;
             ports.insert(spec.value_id.clone(), found);
         }
         Ok(Self {
