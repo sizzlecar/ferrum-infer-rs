@@ -48,7 +48,7 @@ pub(super) fn candidates(
         .collect::<BTreeMap<&ProgramValueId, _>>();
     let mut uses = BTreeMap::new();
     for node in program.blocks().iter().flat_map(|b| &b.nodes) {
-        let shape = if node.operation_id.as_str() == GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID
+        let shape = if gated_delta(node.operation_id.as_str())
             && matches!(node.attributes.get(&precision),Some(SemanticValue::Text(s)) if s=="mxfp8_group32")
         {
             match [&qkvz, &ba, &hidden, &value].map(|k| node.attributes.get(k)) {

@@ -8,7 +8,8 @@ use ferrum_runtime::{
     QuantizationGrouping, QuantizationPacking, QuantizationSpec, SemanticValue, VNextError,
     WeightComponentPayload, WeightComponentRole, WeightComponentSource, WeightComponentSpec,
     WeightEncoding, WeightId, WeightSchema, GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID,
-    QSA_INDEXED_BF16_OPERATION_ID, QSA_WITHIN_BUDGET_BF16_OPERATION_ID,
+    GATED_DELTA_SIGMOID_BLOCK_BF16_PREFILL_OPERATION_ID, QSA_INDEXED_BF16_OPERATION_ID,
+    QSA_WITHIN_BUDGET_BF16_OPERATION_ID,
 };
 use std::collections::{BTreeMap, BTreeSet};
 mod qkvzba;
@@ -19,6 +20,14 @@ fn invalid(reason: impl Into<String>) -> VNextError {
         reason: reason.into(),
     }
 }
+fn gated_delta(operation: &str) -> bool {
+    matches!(
+        operation,
+        GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID
+            | GATED_DELTA_SIGMOID_BLOCK_BF16_PREFILL_OPERATION_ID
+    )
+}
+
 fn candidates(family: &PreparedModelFamily) -> Result<BTreeMap<WeightId, WeightId>, VNextError> {
     let schema = family.stored_weight_schema()?;
     let precision = AttributeId::new("projection_precision")?;
@@ -42,8 +51,7 @@ fn candidates(family: &PreparedModelFamily) -> Result<BTreeMap<WeightId, WeightI
         for (port, value) in node.inputs.iter().enumerate() {
             if let Some(&id) = refs.get(value) {
                 *uses.entry(id).or_insert(true) &= group32
-                    && ((operation == GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID && port == 6)
-                        || (qsa && (1..=4).contains(&port)));
+                    && ((gated_delta(operation) && port == 6) || (qsa && (1..=4).contains(&port)));
             }
         }
     }
