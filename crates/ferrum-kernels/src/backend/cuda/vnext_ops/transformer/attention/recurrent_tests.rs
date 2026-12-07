@@ -606,3 +606,5 @@ mod candidate_scan_tests;
 
 #[path = "recurrent_tests/gated_norm_fusion.rs"]
 mod gated_norm_fusion;
+
+mod chunk32;

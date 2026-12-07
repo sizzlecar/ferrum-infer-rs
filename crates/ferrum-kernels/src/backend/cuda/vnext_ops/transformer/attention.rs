@@ -65,6 +65,7 @@ use crate::marlin_fp8_materializer::{
 };
 
 mod candidate_scan;
+mod chunked_scan;
 mod mxfp8_qkvzba;
 mod native_projection;
 mod precision;
@@ -120,6 +121,7 @@ struct AttentionFunctions {
     prepare_negative_rate: CudaFunction,
     conv_state_commit: CudaFunction,
     qk_norm: CudaFunction,
+    chunked_scan: Option<chunked_scan::Functions>,
     delta: CudaFunction,
     delta_tiled: CudaFunction,
     delta_interleaved: CudaFunction,
@@ -264,7 +266,8 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
         weight_support: ProjectionWeightSupport,
     ) -> Result<Self, CudaDeviceRuntimeError> {
         let contract = precision.contract().map_err(contract_error)?;
-        let execution_capabilities = GatedDeltaExecutionCapabilities::recurrent_only();
+        let chunked_scan = chunked_scan::Functions::load(runtime, precision)?;
+        let execution_capabilities = chunked_scan::Functions::capabilities(chunked_scan.is_some())?;
         let capability = CapabilityId::new(precision.capability()).map_err(contract_error)?;
         if !runtime.descriptor().capabilities.contains(&capability) {
             return Err(CudaDeviceRuntimeError::contract(
@@ -328,6 +331,13 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
                 include_bytes!("mxfp8_lt.rs").as_slice(),
                 include_bytes!("mxfp8_weights.rs").as_slice(),
                 include_bytes!("attention/mxfp8_qkvzba.rs").as_slice(),
+                include_bytes!("attention/chunked_scan.rs").as_slice(),
+                crate::ptx::GATED_DELTA_CHUNK32.as_bytes(),
+                if chunked_scan.is_some() {
+                    b"chunked-gdn-available"
+                } else {
+                    b"recurrent-gdn-only"
+                },
                 crate::ptx::MXFP8_ROUND.as_bytes(),
             ]);
         }
@@ -603,6 +613,7 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
                 "attention convolution-state commit",
             )?,
             qk_norm: load_function(&linear_module, QK_NORM_FUNCTION, "attention QK norm")?,
+            chunked_scan,
             delta: load_function(&delta_module, DELTA_FUNCTION, "attention delta")?,
             delta_tiled: load_function(
                 &delta_module,
@@ -1068,6 +1079,7 @@ fn reusable_attention_topology_for_tokens<I>(
 ) -> Result<DeviceReusableExecutionTopologyFingerprint, String>
 where
     I: IntoIterator<Item = u64>,
+    I::IntoIter: Clone,
 {
     if participant_count == 0 {
         return Err("CUDA recurrent topology has no participants".to_owned());
@@ -1079,6 +1091,12 @@ where
     digest.update((participant_count as u64).to_le_bytes());
     let mut observed_participants = 0_usize;
     let mut total_tokens = 0_u64;
+    let token_counts = token_counts.into_iter();
+    let execution_form = chunked_scan::select(execution_capabilities, shape, token_counts.clone())?;
+    if let GatedDeltaExecutionForm::ChunkedScan(plan) = execution_form {
+        digest.update(plan.chunk_size().to_le_bytes());
+        digest.update(plan.chunk_count().to_le_bytes());
+    }
     for tokens in token_counts {
         observed_participants = observed_participants
             .checked_add(1)
@@ -1087,16 +1105,6 @@ where
         total_tokens = total_tokens
             .checked_add(tokens)
             .ok_or_else(|| "CUDA recurrent topology token count overflows".to_owned())?;
-        let execution_form = execution_capabilities
-            .select(tokens, GatedDeltaExecutionPreference::RecurrentScan)
-            .map_err(|error| error.to_string())?;
-        if let GatedDeltaExecutionForm::ChunkedScan(plan) = execution_form {
-            return Err(format!(
-                "CUDA gated-delta provider selected an uninstalled {} form for {} tokens",
-                execution_form.as_str(),
-                plan.token_count()
-            ));
-        }
         digest.update(tokens.to_le_bytes());
         digest.update((execution_form.as_str().len() as u64).to_le_bytes());
         digest.update(execution_form.as_str().as_bytes());
@@ -1264,6 +1272,9 @@ impl AttentionShape {
     }
 
     fn validate_launch_extents(self, tokens: u64) -> Result<(), String> {
+        if tokens == 0 {
+            return Err("CUDA recurrent attention requires a nonempty participant".into());
+        }
         let qk_features = self.qk_features()?;
         for (name, extent) in [
             ("token count", tokens),
@@ -2209,7 +2220,11 @@ fn encode_attention(
     });
     let mut participant_token_counts = Vec::with_capacity(participant_count_usize);
     let mut packed_token_cursor = 0_u64;
-    let mut packed_execution_form = None;
+    let execution_form = chunked_scan::select(
+        execution_capabilities,
+        shape,
+        token_ranges.iter().map(|range| range.immediate_tokens()),
+    )?;
     for (participant_index, (participant, token_range)) in invocation
         .participants()
         .iter()
@@ -2265,27 +2280,7 @@ fn encode_attention(
             delta_state_bytes: delta_state.length_bytes(),
         });
         let tokens_i32 = checked_i32(tokens, "attention participant token count")?;
-        let execution_form = execution_capabilities
-            .select(tokens, GatedDeltaExecutionPreference::RecurrentScan)
-            .map_err(|error| error.to_string())?;
-        if let GatedDeltaExecutionForm::ChunkedScan(plan) = execution_form {
-            return Err(format!(
-                "CUDA gated-delta provider selected an uninstalled {} form for {} tokens",
-                execution_form.as_str(),
-                plan.token_count()
-            ));
-        }
-        if use_packed {
-            if packed_execution_form
-                .replace(execution_form)
-                .is_some_and(|previous| previous != execution_form)
-            {
-                return Err(
-                    "CUDA packed recurrent attention participants selected different execution forms"
-                        .to_owned(),
-                );
-            }
-        } else {
+        if !use_packed {
             let source = token_range.source_token_range();
             let packed = token_range.immediate_token_range();
             let input_region = compute_regions.len();
@@ -2358,9 +2353,7 @@ fn encode_attention(
             },
             host_control,
             host_token_seq_indices: Some(host_token_seq_indices),
-            execution_form: packed_execution_form.ok_or_else(|| {
-                "CUDA packed recurrent attention has no execution form".to_owned()
-            })?,
+            execution_form,
             batch_i32: checked_i32(participant_count_u64, "attention packed participant count")?,
             tokens: total_tokens,
             tokens_i32: checked_i32(total_tokens, "attention packed token count")?,
@@ -2608,7 +2601,12 @@ fn encode_attention(
             shared.input_norm.is_some(),
         )?
         // Quantize the QKVZ and output GEMM activations, then project B/A separately.
-        .checked_add(3 * u64::from(shape.mxfp8))
+        .checked_add(
+            u64::from(matches!(
+                launch.execution_form,
+                GatedDeltaExecutionForm::ChunkedScan(_)
+            )) + 3 * u64::from(shape.mxfp8),
+        )
         .ok_or("GDN dispatch count overflow")?
         .checked_add(
             q8act
@@ -3181,22 +3179,47 @@ fn enqueue_attention(
         launch.tokens_i32,
         cuda,
     )?;
-    launch_delta_with_candidates(
-        stream,
-        functions,
-        query,
-        key,
-        value,
-        g,
-        beta,
-        state_binding,
-        cu_seqlens,
-        core,
-        launch.batch_i32,
-        launch.tokens_i32,
-        cuda,
-        candidate_binding,
-    )?;
+    if let GatedDeltaExecutionForm::ChunkedScan(plan) = launch.execution_form {
+        functions
+            .chunked_scan
+            .as_ref()
+            .ok_or_else(|| {
+                CudaDeviceRuntimeError::contract("chunked GDN functions are unavailable")
+            })?
+            .launch(
+                stream,
+                query,
+                key,
+                value,
+                g,
+                beta,
+                state_binding,
+                cu_seqlens,
+                core,
+                qkvzba,
+                shape.qkvzba_features,
+                launch.batch_i32,
+                plan.token_count().min(launch.tokens),
+                cuda,
+            )?;
+    } else {
+        launch_delta_with_candidates(
+            stream,
+            functions,
+            query,
+            key,
+            value,
+            g,
+            beta,
+            state_binding,
+            cu_seqlens,
+            core,
+            launch.batch_i32,
+            launch.tokens_i32,
+            cuda,
+            candidate_binding,
+        )?;
+    }
     let projection_input = launch_gated_norm_epilogue(
         stream,
         functions,
