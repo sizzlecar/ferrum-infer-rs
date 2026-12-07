@@ -167,6 +167,7 @@ impl NativeLayout {
         let mut hash = Sha256::new();
         hash.update(include_bytes!("routed_nvfp4_materializer.rs"));
         hash.update(include_bytes!("mxfp8_materializer.rs"));
+        hash.update(include_bytes!("mxfp8_materializer/qkvzba.rs"));
         hash.update(self.id());
         let mut caps = BTreeSet::new();
         if self != Self::GatedDelta {
