@@ -102,23 +102,38 @@ extern "C" __global__ void gated_delta_chunk32_coefficients(
     tail[tid] = expf(b);
     gate_beta[tid] = betas[tid];
   }
-  for (int p = tid; p < C * C; p += blockDim.x) {
-    const int r = p / C, c = p % C;
-    float kk = 0.f, qk = 0.f, decay = 0.f;
+  // Each lane owns the same key column across its four output rows. Use
+  // independent dot accumulators to share the key load and preserve FMA order.
+  constexpr int RowGroups = 4;
+  constexpr int RowStep = C / RowGroups;
+  const int c = tid % C, r0 = tid / C;
+  float kk[RowGroups] = {}, qk[RowGroups] = {};
+  if (c < active && c <= r0 + (RowGroups - 1) * RowStep) {
+#pragma unroll 4
+    for (int d = 0; d < Width; ++d) {
+      const float key = ktile[c][d];
+#pragma unroll
+      for (int group = 0; group < RowGroups; ++group) {
+        const int r = r0 + group * RowStep;
+        if (r < active && c <= r) {
+          kk[group] = fmaf(ktile[r][d], key, kk[group]);
+          qk[group] = fmaf(qtile[r][d], key, qk[group]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int group = 0; group < RowGroups; ++group) {
+    const int r = r0 + group * RowStep;
+    float decay = 0.f;
     if (r < active && c <= r) {
       float log_pair = 0.f;
       for (int j = c + 1; j <= r; ++j)
         log_pair += gates[j];
       decay = expf(log_pair);
-#pragma unroll 4
-      for (int d = 0; d < Width; ++d) {
-        const float key = ktile[c][d];
-        kk = fmaf(ktile[r][d], key, kk);
-        qk = fmaf(qtile[r][d], key, qk);
-      }
     }
-    lower[r][c] = r > c ? betas[r] * decay * kk : 0.f;
-    projection[p] = query_scale * decay * qk;
+    lower[r][c] = r > c ? betas[r] * decay * kk[group] : 0.f;
+    projection[r * C + c] = query_scale * decay * qk[group];
   }
   __syncthreads();
   // Each column of the inverse is one independent forward triangular solve.
