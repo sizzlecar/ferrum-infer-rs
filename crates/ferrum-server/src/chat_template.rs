@@ -21,6 +21,7 @@ pub use ferrum_types::{ModelReasoningProtocol, ReasoningEffort, ReasoningEffortS
 pub struct ModelChatTemplate {
     native_qwen4: bool,
     pub supports_image_input: bool,
+    pub supports_video_input: bool,
     pub template: String,
     pub source: String,
     pub bos_token: Option<String>,
@@ -39,6 +40,7 @@ impl ModelChatTemplate {
         let mut model_template = Self {
             native_qwen4: false,
             supports_image_input: false,
+            supports_video_input: false,
             tool_call_protocol: tool_call_protocol_for_template(&template),
             output_protocol: ModelOutputProtocol::Text,
             template,
@@ -68,6 +70,7 @@ impl ModelChatTemplate {
             source,
             native_qwen4: true,
             supports_image_input: false,
+            supports_video_input: false,
             bos_token: None,
             eos_token: Some("<|im_end|>".into()),
             tool_call_protocol: ApiToolCallProtocol::FunctionParameterXml,
