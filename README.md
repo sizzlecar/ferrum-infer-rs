@@ -92,7 +92,7 @@ ferrum serve "$model" --backend cuda --served-model-name Qwen/Qwen4-35B-A3B \
 
 For a GB10 build with the optional GDN prefill package, both commands accept `--numerical-profile qwen4.modelopt-nvfp4.bf16.gdn-prefill-bf16`. This profile uses BF16 for the long-prompt GDN scan and retains FP32 recurrent state. The timings below use the default profile. [Build the optional GDN package](crates/ferrum-kernels/native/flashinfer-gdn-prefill/README.md)
 
-On Spark at C32, Ferrum build `c2f19dc07` completed 128/128 ShareGPT requests across two runs. vLLM completed 118/128 with valid output. Effective output throughput was 264.4 and 286.2 tokens/s for Ferrum and 258.8 and 284.7 for vLLM. Ferrum's P95 time per output token was 110.3 and 106.5 ms, versus 98.1 and 96.4 ms for vLLM. Streaming and end-to-end latency also remain above the acceptance thresholds. [Spark results and measurement method](docs/goal-qwen4-35b-a3b-spark.zh.md)
+On Spark at C32, Ferrum build `d5931a21c` completed 128/128 ShareGPT requests across two runs. vLLM completed 118/128 with valid output. Effective output throughput was 272.6 and 298.3 tokens/s for Ferrum and 258.8 and 284.7 for vLLM. Ferrum's P95 time per output token was 111.0 and 103.8 ms, versus 98.1 and 96.4 ms for vLLM. Streaming and end-to-end latency also remain above the acceptance thresholds. [Spark results and measurement method](docs/goal-qwen4-35b-a3b-spark.zh.md)
 
 ### Image Generation & Editing
 
