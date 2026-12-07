@@ -96,6 +96,7 @@ const CORE_PTX_KERNELS: &[&str] = &[
     "kernels/split_qkv_norm_rope_into_paged_cache_vllm.cu",
     "kernels/gated_delta_rule.cu",
     "kernels/gated_delta_chunk32.cu",
+    "kernels/qsa_paged_prefill_256.cu",
     "kernels/linear_attention.cu",
     "kernels/vnext_causal_attention.cu",
     gguf::KERNEL,
@@ -1594,7 +1595,7 @@ fn compile_core_ptx(out_dir: &Path, native_build_cache: Option<&CudaNativeBuildC
                 | "kernels/argmax_rows.cu"
                 | "kernels/vnext_bf16_silu.cu"
         );
-        let precise_transcendental = matches!(*kernel, "kernels/vnext_bf16_silu.cu" | "kernels/gated_delta_chunk32.cu");
+        let precise_transcendental = matches!(*kernel, "kernels/vnext_bf16_silu.cu" | "kernels/gated_delta_chunk32.cu" | "kernels/qsa_paged_prefill_256.cu");
         if precise_math || precise_transcendental {
             flags.retain(|flag| flag != "--use_fast_math");
         }
