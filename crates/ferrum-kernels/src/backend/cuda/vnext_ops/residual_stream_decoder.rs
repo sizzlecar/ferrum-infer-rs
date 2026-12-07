@@ -5,12 +5,12 @@ use ferrum_runtime::{
     last_token_masked_argmax_bf16_contract, ple_inject_bf16_contract,
     qsa_index_select_bf16_contract, qsa_indexed_bf16_contract, qsa_within_budget_bf16_contract,
     routed_shared_nvfp4_moe_bf16_contract, routed_shared_swiglu_moe_bf16_contract,
-    token_embedding_bf16_contract, HyperConnectionOp, GATED_DELTA_SIGMOID_BLOCK_BF16_CAPABILITY_ID,
-    LAST_TOKEN_DENSE_LINEAR_BF16_CAPABILITY_ID, LAST_TOKEN_MASKED_ARGMAX_BF16_CAPABILITY_ID,
-    PLE_INJECT_BF16_CAPABILITY_ID, QSA_INDEXED_BF16_CAPABILITY_ID,
-    QSA_INDEX_SELECT_BF16_CAPABILITY_ID, QSA_WITHIN_BUDGET_BF16_CAPABILITY_ID,
-    ROUTED_SHARED_NVFP4_MOE_BF16_CAPABILITY_ID, ROUTED_SHARED_SWIGLU_MOE_BF16_CAPABILITY_ID,
-    TOKEN_EMBEDDING_BF16_CAPABILITY_ID,
+    token_embedding_bf16_contract, HyperConnectionOp, QsaMropeOp,
+    GATED_DELTA_SIGMOID_BLOCK_BF16_CAPABILITY_ID, LAST_TOKEN_DENSE_LINEAR_BF16_CAPABILITY_ID,
+    LAST_TOKEN_MASKED_ARGMAX_BF16_CAPABILITY_ID, PLE_INJECT_BF16_CAPABILITY_ID,
+    QSA_INDEXED_BF16_CAPABILITY_ID, QSA_INDEX_SELECT_BF16_CAPABILITY_ID,
+    QSA_WITHIN_BUDGET_BF16_CAPABILITY_ID, ROUTED_SHARED_NVFP4_MOE_BF16_CAPABILITY_ID,
+    ROUTED_SHARED_SWIGLU_MOE_BF16_CAPABILITY_ID, TOKEN_EMBEDDING_BF16_CAPABILITY_ID,
 };
 
 pub(in crate::backend::cuda) fn capabilities() -> impl Iterator<Item = &'static str> {
@@ -22,6 +22,9 @@ pub(in crate::backend::cuda) fn capabilities() -> impl Iterator<Item = &'static 
         QSA_WITHIN_BUDGET_BF16_CAPABILITY_ID,
         QSA_INDEXED_BF16_CAPABILITY_ID,
         QSA_INDEX_SELECT_BF16_CAPABILITY_ID,
+        QsaMropeOp::WithinBudget.capability_id(),
+        QsaMropeOp::Indexed.capability_id(),
+        QsaMropeOp::SelectGroups.capability_id(),
         PLE_INJECT_BF16_CAPABILITY_ID,
         ROUTED_SHARED_SWIGLU_MOE_BF16_CAPABILITY_ID,
         ROUTED_SHARED_NVFP4_MOE_BF16_CAPABILITY_ID,
@@ -53,6 +56,9 @@ pub(super) fn install(
         qsa_within_budget_bf16_contract(),
         qsa_indexed_bf16_contract(),
         qsa_index_select_bf16_contract(),
+        QsaMropeOp::WithinBudget.contract(),
+        QsaMropeOp::Indexed.contract(),
+        QsaMropeOp::SelectGroups.contract(),
         ple_inject_bf16_contract(),
         routed_shared_swiglu_moe_bf16_contract(),
         routed_shared_nvfp4_moe_bf16_contract(),
@@ -77,13 +83,23 @@ pub(super) fn install(
     providers.push(Box::new(
         transformer::CudaGatedDeltaRecurrentAttentionProvider::new_sigmoid_block_bf16(runtime)?,
     ));
+    for indexed in [false, true] {
+        providers.push(Box::new(
+            transformer::CudaCausalPagedAttentionProvider::new_qsa_mrope_bf16(runtime, indexed)?,
+        ));
+    }
     providers.push(Box::new(
         transformer::CudaCausalPagedAttentionProvider::new_qsa_within_budget_bf16(runtime)?,
     ));
     providers.push(Box::new(
         transformer::CudaCausalPagedAttentionProvider::new_qsa_indexed_bf16(runtime)?,
     ));
-    providers.push(Box::new(transformer::qsa_index::Provider::new(runtime)?));
+    providers.push(Box::new(transformer::qsa_index::Provider::new(
+        runtime, false,
+    )?));
+    providers.push(Box::new(transformer::qsa_index::Provider::new(
+        runtime, true,
+    )?));
     providers.push(Box::new(transformer::ple_inject::Provider::new(runtime)?));
     providers.extend(transformer::hyper_connection::providers(runtime)?);
     providers.extend(transformer::routed_shared_bf16::providers(runtime)?);
