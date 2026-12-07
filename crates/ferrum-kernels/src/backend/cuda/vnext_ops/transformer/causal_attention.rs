@@ -3310,6 +3310,7 @@ struct CausalAttentionLaunch {
 #[derive(Debug, Clone, Copy)]
 struct PackedCausalAttentionLaunch {
     parallel_attention: bool,
+    group_mixed_qsa_decode: bool,
     shared_rotary: Option<RotarySource<usize>>,
     input_region: usize,
     output_region: usize,
@@ -3342,6 +3343,12 @@ impl PackedFallbackLaunch {
             binding_slot_bytes: self.binding_slot_bytes,
         }
     }
+}
+
+// Each one-token row retains its own control record and KV page table.
+fn adjacent_qsa_decode(a: &CausalAttentionLaunch, b: &CausalAttentionLaunch) -> bool {
+    a.path == CausalAttentionKernelPath::QsaDecode256
+        && b.path == CausalAttentionKernelPath::QsaDecode256
 }
 
 fn packed_fallback_launch(
@@ -3633,6 +3640,7 @@ fn encode_attention(
             };
             Some(PackedCausalAttentionLaunch {
                 parallel_attention: true,
+                group_mixed_qsa_decode: false,
                 shared_rotary,
                 input_region,
                 output_region,
@@ -4079,8 +4087,22 @@ fn encode_attention(
         .filter(|path| launches.iter().all(|launch| launch.path == *path))
         .map(CausalAttentionKernelPath::operation)
         .unwrap_or(COMPUTE_MIXED_OPERATION);
+    let adjacent_qsa_decodes = if semantics == CausalAttentionSemantics::QsaWithinBudgetMrope
+        && independent_sequence_kv
+        && packed.is_some_and(|p| p.shared_rotary.is_some())
+        && launches.len() <= u16::MAX as usize
+        && total_tokens > launches.len() as u64
+    {
+        launches
+            .windows(2)
+            .filter(|p| adjacent_qsa_decode(&p[0], &p[1]))
+            .count() as u64
+    } else {
+        0
+    };
     if let Some(packed) = &mut packed {
         packed.parallel_attention = !semantics.is_mrope() || independent_sequence_kv;
+        packed.group_mixed_qsa_decode = adjacent_qsa_decodes > 0;
     }
     let packed_enabled = packed.is_some();
     let batch_decode = if semantics.uses_sequence_local_attention() {
@@ -4148,12 +4170,17 @@ fn encode_attention(
             0
         }
     } else if semantics.uses_sequence_local_attention() {
-        sequence_local_dispatch_count(
+        let local = sequence_local_dispatch_count(
             launches.iter().map(|l| l.path),
             shape.output_gate,
             shape.post_attention_norm,
             packed_enabled,
-        )
+        );
+        if packed.is_some_and(|p| p.group_mixed_qsa_decode) {
+            local - adjacent_qsa_decodes * (2 + u64::from(shape.output_gate))
+        } else {
+            local
+        }
     } else {
         physical_dispatch_count(
             launches.iter().map(|launch| launch.path),
@@ -4301,6 +4328,7 @@ fn encode_attention(
                 .boolean(shape.int8_kv)
                 .u64(total_tokens)
                 .boolean(packed_enabled)
+                .boolean(packed.is_some_and(|p| p.group_mixed_qsa_decode))
                 .u64(
                     packed
                         .map(|launch| launch.input_region as u64)
@@ -4935,189 +4963,209 @@ fn enqueue_packed_attention(
         cuda,
     )?;
 
-    if let Some(batch_decode) = batch_decode {
-        batch_decode.enqueue(
-            stream,
-            functions,
-            launches,
-            binding.device_ptr(),
-            binding_layout,
-            cuda,
-            layout,
-            scratch_base,
-            regions[shared.query_norm].device_ptr(),
-            regions[shared.key_norm].device_ptr(),
-            logical.output_gate,
-        )?;
-    } else if let Some(batch) = explicit_decode {
-        batch.enqueue(
-            stream,
-            functions,
-            launches,
-            binding.device_ptr(),
-            cuda,
-            layout,
-            scratch_base,
-            regions[shared.query_norm].device_ptr(),
-            regions[shared.key_norm].device_ptr(),
-            regions,
-            logical.output_gate,
-        )?;
-    } else if let Some(packed_fallback) = packed_fallback_launch(launches, binding_layout)
-        .map_err(CudaDeviceRuntimeError::contract)?
-        .filter(|_| packed.parallel_attention)
-    {
-        let launch = launches[0];
-        let control = binding.device_ptr();
-        let page_table = control.checked_add(BINDING_CONTROL_BYTES).ok_or_else(|| {
-            CudaDeviceRuntimeError::contract("packed causal attention page-table pointer overflows")
-        })?;
-        if launch.rotary.is_some() && packed.shared_rotary.is_none() {
-            // Independent offset buffers are sliced for each participant. Q/K
-            // rotation remains local; the attention below still consumes one batch.
-            for &row in launches {
-                let local_control = scratch_pointer(binding.device_ptr(), row.binding_offset)?;
-                launch_prepare_with_rope(
-                    stream,
-                    &functions.prepare,
-                    scratch_pointer(scratch_base, row.packed_query_raw)?,
-                    scratch_pointer(scratch_base, row.packed_key_raw)?,
-                    scratch_pointer(scratch_base, row.packed_value_raw)?,
-                    regions[shared.query_norm].device_ptr(),
-                    regions[shared.key_norm].device_ptr(),
-                    scratch_pointer(scratch_base, row.packed_query)?,
-                    local_control,
-                    scratch_pointer(local_control, BINDING_CONTROL_BYTES)?,
-                    row,
-                    cuda,
-                    i32::from(row.path.uses_vllm_layout()),
-                    None,
-                    row.rotary.map(|r| r.pointers(regions)),
-                )?;
-            }
+    // Decode runs share preparation, attention and gating. Packed kernels read
+    // the absolute token row from each participant's binding control[4].
+    // Prompt rows keep their own kernel and rotary/cache ownership.
+    let mut remaining = launches;
+    while let Some(first) = remaining.first() {
+        let count = if !packed.group_mixed_qsa_decode {
+            remaining.len()
+        } else if first.path == CausalAttentionKernelPath::QsaDecode256 {
+            remaining
+                .iter()
+                .take_while(|row| row.path == first.path)
+                .count()
         } else {
-            launch_prepare_with_rope(
+            1
+        };
+        let (launches, tail) = remaining.split_at(count);
+        remaining = tail;
+        if let Some(batch_decode) = batch_decode {
+            batch_decode.enqueue(
                 stream,
-                &functions.prepare,
-                query_raw,
-                key_raw,
-                value_raw,
+                functions,
+                launches,
+                binding.device_ptr(),
+                binding_layout,
+                cuda,
+                layout,
+                scratch_base,
                 regions[shared.query_norm].device_ptr(),
                 regions[shared.key_norm].device_ptr(),
-                scratch_pointer(scratch_base, layout.query)?,
-                control,
-                page_table,
-                launch,
-                cuda,
-                i32::from(packed_fallback.path.uses_vllm_layout()),
-                Some(packed_fallback.prepare_geometry()),
-                packed.shared_rotary.map(|r| r.pointers(regions)),
+                logical.output_gate,
             )?;
-        }
-        if packed_fallback.path == CausalAttentionKernelPath::QsaDecode256 {
-            launch_qsa_decode_256(
+        } else if let Some(batch) = explicit_decode {
+            batch.enqueue(
                 stream,
                 functions,
-                scratch_pointer(scratch_base, layout.query)?,
-                control,
-                page_table,
-                context,
+                launches,
+                binding.device_ptr(),
                 cuda,
-                logical.qsa_decode_capacity(),
-                packed_fallback.participant_grid,
-                packed_fallback.binding_slot_bytes,
+                layout,
+                scratch_base,
+                regions[shared.query_norm].device_ptr(),
+                regions[shared.key_norm].device_ptr(),
+                regions,
+                logical.output_gate,
             )?;
-            if logical.output_gate {
-                launch_attention_gate(
-                    stream,
-                    &functions.attention_gate,
-                    context,
-                    query_raw,
-                    packed.tokens,
-                    cuda,
-                )?;
-            }
-        } else {
-            launch_fallback_attention(
-                stream,
-                functions,
-                scratch_pointer(scratch_base, layout.query)?,
-                query_raw,
-                control,
-                page_table,
-                context,
-                launch,
-                cuda,
-                i32::from(packed_fallback.path.uses_vllm_layout()),
-                Some(packed_fallback),
-            )?;
-            if logical.output_gate {
-                for launch in launches {
-                    launch_attention_gate(
-                        stream,
-                        &functions.attention_gate,
-                        scratch_pointer(scratch_base, launch.packed_context)?,
-                        scratch_pointer(scratch_base, launch.packed_query_raw)?,
-                        launch.tokens,
-                        cuda,
-                    )?;
-                }
-            }
-        }
-    } else {
-        for launch in launches {
+        } else if let Some(packed_fallback) = packed_fallback_launch(launches, binding_layout)
+            .map_err(CudaDeviceRuntimeError::contract)?
+            .filter(|_| packed.parallel_attention)
+        {
+            let launch = launches[0];
             let control = scratch_pointer(binding.device_ptr(), launch.binding_offset)?;
             let page_table = control.checked_add(BINDING_CONTROL_BYTES).ok_or_else(|| {
                 CudaDeviceRuntimeError::contract(
                     "packed causal attention page-table pointer overflows",
                 )
             })?;
-            let participant_query_raw = scratch_pointer(scratch_base, launch.packed_query_raw)?;
-            let participant_key_raw = scratch_pointer(scratch_base, launch.packed_key_raw)?;
-            let participant_value_raw = scratch_pointer(scratch_base, launch.packed_value_raw)?;
-            let participant_query = scratch_pointer(scratch_base, launch.packed_query)?;
-            let participant_context = scratch_pointer(scratch_base, launch.packed_context)?;
-
-            launch_prepare_with_rope(
-                stream,
-                &functions.prepare,
-                participant_query_raw,
-                participant_key_raw,
-                participant_value_raw,
-                regions[shared.query_norm].device_ptr(),
-                regions[shared.key_norm].device_ptr(),
-                participant_query,
-                control,
-                page_table,
-                *launch,
-                cuda,
-                i32::from(launch.path.uses_vllm_layout()),
-                None,
-                launch.rotary.map(|table| table.pointers(regions)),
-            )?;
-            launch_selected_attention(
-                stream,
-                functions,
-                participant_query,
-                participant_query_raw,
-                control,
-                page_table,
-                participant_context,
-                *launch,
-                cuda,
-                layout,
-                scratch_base,
-                regions,
-            )?;
-            if logical.output_gate {
-                launch_attention_gate(
+            if launch.rotary.is_some() && packed.shared_rotary.is_none() {
+                // Independent offset buffers are sliced for each participant. Q/K
+                // rotation remains local; the attention below still consumes one batch.
+                for &row in launches {
+                    let local_control = scratch_pointer(binding.device_ptr(), row.binding_offset)?;
+                    launch_prepare_with_rope(
+                        stream,
+                        &functions.prepare,
+                        scratch_pointer(scratch_base, row.packed_query_raw)?,
+                        scratch_pointer(scratch_base, row.packed_key_raw)?,
+                        scratch_pointer(scratch_base, row.packed_value_raw)?,
+                        regions[shared.query_norm].device_ptr(),
+                        regions[shared.key_norm].device_ptr(),
+                        scratch_pointer(scratch_base, row.packed_query)?,
+                        local_control,
+                        scratch_pointer(local_control, BINDING_CONTROL_BYTES)?,
+                        row,
+                        cuda,
+                        i32::from(row.path.uses_vllm_layout()),
+                        None,
+                        row.rotary.map(|r| r.pointers(regions)),
+                    )?;
+                }
+            } else {
+                launch_prepare_with_rope(
                     stream,
-                    &functions.attention_gate,
-                    participant_context,
-                    participant_query_raw,
-                    launch.tokens,
+                    &functions.prepare,
+                    query_raw,
+                    key_raw,
+                    value_raw,
+                    regions[shared.query_norm].device_ptr(),
+                    regions[shared.key_norm].device_ptr(),
+                    scratch_pointer(scratch_base, layout.query)?,
+                    control,
+                    page_table,
+                    launch,
                     cuda,
+                    i32::from(packed_fallback.path.uses_vllm_layout()),
+                    Some(packed_fallback.prepare_geometry()),
+                    packed.shared_rotary.map(|r| r.pointers(regions)),
                 )?;
+            }
+            if packed_fallback.path == CausalAttentionKernelPath::QsaDecode256 {
+                launch_qsa_decode_256(
+                    stream,
+                    functions,
+                    scratch_pointer(scratch_base, layout.query)?,
+                    control,
+                    page_table,
+                    context,
+                    cuda,
+                    logical.qsa_decode_capacity(),
+                    packed_fallback.participant_grid,
+                    packed_fallback.binding_slot_bytes,
+                )?;
+                if logical.output_gate {
+                    launch_attention_gate(
+                        stream,
+                        &functions.attention_gate,
+                        scratch_pointer(scratch_base, launch.packed_context)?,
+                        scratch_pointer(scratch_base, launch.packed_query_raw)?,
+                        packed_fallback.packed_token_grid,
+                        cuda,
+                    )?;
+                }
+            } else {
+                launch_fallback_attention(
+                    stream,
+                    functions,
+                    scratch_pointer(scratch_base, layout.query)?,
+                    query_raw,
+                    control,
+                    page_table,
+                    context,
+                    launch,
+                    cuda,
+                    i32::from(packed_fallback.path.uses_vllm_layout()),
+                    Some(packed_fallback),
+                )?;
+                if logical.output_gate {
+                    for launch in launches {
+                        launch_attention_gate(
+                            stream,
+                            &functions.attention_gate,
+                            scratch_pointer(scratch_base, launch.packed_context)?,
+                            scratch_pointer(scratch_base, launch.packed_query_raw)?,
+                            launch.tokens,
+                            cuda,
+                        )?;
+                    }
+                }
+            }
+        } else {
+            for launch in launches {
+                let control = scratch_pointer(binding.device_ptr(), launch.binding_offset)?;
+                let page_table = control.checked_add(BINDING_CONTROL_BYTES).ok_or_else(|| {
+                    CudaDeviceRuntimeError::contract(
+                        "packed causal attention page-table pointer overflows",
+                    )
+                })?;
+                let participant_query_raw = scratch_pointer(scratch_base, launch.packed_query_raw)?;
+                let participant_key_raw = scratch_pointer(scratch_base, launch.packed_key_raw)?;
+                let participant_value_raw = scratch_pointer(scratch_base, launch.packed_value_raw)?;
+                let participant_query = scratch_pointer(scratch_base, launch.packed_query)?;
+                let participant_context = scratch_pointer(scratch_base, launch.packed_context)?;
+
+                launch_prepare_with_rope(
+                    stream,
+                    &functions.prepare,
+                    participant_query_raw,
+                    participant_key_raw,
+                    participant_value_raw,
+                    regions[shared.query_norm].device_ptr(),
+                    regions[shared.key_norm].device_ptr(),
+                    participant_query,
+                    control,
+                    page_table,
+                    *launch,
+                    cuda,
+                    i32::from(launch.path.uses_vllm_layout()),
+                    None,
+                    launch.rotary.map(|table| table.pointers(regions)),
+                )?;
+                launch_selected_attention(
+                    stream,
+                    functions,
+                    participant_query,
+                    participant_query_raw,
+                    control,
+                    page_table,
+                    participant_context,
+                    *launch,
+                    cuda,
+                    layout,
+                    scratch_base,
+                    regions,
+                )?;
+                if logical.output_gate {
+                    launch_attention_gate(
+                        stream,
+                        &functions.attention_gate,
+                        participant_context,
+                        participant_query_raw,
+                        launch.tokens,
+                        cuda,
+                    )?;
+                }
             }
         }
     }
