@@ -1,6 +1,7 @@
 //! Host lookup for the sharded Qwen4 N-gram table. Shards retain their
 //! checkpoint mappings. Only the rows selected for the current step are read.
 use super::config::{invalid, Qwen4DecoderConfig};
+use crate::vnext::source::HostWeightRanges;
 use ferrum_execution::{TokenHistoryInput, TokenHistoryRows};
 use ferrum_quantization::SafetensorsArchive;
 use ferrum_runtime::{ElementType, ProgramValueId, RetainedHostMemoryRegion};
@@ -40,7 +41,7 @@ pub struct Qwen4PleEmbedding {
     rows_per_shard: usize,
     head_width: usize,
     format: RowFormat,
-    shards: Vec<RetainedHostMemoryRegion>,
+    shards: Vec<(String, RetainedHostMemoryRegion)>,
 }
 
 impl Qwen4PleEmbedding {
@@ -135,7 +136,10 @@ impl Qwen4PleEmbedding {
                     tensor.external_name()
                 )));
             }
-            shards.push(tensor.retained_host_memory().clone());
+            shards.push((
+                tensor.source_file().to_owned(),
+                tensor.retained_host_memory().clone(),
+            ));
         }
         Ok(Self {
             geometry: g,
@@ -218,7 +222,7 @@ impl Qwen4PleEmbedding {
     }
 
     fn read_row_le(&self, id: usize, output: &mut [u8]) {
-        let shard = self.shards[id / self.rows_per_shard].bytes();
+        let shard = self.shards[id / self.rows_per_shard].1.bytes();
         let start = (id % self.rows_per_shard) * self.head_width;
         match &self.format {
             RowFormat::Bf16 => output.copy_from_slice(&shard[start * 2..start * 2 + output.len()]),
@@ -240,10 +244,21 @@ pub fn load_token_history_inputs(
     archive: &SafetensorsArchive,
     config: &Qwen4DecoderConfig,
 ) -> Result<Vec<TokenHistoryInput>> {
+    bind_token_history_inputs(archive, config, &mut HostWeightRanges::default())
+}
+
+pub(super) fn bind_token_history_inputs(
+    archive: &SafetensorsArchive,
+    config: &Qwen4DecoderConfig,
+    retained: &mut HostWeightRanges,
+) -> Result<Vec<TokenHistoryInput>> {
     (0..config.layers().len())
         .filter(|&layer| config.has_ple(layer))
         .map(|layer| {
             let table = Qwen4PleEmbedding::load(archive, config, layer)?;
+            for (file, region) in &table.shards {
+                retained.insert(file, region);
+            }
             let id = ProgramValueId::new(format!("value.input.qwen4_ple.layer{layer}.rows"))
                 .map_err(invalid)?;
             TokenHistoryInput::new(

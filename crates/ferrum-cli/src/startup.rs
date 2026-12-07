@@ -135,10 +135,22 @@ pub(crate) fn memory_request(
                     && ferrum_kernels::cuda_device_is_integrated(*ordinal)
                         .map_err(FerrumError::device)?
                 {
-                    model.sources().advise_weight_fingerprints_unused();
-                    let updated = ferrum_kernels::backend::probe_device_memory(device)?;
+                    let retained = model.advise_unused_weight_fingerprints();
+                    let mut updated = ferrum_kernels::backend::probe_device_memory(device);
+                    let required = explicit_budget.max(model.estimated_device_weight_bytes()?);
+                    let reclaim_host_tables = retained
+                        && (updated
+                            .as_ref()
+                            .is_ok_and(|sample| sample.available_bytes < required)
+                            || matches!(&updated, Err(FerrumError::ResourceExhausted { .. })));
+                    if reclaim_host_tables {
+                        model.sources().advise_weight_fingerprints_unused();
+                        updated = ferrum_kernels::backend::probe_device_memory(device);
+                    }
+                    let updated = updated?;
                     tracing::info!(target: "ferrum.startup", before_bytes = memory.as_ref().ok().map(|sample| sample.available_bytes),
                         initial_probe_out_of_memory = memory.is_err(), after_bytes = updated.available_bytes, checked_bytes,
+                        host_table_pages_preserved = retained && !reclaim_host_tables,
                         "Resampled integrated CUDA availability after weight fingerprint cache advice");
                     Ok(updated)
                 } else {

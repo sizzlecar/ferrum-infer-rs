@@ -1,7 +1,7 @@
 //! Product registration for the text decoder and its frozen checkpoint inputs.
 use super::{
     config::{invalid, Source},
-    ple_embedding::load_token_history_inputs,
+    ple_embedding::bind_token_history_inputs,
     Qwen4DecoderConfig, Qwen4EdgeProgram, Qwen4MoeWeights, Qwen4WeightSource,
 };
 use crate::vnext::{
@@ -250,7 +250,8 @@ pub(crate) fn define_from_sources_with_context(
                 .checked_add(component.physical_bytes().map_err(invalid)?)
                 .ok_or_else(|| invalid("device weight byte count overflow"))
         })?;
-    let history = load_token_history_inputs(&archive, &cfg)?;
+    let mut host_weight_ranges = Default::default();
+    let history = bind_token_history_inputs(&archive, &cfg, &mut host_weight_ranges)?;
     let t = &cfg.text;
     let size = |n| usize::try_from(n).map_err(invalid);
     let descriptor = CausalLanguageModelDescriptor::new(
@@ -280,5 +281,5 @@ pub(crate) fn define_from_sources_with_context(
         descriptor,
         sources,
     )
-    .map(|model| model.with_token_history_inputs(history))
+    .map(|model| model.with_token_history_inputs(history, host_weight_ranges))
 }

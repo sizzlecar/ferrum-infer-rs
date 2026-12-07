@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,6 +14,47 @@ use ferrum_runtime::{
 };
 use ferrum_types::{FerrumError, Result};
 use sha2::{Digest, Sha256};
+
+/// Byte ranges that the running model reads directly from its checkpoint.
+#[derive(Debug, Default)]
+pub(super) struct HostWeightRanges(BTreeMap<String, Vec<Range<u64>>>);
+
+impl HostWeightRanges {
+    #[cfg(target_os = "linux")]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn insert(&mut self, file: &str, region: &ferrum_runtime::RetainedHostMemoryRegion) {
+        let start = region.offset_bytes() as u64;
+        self.0
+            .entry(file.to_owned())
+            .or_default()
+            .push(start..start + region.length_bytes() as u64);
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn unused(&self, file: &str, size: u64) -> Vec<Range<u64>> {
+        let mut live = self.0.get(file).cloned().unwrap_or_default();
+        live.sort_unstable_by_key(|range| range.start);
+        let mut unused = Vec::new();
+        let mut cursor = 0;
+        for range in live {
+            let start = range.start.min(size);
+            if cursor < start {
+                unused.push(cursor..start);
+            }
+            cursor = cursor.max(range.end).min(size);
+            if cursor == size {
+                break;
+            }
+        }
+        if cursor < size {
+            unused.push(cursor..size);
+        }
+        unused
+    }
+}
 
 /// Tokenizer input format declared by the Hugging Face tokenizer metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -423,6 +466,11 @@ impl ProductionModelSourceBundle {
     /// lease's weights. Mappings and dirty or pinned pages remain valid.
     #[cfg(target_os = "linux")]
     pub fn advise_weight_fingerprints_unused(&self) {
+        self.advise_unused_weight_ranges(&HostWeightRanges::default());
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn advise_unused_weight_ranges(&self, live: &HostWeightRanges) {
         use std::os::fd::AsRawFd;
         for payload in self.weight_payload_files() {
             let path = match &self.weights {
@@ -434,17 +482,26 @@ impl ProductionModelSourceBundle {
             };
             let result = (|| -> std::io::Result<()> {
                 let file = File::open(&path)?;
-                let length = i64::try_from(payload.size_bytes).map_err(std::io::Error::other)?;
-                // SAFETY: the fd is borrowed from a live file, offset is zero,
-                // and length is the size of this fingerprinted payload.
-                let status = unsafe {
-                    libc::posix_fadvise(file.as_raw_fd(), 0, length, libc::POSIX_FADV_DONTNEED)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::from_raw_os_error(status))
+                for range in live.unused(&payload.relative_path, payload.size_bytes) {
+                    let offset = i64::try_from(range.start).map_err(std::io::Error::other)?;
+                    let length =
+                        i64::try_from(range.end - range.start).map_err(std::io::Error::other)?;
+                    // Linux retains partial pages at both boundaries. Zero length
+                    // means through EOF, so only submit nonempty intervals.
+                    // SAFETY: file owns the descriptor for the entire call.
+                    let status = unsafe {
+                        libc::posix_fadvise(
+                            file.as_raw_fd(),
+                            offset,
+                            length,
+                            libc::POSIX_FADV_DONTNEED,
+                        )
+                    };
+                    if status != 0 {
+                        return Err(std::io::Error::from_raw_os_error(status));
+                    }
                 }
+                Ok(())
             })();
             if let Err(error) = result {
                 tracing::debug!(target: "ferrum.startup", path = %path.display(), %error, "Weight fingerprint cache advice unavailable");
@@ -892,6 +949,17 @@ mod single_file_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cache_advice_excludes_shared_and_overlapping_live_tensor_ranges() {
+        let ranges = super::HostWeightRanges(std::collections::BTreeMap::from([(
+            "mixed".to_owned(),
+            vec![95..100, 40..60, 12..44, 40..42],
+        )]));
+        assert_eq!(ranges.unused("mixed", 100), [0..12, 60..95]);
+        assert_eq!(ranges.unused("device", 100), [0..100]);
+        assert!(ranges.unused("empty", 0).is_empty());
+    }
+
     use super::*;
 
     fn original(kind: ModelSourceKind, location: &str) -> OriginalModelSource {
