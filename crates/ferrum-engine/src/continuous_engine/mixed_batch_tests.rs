@@ -106,6 +106,16 @@ async fn mixed_fixture_observed(
     execution: Option<ferrum_types::PrefillDecodeExecution>,
     observer: Option<Arc<dyn ExecutionAttemptObserver>>,
 ) -> MixedFixture {
+    mixed_fixture_with_prompt(behavior, final_prefill, execution, observer, 4).await
+}
+
+async fn mixed_fixture_with_prompt(
+    behavior: Option<MixedBehavior>,
+    final_prefill: bool,
+    execution: Option<ferrum_types::PrefillDecodeExecution>,
+    observer: Option<Arc<dyn ExecutionAttemptObserver>>,
+    prompt_tokens: usize,
+) -> MixedFixture {
     let executor = PlanRuntimeBatchDecodeTestExecutor::with_capacity_stage_transition(
         PlanRuntimeBatchDecodeBehavior::Exact,
         ExecutorExecutionCapacityStage::StepAdmission,
@@ -152,8 +162,13 @@ async fn mixed_fixture_observed(
     }
     assert_eq!(executor.mixed_calls.load(Ordering::Relaxed), 0);
     assert_eq!(executor.batch_decode_calls.load(Ordering::Relaxed), 0);
-    let prefill_id =
-        install_mixed_request(&engine, &scheduler, vec![TokenId::new(5); 4], false).await;
+    let prefill_id = install_mixed_request(
+        &engine,
+        &scheduler,
+        vec![TokenId::new(5); prompt_tokens],
+        false,
+    )
+    .await;
     let mut batch = scheduler
         .next_batch(ferrum_interfaces::BatchHint::simple(2))
         .await
@@ -164,7 +179,7 @@ async fn mixed_fixture_observed(
         .iter_mut()
         .find(|item| item.request.id == prefill_id)
         .unwrap();
-    scheduled.tokens_to_process = Some(if final_prefill { 4 } else { 2 });
+    scheduled.tokens_to_process = Some(if final_prefill { prompt_tokens } else { 2 });
     (engine, executor, batch, prefill_id, decode_id)
 }
 
@@ -304,6 +319,51 @@ async fn mixed_batch_default_split_does_not_invoke_mixed_executor() {
     assert_eq!(executor.batch_decode_calls.load(Ordering::Relaxed), 1);
 
     close_mixed_requests(&engine, &[&prefill_id, &decode_id]).await;
+}
+
+#[tokio::test]
+async fn single_short_prefill_mixes_a_complete_new_prompt_up_to_the_limit() {
+    for (tokens, final_prefill, combined) in
+        [(128, true, true), (129, true, false), (4, false, false)]
+    {
+        let (engine, executor, batch, prefill_id, decode_id) = mixed_fixture_with_prompt(
+            Some(MixedBehavior::Exact),
+            final_prefill,
+            Some(ferrum_types::PrefillDecodeExecution::SingleShortPrefill),
+            None,
+            tokens,
+        )
+        .await;
+        engine
+            .active_inner()
+            .unwrap()
+            .process_batch(&batch)
+            .await
+            .unwrap();
+        assert_eq!(
+            executor.mixed_calls.load(Ordering::Relaxed),
+            u64::from(combined)
+        );
+        assert_eq!(
+            executor.batch_decode_calls.load(Ordering::Relaxed),
+            u64::from(!combined)
+        );
+        assert_eq!(
+            executor
+                .token_frontier_for_request(&prefill_id)
+                .unwrap()
+                .consumed_tokens(),
+            if final_prefill { tokens } else { 2 }
+        );
+        assert_eq!(
+            executor
+                .token_frontier_for_request(&decode_id)
+                .unwrap()
+                .consumed_tokens(),
+            2
+        );
+        close_mixed_requests(&engine, &[&prefill_id, &decode_id]).await;
+    }
 }
 
 #[tokio::test]

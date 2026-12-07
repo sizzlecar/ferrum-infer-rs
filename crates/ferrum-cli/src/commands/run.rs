@@ -1000,7 +1000,7 @@ pub struct RunCommand {
     #[arg(long, value_name = "N")]
     pub max_num_batched_tokens: Option<usize>,
 
-    /// Native plan-runtime prefill/decode execution: split (default) or mixed.
+    /// Native plan-runtime prefill/decode execution policy (default: split).
     /// Applies only to native plan runtimes; legacy execution follows its existing policy.
     #[arg(long, value_enum)]
     pub prefill_decode_execution: Option<crate::commands::PrefillDecodeExecutionArg>,

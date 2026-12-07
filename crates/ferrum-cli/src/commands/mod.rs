@@ -18,6 +18,8 @@ pub const NUMERICAL_PROFILE_LONG_HELP: &str = concat!(
 pub enum PrefillDecodeExecutionArg {
     Split,
     Mixed,
+    /// Combine one complete new prompt of at most 128 tokens with active decodes.
+    SingleShortPrefill,
 }
 
 impl PrefillDecodeExecutionArg {
@@ -25,6 +27,9 @@ impl PrefillDecodeExecutionArg {
         match self {
             Self::Split => "split",
             Self::Mixed => "mixed",
+            Self::SingleShortPrefill => {
+                ferrum_types::PrefillDecodeExecution::SingleShortPrefill.as_runtime_value()
+            }
         }
     }
 }
@@ -602,6 +607,10 @@ mod tests {
             for (value, expected) in [
                 ("split", PrefillDecodeExecutionArg::Split),
                 ("mixed", PrefillDecodeExecutionArg::Mixed),
+                (
+                    "single-short-prefill",
+                    PrefillDecodeExecutionArg::SingleShortPrefill,
+                ),
             ] {
                 let parsed = TestCli::try_parse_from([
                     "ferrum",

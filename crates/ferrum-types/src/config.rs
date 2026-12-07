@@ -53,6 +53,8 @@ pub enum PrefillDecodeExecution {
     #[default]
     Split,
     Mixed,
+    /// Combine one complete new prompt of up to 128 scheduled tokens with active decodes.
+    SingleShortPrefill,
 }
 
 impl PrefillDecodeExecution {
@@ -60,6 +62,7 @@ impl PrefillDecodeExecution {
         match self {
             Self::Split => "split",
             Self::Mixed => "mixed",
+            Self::SingleShortPrefill => "single-short-prefill",
         }
     }
 
@@ -67,7 +70,10 @@ impl PrefillDecodeExecution {
         match raw.trim().to_ascii_lowercase().as_str() {
             "split" => Ok(Self::Split),
             "mixed" => Ok(Self::Mixed),
-            _ => Err(format!("expected split or mixed; got {raw:?}")),
+            "single-short-prefill" => Ok(Self::SingleShortPrefill),
+            _ => Err(format!(
+                "expected split, mixed, or single-short-prefill; got {raw:?}"
+            )),
         }
     }
 }
@@ -2645,7 +2651,11 @@ mod tests {
             restored.prefill_decode_execution,
             PrefillDecodeExecution::Split
         );
-        for policy in [PrefillDecodeExecution::Mixed, PrefillDecodeExecution::Split] {
+        for policy in [
+            PrefillDecodeExecution::Mixed,
+            PrefillDecodeExecution::Split,
+            PrefillDecodeExecution::SingleShortPrefill,
+        ] {
             config
                 .apply_runtime_config_snapshot(&RuntimeConfigSnapshot::from_env_vars([(
                     "FERRUM_PREFILL_DECODE_EXECUTION",
