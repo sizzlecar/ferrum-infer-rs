@@ -2007,6 +2007,20 @@ fn execution_context_identity(limit: Option<usize>) -> [u8; 9] {
     identity
 }
 
+// A single row extending its existing prefix uses the fixed-capacity, unmasked
+// QSA kernel. Its logical sequence length and page table are read from the
+// refreshed device binding, while the three-axis offsets live in packed row 0.
+fn single_mrope_decode(
+    path: CausalAttentionKernelPath,
+    source: std::ops::Range<u64>,
+    full_input: u64,
+) -> bool {
+    path == CausalAttentionKernelPath::QsaDecode256
+        && source.start > 0
+        && source.end == full_input
+        && source.end.checked_sub(source.start) == Some(1)
+}
+
 fn reusable_attention_topology(
     request: &ReusableExecutionTopologyRequest<'_>,
     attention_policy: AttentionExecutionPolicy,
@@ -2035,21 +2049,26 @@ fn reusable_attention_topology(
                 .binding_uses_packed_batch_coordinates(role, port)
                 .map_err(|e| e.to_string())
         };
-        if ranges.len() < 2
-            || !shared(ResolvedValueRole::Input, 0)?
+        if !shared(ResolvedValueRole::Input, 0)?
             || !shared(ResolvedValueRole::Output, 0)?
             || !shared(ResolvedValueRole::Input, semantics.input_count() - 1)?
         {
             return Ok(ReusableExecutionTopology::EagerBoundary);
         }
         for range in ranges {
-            if !CausalAttentionKernelPath::select(
+            let path = CausalAttentionKernelPath::select(
                 attention_policy,
                 shape,
                 range.immediate_tokens(),
                 range.source_token_range().end,
-            )?
-            .supports_packed_portable()
+            )?;
+            if !path.supports_packed_portable()
+                || (ranges.len() == 1
+                    && !single_mrope_decode(
+                        path,
+                        range.source_token_range(),
+                        range.full_input_tokens(),
+                    ))
             {
                 return Ok(ReusableExecutionTopology::EagerBoundary);
             }
@@ -4206,13 +4225,36 @@ fn encode_attention(
         upstream_work.2,
     )?;
     let q8_replay_bytes = q8act.as_ref().map(|plan| plan.replay_bytes()).transpose()?;
+    // Keep the original single-row prepare/attention launches. Unlike a local
+    // source-position slice, row zero of a packed offsets buffer stays put as
+    // the frontier advances. Seal its actual rotary ABI into the compute key.
+    let replay_rotary = match (semantics, launches.as_slice(), token_ranges) {
+        (CausalAttentionSemantics::QsaWithinBudgetMrope, [row], [range])
+            if has_compiled_program_slot
+                && input_packed
+                && output_packed
+                && single_mrope_decode(
+                    row.path,
+                    range.source_token_range(),
+                    range.full_input_tokens(),
+                )
+                && super::token_binding_is_packed(
+                    &invocation,
+                    ResolvedValueRole::Input,
+                    semantics.input_count() - 1,
+                )? =>
+        {
+            row.rotary
+        }
+        _ => packed.and_then(|p| p.shared_rotary),
+    };
     let replay_key = (!shape.int8_kv || has_compiled_program_slot)
         .then_some(())
         .filter(|_| {
             !semantics.uses_sequence_local_attention()
                 || (semantics == CausalAttentionSemantics::QsaWithinBudgetMrope
                     && independent_sequence_kv
-                    && packed.and_then(|p| p.shared_rotary).is_some()
+                    && matches!(replay_rotary, Some(RotarySource::ThreeAxis { .. }))
                     && launches.iter().all(|l| l.path.supports_packed_portable()))
         })
         .filter(|_| {
@@ -4300,7 +4342,7 @@ fn encode_attention(
                 offsets,
                 height,
                 width,
-            }) = packed.and_then(|p| p.shared_rotary)
+            }) = replay_rotary
             {
                 replay_key = replay_key
                     .bytes(b"packed_three_axis")

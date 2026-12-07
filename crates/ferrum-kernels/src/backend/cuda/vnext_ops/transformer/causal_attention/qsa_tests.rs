@@ -55,6 +55,15 @@ fn portable_qsa_batches_single_token_decode_at_the_qualified_head_width() {
     assert_eq!(path(1, 2048), CausalAttentionKernelPath::QsaDecode256);
     assert_ne!(path(1, 2049), CausalAttentionKernelPath::QsaDecode256);
     assert_ne!(path(2, 137), CausalAttentionKernelPath::QsaDecode256);
+    // A changing logical frontier uses the same captured address and decode
+    // envelope. Single-token prompt initialization and partial chunks stay eager.
+    for end in [15, 17, 2048] {
+        assert!(single_mrope_decode(path(1, end), end - 1..end, end));
+    }
+    assert!(!single_mrope_decode(path(1, 1), 0..1, 1));
+    assert!(!single_mrope_decode(path(1, 17), 16..17, 40));
+    assert!(!single_mrope_decode(path(2, 17), 15..17, 17));
+    assert!(!single_mrope_decode(path(1, 2049), 2048..2049, 2049));
     let captured_path = path(1, 15);
     let topology = CausalAttentionReplayTopology::new(shape, captured_path, 15).unwrap();
     assert!(topology.is_partition_stable());
