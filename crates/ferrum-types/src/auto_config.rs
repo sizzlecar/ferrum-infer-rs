@@ -1967,7 +1967,10 @@ impl FerrumConfigBuilder {
         {
             return Err(AutoConfigError::UnsupportedCombination {
                 selection: "attention_execution_policy".to_owned(),
-                reason: "native-adaptive attention requires FP16 KV storage; use auto or portable with the requested dtype".to_owned(),
+                reason: format!(
+                    "native-adaptive attention requires FP16 KV storage. Use auto or portable for {} KV",
+                    kv_dtype.as_str().to_ascii_uppercase()
+                ),
             });
         }
         let native_adaptive_supported = self.is_cuda_backend()
