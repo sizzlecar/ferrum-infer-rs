@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 /// by the number of output tokens following the first token.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LastVisibleTpot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ms: Option<RepeatPercentiles>,
     pub samples: usize,
     pub one_token_requests: u32,
