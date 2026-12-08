@@ -145,8 +145,8 @@ pub(crate) fn test_only_backing_window_coverage<R: DeviceRuntime>(
             let translated = views[0].translate(offset, length);
             assert_eq!(checked.is_ok(), translated.is_ok());
             checked.map(|()| {
-                translated
-                    .unwrap()
+                let translated = translated.unwrap();
+                let regions: Vec<_> = translated
                     .iter()
                     .map(|region| {
                         (
@@ -155,7 +155,13 @@ pub(crate) fn test_only_backing_window_coverage<R: DeviceRuntime>(
                             region.length_bytes(),
                         )
                     })
-                    .collect()
+                    .collect();
+                let single = translated.into_single_physical_range();
+                match regions.as_slice() {
+                    [(_, start, bytes)] => assert_eq!(single.unwrap().1, *start..start + bytes),
+                    _ => assert!(single.is_err()),
+                }
+                regions
             })
         })
         .collect())

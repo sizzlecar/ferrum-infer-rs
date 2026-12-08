@@ -515,8 +515,13 @@ extern "C" __global__ void vnext_gated_delta_candidate_conv_states_f16(
       : original[channel * state_width + state_width + source];
 }
 
+static __device__ __forceinline__ float ferrum_round_bf16(float value) {
+  return __bfloat162float(__float2bfloat16_rn(value));
+}
+
 template <typename InputT, typename ParamT, typename StateT = float,
-          typename ZT = float, bool NegativeRate = false, bool ImplicitSingleToken = false>
+          typename ZT = float, bool NegativeRate = false, bool ImplicitSingleToken = false,
+          bool RoundBf16 = false>
 static __device__ void linear_attention_prepare_varlen_packed_qkvz_ba_impl(
     const InputT* __restrict__ mixed_qkvz_raw,
     const InputT* __restrict__ ba_raw,
@@ -589,7 +594,9 @@ static __device__ void linear_attention_prepare_varlen_packed_qkvz_ba_impl(
              ferrum_load_value(conv_weight,
                                channel * conv_kernel + kernel_idx);
     }
-    const float conv = ferrum_silu(acc);
+    const float conv = RoundBf16
+        ? ferrum_round_bf16(ferrum_silu(ferrum_round_bf16(acc)))
+        : ferrum_silu(acc);
     if (channel < qk_total) {
       query[token * qk_total + channel] = conv;
     } else if (channel < 2 * qk_total) {
@@ -618,7 +625,7 @@ static __device__ void linear_attention_prepare_varlen_packed_qkvz_ba_impl(
     const float decay_parameter = ferrum_load_value(a_log, head);
     const float rate = NegativeRate ? decay_parameter : -expf(decay_parameter);
     g[idx] = rate * ferrum_softplus(a);
-    beta[idx] = ferrum_sigmoid(b_raw);
+    beta[idx] = RoundBf16 ? ferrum_round_bf16(ferrum_sigmoid(b_raw)) : ferrum_sigmoid(b_raw);
   }
 
   if (idx < state_total) {
@@ -2046,6 +2053,42 @@ linear_attention_prepare_varlen_packed_qkvzba_bf16_params_f32_state_bf16_z_bf16_
 }
 
 extern "C" __global__ void
+gated_delta_block_prepare_bf16(
+    const __nv_bfloat16* __restrict__ mixed_qkvzba_raw,
+    const __nv_bfloat16* __restrict__ conv_weight,
+    const unsigned long long* __restrict__ state_bindings,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    const unsigned int* __restrict__ cu_seqlens,
+    const unsigned int* __restrict__ token_seq_indices,
+    float* __restrict__ query,
+    float* __restrict__ key,
+    float* __restrict__ value,
+    __nv_bfloat16* __restrict__ z,
+    float* __restrict__ g,
+    float* __restrict__ beta,
+    __nv_bfloat16* __restrict__ final_conv_states,
+    const int batch,
+    const int total_tokens,
+    const int key_heads,
+    const int value_heads,
+    const int key_dim,
+    const int value_dim,
+    const int conv_kernel) {
+  const int qk_total = key_heads * key_dim;
+  const int value_total = value_heads * value_dim;
+  const int qkvz_width = 2 * qk_total + 2 * value_total;
+  const int qkvzba_width = qkvz_width + 2 * value_heads;
+  const __nv_bfloat16* ba_raw = mixed_qkvzba_raw + qkvz_width;
+  linear_attention_prepare_varlen_packed_qkvz_ba_impl<
+      __nv_bfloat16, float, __nv_bfloat16, __nv_bfloat16, false, false, true>(
+      mixed_qkvzba_raw, ba_raw, conv_weight, nullptr, state_bindings, a_log,
+      dt_bias, cu_seqlens, token_seq_indices, query, key, value, z, g, beta,
+      final_conv_states, batch, total_tokens, key_heads, value_heads, key_dim,
+      value_dim, conv_kernel, qkvzba_width, qkvzba_width);
+}
+
+extern "C" __global__ void
 vnext_linear_attention_prepare_negative_rate_bf16_indirect(
     const __nv_bfloat16* __restrict__ mixed_qkvzba_raw,
     const __nv_bfloat16* __restrict__ conv_weight,
@@ -2092,8 +2135,9 @@ extern "C" __global__ void gated_rms_norm_bf16_z_f32_weight(
   gated_rms_norm_impl<__nv_bfloat16, float>(core, z, weight, out, rows, dim, eps);
 }
 
-extern "C" __global__ void gated_rms_norm_bf16_z_f32_weight_to_bf16(
-    const float* __restrict__ core,
+template <bool SigmoidGate, typename Core>
+static __device__ void gated_rms_to_bf16_impl(
+    const Core* __restrict__ core,
     const __nv_bfloat16* __restrict__ z,
     const float* __restrict__ weight,
     __nv_bfloat16* __restrict__ out,
@@ -2106,7 +2150,8 @@ extern "C" __global__ void gated_rms_norm_bf16_z_f32_weight_to_bf16(
 
   float sum_sq = 0.0f;
   for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-    const float x = core[base + d];
+    const float value = ferrum_load_value(core, base + d);
+    const float x = SigmoidGate ? ferrum_round_bf16(value) : value;
     sum_sq += x * x;
   }
 
@@ -2121,10 +2166,38 @@ extern "C" __global__ void gated_rms_norm_bf16_z_f32_weight_to_bf16(
   }
   const float inv = rsqrtf(shared[0] / static_cast<float>(dim) + eps);
   for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-    const float value = core[base + d] * inv * ferrum_load_value(weight, d) *
-                        ferrum_silu(ferrum_load_value(z, base + d));
-    out[base + d] = __float2bfloat16_rn(value);
+    const float gate = ferrum_load_value(z, base + d);
+    const float x = ferrum_load_value(core, base + d);
+    if (SigmoidGate) {
+      const float normalized = ferrum_round_bf16(ferrum_round_bf16(x) * inv);
+      const float scaled = ferrum_round_bf16(normalized * weight[d]);
+      out[base + d] = __float2bfloat16_rn(scaled * ferrum_sigmoid(gate));
+    } else {
+      out[base + d] = __float2bfloat16_rn(x * inv * weight[d] * ferrum_silu(gate));
+    }
   }
+}
+
+extern "C" __global__ void gated_rms_norm_bf16_z_f32_weight_to_bf16(
+    const float* __restrict__ core,
+    const __nv_bfloat16* __restrict__ z,
+    const float* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out,
+    const int rows,
+    const int dim,
+    const float eps) {
+  gated_rms_to_bf16_impl<false>(core, z, weight, out, rows, dim, eps);
+}
+
+extern "C" __global__ void gated_rms_norm_sigmoid_bf16(
+    const float* __restrict__ core,
+    const __nv_bfloat16* __restrict__ z,
+    const float* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out,
+    const int rows,
+    const int dim,
+    const float eps) {
+  gated_rms_to_bf16_impl<true>(core, z, weight, out, rows, dim, eps);
 }
 
 extern "C" __global__ void f32_to_activation_bf16(
@@ -2133,4 +2206,102 @@ extern "C" __global__ void f32_to_activation_bf16(
     const int elements) {
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index < elements) output[index] = __float2bfloat16_rn(input[index]);
+}
+
+// Inputs and state staging shared by both BF16 prefill pack variants.
+// State is value-major with the key dimension contiguous.
+static __device__ __forceinline__ void gated_delta_pack_value_state(
+    size_t i, const float* v, const float* log_gate,
+    const unsigned long long* state_bindings, __nv_bfloat16* packed_v,
+    float* alpha, float* initial, int rows, int sequences,
+    const unsigned int* bounds, unsigned int* local_bounds, int first_row) {
+  if (i < (size_t)rows * 4096) packed_v[i] = __float2bfloat16_rn(v[i]);
+  if (i < (size_t)rows * 32) alpha[i] = expf(log_gate[i]);
+  if (i <= (size_t)sequences) local_bounds[i] = bounds[i] - first_row;
+  constexpr size_t state_size = 32 * 128 * 128;
+  if (i < (size_t)sequences * state_size) {
+    const float* state = reinterpret_cast<const float*>(state_bindings[2 * (i / state_size) + 1]);
+    initial[i] = state[i % state_size];
+  }
+}
+
+extern "C" __global__ void gated_delta_pack_bf16_prefill(
+    const float* q, const float* k, const float* v, const float* log_gate,
+    const unsigned long long* state_bindings, __nv_bfloat16* qkv,
+    float* alpha, float* initial, int rows, int sequences,
+    const unsigned int* bounds, unsigned int* local_bounds, int first_row) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t keys = (size_t)rows * 2048;
+  if (i < keys) {
+    qkv[i] = __float2bfloat16_rn(q[i]);
+    qkv[keys + i] = __float2bfloat16_rn(k[i]);
+  }
+  gated_delta_pack_value_state(i, v, log_gate, state_bindings, qkv + 2 * keys,
+                               alpha, initial, rows, sequences, bounds, local_bounds, first_row);
+}
+
+// Each block handles one 128-wide Q/K pair. The reduction follows the same
+// 64,32,...,1 FP32 addition order as linear_attention_qk_l2norm_f32.
+extern "C" __global__ void gated_delta_norm_pack_bf16_prefill(
+    const float* q, const float* k, const float* v, const float* log_gate,
+    const unsigned long long* state_bindings, __nv_bfloat16* qkv,
+    float* alpha, float* initial, int rows, int sequences,
+    const unsigned int* bounds, unsigned int* local_bounds, int first_row, float eps) {
+  constexpr int width = 128;
+  const int lane = threadIdx.x;
+  const size_t index = (size_t)blockIdx.x * width + lane;
+  const float query = q[index], key = k[index];
+  __shared__ float2 sums[width];
+  sums[lane] = make_float2(query * query, key * key);
+  __syncthreads();
+  if (lane < 64) {
+    sums[lane].x += sums[lane + 64].x;
+    sums[lane].y += sums[lane + 64].y;
+  }
+  __syncthreads();
+  if (lane < 32) {
+    float qs = sums[lane].x + sums[lane + 32].x;
+    float ks = sums[lane].y + sums[lane + 32].y;
+    for (int stride = 16; stride > 0; stride >>= 1) {
+      qs += __shfl_down_sync(0xffffffffu, qs, stride);
+      ks += __shfl_down_sync(0xffffffffu, ks, stride);
+    }
+    if (lane == 0) sums[0] = make_float2(rsqrtf(qs + eps), rsqrtf(ks + eps));
+  }
+  __syncthreads();
+  const size_t keys = (size_t)rows * 2048;
+  qkv[index] = __float2bfloat16_rn(query * sums[0].x);
+  qkv[keys + index] = __float2bfloat16_rn(key * sums[0].y);
+  const size_t first_value = (size_t)blockIdx.x * 2 * width + lane;
+  for (int offset = 0; offset < 2 * width; offset += width) {
+    gated_delta_pack_value_state(first_value + offset, v, log_gate, state_bindings, qkv + 2 * keys,
+                                 alpha, initial, rows, sequences, bounds, local_bounds, first_row);
+  }
+}
+
+extern "C" __global__ void gated_delta_unpack_bf16_prefill(
+    const __nv_bfloat16* values, const float* state,
+    const unsigned long long* state_bindings, float* out, int rows, int sequences) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < (size_t)rows * 4096) out[i] = __bfloat162float(values[i]);
+  constexpr size_t state_size = 32 * 128 * 128;
+  if (i < (size_t)sequences * state_size) {
+    float* destination = reinterpret_cast<float*>(state_bindings[2 * (i / state_size) + 1]);
+    destination[i % state_size] = state[i];
+  }
+}
+
+// Each CTA normalizes one 128-wide value head. Its lanes also commit the
+// corresponding linear portion of the final states to the bound sequences.
+extern "C" __global__ void gated_delta_finish_sigmoid_bf16_prefill(
+    const __nv_bfloat16* values, const float* state,
+    const unsigned long long* state_bindings, const __nv_bfloat16* z,
+    const float* weight, __nv_bfloat16* out, int rows, int sequences, float eps) {
+  gated_rms_to_bf16_impl<true>(values, z, weight, out, rows * 32, 128, eps);
+  constexpr size_t state_size = 32 * 128 * 128;
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < (size_t)sequences * state_size) {
+    float* destination = reinterpret_cast<float*>(state_bindings[2 * (i / state_size) + 1]);
+    destination[i % state_size] = state[i];
+  }
 }

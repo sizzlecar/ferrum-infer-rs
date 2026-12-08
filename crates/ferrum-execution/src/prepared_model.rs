@@ -119,6 +119,7 @@ impl CausalExecutionFacts {
 #[derive(Clone, Copy)]
 pub struct PreparedExecutionInput<'a> {
     family: &'a PreparedModelFamily,
+    history_inputs: &'a [crate::TokenHistoryInput],
     weights: &'a dyn WeightComponentSource,
     facts: CausalExecutionFacts,
     original_sources: &'a OriginalModelSources,
@@ -154,11 +155,20 @@ impl<'a> PreparedExecutionInput<'a> {
         }
         Ok(Self {
             family,
+            history_inputs: &[],
             weights,
             facts,
             original_sources,
             resolved_sources,
         })
+    }
+
+    pub fn with_token_history_inputs(mut self, inputs: &'a [crate::TokenHistoryInput]) -> Self {
+        self.history_inputs = inputs;
+        self
+    }
+    pub fn token_history_inputs(&self) -> &'a [crate::TokenHistoryInput] {
+        self.history_inputs
     }
 
     pub const fn family(&self) -> &'a PreparedModelFamily {

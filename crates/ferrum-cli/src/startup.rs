@@ -109,10 +109,59 @@ pub(crate) fn memory_request(
     authority: ExecutionPlanningModel,
     utilization: f32,
     requested: &RuntimeConfigSnapshot,
+    registered: Option<&ferrum_models::vnext::DefinedProductionModel>,
 ) -> Result<Option<StartupMemoryRequest>> {
     if authority == ExecutionPlanningModel::CompiledPlan {
-        let memory = ferrum_kernels::backend::probe_device_memory(device)?;
-        return StartupMemoryRequest::from_snapshot(memory, utilization, requested)
+        let memory = ferrum_kernels::backend::probe_device_memory(device);
+        #[cfg(all(target_os = "linux", feature = "cuda"))]
+        let memory = match (device, registered) {
+            (ferrum_types::Device::CUDA(ordinal), Some(model)) => {
+                // A sequential weight fingerprint can fill Linux's clean page
+                // cache on an integrated GPU. The driver counts those pages as
+                // occupied even when Linux reports them as reclaimable.
+                let explicit_budget = crate::runtime_env::runtime_snapshot_value(
+                    requested,
+                    "FERRUM_RUNTIME_MEMORY_BUDGET_BYTES",
+                )
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .unwrap_or(0);
+                let checked_bytes = model.sources().weight_payload_bytes()?;
+                let pressure = match &memory {
+                    Ok(sample) => sample.available_bytes < checked_bytes.max(explicit_budget),
+                    Err(FerrumError::ResourceExhausted { .. }) => true,
+                    Err(_) => false,
+                };
+                if pressure
+                    && ferrum_kernels::cuda_device_is_integrated(*ordinal)
+                        .map_err(FerrumError::device)?
+                {
+                    let retained = model.advise_unused_weight_fingerprints();
+                    let mut updated = ferrum_kernels::backend::probe_device_memory(device);
+                    let required = explicit_budget.max(model.estimated_device_weight_bytes()?);
+                    let reclaim_host_tables = retained
+                        && (updated
+                            .as_ref()
+                            .is_ok_and(|sample| sample.available_bytes < required)
+                            || matches!(&updated, Err(FerrumError::ResourceExhausted { .. })));
+                    if reclaim_host_tables {
+                        model.sources().advise_weight_fingerprints_unused();
+                        updated = ferrum_kernels::backend::probe_device_memory(device);
+                    }
+                    let updated = updated?;
+                    tracing::info!(target: "ferrum.startup", before_bytes = memory.as_ref().ok().map(|sample| sample.available_bytes),
+                        initial_probe_out_of_memory = memory.is_err(), after_bytes = updated.available_bytes, checked_bytes,
+                        host_table_pages_preserved = retained && !reclaim_host_tables,
+                        "Resampled integrated CUDA availability after weight fingerprint cache advice");
+                    Ok(updated)
+                } else {
+                    memory
+                }
+            }
+            _ => memory,
+        };
+        #[cfg(not(all(target_os = "linux", feature = "cuda")))]
+        let _ = registered;
+        return StartupMemoryRequest::from_snapshot(memory?, utilization, requested)
             .map(Some)
             .map_err(FerrumError::config);
     }
@@ -728,6 +777,7 @@ mod tests {
             ExecutionPlanningModel::ExecutorManaged,
             0.9,
             &RuntimeConfigSnapshot::default(),
+            None,
         )
         .unwrap()
         .is_none());

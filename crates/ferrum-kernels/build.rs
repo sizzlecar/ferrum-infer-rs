@@ -52,12 +52,19 @@ const CORE_PTX_KERNELS: &[&str] = &[
     "kernels/fused_add_rms_norm.cu",
     "kernels/fused_silu_mul.cu",
     "kernels/dense_small_m_f16.cu",
+    "kernels/dense_gemv_bf16.cu",
     "kernels/vnext_bf16_silu.cu",
     "kernels/rms_norm.cu",
     "kernels/sandwich_norm.cu",
     "kernels/rope.cu",
     "kernels/decode_attention.cu",
     "kernels/residual_add.cu",
+    "kernels/hyper_connection.cu",
+    "kernels/routed_shared_bf16.cu",
+    "kernels/routed_grouped_nvfp4.cu",
+    "kernels/ple_inject.cu",
+    "kernels/qsa_index.cu",
+    "kernels/mxfp8_round.cu",
     "kernels/scaled_add_inplace.cu",
     "kernels/flash_decode_attention.cu",
     "kernels/paged_decode_attention.cu",
@@ -88,6 +95,8 @@ const CORE_PTX_KERNELS: &[&str] = &[
     "kernels/argmax_rows.cu",
     "kernels/split_qkv_norm_rope_into_paged_cache_vllm.cu",
     "kernels/gated_delta_rule.cu",
+    "kernels/gated_delta_chunk32.cu",
+    "kernels/qsa_paged_prefill_256.cu",
     "kernels/linear_attention.cu",
     "kernels/vnext_causal_attention.cu",
     gguf::KERNEL,
@@ -99,8 +108,12 @@ const CORE_PTX_KERNELS: &[&str] = &[
 
 const CORE_PTX_HEADERS: &[&str] = &[
     "kernels/common.cuh",
+    "kernels/gated_delta_decode128.cuh",
     "kernels/vnext_causal_attention_impl.cuh",
     "kernels/paged_varlen_attention_vllm_impl.cuh",
+    "kernels/paged_decode_bf16_256.cuh",
+    "kernels/qsa_indexed_bf16_256.cuh",
+    "kernels/routed_grouped_nvfp4_16.cuh",
     "kernels/vnext_comfy_convrot.cuh",
     "kernels/vnext_comfy_convrot_rows.cuh",
     "kernels/vnext_comfy_convrot_embedding.cuh",
@@ -718,11 +731,17 @@ fn link_native_operator_artifact_set() -> Option<ResolvedCudaNativeBuildCoverage
     }) {
         required_build_units.push(CudaNativeBuildUnit::FlashinferXqa);
     }
+    if resolved_set.artifacts.iter().any(|artifact| artifact.resolved.manifest.operator == CudaNativeBuildUnit::FlashinferGdnPrefill.artifact_operator()) {
+        required_build_units.push(CudaNativeBuildUnit::FlashinferGdnPrefill);
+    }
     let build_coverage =
         match ResolvedCudaNativeBuildCoverage::resolve(&resolved_set, required_build_units) {
             Ok(coverage) => coverage,
             Err(error) => reject_incomplete_native_artifact_set(&lock_path, &error),
         };
+    if build_coverage.contains(CudaNativeBuildUnit::FlashinferGdnPrefill) {
+        println!("cargo:rustc-cfg=ferrum_native_flashinfer_gdn");
+    }
     if build_coverage.contains(CudaNativeBuildUnit::FlashinferXqa) {
         println!("cargo:rustc-cfg=ferrum_native_flashinfer_xqa");
     }
@@ -893,6 +912,7 @@ fn emit_native_artifact_build_unit(unit: CudaNativeBuildUnit) {
         CudaNativeBuildUnit::CutlassFusedF32Attention => "cutlass_fused_f32_attention",
         CudaNativeBuildUnit::CutlassInt8FusedOutput => "cutlass_int8_fused_output",
         CudaNativeBuildUnit::FlashinferXqa => "flashinfer_xqa",
+        CudaNativeBuildUnit::FlashinferGdnPrefill => "flashinfer_gdn_prefill",
         CudaNativeBuildUnit::Marlin => "marlin",
         CudaNativeBuildUnit::VllmMarlin => "vllm_marlin",
         CudaNativeBuildUnit::VllmMoeMarlin => "vllm_moe_marlin",
@@ -1315,6 +1335,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(ferrum_native_mmvq_pdl)");
     println!("cargo:rustc-check-cfg=cfg(ferrum_native_int8_output_bias)");
     println!("cargo:rustc-check-cfg=cfg(ferrum_native_flashinfer_xqa)");
+    println!("cargo:rustc-check-cfg=cfg(ferrum_native_flashinfer_gdn)");
     initialize_cuda_build_summary_receipt();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support/host.rs");
@@ -1560,19 +1581,36 @@ fn compile_core_ptx(out_dir: &Path, native_build_cache: Option<&CudaNativeBuildC
     for kernel in CORE_PTX_KERNELS {
         let start = Instant::now();
         let mut flags = flags.clone();
+        let native_nvfp4 = *kernel == "kernels/routed_grouped_nvfp4.cu"
+            && matches!(compute_cap.as_str(), "120" | "121");
+        let arch = if native_nvfp4 {
+            println!("cargo:rustc-env=FERRUM_ROUTED_NVFP4_COMPUTE_CAP={compute_cap}");
+            flags.push("-DFERRUM_HAS_NVFP4_MMA".into());
+            flags.push(format!("--gpu-architecture=sm_{compute_cap}a"));
+            format!("sm_{compute_cap}a")
+        } else {
+            format!("sm_{compute_cap}")
+        };
         // Exact dequantization, residual sums and token selection must retain
         // IEEE subnormals and division rounding. Include this policy in both
         // the cache identity and the actual compiler invocation.
         let precise_math = matches!(
             *kernel,
             gguf::KERNEL
+                | "kernels/dense_gemv_bf16.cu"
                 | "kernels/residual_add.cu"
+                | "kernels/hyper_connection.cu"
+                | "kernels/routed_shared_bf16.cu"
+                | "kernels/routed_grouped_nvfp4.cu"
+                | "kernels/ple_inject.cu" | "kernels/qsa_index.cu" | "kernels/mxfp8_round.cu"
                 | "kernels/argmax_rows.cu"
                 | "kernels/vnext_bf16_silu.cu"
         );
-        let precise_transcendental = *kernel == "kernels/vnext_bf16_silu.cu";
-        if precise_math {
+        let precise_transcendental = matches!(*kernel, "kernels/vnext_bf16_silu.cu" | "kernels/gated_delta_chunk32.cu" | "kernels/qsa_paged_prefill_256.cu");
+        if precise_math || precise_transcendental {
             flags.retain(|flag| flag != "--use_fast_math");
+        }
+        if precise_math {
             flags.push("--fmad=false".into());
         }
         if precise_transcendental {
@@ -1654,7 +1692,7 @@ fn compile_core_ptx(out_dir: &Path, native_build_cache: Option<&CudaNativeBuildC
                 );
                 let mut command = std::process::Command::new(&nvcc);
                 command
-                    .arg(format!("--gpu-architecture=sm_{compute_cap}"))
+                    .arg(format!("--gpu-architecture={arch}"))
                     .arg("--ptx")
                     .args(["--default-stream", "per-thread"])
                     .args([
@@ -1665,9 +1703,12 @@ fn compile_core_ptx(out_dir: &Path, native_build_cache: Option<&CudaNativeBuildC
                     .arg("--expt-relaxed-constexpr")
                     .arg("-std=c++17")
                     .arg("-O3");
+                if native_nvfp4 {
+                    command.arg("-DFERRUM_HAS_NVFP4_MMA");
+                }
                 if precise_math {
                     command.arg("--fmad=false");
-                } else {
+                } else if !precise_transcendental {
                     command.arg("--use_fast_math");
                 }
                 if precise_transcendental {

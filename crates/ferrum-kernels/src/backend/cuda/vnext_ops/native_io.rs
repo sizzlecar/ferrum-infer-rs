@@ -60,6 +60,8 @@ pub(super) fn descriptor(
                 include_bytes!("native_io.rs"),
                 include_bytes!("../vnext_ops.rs"),
                 include_bytes!("transformer.rs"),
+                include_bytes!("transformer/bf16_gemv.rs"),
+                crate::ptx::DENSE_GEMV_BF16.as_bytes(),
                 crate::ptx::EMBEDDING_LOOKUP.as_bytes(),
                 provider.as_bytes(),
             ]),

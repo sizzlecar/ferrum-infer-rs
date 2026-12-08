@@ -53,6 +53,8 @@ pub enum PrefillDecodeExecution {
     #[default]
     Split,
     Mixed,
+    /// Combine one complete new prompt of up to 128 scheduled tokens with active decodes.
+    SingleShortPrefill,
 }
 
 impl PrefillDecodeExecution {
@@ -60,6 +62,7 @@ impl PrefillDecodeExecution {
         match self {
             Self::Split => "split",
             Self::Mixed => "mixed",
+            Self::SingleShortPrefill => "single-short-prefill",
         }
     }
 
@@ -67,7 +70,10 @@ impl PrefillDecodeExecution {
         match raw.trim().to_ascii_lowercase().as_str() {
             "split" => Ok(Self::Split),
             "mixed" => Ok(Self::Mixed),
-            _ => Err(format!("expected split or mixed; got {raw:?}")),
+            "single-short-prefill" => Ok(Self::SingleShortPrefill),
+            _ => Err(format!(
+                "expected split, mixed, or single-short-prefill; got {raw:?}"
+            )),
         }
     }
 }
@@ -411,7 +417,10 @@ pub const RUNTIME_POOL_PREPARATION_CONFIG_KEY: &str = "FERRUM_RUNTIME_POOL_PREPA
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimePoolPreparation {
+    /// Prepare contiguously addressed invocation scratch on runtimes with a costly
+    /// native allocation path when the compiled plan admits concurrent work.
     #[default]
+    Auto,
     OnDemand,
     /// Prepare the compiled maximum workload if the whole target fits. Capacity
     /// pressure before native allocation keeps ordinary on-demand operation.
@@ -421,6 +430,7 @@ pub enum RuntimePoolPreparation {
 impl RuntimePoolPreparation {
     pub const fn as_runtime_value(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::OnDemand => "on-demand",
             Self::WithinBudget => "within-budget",
         }
@@ -428,9 +438,12 @@ impl RuntimePoolPreparation {
 
     pub fn parse_runtime_value(raw: &str) -> std::result::Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
             "on-demand" => Ok(Self::OnDemand),
             "within-budget" => Ok(Self::WithinBudget),
-            _ => Err(format!("expected on-demand or within-budget; got {raw:?}")),
+            _ => Err(format!(
+                "expected auto, on-demand or within-budget; got {raw:?}"
+            )),
         }
     }
 
@@ -901,6 +914,20 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
+    /// Apply the requested model context before a family defines its graph.
+    pub fn apply_model_context_limit(
+        &mut self,
+        snapshot: &RuntimeConfigSnapshot,
+    ) -> std::result::Result<(), String> {
+        if let Some(value) = runtime_config_value(snapshot, "FERRUM_MAX_MODEL_LEN") {
+            self.runtime.max_model_len = Some(parse_required_positive_usize(
+                "FERRUM_MAX_MODEL_LEN",
+                value,
+            )?);
+        }
+        Ok(())
+    }
+
     pub fn apply_runtime_config_snapshot(
         &mut self,
         snapshot: &RuntimeConfigSnapshot,
@@ -982,12 +1009,7 @@ impl EngineConfig {
             self.runtime.kv_capacity =
                 Some(parse_required_positive_usize("FERRUM_KV_CAPACITY", value)?);
         }
-        if let Some(value) = runtime_config_value(snapshot, "FERRUM_MAX_MODEL_LEN") {
-            self.runtime.max_model_len = Some(parse_required_positive_usize(
-                "FERRUM_MAX_MODEL_LEN",
-                value,
-            )?);
-        }
+        self.apply_model_context_limit(snapshot)?;
         if let Some(value) = runtime_config_value(snapshot, "FERRUM_ATTENTION_POLICY") {
             self.runtime.attention_execution_policy =
                 AttentionExecutionPolicy::parse_runtime_value(value)
@@ -1569,8 +1591,7 @@ pub enum KvCacheDtype {
     /// FP16 K/V — the validated production path on every backend.
     #[default]
     Fp16,
-    /// BF16 K/V — same memory cost as FP16, slightly different precision.
-    /// Marker only; no backend impl ships yet.
+    /// BF16 K/V for numerical profiles that declare BF16 storage.
     Bf16,
     /// INT8 K/V. The selected execution plan declares the scale and layout ABI;
     /// vNext uses per-token/head F32 scales, while legacy CUDA uses F16 scales.
@@ -2630,7 +2651,11 @@ mod tests {
             restored.prefill_decode_execution,
             PrefillDecodeExecution::Split
         );
-        for policy in [PrefillDecodeExecution::Mixed, PrefillDecodeExecution::Split] {
+        for policy in [
+            PrefillDecodeExecution::Mixed,
+            PrefillDecodeExecution::Split,
+            PrefillDecodeExecution::SingleShortPrefill,
+        ] {
             config
                 .apply_runtime_config_snapshot(&RuntimeConfigSnapshot::from_env_vars([(
                     "FERRUM_PREFILL_DECODE_EXECUTION",
@@ -3259,7 +3284,7 @@ mod tests {
         let mut engine = EngineConfig::default();
         assert_eq!(
             engine.runtime.pool_preparation,
-            RuntimePoolPreparation::OnDemand
+            RuntimePoolPreparation::Auto
         );
         let mut legacy = serde_json::to_value(&engine.runtime).unwrap();
         legacy.as_object_mut().unwrap().remove("pool_preparation");
@@ -3267,10 +3292,11 @@ mod tests {
             serde_json::from_value::<RuntimeKnobs>(legacy)
                 .unwrap()
                 .pool_preparation,
-            RuntimePoolPreparation::OnDemand
+            RuntimePoolPreparation::Auto
         );
         for source in [RuntimeConfigSource::ConfigFile, RuntimeConfigSource::Cli] {
             for mode in [
+                RuntimePoolPreparation::Auto,
                 RuntimePoolPreparation::OnDemand,
                 RuntimePoolPreparation::WithinBudget,
             ] {

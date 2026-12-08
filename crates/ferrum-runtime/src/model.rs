@@ -201,7 +201,8 @@ impl ModelWeights {
 }
 
 impl WeightSchema {
-    pub(crate) fn normalize(&mut self) {
+    /// Canonical order used for execution-plan fingerprints and materializer revalidation.
+    pub fn normalize(&mut self) {
         self.components
             .sort_by(|left, right| left.id.cmp(&right.id));
         for tensor in &mut self.tensors {
@@ -673,6 +674,20 @@ impl<'schema, 'references> PhysicalLayoutValidator<'schema, 'references> {
             ))
         })?;
         match storage {
+            PhysicalStorageLayout::Nvfp4Mma16x64 { fragment } => {
+                if component.encoding
+                    != (WeightEncoding::Dense {
+                        element_type: ElementType::U8,
+                    })
+                    || fragment.packet_dimensions(semantic_dimensions).as_ref()
+                        != Some(&component.dimensions)
+                {
+                    return Err(self.invalid(format!(
+                        "component `{}` has invalid NVFP4 MMA fragment geometry",
+                        component.id
+                    )));
+                }
+            }
             PhysicalStorageLayout::Contiguous { padding } => {
                 let padded = self.resolve_padding(semantic_dimensions, padding)?;
                 if component.dimensions != padded {
@@ -1846,6 +1861,8 @@ pub struct ModelProgram {
     inputs: Vec<ProgramValueId>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     input_tensor_specs: BTreeMap<ProgramValueId, ProgramTensorSpec>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    node_dimensions: BTreeMap<NodeId, BTreeMap<String, u64>>,
     blocks: Vec<ProgramBlock>,
     states: Vec<StateSpec>,
     weights: Vec<WeightReference>,
@@ -1865,6 +1882,8 @@ struct ModelProgramWire {
     inputs: Vec<ProgramValueId>,
     #[serde(default)]
     input_tensor_specs: BTreeMap<ProgramValueId, ProgramTensorSpec>,
+    #[serde(default)]
+    node_dimensions: BTreeMap<NodeId, BTreeMap<String, u64>>,
     blocks: Vec<ProgramBlock>,
     states: Vec<StateSpec>,
     weights: Vec<WeightReference>,
@@ -1888,6 +1907,7 @@ impl<'de> Deserialize<'de> for ModelProgram {
             wire.outputs,
         )
         .and_then(|program| program.with_input_tensor_specs(wire.input_tensor_specs))
+        .and_then(|program| program.with_node_dimensions(wire.node_dimensions))
         .map_err(serde::de::Error::custom)?;
         match wire.checkpoint_inputs {
             Some(inputs) => program
@@ -2059,6 +2079,7 @@ impl ModelProgram {
             family_id,
             inputs,
             input_tensor_specs: BTreeMap::new(),
+            node_dimensions: BTreeMap::new(),
             blocks,
             states,
             weights,
@@ -2090,6 +2111,34 @@ impl ModelProgram {
 
     pub fn input_tensor_specs(&self) -> &BTreeMap<ProgramValueId, ProgramTensorSpec> {
         &self.input_tensor_specs
+    }
+
+    /// Bind operation-local tensor dimension symbols that the family knows
+    /// independently of the batch capacity (e.g. a residual stream width).
+    pub fn with_node_dimensions(
+        mut self,
+        dimensions: BTreeMap<NodeId, BTreeMap<String, u64>>,
+    ) -> Result<Self, VNextError> {
+        for (node, symbols) in &dimensions {
+            if self.node(node).is_none()
+                || symbols.is_empty()
+                || symbols
+                    .iter()
+                    .any(|(name, extent)| name.is_empty() || *extent == 0)
+            {
+                return Err(VNextError::InvalidModelConfig {
+                    family_id: self.family_id.to_string(),
+                    field: "program.node_dimensions".into(),
+                    reason: format!("invalid dimension binding for node `{node}`"),
+                });
+            }
+        }
+        self.node_dimensions = dimensions;
+        Ok(self)
+    }
+
+    pub fn node_dimensions(&self, node: &NodeId) -> Option<&BTreeMap<String, u64>> {
+        self.node_dimensions.get(node)
     }
 
     pub fn with_checkpoint_inputs(

@@ -13,7 +13,7 @@ use ferrum_execution::{
         ExecutionFrontier, ExecutionProduct, ExecutionWork, TokenAdmissionOutcome, TokenWork,
     },
     CausalInputSchema, CausalInputSegment, CausalRequestInputs, CausalTokenInput,
-    CausalTokenInputSpec, CausalTokenInputStorage, ManagedCausalIoProfile,
+    CausalTokenInputSpec, CausalTokenInputStorage, ManagedCausalIoProfile, TokenHistoryInput,
 };
 use ferrum_kernels::backend::cpu::{
     vnext_ops::CpuVNextComposition, vnext_runtime::CpuDeviceRuntime,
@@ -132,6 +132,15 @@ impl ActualExecutor {
         prepared: &PreparedProductionModel,
         engine: &EngineConfig,
     ) -> Self {
+        Self::with_history(defined, prepared, engine, None)
+    }
+
+    fn with_history(
+        defined: &DefinedProductionModel,
+        prepared: &PreparedProductionModel,
+        engine: &EngineConfig,
+        history: Option<&[TokenHistoryInput]>,
+    ) -> Self {
         let parent = HostMemoryAccount::with_allocation_alignment(
             HostMemoryLimits::new(
                 1 << 20,
@@ -168,37 +177,54 @@ impl ActualExecutor {
         let info = prepared.model_info(engine.model.model_id.clone(), ferrum_types::Device::CPU);
         let config =
             ProgramExecutorConfig::from_engine_config(engine, &info, runtime.as_ref()).unwrap();
-        let compiled = composition
-            .compile_model_with_causal_inputs(
-                prepared.execution_input().unwrap(),
+        let input = prepared.execution_input().unwrap();
+        let materializer = WeightMaterializerSelection::exact(materializer);
+        let compiled = match history {
+            Some(inputs) => composition.compile_model(
+                input.with_token_history_inputs(inputs),
                 info,
                 engine,
                 config,
-                WeightMaterializerSelection::exact(materializer),
+                materializer,
+            ),
+            None => composition.compile_model_with_causal_inputs(
+                input,
+                info,
+                engine,
+                config,
+                materializer,
                 &schema(),
+            ),
+        }
+        .unwrap();
+        let resolve = |policy: &ResolvedRuntimePolicy,
+                       catalog: &CapabilityCatalog,
+                       compilation: &ProgramPlanCompilation| {
+            let numerical = NumericalProfileResolution::from_static_plan(
+                engine.numerical_execution.clone(),
+                ferrum_types::KvStorageFormat::F16,
+                defined.definition(),
+                prepared.family(),
+                catalog,
+                policy,
+                compilation.executable().execution_plan(),
+                vec![],
             )
-            .unwrap();
-        let owner = compiled
-            .initialize_with_managed_io_retained(
-                &host,
-                ManagedCausalIoProfile::ManagedGreedyF16V1,
-                phase,
-                |policy, catalog, compilation| {
-                    let numerical = NumericalProfileResolution::from_static_plan(
-                        engine.numerical_execution.clone(),
-                        ferrum_types::KvStorageFormat::F16,
-                        defined.definition(),
-                        prepared.family(),
-                        catalog,
-                        policy,
-                        compilation.executable().execution_plan(),
-                        vec![],
-                    )
-                    .map_err(|error| FerrumError::model(error.to_string()))?;
-                    resolve_model_plan(engine, prepared, catalog, policy, compilation, &numerical)
-                },
-            )
-            .unwrap();
+            .map_err(|error| FerrumError::model(error.to_string()))?;
+            resolve_model_plan(engine, prepared, catalog, policy, compilation, &numerical)
+        };
+        let owner = if history.is_some() {
+            ExecutorOwner::new(Box::new(compiled.initialize(resolve).unwrap()))
+        } else {
+            compiled
+                .initialize_with_managed_io_retained(
+                    &host,
+                    ManagedCausalIoProfile::ManagedGreedyF16V1,
+                    phase,
+                    resolve,
+                )
+                .unwrap()
+        };
         let executor = owner.scope().unwrap();
         Self {
             parent,
@@ -296,19 +322,25 @@ fn greedy() -> LogitsReturnPolicy {
 async fn admit(
     executor: &ExecutorScope,
     tokens: &[TokenId],
-    inputs: Arc<CausalRequestInputs>,
+    inputs: impl Into<Option<Arc<CausalRequestInputs>>>,
 ) -> ExecutionFrontier {
+    let inputs = inputs.into();
     let request = RequestId::new();
     let admission = ExecutionAdmission {
         context: ExecutorPrefillAdmission::for_diagnostic(&request, tokens, MAXIMUM_TOKENS),
         adapter: None,
     };
     loop {
-        match executor
-            .admit_tokens_with_inputs(admission, Arc::clone(&inputs))
-            .await
-            .unwrap()
-        {
+        let outcome = match &inputs {
+            Some(inputs) => {
+                executor
+                    .admit_tokens_with_inputs(admission, Arc::clone(inputs))
+                    .await
+            }
+            None => executor.admit_tokens(admission).await,
+        }
+        .unwrap();
+        match outcome {
             TokenAdmissionOutcome::Admitted(frontier) => return frontier,
             TokenAdmissionOutcome::MaintenanceDeferred(_) => {
                 executor.maintain_prefill_backing(&request).unwrap();
@@ -810,6 +842,146 @@ async fn visual_prompt_consumer_interleaves_distinct_request_owners_and_cancels_
     b = completion.next_frontier().clone();
     drop(completion);
     cancel(&actual.executor, &b);
+    actual.close().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn token_history_inputs_execute_chunked_prefill_and_decode_after_peer_cancel() {
+    use ferrum_execution::TokenHistoryRows;
+    // Exercise every external port through ordinary, sampled-language input
+    // upload. A predecessor changes the mask even for the same current token.
+    struct Rows(&'static str);
+    impl TokenHistoryRows for Rows {
+        fn fill_rows(
+            &self,
+            prior: &[u32],
+            tokens: &[u32],
+            out: &mut [u8],
+        ) -> ferrum_types::Result<()> {
+            match self.0 {
+                VISUAL_REPLACE_MASK_INPUT_ID => {
+                    let previous = prior.last().copied().unwrap_or(0);
+                    for (dst, prev) in out
+                        .iter_mut()
+                        .zip(std::iter::once(previous).chain(tokens.iter().copied()))
+                    {
+                        *dst = u8::from(prev == 1);
+                    }
+                }
+                VISUAL_ROWS_INPUT_ID => {
+                    for row in out.chunks_exact_mut(4) {
+                        row[..2].copy_from_slice(&half::f16::ZERO.to_le_bytes());
+                        row[2..].copy_from_slice(&half::f16::ONE.to_le_bytes());
+                    }
+                }
+                port => {
+                    let x = if port == ROPE_COS_INPUT_ID {
+                        half::f16::ONE
+                    } else {
+                        half::f16::ZERO
+                    };
+                    for value in out.chunks_exact_mut(2) {
+                        value.copy_from_slice(&x.to_le_bytes());
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+    fn history_selected(completion: &ExecutionCompletion) -> TokenId {
+        if let ExecutionProduct::Sampling(ExecutorSamplingOutput::FullLogits(logits)) =
+            completion.product()
+        {
+            let (index, _) = logits
+                .iter()
+                .enumerate()
+                .max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
+                .unwrap();
+            TokenId::new(index as u32)
+        } else {
+            selected(completion)
+        }
+    }
+    let (directory, defined, prepared, engine) = fixture();
+    let ids = [
+        VISUAL_ROWS_INPUT_ID,
+        VISUAL_REPLACE_MASK_INPUT_ID,
+        ROPE_COS_INPUT_ID,
+        ROPE_SIN_INPUT_ID,
+    ];
+    let history = ids.map(|name| {
+        let schema = schema();
+        let spec = schema
+            .specs()
+            .iter()
+            .find(|s| s.value_id.as_str() == name)
+            .unwrap();
+        TokenHistoryInput::new(
+            spec.value_id.clone(),
+            spec.element_type,
+            spec.row_dimensions.clone(),
+            Arc::new(Rows(name)),
+        )
+        .unwrap()
+    });
+    let b_tokens = [TokenId::new(1), TokenId::new(0)];
+    let current = TokenId::new(0);
+    let oracle = ActualExecutor::new(&defined, &prepared, &engine);
+    let expected = run_request(
+        &oracle.executor,
+        &b_tokens,
+        &[2],
+        &[current],
+        request_inputs(&oracle.host, &[(1, [0., 1.], true)], &[]),
+    )
+    .await;
+    oracle.close().await;
+
+    let actual = ActualExecutor::with_history(&defined, &prepared, &engine, Some(&history));
+    let a_tokens = [TokenId::new(0)];
+    let a = admit(&actual.executor, &a_tokens, None).await;
+    let b = admit(&actual.executor, &b_tokens, None).await;
+    let first = execute(
+        &actual.executor,
+        &[
+            (&a, TokenWork::Prefill(PrefillChunk::new(0, 1, 1).unwrap())),
+            (&b, TokenWork::Prefill(PrefillChunk::new(0, 1, 2).unwrap())),
+        ],
+    )
+    .await;
+    let mixed = execute(
+        &actual.executor,
+        &[
+            (
+                first[1].next_frontier(),
+                TokenWork::Prefill(PrefillChunk::new(1, 1, 2).unwrap()),
+            ),
+            (
+                first[0].next_frontier(),
+                TokenWork::Decode {
+                    token: current,
+                    position: 1,
+                },
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(history_selected(&mixed[0]), expected[0]);
+    cancel(&actual.executor, mixed[1].next_frontier());
+    let decoded = execute(
+        &actual.executor,
+        &[(
+            mixed[0].next_frontier(),
+            TokenWork::Decode {
+                token: current,
+                position: 2,
+            },
+        )],
+    )
+    .await;
+    assert_eq!(history_selected(&decoded[0]), expected[1]);
+    cancel(&actual.executor, decoded[0].next_frontier());
     actual.close().await;
     std::fs::remove_dir_all(directory).unwrap();
 }

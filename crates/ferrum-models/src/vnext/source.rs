@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,9 +15,190 @@ use ferrum_runtime::{
 use ferrum_types::{FerrumError, Result};
 use sha2::{Digest, Sha256};
 
-const TOKENIZER_REQUIRED_FILES: &[&str] = &["tokenizer.json"];
+/// CPU lookup bytes shared by the model definition and the running token input.
+#[derive(Debug)]
+pub(super) struct HostLookupWeight {
+    mapped: ferrum_runtime::RetainedHostMemoryRegion,
+    #[cfg(any(target_os = "linux", test))]
+    resident: std::sync::OnceLock<ferrum_runtime::ManagedHostBytes>,
+}
+
+impl HostLookupWeight {
+    pub(super) fn new(mapped: ferrum_runtime::RetainedHostMemoryRegion) -> Arc<Self> {
+        Arc::new(Self {
+            mapped,
+            #[cfg(any(target_os = "linux", test))]
+            resident: Default::default(),
+        })
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        #[cfg(any(target_os = "linux", test))]
+        if let Some(bytes) = self.resident.get() {
+            return bytes.as_ref();
+        }
+        self.mapped.bytes()
+    }
+}
+
+/// Source spans needed by file-cache reclamation and CPU lookup at inference.
+#[derive(Debug, Default)]
+pub(super) struct HostWeightRanges {
+    ranges: BTreeMap<String, Vec<Range<u64>>>,
+    #[cfg(any(target_os = "linux", test))]
+    weights: Vec<Arc<HostLookupWeight>>,
+    #[cfg(any(target_os = "linux", test))]
+    install: std::sync::Mutex<()>,
+}
+
+impl HostWeightRanges {
+    #[cfg(target_os = "linux")]
+    pub(super) fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    pub(super) fn insert(&mut self, file: &str, weight: &Arc<HostLookupWeight>) {
+        let start = weight.mapped.offset_bytes() as u64;
+        self.ranges
+            .entry(file.to_owned())
+            .or_default()
+            .push(start..start + weight.mapped.length_bytes() as u64);
+        #[cfg(any(target_os = "linux", test))]
+        if !self.weights.iter().any(|other| Arc::ptr_eq(other, weight)) {
+            self.weights.push(weight.clone());
+        }
+    }
+
+    /// Keep one copy in pageable host memory. A complete successful installation
+    /// publishes immutable shards; an allocation failure drops the pending copies.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn install_resident(&self, available_bytes: u64) -> Result<u64> {
+        use ferrum_runtime::{
+            HostMemoryAccount, HostMemoryClass, HostMemoryClassLimits, HostMemoryLimits,
+        };
+        let _install = self
+            .install
+            .lock()
+            .map_err(|_| FerrumError::model("host lookup installation lock poisoned"))?;
+        let pending: Vec<_> = self
+            .weights
+            .iter()
+            .filter(|w| w.resident.get().is_none())
+            .collect();
+        let bytes = pending
+            .iter()
+            .try_fold(0_usize, |sum, w| sum.checked_add(w.mapped.length_bytes()))
+            .ok_or_else(|| FerrumError::model("host lookup table size overflows"))?;
+        if bytes == 0 || bytes as u64 > available_bytes {
+            return Ok(0);
+        }
+        let limits = HostMemoryLimits::new(
+            bytes,
+            HostMemoryClassLimits {
+                input_preprocess_bytes: 0,
+                transfer_staging_bytes: 0,
+                output_bytes: 0,
+                weight_backing_bytes: bytes,
+            },
+        )
+        .map_err(|e| FerrumError::model(e.to_string()))?;
+        let host = HostMemoryAccount::new(limits);
+        let mut installed = Vec::with_capacity(pending.len());
+        for weight in pending {
+            let buffer = host
+                .reserve(HostMemoryClass::WeightBacking, weight.mapped.length_bytes())
+                .and_then(|claim| claim.allocate_copy(weight.mapped.bytes()))
+                .map_err(|e| FerrumError::model(e.to_string()))?;
+            installed.push((weight, buffer.freeze()));
+        }
+        for (weight, buffer) in installed {
+            weight
+                .resident
+                .set(buffer)
+                .map_err(|_| FerrumError::model("host lookup was already installed"))?;
+        }
+        Ok(bytes as u64)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn live(&self, file: &str, size: u64) -> Vec<Range<u64>> {
+        let mut ranges = self.ranges.get(file).cloned().unwrap_or_default();
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut live: Vec<Range<u64>> = Vec::new();
+        for range in ranges {
+            let end = range.end.min(size);
+            if range.start >= end {
+                continue;
+            }
+            if let Some(previous) = live.last_mut().filter(|r| r.end >= range.start) {
+                previous.end = previous.end.max(end);
+            } else {
+                live.push(range.start..end);
+            }
+        }
+        live
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn unused(&self, file: &str, size: u64) -> Vec<Range<u64>> {
+        let mut unused = Vec::new();
+        let mut cursor = 0;
+        for range in self.live(file, size) {
+            if cursor < range.start {
+                unused.push(cursor..range.start);
+            }
+            cursor = range.end;
+        }
+        if cursor < size {
+            unused.push(cursor..size);
+        }
+        unused
+    }
+}
+
+/// Tokenizer input format declared by the Hugging Face tokenizer metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProductTokenizerFormat {
+    HuggingFaceJson,
+    Qwen4Tiktoken,
+}
+
+impl ProductTokenizerFormat {
+    pub fn from_metadata(config: Option<&[u8]>) -> Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Metadata {
+            tokenizer_class: Option<String>,
+        }
+        let metadata: Option<Metadata> = config
+            .map(serde_json::from_slice)
+            .transpose()
+            .map_err(|e| FerrumError::tokenizer(format!("parse tokenizer_config.json: {e}")))?;
+        Ok(match metadata.and_then(|m| m.tokenizer_class).as_deref() {
+            Some("Qwen4Tokenizer") => Self::Qwen4Tiktoken,
+            _ => Self::HuggingFaceJson,
+        })
+    }
+
+    pub fn from_directory(root: &Path) -> Result<Self> {
+        let config = read_optional_file(&root.join("tokenizer_config.json"))?;
+        Self::from_metadata(config.as_deref())
+    }
+
+    pub fn filename(self) -> &'static str {
+        match self {
+            Self::HuggingFaceJson => "tokenizer.json",
+            Self::Qwen4Tiktoken => "tiktoken.model",
+        }
+    }
+
+    pub fn descriptor_id(self) -> &'static str {
+        match self {
+            Self::HuggingFaceJson => "tokenizer.huggingface.json",
+            Self::Qwen4Tiktoken => "tokenizer.qwen4.tiktoken",
+        }
+    }
+}
 const TOKENIZER_OPTIONAL_FILES: &[&str] = &[
-    "tokenizer_config.json",
     "generation_config.json",
     "special_tokens_map.json",
     "chat_template.json",
@@ -100,7 +283,8 @@ pub struct ProductionModelSourceBundle {
     resolved_sources: ResolvedModelSources,
     config_json: Arc<[u8]>,
     weight_config_json: Option<Arc<[u8]>>,
-    tokenizer_json: Arc<[u8]>,
+    tokenizer_format: ProductTokenizerFormat,
+    tokenizer_bytes: Arc<[u8]>,
     tokenizer_config_json: Option<Arc<[u8]>>,
     generation_config_json: Option<Arc<[u8]>>,
     chat_template_json: Option<Arc<[u8]>>,
@@ -121,7 +305,8 @@ impl fmt::Debug for ProductionModelSourceBundle {
                 "weight_config_json_bytes",
                 &self.weight_config_json.as_ref().map(|bytes| bytes.len()),
             )
-            .field("tokenizer_json_bytes", &self.tokenizer_json.len())
+            .field("tokenizer_format", &self.tokenizer_format)
+            .field("tokenizer_bytes", &self.tokenizer_bytes.len())
             .field(
                 "tokenizer_config_json_bytes",
                 &self.tokenizer_config_json.as_ref().map(|bytes| bytes.len()),
@@ -209,15 +394,23 @@ impl ProductionModelSourceBundle {
         }
 
         let semantic_files = vec![fingerprint_loaded_file("config.json", &config_json)?];
-        let tokenizer_files = fingerprint_named_files(
-            &tokenizer_root,
-            TOKENIZER_REQUIRED_FILES,
-            TOKENIZER_OPTIONAL_FILES,
-        )?;
-        let weight_files = fingerprint_weight_artifact(&weights, weight_config_json.as_deref())?;
-        let tokenizer_json = read_required_file(&tokenizer_root.join("tokenizer.json"))?;
         let tokenizer_config_json =
             read_optional_file(&tokenizer_root.join("tokenizer_config.json"))?;
+        let tokenizer_format =
+            ProductTokenizerFormat::from_metadata(tokenizer_config_json.as_deref())?;
+        let tokenizer_filename = tokenizer_format.filename();
+        let tokenizer_bytes = read_required_file(&tokenizer_root.join(tokenizer_filename))?;
+        let mut tokenizer_files =
+            fingerprint_named_files(&tokenizer_root, &[], TOKENIZER_OPTIONAL_FILES)?;
+        tokenizer_files.push(fingerprint_loaded_file(
+            tokenizer_filename,
+            &tokenizer_bytes,
+        )?);
+        if let Some(raw) = tokenizer_config_json.as_deref() {
+            tokenizer_files.push(fingerprint_loaded_file("tokenizer_config.json", raw)?);
+        }
+        tokenizer_files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        let weight_files = fingerprint_weight_artifact(&weights, weight_config_json.as_deref())?;
         let generation_config_json =
             read_optional_file(&tokenizer_root.join("generation_config.json"))?;
         let chat_template_json = read_optional_file(&tokenizer_root.join("chat_template.json"))?;
@@ -241,7 +434,8 @@ impl ProductionModelSourceBundle {
             resolved_sources,
             config_json,
             weight_config_json,
-            tokenizer_json,
+            tokenizer_format,
+            tokenizer_bytes,
             tokenizer_config_json,
             generation_config_json,
             chat_template_json,
@@ -280,7 +474,7 @@ impl ProductionModelSourceBundle {
     }
 
     pub fn tokenizer_file(&self) -> PathBuf {
-        self.tokenizer_root.join("tokenizer.json")
+        self.tokenizer_root.join(self.tokenizer_filename())
     }
 
     pub fn weights(&self) -> &ProductionWeightArtifact {
@@ -299,8 +493,22 @@ impl ProductionModelSourceBundle {
         &self.config_json
     }
 
-    pub fn tokenizer_json(&self) -> &[u8] {
-        &self.tokenizer_json
+    pub fn tokenizer_format(&self) -> ProductTokenizerFormat {
+        self.tokenizer_format
+    }
+
+    pub fn tokenizer_filename(&self) -> &'static str {
+        self.tokenizer_format.filename()
+    }
+
+    pub fn tokenizer_json(&self) -> Option<&[u8]> {
+        (self.tokenizer_format == ProductTokenizerFormat::HuggingFaceJson)
+            .then_some(&self.tokenizer_bytes)
+    }
+
+    pub fn qwen4_tiktoken_ranks(&self) -> Option<&[u8]> {
+        (self.tokenizer_format == ProductTokenizerFormat::Qwen4Tiktoken)
+            .then_some(&self.tokenizer_bytes)
     }
 
     /// Physical checkpoint metadata retained independently from the semantic
@@ -339,20 +547,69 @@ impl ProductionModelSourceBundle {
     }
 
     pub fn weight_payload_bytes(&self) -> Result<u64> {
+        self.weight_payload_files().try_fold(0_u64, |total, file| {
+            total.checked_add(file.size_bytes).ok_or_else(|| {
+                FerrumError::model("resolved weight payload byte size overflows u64")
+            })
+        })
+    }
+
+    fn weight_payload_files(&self) -> impl Iterator<Item = &FileFingerprint> {
         self.resolved_sources
             .weights
             .files
             .iter()
-            .filter(|file| {
-                file.relative_path.ends_with(".safetensors")
-                    // A GGUF artifact contributes exactly its one selected file.
-                    || self.weights.is_gguf()
-            })
-            .try_fold(0_u64, |total, file| {
-                total.checked_add(file.size_bytes).ok_or_else(|| {
-                    FerrumError::model("resolved weight payload byte size overflows u64")
-                })
-            })
+            .filter(|file| file.relative_path.ends_with(".safetensors") || self.weights.is_gguf())
+    }
+
+    /// Release clean page-cache ranges populated while fingerprinting this
+    /// lease's weights. Mappings and dirty or pinned pages remain valid.
+    #[cfg(target_os = "linux")]
+    pub fn advise_weight_fingerprints_unused(&self) {
+        self.advise_unused_weight_ranges(&HostWeightRanges::default());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn weight_payload_path(&self, file: &str) -> PathBuf {
+        match &self.weights {
+            ProductionWeightArtifact::SafetensorsDirectory(root) => root.join(file),
+            ProductionWeightArtifact::SafetensorsFile(path)
+            | ProductionWeightArtifact::GgufFile(path) => path.clone(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn advise_unused_weight_ranges(&self, live: &HostWeightRanges) {
+        use std::os::fd::AsRawFd;
+        for payload in self.weight_payload_files() {
+            let path = self.weight_payload_path(&payload.relative_path);
+            let result = (|| -> std::io::Result<()> {
+                let file = File::open(&path)?;
+                for range in live.unused(&payload.relative_path, payload.size_bytes) {
+                    let offset = i64::try_from(range.start).map_err(std::io::Error::other)?;
+                    let length =
+                        i64::try_from(range.end - range.start).map_err(std::io::Error::other)?;
+                    // Linux retains partial pages at both boundaries. Zero length
+                    // means through EOF, so only submit nonempty intervals.
+                    // SAFETY: file owns the descriptor for the entire call.
+                    let status = unsafe {
+                        libc::posix_fadvise(
+                            file.as_raw_fd(),
+                            offset,
+                            length,
+                            libc::POSIX_FADV_DONTNEED,
+                        )
+                    };
+                    if status != 0 {
+                        return Err(std::io::Error::from_raw_os_error(status));
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                tracing::debug!(target: "ferrum.startup", path = %path.display(), %error, "Weight fingerprint cache advice unavailable");
+            }
+        }
     }
 
     pub fn product_source_identity(
@@ -377,7 +634,11 @@ impl ProductionModelSourceBundle {
             .map_err(|error| FerrumError::model(error.to_string()))
         };
         let semantic_config = binding(ModelArtifactSourceRole::Semantic, "config.json", None)?;
-        let tokenizer = binding(ModelArtifactSourceRole::Tokenizer, "tokenizer.json", None)?;
+        let tokenizer = binding(
+            ModelArtifactSourceRole::Tokenizer,
+            self.tokenizer_filename(),
+            None,
+        )?;
         let template = binding(
             ModelArtifactSourceRole::Tokenizer,
             template_source_file,
@@ -791,6 +1052,21 @@ mod single_file_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cache_advice_excludes_shared_and_overlapping_live_tensor_ranges() {
+        let ranges = super::HostWeightRanges {
+            ranges: std::collections::BTreeMap::from([(
+                "mixed".to_owned(),
+                vec![95..100, 40..60, 12..44, 40..42],
+            )]),
+            ..Default::default()
+        };
+        assert_eq!(ranges.unused("mixed", 100), [0..12, 60..95]);
+        assert_eq!(ranges.live("mixed", 99), [12..60, 95..99]);
+        assert_eq!(ranges.unused("device", 100), [0..100]);
+        assert!(ranges.unused("empty", 0).is_empty());
+    }
+
     use super::*;
 
     fn original(kind: ModelSourceKind, location: &str) -> OriginalModelSource {

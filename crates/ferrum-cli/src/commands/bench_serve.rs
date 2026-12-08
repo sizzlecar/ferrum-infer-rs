@@ -342,6 +342,7 @@ struct OpenAiUsage {
 
 #[derive(Clone)]
 struct PromptCase {
+    expected_prompt_tokens: Option<u32>,
     text: String,
     input_tokens: u32,
     sha256: String,
@@ -412,6 +413,7 @@ async fn stream_one_observed(
     progress: Option<tokio::sync::watch::Sender<DecodeStreamProgress>>,
 ) -> ObservedRequest {
     let PromptCase {
+        expected_prompt_tokens,
         text,
         input_tokens,
         sha256: prompt_sha256,
@@ -434,6 +436,7 @@ async fn stream_one_observed(
         prompt_sha256.clone(),
         Some(correlation.clone()),
     );
+    state.expected_prompt_tokens = expected_prompt_tokens;
     state.expected_completion_tokens = ignore_eos
         .then(|| u32::try_from(max_tokens).expect("validated output token limit fits u32"));
 
@@ -745,6 +748,7 @@ struct StreamState {
     output_delta_events: u32,
     usage_completion_tokens: Option<u32>,
     expected_completion_tokens: Option<u32>,
+    expected_prompt_tokens: Option<u32>,
     maximum_completion_tokens: Option<u32>,
     itl_ms: Vec<f64>,
     transport_coalesced_output_chunks: u32,
@@ -778,6 +782,7 @@ impl StreamState {
             output_delta_events: 0,
             usage_completion_tokens: None,
             expected_completion_tokens: None,
+            expected_prompt_tokens: None,
             maximum_completion_tokens: None,
             itl_ms: Vec::new(),
             transport_coalesced_output_chunks: 0,
@@ -874,6 +879,15 @@ impl StreamState {
     }
 
     fn finish(mut self) -> RequestRecord {
+        if let Some(expected) = self.expected_prompt_tokens {
+            if self.usage_prompt_tokens != Some(expected) {
+                eprintln!(
+                    "[err] frozen prompt SHA256 {} expected usage.prompt_tokens {}, got {:?}",
+                    self.prompt_sha256, expected, self.usage_prompt_tokens
+                );
+                self.quality_issues.bad_output = 1;
+            }
+        }
         if let Some(expected) = self.expected_completion_tokens {
             if self.usage_completion_tokens != Some(expected) {
                 eprintln!(
@@ -1246,6 +1260,7 @@ fn prompt_case(tok: &tokenizers::Tokenizer, text: String) -> Result<PromptCase> 
     })?;
     let sha256 = sha256_hex(text.as_bytes());
     Ok(PromptCase {
+        expected_prompt_tokens: None,
         text,
         input_tokens,
         sha256,
@@ -2330,6 +2345,23 @@ mod tests {
         }
         parser.finish(&mut state);
         state.finish()
+    }
+
+    #[test]
+    fn frozen_chat_manifest_requires_prompt_usage_from_the_server() {
+        for (usage, valid) in [(Some(5), true), (Some(4), false), (None, false)] {
+            let mut state = StreamState::new(Instant::now(), 2);
+            state.expected_prompt_tokens = Some(5);
+            state
+                .handle_payload(r#"{"choices":[{"delta":{"content":"x"}}]}"#)
+                .unwrap();
+            state.usage_completion_tokens = Some(1);
+            state.usage_prompt_tokens = usage;
+            state.done_count = 1;
+            let result = state.finish();
+            assert_eq!(result.success, valid);
+            assert_eq!(result.server_input_tokens, usage);
+        }
     }
 
     #[test]

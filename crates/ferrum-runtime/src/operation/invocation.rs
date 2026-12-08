@@ -14,10 +14,7 @@ use super::super::{
     StepParticipantFrameAssignment, StepResourceLease, TrustedActiveSequenceBinding,
     TrustedPlanRuntimeEvidence, VNextError,
 };
-use super::buffer_view::{
-    sequence_execution_shape, validate_value_binding_physical_coverage, OperationBacking,
-    ValueBindingPhysicalCoverage,
-};
+use super::buffer_view::{sequence_execution_shape, OperationBacking, PreparedOperandCoverage};
 use super::foundation::invalid_operation;
 use super::{
     AttributeId, BatchOperationIdentity, BatchOperationNodeIdentity, ElementType,
@@ -258,14 +255,13 @@ impl<'a, R: DeviceRuntime> OperationInvocationResources<'a, R> {
         }
     }
 
-    fn revalidate_backing_view(
+    fn wave_shared_backing_view(
         self,
         resource_id: &ResourceId,
-        retained: &LogicalBackingBufferView<'_, R::Buffer>,
-    ) -> Result<(), VNextError> {
+    ) -> Result<crate::resource::WaveSharedBacking<'a, R>, VNextError> {
         match self {
             Self::Wave { wave, node_index } => {
-                wave.revalidate_backing_view(node_index, resource_id, retained)
+                wave.wave_shared_backing_view(node_index, resource_id)
             }
             Self::Invocation(_) => Err(invalid_operation(
                 "shared materialization requires one prepared wave",
@@ -284,6 +280,7 @@ enum PreparedOperationResourceSource {
 struct PreparedOperationResource {
     resource_id: ResourceId,
     source: PreparedOperationResourceSource,
+    operand: Option<PreparedOperandCoverage>,
 }
 
 /// An immutable projection of the complete per-node recipe. Semantic binding
@@ -292,7 +289,6 @@ struct PreparedOperationResource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PreparedReusableBindingProjection {
     view_indices: Vec<Option<usize>>,
-    retained_bindings: Vec<bool>,
     view_count: usize,
 }
 
@@ -321,10 +317,6 @@ impl PreparedReusableBindingProjection {
                 break;
             }
         }
-        let retained_bindings = binding_component_views
-            .iter()
-            .map(|components| components.iter().any(|index| retained_resources[*index]))
-            .collect();
         let mut view_count = 0;
         let view_indices = retained_resources
             .into_iter()
@@ -338,7 +330,6 @@ impl PreparedReusableBindingProjection {
             .collect();
         Self {
             view_indices,
-            retained_bindings,
             view_count,
         }
     }
@@ -359,7 +350,6 @@ mod reusable_binding_projection_tests {
             projection.view_indices,
             [Some(0), Some(1), Some(2), None, None, Some(3), None]
         );
-        assert_eq!(projection.retained_bindings, [true, true, false, false]);
         assert_eq!(projection.view_count, 4);
     }
 
@@ -368,7 +358,6 @@ mod reusable_binding_projection_tests {
         let projection =
             PreparedReusableBindingProjection::new(vec![false; 4], &[vec![0], vec![1, 2]], Some(3));
         assert_eq!(projection.view_indices, [None, None, None, Some(0)]);
-        assert_eq!(projection.retained_bindings, [false, false]);
         assert_eq!(projection.view_count, 1);
     }
 }
@@ -380,8 +369,8 @@ mod reusable_binding_projection_tests {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PreparedOperationDispatchBinding {
     node_index: usize,
+    plan_hash: PlanHash,
     resources: Vec<PreparedOperationResource>,
-    binding_component_views: Vec<Vec<usize>>,
     scratch_view: Option<usize>,
     binding_view: Option<usize>,
     persistent_view: Option<usize>,
@@ -485,7 +474,7 @@ impl PreparedOperationDispatchBinding {
                 .iter()
                 .map(|resource| (*resource).clone()),
         );
-        let resources = required_resources
+        let mut resources = required_resources
             .into_iter()
             .map(|resource_id| {
                 let static_index = memory
@@ -515,6 +504,7 @@ impl PreparedOperationDispatchBinding {
                 Ok(PreparedOperationResource {
                     resource_id,
                     source,
+                    operand: None,
                 })
             })
             .collect::<Result<Vec<_>, VNextError>>()?;
@@ -564,10 +554,32 @@ impl PreparedOperationDispatchBinding {
                     binding_view,
                 )
             });
+        for (binding, indices) in node.values().iter().zip(&binding_component_views) {
+            for (component, &index) in binding.storage().components().iter().zip(indices) {
+                let resource = &mut resources[index];
+                let demand = match resource.source {
+                    PreparedOperationResourceSource::PlanStatic { .. } => None,
+                    PreparedOperationResourceSource::Dynamic { descriptor_index } => {
+                        Some(memory.dynamic_descriptors()[descriptor_index].demand())
+                    }
+                };
+                let operand = PreparedOperandCoverage::compile(
+                    node.work(),
+                    binding,
+                    component,
+                    demand,
+                    node.provider_resources().value_alignment_bytes(),
+                )?;
+                match &mut resource.operand {
+                    Some(existing) => existing.include(operand)?,
+                    None => resource.operand = Some(operand),
+                }
+            }
+        }
         Ok(Self {
             node_index,
+            plan_hash: plan.plan_hash().clone(),
             resources,
-            binding_component_views,
             scratch_view,
             binding_view,
             persistent_view,
@@ -580,9 +592,13 @@ impl PreparedOperationDispatchBinding {
         resolved: &'plan dyn ExecutablePlanView,
         node_id: &NodeId,
     ) -> Result<&'plan PlanNode, VNextError> {
-        resolved
-            .execution_plan()
-            .payload()
+        let plan = resolved.execution_plan();
+        if plan.plan_hash() != &self.plan_hash {
+            return Err(invalid_operation(
+                "prepared operation binding differs from its plan",
+            ));
+        }
+        plan.payload()
             .nodes()
             .get(self.node_index)
             .filter(|node| node.id() == node_id)
@@ -895,7 +911,7 @@ impl<'a, B, W: InvocationWorkProjection<'a>> OperationInvocation<'a, B, W> {
         active_binding: &TrustedActiveSequenceBinding,
         participant_index: usize,
         reusable_bindings_only: bool,
-        shared_backings: &mut [Option<Arc<LogicalBackingBufferView<'a, B>>>],
+        shared_backings: &mut [Option<crate::resource::WaveSharedBacking<'a, R>>],
         device_agreements: &mut [DeviceDescriptorAgreement<'runtime, 'a>; 2],
     ) -> Result<Self, VNextError>
     where
@@ -940,7 +956,7 @@ impl<'a, B, W: InvocationWorkProjection<'a>> OperationInvocation<'a, B, W> {
                 ));
             }
             let resource_id = &resource.resource_id;
-            match resource.source {
+            let view = match resource.source {
                 PreparedOperationResourceSource::PlanStatic { slot_index } => {
                     let allocation = memory
                         .static_allocations()
@@ -952,10 +968,7 @@ impl<'a, B, W: InvocationWorkProjection<'a>> OperationInvocation<'a, B, W> {
                             )
                         })?;
                     let leased = participant.plan_static_view(slot_index, allocation)?;
-                    views.push(OperationBufferView::from_static(
-                        leased,
-                        participant.device_buffer_retention(),
-                    ));
+                    OperationBufferView::from_static(leased, participant.device_buffer_retention())
                 }
                 PreparedOperationResourceSource::Dynamic { descriptor_index } => {
                     let descriptor = memory
@@ -988,11 +1001,11 @@ impl<'a, B, W: InvocationWorkProjection<'a>> OperationInvocation<'a, B, W> {
                         AllocationLifetime::Step | AllocationLifetime::Invocation => {
                             if let Some(entry) = shared_backings.get_mut(resource_index) {
                                 let retained = if let Some(retained) = entry {
-                                    resources.revalidate_backing_view(resource_id, retained)?;
-                                    Arc::clone(retained)
+                                    retained.retain()?
                                 } else {
-                                    let retained = Arc::new(resources.backing_view(resource_id)?);
-                                    *entry = Some(Arc::clone(&retained));
+                                    let shared = resources.wave_shared_backing_view(resource_id)?;
+                                    let retained = shared.view();
+                                    *entry = Some(shared);
                                     retained
                                 };
                                 OperationBacking::Shared(retained)
@@ -1126,88 +1139,24 @@ impl<'a, B, W: InvocationWorkProjection<'a>> OperationInvocation<'a, B, W> {
                             descriptor_lifetime,
                         )
                     };
-                    views.push(view.with_packed_batch_coordinates(packed_batch_coordinates));
+                    view.with_packed_batch_coordinates(packed_batch_coordinates)
                 }
+            };
+            if let Some(operand) = &resource.operand {
+                // Every retained alias is in the reusable projection. The live
+                // resource must satisfy the largest bound from the full node.
+                let descriptor = view.descriptor();
+                if &descriptor.resource_id != resource_id {
+                    return Err(invalid_operation(
+                        "prepared value binding differs from its live resource",
+                    ));
+                }
+                operand.validate(descriptor)?;
             }
+            views.push(view);
         }
 
         let covered_views = FullyCoveredOperationViews::validate(&views, runtime, lease_identity)?;
-        if node.values().len() != prepared.binding_component_views.len() {
-            return Err(invalid_operation(
-                "prepared value-binding recipe differs from its plan node",
-            ));
-        }
-        for (binding_index, (binding, component_views)) in node
-            .values()
-            .iter()
-            .zip(&prepared.binding_component_views)
-            .enumerate()
-        {
-            if projection.is_some_and(|projection| !projection.retained_bindings[binding_index]) {
-                continue;
-            }
-            if binding.storage().components().len() != component_views.len() {
-                return Err(invalid_operation(
-                    "prepared component recipe differs from its value binding",
-                ));
-            }
-            for (component, view_index) in
-                binding.storage().components().iter().zip(component_views)
-            {
-                let projected_index = map_view(*view_index).ok_or_else(|| {
-                    invalid_operation("reusable binding projection omits a retained component")
-                })?;
-                let view = views.get(projected_index).ok_or_else(|| {
-                    invalid_operation("value binding lacks a committed resource view")
-                })?;
-                if view.resource_id() != component.resource_id() {
-                    return Err(invalid_operation(
-                        "prepared value-binding view differs from its resource",
-                    ));
-                }
-                let dynamic_demand = match prepared
-                    .resources
-                    .get(*view_index)
-                    .map(|resource| resource.source)
-                {
-                    Some(PreparedOperationResourceSource::PlanStatic { .. }) => None,
-                    Some(PreparedOperationResourceSource::Dynamic { descriptor_index }) => Some(
-                        memory
-                            .dynamic_descriptors()
-                            .get(descriptor_index)
-                            .filter(|descriptor| {
-                                descriptor.base_resource_id() == component.resource_id()
-                            })
-                            .ok_or_else(|| {
-                                invalid_operation(
-                                    "prepared component descriptor differs from the memory plan",
-                                )
-                            })?
-                            .demand(),
-                    ),
-                    None => {
-                        return Err(invalid_operation(
-                            "prepared component view index is out of range",
-                        ))
-                    }
-                };
-                let coverage = validate_value_binding_physical_coverage(
-                    node.work(),
-                    binding,
-                    component,
-                    view.descriptor(),
-                    dynamic_demand,
-                    provider_resources.value_alignment_bytes(),
-                )?;
-                if coverage == ValueBindingPhysicalCoverage::CanonicalComponent {
-                    covered_views.validate_subrange(
-                        projected_index,
-                        component.offset_bytes(),
-                        component.length_bytes(),
-                    )?;
-                }
-            }
-        }
         validate_workspace(
             &covered_views,
             scratch_view,

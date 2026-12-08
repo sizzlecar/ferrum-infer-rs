@@ -117,3 +117,27 @@ fn final_prefill_uses_its_sampling_policy_without_sampling_intermediate_chunks()
         vec![0, 1, 1, 0],
     );
 }
+
+#[test]
+fn intermediate_prefill_reads_only_the_completion_scalar_outside_capture() {
+    let intermediate = VNextParticipantOutputRole::IntermediatePrefill;
+    let final_row = VNextParticipantOutputRole::FinalPrefill(LogitsReturnPolicy::FullLogits);
+    let kind = VNextExecutionWaveKind::Prefill;
+    let rows = [&intermediate, &intermediate];
+    let modes = ProductReadbackModes::intermediate_prefill(kind, rows.into_iter(), false).unwrap();
+    assert_eq!(modes.len(), rows.len());
+    assert_eq!(modes.uniform(), Some(VNextProductOutputMode::GreedyToken));
+    assert!(ProductReadbackModes::intermediate_prefill(kind, rows.into_iter(), true).is_none());
+    assert!(ProductReadbackModes::intermediate_prefill(
+        kind,
+        [&intermediate, &final_row].into_iter(),
+        false,
+    )
+    .is_none());
+    assert!(ProductReadbackModes::intermediate_prefill(
+        VNextExecutionWaveKind::Mixed,
+        rows.into_iter(),
+        false,
+    )
+    .is_none());
+}

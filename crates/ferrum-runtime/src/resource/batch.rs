@@ -14,8 +14,10 @@ use super::{
     TokenSpanWork, TrustedPlanRuntimeEvidence, VNextError,
 };
 use crate::DeviceReusableExecutionProgramId;
+use crate::ResourceId;
 use crate::ResourceWorkShape;
 use crate::{ReusableExecutionBucketId, ReusableExecutionBucketSpec};
+use std::collections::HashMap;
 
 /// Resources whose lifetime is one exact continuous-batch execution frame.
 /// Child invocation leases retain this scope through `Arc`, so shared frame
@@ -1639,9 +1641,39 @@ pub struct ClaimedBackingTransaction {
 // identities stay on each fresh transaction. Physical claims drop before capacity,
 // and slot occupancy is the last part of this owner to be released.
 struct ClaimedBackingOwner {
+    first_slice_by_resource: HashMap<ResourceId, usize>,
     backing_slices: Vec<LogicalBackingSliceAuthority>,
     logical_capacity: Option<LogicalBatchCapacityLease>,
     lane_slot_lease: Option<LaneStableArenaSlotLease>,
+}
+
+impl ClaimedBackingOwner {
+    fn new(
+        backing_slices: Vec<LogicalBackingSliceAuthority>,
+        logical_capacity: Option<LogicalBatchCapacityLease>,
+        lane_slot_lease: Option<LaneStableArenaSlotLease>,
+    ) -> Self {
+        // Keep certificate order intact. Lookups resolve the same first slice
+        // even when a claim contains more than one extent of a resource.
+        let mut first_slice_by_resource = HashMap::with_capacity(backing_slices.len());
+        for (index, slice) in backing_slices.iter().enumerate() {
+            first_slice_by_resource
+                .entry(slice.resource_id().clone())
+                .or_insert(index);
+        }
+        Self {
+            first_slice_by_resource,
+            backing_slices,
+            logical_capacity,
+            lane_slot_lease,
+        }
+    }
+
+    fn backing_slice(&self, resource: &ResourceId) -> Option<&LogicalBackingSliceAuthority> {
+        self.first_slice_by_resource
+            .get(resource)
+            .map(|&index| &self.backing_slices[index])
+    }
 }
 
 fn logical_capacity_matches(
@@ -1808,11 +1840,11 @@ impl ClaimedBackingTransaction {
             ))
         })?;
         Ok(Self {
-            owner: Arc::new(ClaimedBackingOwner {
+            owner: Arc::new(ClaimedBackingOwner::new(
                 backing_slices,
                 logical_capacity,
                 lane_slot_lease,
-            }),
+            )),
             certificate_fingerprint: bound_certificate.fingerprint().to_owned(),
             work_shape,
             demand,
@@ -1832,6 +1864,13 @@ impl ClaimedBackingTransaction {
 
     pub fn backing_slices(&self) -> &[LogicalBackingSliceAuthority] {
         &self.owner.backing_slices
+    }
+
+    pub(super) fn backing_slice(
+        &self,
+        resource: &ResourceId,
+    ) -> Option<&LogicalBackingSliceAuthority> {
+        self.owner.backing_slice(resource)
     }
 
     pub fn logical_capacity(&self) -> Option<&LogicalBatchCapacityLease> {
@@ -2031,11 +2070,11 @@ impl ClaimedSubmissionWaveBacking {
             ))
         })?;
         Ok(Self {
-            owner: Arc::new(ClaimedBackingOwner {
+            owner: Arc::new(ClaimedBackingOwner::new(
                 backing_slices,
                 logical_capacity,
                 lane_slot_lease,
-            }),
+            )),
             certificate_fingerprint: bound_certificate.fingerprint().to_owned(),
             plan_hash,
             node_count,
@@ -2050,6 +2089,13 @@ impl ClaimedSubmissionWaveBacking {
 
     pub fn backing_slices(&self) -> &[LogicalBackingSliceAuthority] {
         &self.owner.backing_slices
+    }
+
+    pub(super) fn backing_slice(
+        &self,
+        resource: &ResourceId,
+    ) -> Option<&LogicalBackingSliceAuthority> {
+        self.owner.backing_slice(resource)
     }
 
     pub fn logical_capacity(&self) -> Option<&LogicalBatchCapacityLease> {

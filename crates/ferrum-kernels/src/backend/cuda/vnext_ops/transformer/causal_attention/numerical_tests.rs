@@ -9,6 +9,8 @@ use half::f16;
 mod explicit_batch_tests;
 #[path = "parallel_explicit_rope_tests.rs"]
 mod parallel_explicit_rope_tests;
+#[path = "qsa_tests.rs"]
+mod qsa_tests;
 
 fn runtime() -> CudaDeviceRuntime {
     CudaDeviceRuntime::new(
@@ -170,6 +172,7 @@ fn launch(shape: CausalAttentionShape, position: usize, tokens: usize) -> Causal
         .unwrap(),
         path: CausalAttentionKernelPath::TokenMajorFallback,
         rotary: None,
+        group_mask: None,
     }
 }
 

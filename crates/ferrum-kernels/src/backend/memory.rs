@@ -15,13 +15,18 @@ pub fn probe_device_memory(device: &Device) -> Result<DeviceMemorySnapshot> {
         Device::CPU => probe_host_memory(),
         #[cfg(feature = "cuda")]
         Device::CUDA(ordinal) => {
-            let context = cudarc::driver::CudaContext::new(*ordinal)
-                .map_err(|error| FerrumError::device(format!("probe CUDA {ordinal}: {error}")))?;
+            let probe_error = |error: cudarc::driver::DriverError| {
+                let message = format!("probe CUDA {ordinal} free memory: {error}");
+                if error.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY {
+                    FerrumError::resource_exhausted(message)
+                } else {
+                    FerrumError::device(message)
+                }
+            };
+            let context = cudarc::driver::CudaContext::new(*ordinal).map_err(probe_error)?;
             // This method binds the selected context before querying the driver,
             // so CUDA_VISIBLE_DEVICES and nonzero ordinals are respected.
-            let (available, capacity) = context.mem_get_info().map_err(|error| {
-                FerrumError::device(format!("read CUDA {ordinal} free memory: {error}"))
-            })?;
+            let (available, capacity) = context.mem_get_info().map_err(probe_error)?;
             snapshot(capacity as u64, available as u64, "cuda_mem_get_info")
         }
         #[cfg(all(feature = "metal", any(target_os = "macos", target_os = "ios")))]

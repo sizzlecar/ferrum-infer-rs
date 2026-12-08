@@ -56,6 +56,23 @@ fn report(repeats: Vec<Vec<RequestRecord>>) -> BenchReport {
 }
 
 #[test]
+fn tpot_uses_visible_duration_and_server_token_count() {
+    let measured = sse(true, 3, Some(4), &[7.0, 2.0], 0);
+    let single = sse(true, 1, Some(1), &[], 0);
+    let metrics = report(vec![vec![measured.clone(), single]]);
+    let tpot = metrics.repeat_metrics[0]
+        .last_visible_tpot
+        .as_ref()
+        .unwrap();
+    assert_eq!(tpot.ms.unwrap().p95, 3.0);
+    assert_eq!(tpot.one_token_requests, 1);
+    let missing = sse(true, 2, None, &[9.0], 0);
+    let incomplete = super::LastVisibleTpot::for_records(&[measured, missing]);
+    assert_eq!(incomplete.ms, None);
+    assert_eq!((incomplete.samples, incomplete.unknown_requests), (1, 1));
+}
+
+#[test]
 fn usage_mismatch_retains_visible_stall_without_qualifying_strict_itl() {
     let report = report(vec![vec![
         sse(true, 4, Some(9), &[10.0, 5000.0, 20.0], 0),

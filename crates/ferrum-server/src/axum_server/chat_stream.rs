@@ -121,6 +121,9 @@ pub(super) async fn open_chat_events(
     // R1-distill-style templates open the think block inside the prompt;
     // the parser must know generation starts mid-think.
     let started_in_think = request_started_in_reasoning(&inference_request);
+    let is_qwen4 = inference_request
+        .metadata
+        .contains_key(ferrum_types::QWEN4_CHANNELS_KEY);
     let native_render_state = inference_request
         .metadata
         .get(ferrum_types::PROMPT_OPENED_REASONING_METADATA_KEY)
@@ -191,6 +194,7 @@ pub(super) async fn open_chat_events(
     let session = stream.output_session().clone();
     let event_session = session.clone();
     let mut native_projector = native_render_state
+        .filter(|_| !is_qwen4)
         .map(|started| {
             NativeChatOutputProjector::new(
                 &session,
@@ -230,6 +234,7 @@ pub(super) async fn open_chat_events(
                         tokens_lease.try_grow(ferrum_output::semantic_cost(&token)?)?;
                         output_token_ids.push(token);
                     }
+                    let qwen4 = ferrum_types::Qwen4OutputChannels::from_metadata(&chunk.metadata);
                     if !chunk.text.is_empty() {
                         if let Some(projector) = native_projector.as_mut() {
                             projector.push(&chunk.text)?;
@@ -241,12 +246,14 @@ pub(super) async fn open_chat_events(
                         if native_projector.is_some()
                             || harmony_projection.is_some()
                             || (!buffer_stream_output
-                                && !should_defer_model_reasoning_stream_delta(
+                                && (qwen4.is_some() || !should_defer_model_reasoning_stream_delta(
                                     model_output_protocol,
                                     &current_text,
-                                ))
+                                )))
                         {
-                            let parsed_result = if let Some(projector) = native_projector.as_ref() {
+                            let parsed_result = if let Some(channels) = qwen4 {
+                                Ok(Some(channels.parsed(&current_text)))
+                            } else if let Some(projector) = native_projector.as_ref() {
                                 Ok(Some(ParsedReasoningResponse {
                                     content: projector.visible_prefix().to_owned(),
                                     reasoning: projector.reasoning_prefix().map(str::to_owned),
@@ -299,6 +306,7 @@ pub(super) async fn open_chat_events(
                                         index: 0,
                                         message: None,
                                         delta: Some(ChatMessage {
+                                            content_parts: Vec::new(),
                                             role: MessageRole::Assistant,
                                             content: content_delta,
                                             reasoning: (!reasoning_delta.is_empty())
@@ -338,7 +346,9 @@ pub(super) async fn open_chat_events(
                             .map(|projector| projector.finish(terminal_finish_reason)).transpose()?;
                         let has_native_projection = native_projected.is_some();
                         let (parsed_output_result, mut native_api_response, mut native_lease) =
-                            if let Some(projected) = native_projected {
+                            if let Some(channels) = qwen4 {
+                                (Ok(ParsedChatModelOutput { visible: channels.parsed(&current_text), harmony_response: None }), None, None)
+                            } else if let Some(projected) = native_projected {
                                 let (projection, lease) = projected.into_parts();
                                 (
                                     Ok(ParsedChatModelOutput {
@@ -393,6 +403,9 @@ pub(super) async fn open_chat_events(
                                     {
                                         parsed_model_output.harmony_response
                                     }
+                                    _ if qwen4.is_some() => qwen4.and_then(|c| c.tool_text(&current_text))
+                                        .and_then(|text| ferrum_types::chat_api_response_from_generated_text(&stream_api_request, text, terminal_finish_reason))
+                                        .map(|mut response| { response.message.content = parsed_final.content.clone(); response }),
                                     Some(ferrum_types::ApiResponse::Chat(response)) => {
                                         // The upstream API keeps its established precedence.
                                         // Discard the unused local API before reusing its
@@ -421,7 +434,7 @@ pub(super) async fn open_chat_events(
                         };
                         drop(native_api_response);
 
-                        if !has_native_projection
+                        if qwen4.is_none() && !has_native_projection
                             && matches!(
                                 chunk.api_response,
                                 Some(ferrum_types::ApiResponse::Chat(_))
@@ -561,6 +574,7 @@ pub(super) async fn open_chat_events(
                                         index: 0,
                                         message: None,
                                         delta: Some(ChatMessage {
+                                            content_parts: Vec::new(),
                                             role: MessageRole::Assistant,
                                             content: content_delta,
                                             reasoning: (!reasoning_delta.is_empty())
@@ -602,6 +616,7 @@ pub(super) async fn open_chat_events(
                                 index: 0,
                                 message: None,
                                 delta: Some(ChatMessage {
+                                    content_parts: Vec::new(),
                                     role: MessageRole::Assistant,
                                     content: String::new(),
                                     reasoning: None,

@@ -1,4 +1,4 @@
-//! Original BF16 Qwen3-VL vision encoder, including every DeepStack output.
+//! Original BF16 Qwen3-VL and Qwen4 visual encoders with their declared mergers.
 #[path = "encode_qwen3_vl_image/config.rs"]
 mod config;
 #[cfg(feature = "cuda")]

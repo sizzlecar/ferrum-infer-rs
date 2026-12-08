@@ -40,6 +40,7 @@ impl CausalTokenInputSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CausalInputSchema {
+    zero_default: bool,
     specs: Vec<CausalTokenInputSpec>,
 }
 impl CausalInputSchema {
@@ -61,6 +62,7 @@ impl CausalInputSchema {
                     | ElementType::F32
                     | ElementType::U8
                     | ElementType::U32
+                    | ElementType::I32
             ) {
                 return Err(FerrumError::unsupported(
                     "causal token inputs require scalar floating/U8/U32 elements",
@@ -68,7 +70,28 @@ impl CausalInputSchema {
             }
             spec.row_bytes()?;
         }
-        Ok(Self { specs })
+        Ok(Self {
+            specs,
+            zero_default: false,
+        })
+    }
+    /// All inputs may be omitted together for requests whose model-defined
+    /// values are zero throughout the sequence (e.g. text without media).
+    pub fn with_zero_default(mut self) -> Result<Self> {
+        if self
+            .specs
+            .iter()
+            .any(|spec| spec.storage != CausalTokenInputStorage::ZeroOutsideSegments)
+        {
+            return Err(FerrumError::config(
+                "a zero default requires sparse zero-filled causal inputs",
+            ));
+        }
+        self.zero_default = true;
+        Ok(self)
+    }
+    pub(super) fn has_zero_default(&self) -> bool {
+        self.zero_default
     }
     pub fn specs(&self) -> &[CausalTokenInputSpec] {
         &self.specs
@@ -142,6 +165,7 @@ impl CausalTokenInput {
 /// token IDs is not permission to replace an admitted request's conditioning.
 #[derive(Debug)]
 pub struct CausalRequestInputs {
+    host: HostMemoryAccount,
     schema: CausalInputSchema,
     maximum_tokens: usize,
     values: Vec<CausalTokenInput>,
@@ -195,11 +219,16 @@ impl CausalRequestInputs {
             }
         }
         Ok(Self {
+            host: host.clone(),
             schema: schema.clone(),
             maximum_tokens,
             values,
         })
     }
+    pub(super) fn host(&self) -> &HostMemoryAccount {
+        &self.host
+    }
+
     pub fn schema(&self) -> &CausalInputSchema {
         &self.schema
     }
@@ -412,13 +441,64 @@ pub(super) struct PreparedInput {
 
 #[derive(Debug, Clone)]
 pub(super) struct InputPort {
-    node: NodeId,
-    ordinal: u32,
+    pub(super) node: NodeId,
+    pub(super) ordinal: u32,
+}
+impl InputPort {
+    pub(super) fn resolve(
+        executable: &impl ExecutablePlanView,
+        spec: &CausalTokenInputSpec,
+    ) -> Result<Vec<Self>> {
+        let mut found = Vec::new();
+        for node in executable.execution_plan().payload().nodes() {
+            for value in node
+                .values()
+                .iter()
+                .filter(|v| v.role() == ResolvedValueRole::Input && v.value_id() == &spec.value_id)
+            {
+                let dims = value.tensor().dimensions();
+                let projection = node
+                    .work()
+                    .token_projection(ResolvedValueRole::Input, value.ordinal());
+                if dims.is_empty()
+                    || dims[0] == 0
+                    || dims[1..] != spec.row_dimensions
+                    || value.tensor().element_type() != spec.element_type
+                    || !matches!(value.tensor().layout(), ResolvedTensorLayout::Contiguous)
+                    || value.access() != TensorAccess::Read
+                    || value.storage().components().len() != 1
+                    || value.usage() != BufferUsage::Activations
+                    || projection.is_none_or(|p| {
+                        p.axis() != 0
+                            || p.rank() as usize != dims.len()
+                            || p.canonical_extent() != dims[0]
+                            || p.value_id() != &spec.value_id
+                    })
+                {
+                    return Err(FerrumError::model(
+                        "compiled causal input differs from its token-scaled schema",
+                    ));
+                }
+                found.push(InputPort {
+                    node: node.id().clone(),
+                    ordinal: value.ordinal(),
+                });
+            }
+        }
+        if found.is_empty() {
+            return Err(FerrumError::model(
+                "causal input has no actual compiled consumer",
+            ));
+        }
+        Ok(found)
+    }
 }
 #[derive(Debug, Clone)]
 pub(super) struct ResolvedInputs {
     pub(super) schema: CausalInputSchema,
     ports: BTreeMap<ProgramValueId, Vec<InputPort>>,
+    /// A row-select visual operand is never read when its U8 predicate is zero.
+    masked_by: BTreeMap<ProgramValueId, ProgramValueId>,
 }
 impl ResolvedInputs {
     pub(super) fn resolve(
@@ -427,57 +507,171 @@ impl ResolvedInputs {
     ) -> Result<Self> {
         let mut ports = BTreeMap::new();
         for spec in &schema.specs {
-            let mut found = Vec::new();
-            for node in executable.execution_plan().payload().nodes() {
-                for value in node.values().iter().filter(|v| {
-                    v.role() == ResolvedValueRole::Input && v.value_id() == &spec.value_id
+            let found = InputPort::resolve(executable, spec)?;
+            ports.insert(spec.value_id.clone(), found);
+        }
+        let mut masked_by = BTreeMap::new();
+        for spec in &schema.specs {
+            let mut mask = None;
+            let conditional = ports[&spec.value_id].iter().all(|port| {
+                let Some(node) = executable
+                    .execution_plan()
+                    .payload()
+                    .nodes()
+                    .iter()
+                    .find(|n| n.id() == &port.node)
+                else {
+                    return false;
+                };
+                if port.ordinal != 1
+                    || !matches!(
+                        node.operation_id().as_str(),
+                        ferrum_runtime::ROW_SELECT_BF16_OPERATION_ID
+                            | ferrum_runtime::ROW_SELECT_F16_OPERATION_ID
+                    )
+                {
+                    return false;
+                }
+                let Some(predicate) = node
+                    .values()
+                    .iter()
+                    .find(|v| v.role() == ResolvedValueRole::Input && v.ordinal() == 2)
+                else {
+                    return false;
+                };
+                if !schema.specs.iter().any(|s| {
+                    s.value_id == *predicate.value_id()
+                        && s.element_type == ElementType::U8
+                        && s.row_dimensions.is_empty()
+                        && s.storage == CausalTokenInputStorage::ZeroOutsideSegments
                 }) {
-                    let dims = value.tensor().dimensions();
-                    let projection = node
-                        .work()
-                        .token_projection(ResolvedValueRole::Input, value.ordinal());
-                    if dims.is_empty()
-                        || dims[0] == 0
-                        || dims[1..] != spec.row_dimensions
-                        || value.tensor().element_type() != spec.element_type
-                        || !matches!(value.tensor().layout(), ResolvedTensorLayout::Contiguous)
-                        || value.access() != TensorAccess::Read
-                        || value.storage().components().len() != 1
-                        || value.usage() != BufferUsage::Activations
-                        || projection.is_none_or(|p| {
-                            p.axis() != 0
-                                || p.rank() as usize != dims.len()
-                                || p.canonical_extent() != dims[0]
-                                || p.value_id() != &spec.value_id
-                        })
-                    {
-                        return Err(FerrumError::model(
-                            "compiled causal input differs from its token-scaled schema",
-                        ));
-                    }
-                    found.push(InputPort {
-                        node: node.id().clone(),
-                        ordinal: value.ordinal(),
-                    });
+                    return false;
+                }
+                mask.get_or_insert_with(|| predicate.value_id().clone()) == predicate.value_id()
+            });
+            if conditional {
+                if let Some(mask) = mask {
+                    masked_by.insert(spec.value_id.clone(), mask);
                 }
             }
-            if found.is_empty() {
-                return Err(FerrumError::model(
-                    "causal input has no actual compiled consumer",
-                ));
-            }
-            ports.insert(spec.value_id.clone(), found);
         }
         Ok(Self {
             schema: schema.clone(),
             ports,
+            masked_by,
         })
+    }
+    pub(super) fn ordinary_wave_uploads<'a>(
+        &self,
+        fallback_host: Option<&HostMemoryAccount>,
+        rows: impl Iterator<Item = (Option<&'a CausalRequestInputs>, Range<u64>)>,
+    ) -> Result<Vec<SubmissionWaveInputUpload>> {
+        let mut uploads = Vec::new();
+        for (index, (inputs, range)) in rows.enumerate() {
+            let host = inputs
+                .map(CausalRequestInputs::host)
+                .or(fallback_host)
+                .ok_or_else(|| FerrumError::internal("causal inputs lack host storage"))?;
+            let participant = u32::try_from(index)
+                .map_err(|_| FerrumError::backend("causal participant index overflows"))?;
+            uploads.extend(self.ordinary_uploads(inputs, host, range, participant)?);
+        }
+        // The runtime packs consecutive rows of a single input port into one copy.
+        // Stable grouping retains each port's participant and segment order.
+        uploads.sort_by(|left, right| {
+            left.node_id()
+                .cmp(right.node_id())
+                .then_with(|| left.input_ordinal().cmp(&right.input_ordinal()))
+        });
+        Ok(uploads)
+    }
+    /// Ordinary product sampling uses the same immutable per-sequence rows as
+    /// managed execution, without changing how sampling logits are returned.
+    pub(super) fn ordinary_uploads(
+        &self,
+        input: Option<&CausalRequestInputs>,
+        host: &HostMemoryAccount,
+        range: Range<u64>,
+        participant: u32,
+    ) -> Result<Vec<SubmissionWaveInputUpload>> {
+        let to_usize = |n| {
+            usize::try_from(n)
+                .map_err(|_| FerrumError::backend("causal input range exceeds address space"))
+        };
+        let tokens = to_usize(range.start)?..to_usize(range.end)?;
+        let values = self
+            .schema
+            .specs
+            .iter()
+            .filter(|spec| {
+                let Some(mask) = self.masked_by.get(&spec.value_id) else {
+                    return true;
+                };
+                input.is_some_and(|inputs| {
+                    inputs
+                        .values
+                        .iter()
+                        .find(|value| &value.value_id == mask)
+                        .is_some_and(|value| {
+                            value.segments.iter().any(|segment| {
+                                let low = segment.start.max(tokens.start);
+                                let high = (segment.start + segment.rows).min(tokens.end);
+                                low < high
+                                    && segment.bytes.bytes()
+                                        [low - segment.start..high - segment.start]
+                                        .iter()
+                                        .any(|&byte| byte != 0)
+                            })
+                        })
+                })
+            })
+            .map(|spec| {
+                let row_bytes = spec.row_bytes()?;
+                let bytes = match input {
+                    Some(input) => {
+                        input
+                            .materialize_rows(host, &spec.value_id, tokens.clone())?
+                            .1
+                    }
+                    None if self.schema.has_zero_default() => {
+                        let size = tokens
+                            .len()
+                            .checked_mul(row_bytes)
+                            .ok_or_else(|| FerrumError::backend("causal zero extent overflow"))?;
+                        host.allocate_zeroed(HostMemoryClass::InputPreprocess, size)
+                            .map_err(|error| FerrumError::resource_exhausted(error.to_string()))?
+                            .freeze()
+                    }
+                    None => return Err(FerrumError::backend("missing sequence conditioning")),
+                };
+                Ok(PreparedInput {
+                    value_id: spec.value_id.clone(),
+                    row_bytes,
+                    element_type: spec.element_type,
+                    pieces: vec![InputPiece {
+                        start: tokens.start,
+                        rows: tokens.len(),
+                        bytes,
+                    }],
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.transfer_uploads(&values, range, participant, false)
     }
     pub(super) fn uploads(
         &self,
         row: &[PreparedInput],
         range: Range<u64>,
         participant: u32,
+    ) -> Result<Vec<SubmissionWaveInputUpload>> {
+        self.transfer_uploads(row, range, participant, true)
+    }
+    fn transfer_uploads(
+        &self,
+        row: &[PreparedInput],
+        range: Range<u64>,
+        participant: u32,
+        managed: bool,
     ) -> Result<Vec<SubmissionWaveInputUpload>> {
         let start = usize::try_from(range.start)
             .map_err(|_| FerrumError::backend("causal input start exceeds host"))?;
@@ -511,7 +705,7 @@ impl ResolvedInputs {
                     .get(&input.value_id)
                     .ok_or_else(|| FerrumError::internal("causal input lost its compiled port"))?
                 {
-                    uploads.push(
+                    let upload = if managed {
                         SubmissionWaveInputUpload::managed_range(
                             port.node.clone(),
                             participant,
@@ -520,8 +714,17 @@ impl ResolvedInputs {
                             layout,
                             bytes.clone(),
                         )
-                        .map_err(|e| FerrumError::backend(e.to_string()))?,
-                    );
+                    } else {
+                        SubmissionWaveInputUpload::new(
+                            port.node.clone(),
+                            participant,
+                            port.ordinal,
+                            offset,
+                            layout,
+                            bytes.bytes().to_vec(),
+                        )
+                    };
+                    uploads.push(upload.map_err(|error| FerrumError::backend(error.to_string()))?);
                 }
             }
         }

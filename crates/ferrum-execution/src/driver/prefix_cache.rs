@@ -996,6 +996,11 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
         tokens: &[u32],
         chunk: PrefillChunk,
     ) -> Result<()> {
+        // The checkpoint index keys token IDs; two images share the same pad
+        // IDs but may have different projected rows and rotary positions.
+        if self.vision_encoder.is_some() && sequence.causal_inputs.is_some() {
+            return Ok(());
+        }
         let Some(layout) = usable_layout(self.resolved_plan.execution_plan()) else {
             return Ok(());
         };
@@ -1023,6 +1028,9 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
         &self,
         sequence: &Arc<VNextSequence<R>>,
     ) -> Result<()> {
+        if self.vision_encoder.is_some() && sequence.causal_inputs.is_some() {
+            return Ok(());
+        }
         let Some(layout) = usable_layout(self.resolved_plan.execution_plan()) else {
             return Ok(());
         };
@@ -1316,6 +1324,10 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
             Arc::clone(&sequence),
         );
         let _operation = sequence.operation.lock().await;
+        if self.vision_encoder.is_some() && sequence.causal_inputs.is_some() {
+            execution.restore_ready()?;
+            return Ok(PlanRuntimePrefixRestoreOutcome::Unavailable);
+        }
         if sequence.maximum_tokens != input.maximum_sequence_tokens
             || *sequence.tokens.lock() != tokens
             || sequence.prefill_tokens_processed.load(Ordering::Acquire) != 0

@@ -159,6 +159,49 @@ impl<'view, 'lease, B> ExactRetainedBackingView<'view, 'lease, B> {
     }
 }
 
+/// One constructor's shared Step/Invocation resource. The wave borrows the exact
+/// authority; its view retains both the extent lease and each immutable chunk.
+pub(crate) struct WaveSharedBacking<'a, R: DeviceRuntime> {
+    pools: &'a DynamicPoolSet<R>,
+    authority: &'a LogicalBackingSliceAuthority,
+    view: Arc<LogicalBackingBufferView<'a, R::Buffer>>,
+    validated_pool: Option<&'a DynamicBackingPool<R>>,
+}
+
+impl<'a, R: DeviceRuntime> WaveSharedBacking<'a, R> {
+    pub(crate) fn view(&self) -> Arc<LogicalBackingBufferView<'a, R::Buffer>> {
+        Arc::clone(&self.view)
+    }
+
+    pub(crate) fn retain(
+        &mut self,
+    ) -> Result<Arc<LogicalBackingBufferView<'a, R::Buffer>>, VNextError> {
+        if let Some(pool) = self.validated_pool {
+            let state = pool
+                .state
+                .lock()
+                .map_err(|_| invalid_resource("dynamic backing pool is poisoned"))?;
+            if state.poisoned {
+                return Err(invalid_resource("dynamic backing pool is fail-closed"));
+            }
+            // The complete identity, generation, descriptor, and physical range
+            // were checked against this exact immutable allocation. Check its
+            // current directory entry under the pool lock on every reuse.
+            for binding in &self.view.bindings {
+                let live = state.chunks.get(&binding.segment.chunk_ordinal());
+                if !live.is_some_and(|chunk| Arc::ptr_eq(&chunk.backing, &binding.chunk)) {
+                    return Err(invalid_resource(
+                        "wave backing no longer refers to its admitted chunk",
+                    ));
+                }
+            }
+        } else {
+            self.validated_pool = Some(self.pools.revalidate_view(self.authority, &self.view)?);
+        }
+        Ok(self.view())
+    }
+}
+
 impl<R> DynamicPoolSet<R>
 where
     R: DeviceRuntime,
@@ -1721,6 +1764,7 @@ where
                         .values()
                         .filter(|slot| !slot.in_use)
                         .map(move |slot| LaneStableArenaEvictionCandidate {
+                            had_external_address_pins: slot.has_external_address_pins(),
                             key: key.clone(),
                             slot_id: slot.slot_id,
                             last_used: slot.last_used,
@@ -1731,49 +1775,58 @@ where
         };
         candidates.sort_by_key(|candidate| candidate.last_used);
 
-        for candidate in candidates {
-            if !candidate.lane.try_trim_reusable_executables()? {
-                continue;
+        // A captured address holds an external segment lease. Reclaim an idle
+        // slot with no such owner before invalidating an entire lane of graphs.
+        for candidate in &candidates {
+            if !candidate.had_external_address_pins
+                && candidate.lane.can_reclaim_unpinned_slot_without_trim()?
+                && self.try_remove_idle_unpinned_slot(candidate)?
+            {
+                return Ok(true);
             }
-            let victim = {
-                let mut arenas = self
-                    .lane_stable_arenas
-                    .lock()
-                    .map_err(|_| invalid_resource("lane-stable arena registry is poisoned"))?;
-                if arenas.poisoned {
-                    return Err(invalid_resource(
-                        "lane-stable arena registry is fail-closed",
-                    ));
-                }
-                let removable = arenas
-                    .entries
-                    .get(&candidate.key)
-                    .and_then(|entry| entry.slots.get(&candidate.slot_id))
-                    .is_some_and(|slot| !slot.in_use && !slot.has_external_address_pins());
-                if !removable {
-                    None
-                } else {
-                    let (victim, remove_entry) = {
-                        let entry = arenas.entries.get_mut(&candidate.key).ok_or_else(|| {
-                            invalid_resource("lane-stable arena eviction lost its entry")
-                        })?;
-                        let victim = entry.slots.remove(&candidate.slot_id).ok_or_else(|| {
-                            invalid_resource("lane-stable arena eviction lost its idle slot")
-                        })?;
-                        (victim, entry.slots.is_empty())
-                    };
-                    if remove_entry {
-                        arenas.entries.remove(&candidate.key);
-                    }
-                    Some(victim)
-                }
-            };
-            if let Some(victim) = victim {
-                drop(victim);
+        }
+        for candidate in &candidates {
+            if candidate.lane.try_trim_reusable_executables()?
+                && self.try_remove_idle_unpinned_slot(candidate)?
+            {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    fn try_remove_idle_unpinned_slot(
+        &self,
+        candidate: &LaneStableArenaEvictionCandidate,
+    ) -> Result<bool, VNextError> {
+        let victim = {
+            let mut arenas = self
+                .lane_stable_arenas
+                .lock()
+                .map_err(|_| invalid_resource("lane-stable arena registry is poisoned"))?;
+            if arenas.poisoned {
+                return Err(invalid_resource(
+                    "lane-stable arena registry is fail-closed",
+                ));
+            }
+            let Some(entry) = arenas.entries.get_mut(&candidate.key) else {
+                return Ok(false);
+            };
+            if !entry
+                .slots
+                .get(&candidate.slot_id)
+                .is_some_and(|slot| !slot.in_use && !slot.has_external_address_pins())
+            {
+                return Ok(false);
+            }
+            let victim = entry.slots.remove(&candidate.slot_id);
+            if entry.slots.is_empty() {
+                arenas.entries.remove(&candidate.key);
+            }
+            victim
+        };
+        // Dropping the backing may enter the pool; release it outside the arena lock.
+        Ok(victim.is_some())
     }
 
     pub(in crate::resource) fn prepare_initial_sequence_claim(
@@ -2651,11 +2704,24 @@ where
         self.view_many(std::slice::from_ref(authority))
     }
 
+    pub(in crate::resource) fn wave_shared_view<'a>(
+        &'a self,
+        authority: &'a LogicalBackingSliceAuthority,
+    ) -> Result<WaveSharedBacking<'a, R>, VNextError> {
+        Ok(WaveSharedBacking {
+            pools: self,
+            authority,
+            view: Arc::new(self.view(authority)?),
+            validated_pool: None,
+        })
+    }
+
     pub(in crate::resource) fn view_many<'lease>(
         &'lease self,
         authorities: &'lease [LogicalBackingSliceAuthority],
     ) -> Result<LogicalBackingBufferView<'lease, R::Buffer>, VNextError> {
         self.materialize_or_revalidate(authorities, None)?
+            .1
             .ok_or_else(|| invalid_resource("backing materialization did not return a view"))
     }
 
@@ -2666,16 +2732,23 @@ where
         &self,
         authority: &LogicalBackingSliceAuthority,
         retained: &LogicalBackingBufferView<'_, R::Buffer>,
-    ) -> Result<(), VNextError> {
-        self.materialize_or_revalidate(std::slice::from_ref(authority), Some(retained))?;
-        Ok(())
+    ) -> Result<&DynamicBackingPool<R>, VNextError> {
+        Ok(self
+            .materialize_or_revalidate(std::slice::from_ref(authority), Some(retained))?
+            .0)
     }
 
-    fn materialize_or_revalidate<'lease>(
-        &'lease self,
+    fn materialize_or_revalidate<'pool, 'lease>(
+        &'pool self,
         authorities: &'lease [LogicalBackingSliceAuthority],
         retained: Option<&LogicalBackingBufferView<'_, R::Buffer>>,
-    ) -> Result<Option<LogicalBackingBufferView<'lease, R::Buffer>>, VNextError> {
+    ) -> Result<
+        (
+            &'pool DynamicBackingPool<R>,
+            Option<LogicalBackingBufferView<'lease, R::Buffer>>,
+        ),
+        VNextError,
+    > {
         let first = authorities
             .first()
             .ok_or_else(|| invalid_resource("logical backing view requires an authority"))?;
@@ -2800,16 +2873,19 @@ where
             }
         }
         drop(state);
-        Ok(bindings.map(|bindings| LogicalBackingBufferView {
-            bindings,
-            authorities: ValidatedBackingAuthorities { authorities },
-            logical_size_bytes,
-            capacity_size_bytes,
-            alignment_bytes: first.evidence.alignment_bytes,
-            usage: first.evidence.usage,
-            element_type: first.evidence.element_type,
-            storage_profile: first.evidence.storage_profile,
-        }))
+        Ok((
+            pool,
+            bindings.map(|bindings| LogicalBackingBufferView {
+                bindings,
+                authorities: ValidatedBackingAuthorities { authorities },
+                logical_size_bytes,
+                capacity_size_bytes,
+                alignment_bytes: first.evidence.alignment_bytes,
+                usage: first.evidence.usage,
+                element_type: first.evidence.element_type,
+                storage_profile: first.evidence.storage_profile,
+            }),
+        ))
     }
 
     pub(super) fn validate_authority(

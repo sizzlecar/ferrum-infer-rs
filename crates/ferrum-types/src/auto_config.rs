@@ -1883,12 +1883,17 @@ impl FerrumConfigBuilder {
             }
         }
         if let Some(dtype) = self.raw("FERRUM_KV_DTYPE") {
-            let dtype = dtype.to_ascii_lowercase();
+            let dtype = crate::KvCacheDtype::parse(dtype).ok_or_else(|| {
+                AutoConfigError::InvalidOverride {
+                    key: "FERRUM_KV_DTYPE".into(),
+                    reason: format!("unknown KV dtype {dtype}"),
+                }
+            })?;
             if !self
                 .hardware
                 .supported_kv_dtypes
                 .iter()
-                .any(|d| d == &dtype)
+                .any(|d| d == dtype.as_str())
             {
                 return self.invalid(
                     "FERRUM_KV_DTYPE",
@@ -1962,7 +1967,10 @@ impl FerrumConfigBuilder {
         {
             return Err(AutoConfigError::UnsupportedCombination {
                 selection: "attention_execution_policy".to_owned(),
-                reason: "native-adaptive attention does not implement the requested INT8 KV storage; use auto or portable".to_owned(),
+                reason: format!(
+                    "native-adaptive attention requires FP16 KV storage. Use auto or portable for {} KV",
+                    kv_dtype.as_str().to_ascii_uppercase()
+                ),
             });
         }
         let native_adaptive_supported = self.is_cuda_backend()
@@ -2764,7 +2772,7 @@ impl FerrumConfigBuilder {
                 None,
             ),
         };
-        if mode != crate::RuntimePoolPreparation::OnDemand
+        if mode == crate::RuntimePoolPreparation::WithinBudget
             && self.execution_planning_model != ExecutionPlanningModel::CompiledPlan
         {
             return Err(invalid(
@@ -2776,7 +2784,7 @@ impl FerrumConfigBuilder {
             mode.as_runtime_value(),
             source,
             source_key,
-            ["on-demand", "within-budget"],
+            ["auto", "on-demand", "within-budget"],
             Vec::new(),
             vec![
                 RuntimeConfigEffect::Performance,
@@ -7802,6 +7810,7 @@ mod tests {
             ExecutionPlanningModel::ExecutorManaged,
         ] {
             for mode in [
+                crate::RuntimePoolPreparation::Auto,
                 crate::RuntimePoolPreparation::OnDemand,
                 crate::RuntimePoolPreparation::WithinBudget,
             ] {
@@ -7812,7 +7821,7 @@ mod tests {
                 )]))
                 .with_execution_planning_model(authority);
                 let result = builder.resolve();
-                let supported = mode == crate::RuntimePoolPreparation::OnDemand
+                let supported = mode != crate::RuntimePoolPreparation::WithinBudget
                     || authority == ExecutionPlanningModel::CompiledPlan;
                 assert_eq!(result.is_ok(), supported, "{result:?}");
                 if let Ok(resolved) = result {

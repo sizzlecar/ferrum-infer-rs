@@ -194,7 +194,7 @@ fn selected_bf16_tokenizer_added_tokens_prepare_with_frozen_source_identity() {
     );
     assert!(Arc::ptr_eq(prepared.sources(), &sources));
     assert_eq!(prepared.sources().resolved_sources(), &resolved);
-    assert_eq!(prepared.sources().tokenizer_json(), tokenizer);
+    assert_eq!(prepared.sources().tokenizer_json().unwrap(), tokenizer);
     assert_eq!(
         prepared.sources().tokenizer_config_json(),
         Some(config.as_slice())
@@ -206,7 +206,7 @@ fn selected_bf16_tokenizer_added_tokens_prepare_with_frozen_source_identity() {
         br#"{"added_tokens":[{"id":8,"content":"<|im_end|>"}]}"#,
     )
     .unwrap();
-    assert_eq!(prepared.sources().tokenizer_json(), tokenizer);
+    assert_eq!(prepared.sources().tokenizer_json().unwrap(), tokenizer);
     assert_eq!(prepared.sources().resolved_sources(), &resolved);
 }
 

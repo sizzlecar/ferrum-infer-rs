@@ -77,9 +77,10 @@ impl Functions {
 }
 
 pub(super) fn storage_bindings(
+    input_count: u32,
     candidate: bool,
 ) -> Vec<ferrum_runtime::ProviderStorageBindingRequirement> {
-    let mut bindings = contiguous_bindings(10);
+    let mut bindings = contiguous_bindings(input_count);
     if candidate {
         bindings.extend((1..=2).map(|ordinal| {
             ferrum_runtime::ProviderStorageBindingRequirement::new(

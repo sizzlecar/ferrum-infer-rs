@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "operator": "ferrum.cuda.flashinfer_gdn_prefill",
+  "source_package_kind": "ferrum-native-flashinfer-gdn-prefill",
+  "source_package_revision": "sm121a-bf16-d128-h16v32-v1+ebf047a43bf84a2d0a635d25c697b51f4addded9",
+  "upstream_sources": [
+    {
+      "repository": "https://github.com/flashinfer-ai/flashinfer.git",
+      "revision": "ebf047a43bf84a2d0a635d25c697b51f4addded9",
+      "license": "Apache-2.0"
+    }
+  ],
+  "translation_units": [
+    "boundary.cu"
+  ],
+  "headers": [
+    "gdn_cubin.inc"
+  ],
+  "dependency_closures": [
+    {
+      "translation_unit": "boundary.cu",
+      "headers": [
+        "gdn_cubin.inc"
+      ]
+    }
+  ],
+  "include_dirs": [],
+  "defines": [],
+  "nvcc_policy": {
+    "cpp_standard": "cpp17",
+    "optimization": "o3",
+    "use_fast_math": false,
+    "relaxed_constexpr": true,
+    "extended_lambda": true,
+    "host_position_independent_code": true,
+    "host_default_visibility": false
+  },
+  "architecture": "device_compute_capability",
+  "archive_file": "libferrum_flashinfer_gdn_prefill.a"
+}

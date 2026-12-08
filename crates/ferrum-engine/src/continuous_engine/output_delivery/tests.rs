@@ -29,6 +29,7 @@ async fn completion_after_delivery_failure(panic: bool) {
         // Exercise the real projection check with an invalid byte range. The
         // model, token history, close and slot remain the actual CPU fixture.
         state.pending.push_back(TextSpan {
+            qwen4_channels: None,
             bytes: 0..usize::MAX,
             token: None,
             terminal: None,

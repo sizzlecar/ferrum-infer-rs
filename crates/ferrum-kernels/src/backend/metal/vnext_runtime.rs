@@ -2463,6 +2463,10 @@ impl DeviceRuntime for MetalDeviceRuntime {
     type Fence = MetalDeviceFence;
     type Error = MetalDeviceRuntimeError;
 
+    fn device_capacity_owner(&self) -> Option<&ferrum_runtime::DeviceCapacityOwner> {
+        self.tensor_eager.as_ref().map(|state| &state.capacity)
+    }
+
     fn descriptor(&self) -> &DeviceDescriptor {
         &self.descriptor
     }

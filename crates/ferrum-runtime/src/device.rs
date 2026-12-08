@@ -3880,6 +3880,12 @@ pub trait DeviceRuntime: Send + Sync + 'static {
 
     fn descriptor(&self) -> &DeviceDescriptor;
 
+    /// A native component runtime can share the parent device's live capacity
+    /// account while retaining its own numerical and command ABI fingerprint.
+    fn device_capacity_owner(&self) -> Option<&crate::DeviceCapacityOwner> {
+        None
+    }
+
     /// Optional lifetime-stable metadata bound to this exact runtime owner.
     /// This is not resource admission or permission to reuse a prior wave.
     fn immutable_runtime_metadata(&self) -> Option<ImmutableRuntimeMetadata<'_, Self>>
@@ -4281,6 +4287,12 @@ pub trait DeviceRuntime: Send + Sync + 'static {
     /// from plan budgets, process RSS and physical device residency.
     fn native_memory_snapshot(&self) -> Option<DeviceNativeMemorySnapshot> {
         None
+    }
+
+    /// Whether concurrent native operations benefit from keeping their maximum
+    /// contiguous scratch view available before the first scheduled wave.
+    fn prefers_prepared_contiguous_scratch(&self) -> bool {
+        false
     }
 
     /// Observe physical capacity before starting a new idle-stage allocation.

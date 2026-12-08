@@ -77,6 +77,7 @@ const GEMMA4_PROVIDER_ID: &str = "provider.cuda.gemma4_causal_paged_attention.f1
 const GEMMA4_ESTIMATOR_ID: &str = "resource-estimator.cuda.gemma4_causal_paged_attention.f16";
 mod batch_decode;
 mod explicit_decode;
+mod indexed_qsa;
 #[cfg(test)]
 #[path = "causal_attention/int8_tests.rs"]
 mod int8_tests;
@@ -84,6 +85,7 @@ mod int8_tests;
 #[path = "causal_attention/numerical_tests.rs"]
 mod numerical_tests;
 mod precision;
+mod qsa_prefill;
 pub(in crate::backend::cuda::vnext_ops) mod segment_bindings;
 use super::native_matrix;
 use super::q8act_attention::PreparedAttentionProjections;
@@ -133,6 +135,7 @@ const MAXIMUM_HEAD_DIM: u64 = 512;
 const MAXIMUM_STANDARD_HEAD_DIM: u64 = 256;
 const MAXIMUM_VARLEN_HEAD_DIM: u64 = 256;
 const VLLM_BLOCK_TOKENS: u64 = 16;
+const QSA_DECODE_256_MAX_TOKENS: u64 = 2048;
 const VLLM_PARTITION_TOKENS: u64 = CUDA_NATIVE_ADAPTIVE_V1_MAX_SEQUENCE_TOKENS;
 const VARLEN_DEFAULT_SHARED_LIMIT_BYTES: u64 = 48 * 1024;
 const VARLEN_STATIC_SHARED_RESERVE_BYTES: u64 = 1024;
@@ -160,15 +163,39 @@ pub(in crate::backend::cuda::vnext_ops) struct CudaCausalPagedAttentionProvider 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CausalAttentionSemantics {
     Standard,
+    QsaWithinBudget,
+    QsaIndexed,
+    QsaWithinBudgetMrope,
+    QsaIndexedMrope,
     ExplicitRope,
     StandardInt8,
     Gemma4,
 }
 
 impl CausalAttentionSemantics {
+    const fn is_qsa(self) -> bool {
+        matches!(self, Self::QsaWithinBudget | Self::QsaIndexed) || self.is_mrope()
+    }
+
+    const fn is_mrope(self) -> bool {
+        matches!(self, Self::QsaWithinBudgetMrope | Self::QsaIndexedMrope)
+    }
+
+    const fn is_indexed(self) -> bool {
+        matches!(self, Self::QsaIndexed | Self::QsaIndexedMrope)
+    }
+
+    const fn uses_sequence_local_attention(self) -> bool {
+        matches!(self, Self::ExplicitRope | Self::QsaIndexed) || self.is_mrope()
+    }
+
     const fn provider_id(self) -> &'static str {
         match self {
             Self::Standard => PROVIDER_ID,
+            Self::QsaWithinBudget => "provider.cuda.qsa.within_budget.bf16",
+            Self::QsaIndexed => "provider.cuda.qsa.indexed.bf16",
+            Self::QsaWithinBudgetMrope => "provider.cuda.qsa.within_budget.mrope.bf16",
+            Self::QsaIndexedMrope => "provider.cuda.qsa.indexed.mrope.bf16",
             Self::ExplicitRope => "provider.cuda.causal_paged_attention.explicit-rope.f16",
             Self::StandardInt8 => "provider.cuda.causal_paged_attention.f16.int8-kv",
             Self::Gemma4 => GEMMA4_PROVIDER_ID,
@@ -178,6 +205,10 @@ impl CausalAttentionSemantics {
     const fn estimator_id(self) -> &'static str {
         match self {
             Self::Standard => ESTIMATOR_ID,
+            Self::QsaWithinBudget => "resource-estimator.cuda.qsa.within_budget.bf16",
+            Self::QsaIndexed => "resource-estimator.cuda.qsa.indexed.bf16",
+            Self::QsaWithinBudgetMrope => "resource-estimator.cuda.qsa.within_budget.mrope.bf16",
+            Self::QsaIndexedMrope => "resource-estimator.cuda.qsa.indexed.mrope.bf16",
             Self::ExplicitRope => {
                 "resource-estimator.cuda.causal_paged_attention.explicit-rope.f16"
             }
@@ -189,6 +220,10 @@ impl CausalAttentionSemantics {
     const fn input_count(self) -> u32 {
         match self {
             Self::Standard => 9,
+            Self::QsaWithinBudget => 8,
+            Self::QsaIndexed => 9,
+            Self::QsaWithinBudgetMrope => 9,
+            Self::QsaIndexedMrope => 10,
             Self::ExplicitRope => 11,
             Self::StandardInt8 => 10,
             Self::Gemma4 => 10,
@@ -203,13 +238,33 @@ impl CausalAttentionSemantics {
         matches!(self, Self::StandardInt8)
     }
 
+    const fn kv_port(self) -> u32 {
+        if self.is_qsa() {
+            7
+        } else {
+            8
+        }
+    }
+
+    const fn projection_ports(self) -> [u32; 4] {
+        if self.is_qsa() {
+            [1, 2, 3, 4]
+        } else {
+            [2, 3, 4, 5]
+        }
+    }
+
     const fn is_state(self, ordinal: u32) -> bool {
-        ordinal == 8 || (self.int8_kv() && ordinal == 9)
+        ordinal == self.kv_port() || (self.int8_kv() && ordinal == 9)
     }
 
     const fn fingerprint_tag(self) -> &'static [u8] {
         match self {
             Self::Standard => b"standard-causal-attention-v2",
+            Self::QsaWithinBudget => b"qsa-within-budget-bf16-v1",
+            Self::QsaIndexed => b"qsa-indexed-bf16-v1",
+            Self::QsaWithinBudgetMrope => b"qsa-within-budget-mrope-bf16-v1",
+            Self::QsaIndexedMrope => b"qsa-indexed-mrope-bf16-v1",
             Self::ExplicitRope => b"explicit-table-half-split-causal-attention-f16-v1",
             Self::StandardInt8 => b"standard-causal-attention-int8-f32-scales-v1",
             Self::Gemma4 => b"gemma4-causal-attention-v1",
@@ -219,6 +274,7 @@ impl CausalAttentionSemantics {
 
 #[derive(Clone)]
 struct CausalAttentionFunctions {
+    mxfp8: Option<super::mxfp8::RoundActivations>,
     weight_support: ProjectionWeightSupport,
     native: CudaNativeBlockKernels,
     q8act: Option<Q8ActKernels>,
@@ -234,6 +290,10 @@ struct CausalAttentionFunctions {
     gather_decode_lengths_unified_v2: CudaFunction,
     attention: CudaFunction,
     grouped_attention: CudaFunction,
+    decode_256_bf16: CudaFunction,
+    indexed_256_bf16: CudaFunction,
+    indexed_merge_256_bf16: CudaFunction,
+    qsa_prefill: Option<CudaFunction>,
     varlen_addressed: CudaFunction,
     varlen_tiled_addressed: CudaFunction,
     attention_gate: CudaFunction,
@@ -251,6 +311,61 @@ impl CudaCausalPagedAttentionProvider {
             &ferrum_runtime::causal_paged_attention_bf16_contract().map_err(contract_error)?,
             ferrum_runtime::CAUSAL_PAGED_ATTENTION_BF16_CAPABILITY_ID,
             CausalAttentionSemantics::Standard,
+            CausalPrecision::Bf16,
+            ProjectionWeightSupport::DenseBf16,
+        )
+    }
+
+    pub(in crate::backend::cuda::vnext_ops) fn new_qsa_within_budget_bf16(
+        runtime: &CudaDeviceRuntime,
+    ) -> Result<Self, CudaDeviceRuntimeError> {
+        Self::new_for_contract_and_weights(
+            runtime,
+            AttentionExecutionPolicy::Portable,
+            &ferrum_runtime::qsa_within_budget_bf16_contract().map_err(contract_error)?,
+            ferrum_runtime::QSA_WITHIN_BUDGET_BF16_CAPABILITY_ID,
+            CausalAttentionSemantics::QsaWithinBudget,
+            CausalPrecision::Bf16,
+            ProjectionWeightSupport::DenseBf16,
+        )
+    }
+
+    pub(in crate::backend::cuda::vnext_ops) fn new_qsa_indexed_bf16(
+        runtime: &CudaDeviceRuntime,
+    ) -> Result<Self, CudaDeviceRuntimeError> {
+        Self::new_for_contract_and_weights(
+            runtime,
+            AttentionExecutionPolicy::Portable,
+            &ferrum_runtime::qsa_indexed_bf16_contract().map_err(contract_error)?,
+            ferrum_runtime::QSA_INDEXED_BF16_CAPABILITY_ID,
+            CausalAttentionSemantics::QsaIndexed,
+            CausalPrecision::Bf16,
+            ProjectionWeightSupport::DenseBf16,
+        )
+    }
+
+    pub(in crate::backend::cuda::vnext_ops) fn new_qsa_mrope_bf16(
+        runtime: &CudaDeviceRuntime,
+        indexed: bool,
+    ) -> Result<Self, CudaDeviceRuntimeError> {
+        use ferrum_runtime::QsaMropeOp;
+        let (op, semantics) = if indexed {
+            (
+                QsaMropeOp::Indexed,
+                CausalAttentionSemantics::QsaIndexedMrope,
+            )
+        } else {
+            (
+                QsaMropeOp::WithinBudget,
+                CausalAttentionSemantics::QsaWithinBudgetMrope,
+            )
+        };
+        Self::new_for_contract_and_weights(
+            runtime,
+            AttentionExecutionPolicy::Portable,
+            &op.contract().map_err(contract_error)?,
+            op.capability_id(),
+            semantics,
             CausalPrecision::Bf16,
             ProjectionWeightSupport::DenseBf16,
         )
@@ -527,7 +642,12 @@ impl CudaCausalPagedAttentionProvider {
                 || precision.hidden() != weight_support.element_type()
                 || !matches!(
                     semantics,
-                    CausalAttentionSemantics::Standard | CausalAttentionSemantics::ExplicitRope
+                    CausalAttentionSemantics::Standard
+                        | CausalAttentionSemantics::ExplicitRope
+                        | CausalAttentionSemantics::QsaWithinBudget
+                        | CausalAttentionSemantics::QsaIndexed
+                        | CausalAttentionSemantics::QsaWithinBudgetMrope
+                        | CausalAttentionSemantics::QsaIndexedMrope
                 )
                 || rounded_gguf
                 || q8act
@@ -587,8 +707,10 @@ impl CudaCausalPagedAttentionProvider {
             ));
         }
         let execution_context_identity = execution_context_identity(execution_context_limit);
+        let qsa_prefill = qsa_prefill::load(runtime, semantics, precision)?;
         let mut provider_sources = vec![
             source.as_bytes(),
+            include_bytes!("causal_attention/indexed_qsa.rs"),
             include_bytes!("../transformer.rs"),
             weight_support_identity,
             packed_decode_mode.as_slice(),
@@ -665,6 +787,20 @@ impl CudaCausalPagedAttentionProvider {
                     .as_bytes(),
             );
         }
+        if semantics.is_qsa() {
+            provider_sources.extend([
+                include_bytes!("mxfp8.rs").as_slice(),
+                include_bytes!("mxfp8_lt.rs").as_slice(),
+                include_bytes!("mxfp8_weights.rs").as_slice(),
+                crate::ptx::MXFP8_ROUND.as_bytes(),
+            ]);
+        }
+        if qsa_prefill.is_some() {
+            provider_sources.extend([
+                include_bytes!("causal_attention/qsa_prefill.rs").as_slice(),
+                crate::ptx::QSA_PAGED_PREFILL_256.as_bytes(),
+            ]);
+        }
         let provider_fingerprint = implementation_fingerprint(&provider_sources);
         let mut estimator_sources: Vec<&[u8]> = vec![
             runtime
@@ -672,6 +808,7 @@ impl CudaCausalPagedAttentionProvider {
                 .as_runtime_value()
                 .as_bytes(),
             source.as_bytes(),
+            include_bytes!("causal_attention/indexed_qsa.rs"),
             include_bytes!("../transformer.rs"),
             weight_support_identity,
             packed_decode_mode.as_slice(),
@@ -708,6 +845,12 @@ impl CudaCausalPagedAttentionProvider {
             );
             super::native_linear::quantization_formats().map_err(contract_error)?
         };
+        if semantics.is_qsa() && crate::mxfp8_materializer::device_supported(runtime) {
+            accepted_quantization_formats.insert(
+                QuantizationFormatId::new(crate::mxfp8_materializer::FORMAT)
+                    .map_err(contract_error)?,
+            );
+        }
         #[cfg(feature = "vllm-marlin")]
         if weight_support == ProjectionWeightSupport::LegacyFormats {
             let fp8_marlin_capability =
@@ -921,6 +1064,10 @@ impl CudaCausalPagedAttentionProvider {
                 CudaDeviceRuntimeError::driver("causal attention residual module", error)
             })?;
         let functions = CausalAttentionFunctions {
+            qsa_prefill,
+            mxfp8: (semantics.is_qsa())
+                .then(|| super::mxfp8::RoundActivations::load(runtime))
+                .transpose()?,
             weight_support,
             native: CudaNativeBlockKernels::load(runtime.context())?,
 
@@ -950,6 +1097,8 @@ impl CudaCausalPagedAttentionProvider {
                 &attention_module,
                 if semantics.int8_kv() {
                     "vnext_causal_prepare_int8_kv"
+                } else if semantics.is_mrope() {
+                    "vnext_causal_prepare_mrope_bf16"
                 } else if precision == CausalPrecision::Bf16 {
                     "vnext_causal_prepare_bf16"
                 } else {
@@ -983,6 +1132,8 @@ impl CudaCausalPagedAttentionProvider {
                 &attention_module,
                 if semantics.int8_kv() {
                     "vnext_causal_attention_int8_kv"
+                } else if semantics.is_indexed() {
+                    "vnext_qsa_indexed_attention_bf16"
                 } else if precision == CausalPrecision::Bf16 {
                     "vnext_causal_attention_bf16"
                 } else {
@@ -998,6 +1149,21 @@ impl CudaCausalPagedAttentionProvider {
                     GROUPED_ATTENTION_FUNCTION
                 },
                 "causal grouped-query attention",
+            )?,
+            decode_256_bf16: load_function(
+                &varlen_module,
+                "vnext_paged_decode_256_addressed_bf16",
+                "BF16 addressed decode with 256-wide heads",
+            )?,
+            indexed_256_bf16: load_function(
+                &varlen_module,
+                "qsa_indexed_paged_256",
+                "indexed paged BF16 QSA",
+            )?,
+            indexed_merge_256_bf16: load_function(
+                &varlen_module,
+                "qsa_indexed_paged_256_merge",
+                "indexed QSA partition merge",
             )?,
             varlen_addressed: load_function(
                 &varlen_module,
@@ -1121,6 +1287,7 @@ impl OperationResourceEstimator for CudaCausalPagedAttentionProvider {
             self.semantics,
             self.decode_attention_grouping,
             self.execution_context_limit,
+            self.functions.qsa_prefill.is_some(),
         )
         .map_err(invalid_plan)?;
         let q8act = self
@@ -1152,13 +1319,17 @@ impl OperationResourceEstimator for CudaCausalPagedAttentionProvider {
         let pack_slop = q8act
             .as_ref()
             .map_or(0, PreparedAttentionProjections::alignment_slop);
-        let projection = CausalProjection::from_values(
+        let projection = CausalProjection::for_operation(
             request.values(),
+            self.semantics.projection_ports(),
             self.functions.weight_support,
+            shape.qsa && shape.mxfp8,
             #[cfg(feature = "vllm-marlin")]
             self.projection_runtime,
         )
         .map_err(invalid_plan)?;
+        let (mx_fixed, mx_per_row) = projection.mxfp8_scratch().map_err(invalid_plan)?;
+        let indexed_bytes = indexed_qsa::scratch_bytes(shape).map_err(invalid_plan)?;
         let scratch = ProviderWorkspaceRequirement::from_formula(
             ProviderWorkspaceSizeFormula::affine(
                 projection
@@ -1166,6 +1337,8 @@ impl OperationResourceEstimator for CudaCausalPagedAttentionProvider {
                     .and_then(|bytes| {
                         bytes
                             .checked_add(pack_slop)
+                            .and_then(|v| v.checked_add(mx_fixed))
+                            .and_then(|v| v.checked_add(indexed_bytes))
                             .and_then(|bytes| {
                                 bytes.checked_add(
                                     q8act
@@ -1184,6 +1357,7 @@ impl OperationResourceEstimator for CudaCausalPagedAttentionProvider {
                     .and_then(|bytes| {
                         bytes
                             .checked_add(projection.transform_bytes_per_token())
+                            .and_then(|v| v.checked_add(mx_per_row))
                             .and_then(|bytes| bytes.checked_add(pack_per_token))
                             .ok_or_else(|| "causal Hadamard scratch size overflows".to_owned())
                     })
@@ -1240,7 +1414,9 @@ impl OperationProvider<CudaDeviceRuntime> for CudaCausalPagedAttentionProvider {
         &self,
         request: ReusableExecutionTopologyRequest<'_>,
     ) -> Result<ReusableExecutionTopology, VNextError> {
-        if self.semantics == CausalAttentionSemantics::ExplicitRope {
+        if self.semantics.uses_sequence_local_attention()
+            && self.semantics != CausalAttentionSemantics::QsaWithinBudgetMrope
+        {
             return Ok(ReusableExecutionTopology::EagerBoundary);
         }
         let mut values = (0..self.semantics.input_count())
@@ -1250,7 +1426,10 @@ impl OperationProvider<CudaDeviceRuntime> for CudaCausalPagedAttentionProvider {
             })
             .collect::<Vec<_>>();
         values.extend([
-            ReusableExecutionValueAddress::program_binding(ResolvedValueRole::Input, 8),
+            ReusableExecutionValueAddress::program_binding(
+                ResolvedValueRole::Input,
+                self.semantics.kv_port(),
+            ),
             ReusableExecutionValueAddress::captured(ResolvedValueRole::Output, 0),
         ]);
         if self.semantics.int8_kv() {
@@ -1278,6 +1457,7 @@ impl OperationProvider<CudaDeviceRuntime> for CudaCausalPagedAttentionProvider {
             self.semantics,
             self.decode_attention_grouping,
             self.execution_context_limit,
+            self.functions.qsa_prefill.is_some(),
         )
         .map_err(invalid_plan)
     }
@@ -1367,16 +1547,25 @@ impl OperationProvider<CudaDeviceRuntime> for CudaCausalPagedAttentionProvider {
     ) -> Result<EncodedReusableExecutionBindings<CudaDeviceCommand>, OperationFailure> {
         let identity = invocation.participants()[0].identity().clone();
         for participant in invocation.participants() {
-            self.functions
-                .weight_support
-                .validate_values(participant.bindings(), &[2, 3, 4, 5])
-                .map_err(|message| {
-                    provider_failure(
-                        identity.clone(),
-                        "cuda.causal_paged_attention.projection_abi",
-                        message,
-                    )
-                })?;
+            let validate = || {
+                let group32 =
+                    self.semantics.is_qsa() && super::mxfp8::requested(participant.attributes())?;
+                CausalProjection::for_operation(
+                    participant.bindings(),
+                    self.semantics.projection_ports(),
+                    self.functions.weight_support,
+                    group32,
+                    #[cfg(feature = "vllm-marlin")]
+                    self.projection_runtime,
+                )
+            };
+            validate().map_err(|message| {
+                provider_failure(
+                    identity.clone(),
+                    "cuda.causal_paged_attention.projection_abi",
+                    message,
+                )
+            })?;
         }
         let small_hybrid = self
             .functions
@@ -1432,6 +1621,7 @@ impl OperationProvider<CudaDeviceRuntime> for CudaCausalPagedAttentionProvider {
             self.precision,
             self.decode_attention_grouping,
             self.execution_context_limit,
+            self.functions.qsa_prefill.is_some(),
             self.program_binding_upload_strategy,
             self.descriptor.operation_id().as_str(),
         )
@@ -1448,8 +1638,39 @@ impl OperationProvider<CudaDeviceRuntime> for CudaCausalPagedAttentionProvider {
     }
 }
 
+/// Each U32 word selects 32 completed compression groups for one query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QsaGroupMask {
+    group_size: i32,
+    words: i32,
+}
+
+impl QsaGroupMask {
+    fn from_attributes(attributes: &BTreeMap<AttributeId, SemanticValue>) -> Result<Self, String> {
+        let ratio = unsigned_attribute(attributes, "indexer_compress_ratio")?;
+        let words = unsigned_attribute(attributes, "indexer_mask_words")?;
+        let context = unsigned_attribute(attributes, "maximum_context_tokens")?;
+        let budget = unsigned_attribute(attributes, "indexer_budget")?;
+        if ratio == 0
+            || budget < ratio
+            || budget % ratio != 0
+            || words != context.div_ceil(ratio).div_ceil(32)
+        {
+            return Err("QSA mask geometry differs from its context and group budget".into());
+        }
+        Ok(Self {
+            group_size: checked_i32(ratio, "QSA group size")?,
+            words: checked_i32(words, "QSA mask row words")?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CausalAttentionShape {
+    qsa: bool,
+    qsa_prefill: bool,
+    group_mask: Option<QsaGroupMask>,
+    mxfp8: bool,
     int8_kv: bool,
     hidden_size: u64,
     query_heads: u64,
@@ -1486,6 +1707,10 @@ enum CausalKvLayout {
 enum CausalAttentionKernelPath {
     TokenMajorFallback,
     VllmAddressedFallback,
+    QsaDecode256,
+    QsaIndexedSplit256,
+    QsaIndexedPrefill256,
+    QsaPrefill256,
     VllmAddressedVarlen,
     VllmAddressedVarlenTiled,
     VllmAddressedDecodeV1,
@@ -1504,6 +1729,18 @@ impl CausalAttentionKernelPath {
         }
         if matches!(shape.kv_layout()?, CausalKvLayout::TokenMajorPages) {
             return Ok(Self::TokenMajorFallback);
+        }
+        if shape.group_mask.is_some() {
+            return Ok(indexed_qsa::select(shape, active_tokens, sequence_tokens));
+        }
+        if attention_policy == AttentionExecutionPolicy::Portable
+            && shape.qsa
+            && shape.head_dim == 256
+            && shape.sliding_window_tokens == 0
+            && active_tokens == 1
+            && sequence_tokens <= QSA_DECODE_256_MAX_TOKENS
+        {
+            return Ok(Self::QsaDecode256);
         }
         if active_tokens == 1 && shape.tiled_vllm_supported()? {
             return match attention_policy {
@@ -1545,6 +1782,13 @@ impl CausalAttentionKernelPath {
         if !shape.addressed_varlen_supported() {
             return Ok(Self::VllmAddressedFallback);
         }
+        if shape.qsa_prefill
+            && shape.head_dim == 256
+            && active_tokens >= 8
+            && sequence_tokens >= if active_tokens >= 16 { 64 } else { 256 }
+        {
+            return Ok(Self::QsaPrefill256);
+        }
         let score_bytes = sequence_tokens
             .checked_mul(std::mem::size_of::<f32>() as u64)
             .ok_or_else(|| "causal attention varlen score bytes overflow".to_owned())?;
@@ -1565,6 +1809,10 @@ impl CausalAttentionKernelPath {
         match self {
             Self::TokenMajorFallback => COMPUTE_TOKEN_MAJOR_OPERATION,
             Self::VllmAddressedFallback => COMPUTE_VLLM_FALLBACK_OPERATION,
+            Self::QsaIndexedSplit256 => "vnext.qsa.indexed_decode_256",
+            Self::QsaIndexedPrefill256 => "vnext.qsa.indexed_prefill_256",
+            Self::QsaDecode256 => "vnext.qsa.decode_256_addressed",
+            Self::QsaPrefill256 => "vnext.qsa.prefill_256_addressed",
             Self::VllmAddressedVarlen => COMPUTE_VLLM_VARLEN_OPERATION,
             Self::VllmAddressedVarlenTiled => COMPUTE_VLLM_VARLEN_TILED_OPERATION,
             Self::VllmAddressedDecodeV1 => COMPUTE_VLLM_DECODE_V1_OPERATION,
@@ -1576,6 +1824,10 @@ impl CausalAttentionKernelPath {
         match self {
             Self::TokenMajorFallback => "ferrum.vnext_causal_attention.token_major",
             Self::VllmAddressedFallback => "ferrum.vnext_causal_attention.vllm_addressed",
+            Self::QsaIndexedSplit256 => "ferrum.qsa.indexed_split_256.bf16",
+            Self::QsaIndexedPrefill256 => "ferrum.qsa.indexed_prefill_256.bf16",
+            Self::QsaDecode256 => "ferrum.paged_decode_256_addressed.bf16",
+            Self::QsaPrefill256 => "ferrum.paged_prefill_256_addressed.bf16",
             Self::VllmAddressedVarlen => "ferrum.paged_varlen_attention.vllm_addressed",
             Self::VllmAddressedVarlenTiled => "ferrum.paged_varlen_attention.vllm_q4_addressed",
             Self::VllmAddressedDecodeV1 => "vllm.paged_attention_v1.addressed",
@@ -1587,6 +1839,10 @@ impl CausalAttentionKernelPath {
         match self {
             Self::TokenMajorFallback => 0,
             Self::VllmAddressedFallback => 1,
+            Self::QsaDecode256 => 6,
+            Self::QsaIndexedSplit256 => 8,
+            Self::QsaIndexedPrefill256 => 9,
+            Self::QsaPrefill256 => 7,
             Self::VllmAddressedVarlen => 2,
             Self::VllmAddressedVarlenTiled => 3,
             Self::VllmAddressedDecodeV1 => 4,
@@ -1596,13 +1852,17 @@ impl CausalAttentionKernelPath {
 
     fn attention_dispatch_count(self) -> u64 {
         match self {
-            Self::VllmAddressedDecodeV2 => 2,
+            Self::QsaIndexedSplit256 | Self::VllmAddressedDecodeV2 => 2,
             _ => 1,
         }
     }
 
     fn uses_vllm_layout(self) -> bool {
         !matches!(self, Self::TokenMajorFallback)
+    }
+
+    fn supports_packed_portable(self) -> bool {
+        self.is_fallback() || self == Self::QsaDecode256
     }
 
     fn is_fallback(self) -> bool {
@@ -1623,6 +1883,9 @@ impl CausalAttentionReplayEnvelope {
         sequence_tokens: u64,
     ) -> Result<Self, String> {
         let sequence_capacity_tokens = match path {
+            CausalAttentionKernelPath::QsaIndexedSplit256 => sequence_tokens
+                .next_multiple_of(indexed_qsa::PARTITION)
+                .min(shape.maximum_context_tokens),
             CausalAttentionKernelPath::VllmAddressedDecodeV1 => {
                 VLLM_PARTITION_TOKENS.min(shape.maximum_context_tokens)
             }
@@ -1633,7 +1896,10 @@ impl CausalAttentionReplayEnvelope {
                 .ok_or_else(|| "causal attention replay sequence capacity overflows".to_owned())?,
             CausalAttentionKernelPath::TokenMajorFallback
             | CausalAttentionKernelPath::VllmAddressedFallback => shape.maximum_context_tokens,
-            CausalAttentionKernelPath::VllmAddressedVarlen
+            CausalAttentionKernelPath::QsaDecode256 => shape.qsa_decode_capacity(),
+            CausalAttentionKernelPath::QsaIndexedPrefill256
+            | CausalAttentionKernelPath::QsaPrefill256
+            | CausalAttentionKernelPath::VllmAddressedVarlen
             | CausalAttentionKernelPath::VllmAddressedVarlenTiled => sequence_tokens,
         };
         if sequence_tokens == 0
@@ -1669,8 +1935,12 @@ impl CausalAttentionReplayTopology {
             CausalAttentionKernelPath::TokenMajorFallback
             | CausalAttentionKernelPath::VllmAddressedFallback
             | CausalAttentionKernelPath::VllmAddressedDecodeV1
-            | CausalAttentionKernelPath::VllmAddressedDecodeV2 => Self::PartitionStable(envelope),
-            CausalAttentionKernelPath::VllmAddressedVarlen
+            | CausalAttentionKernelPath::QsaIndexedSplit256
+            | CausalAttentionKernelPath::VllmAddressedDecodeV2
+            | CausalAttentionKernelPath::QsaDecode256 => Self::PartitionStable(envelope),
+            CausalAttentionKernelPath::QsaIndexedPrefill256
+            | CausalAttentionKernelPath::QsaPrefill256
+            | CausalAttentionKernelPath::VllmAddressedVarlen
             | CausalAttentionKernelPath::VllmAddressedVarlenTiled => {
                 Self::ExactShapeEager(envelope)
             }
@@ -1737,29 +2007,80 @@ fn execution_context_identity(limit: Option<usize>) -> [u8; 9] {
     identity
 }
 
+// A single row extending its existing prefix uses the fixed-capacity, unmasked
+// QSA kernel. Its logical sequence length and page table are read from the
+// refreshed device binding, while the three-axis offsets live in packed row 0.
+fn single_mrope_decode(
+    path: CausalAttentionKernelPath,
+    source: std::ops::Range<u64>,
+    full_input: u64,
+) -> bool {
+    path == CausalAttentionKernelPath::QsaDecode256
+        && source.start > 0
+        && source.end == full_input
+        && source.end.checked_sub(source.start) == Some(1)
+}
+
 fn reusable_attention_topology(
     request: &ReusableExecutionTopologyRequest<'_>,
     attention_policy: AttentionExecutionPolicy,
     semantics: CausalAttentionSemantics,
     grouping: CausalDecodeAttentionGrouping,
     execution_context_limit: Option<usize>,
+    qsa_prefill: bool,
 ) -> Result<ReusableExecutionTopology, String> {
     let shape = CausalAttentionShape::from_attributes_for_execution(
         request.attributes(),
         semantics,
         grouping,
         execution_context_limit,
+        qsa_prefill,
     )?;
     let ranges = request.work_shape().participant_token_ranges();
     if ranges.is_empty() {
         return Err("CUDA causal topology has no participant token ranges".to_owned());
     }
 
+    if semantics == CausalAttentionSemantics::QsaWithinBudgetMrope {
+        // Reuse only the stable, shared offsets owner. Local slices move with
+        // the request's source position and must be rebound on each step.
+        let shared = |role, port| {
+            request
+                .binding_uses_packed_batch_coordinates(role, port)
+                .map_err(|e| e.to_string())
+        };
+        if !shared(ResolvedValueRole::Input, 0)?
+            || !shared(ResolvedValueRole::Output, 0)?
+            || !shared(ResolvedValueRole::Input, semantics.input_count() - 1)?
+        {
+            return Ok(ReusableExecutionTopology::EagerBoundary);
+        }
+        for range in ranges {
+            let path = CausalAttentionKernelPath::select(
+                attention_policy,
+                shape,
+                range.immediate_tokens(),
+                range.source_token_range().end,
+            )?;
+            if !path.supports_packed_portable()
+                || (ranges.len() == 1
+                    && !single_mrope_decode(
+                        path,
+                        range.source_token_range(),
+                        range.full_input_tokens(),
+                    ))
+            {
+                return Ok(ReusableExecutionTopology::EagerBoundary);
+            }
+        }
+    }
+
     if matches!(
         grouping,
         CausalDecodeAttentionGrouping::FixedCapacity
             | CausalDecodeAttentionGrouping::FixedExecutionCapacity
-    ) && cfg!(feature = "cuda-indexed-causal-attention")
+    ) && !semantics.uses_sequence_local_attention()
+        && cfg!(feature = "cuda-indexed-causal-attention")
         && !shape.int8_kv
         && request
             .binding_uses_packed_batch_coordinates(ResolvedValueRole::Input, 0)
@@ -1929,16 +2250,23 @@ where
 }
 
 impl CausalAttentionShape {
+    fn qsa_decode_capacity(self) -> u64 {
+        self.maximum_context_tokens.min(QSA_DECODE_256_MAX_TOKENS)
+    }
+
     fn from_attributes_for_execution(
         attributes: &BTreeMap<AttributeId, SemanticValue>,
         semantics: CausalAttentionSemantics,
         grouping: CausalDecodeAttentionGrouping,
         execution_context_limit: Option<usize>,
+        qsa_prefill: bool,
     ) -> Result<Self, String> {
         // Validate model semantics first: a sliding window may exceed the
         // configured execution ceiling without changing attention semantics.
-        Self::from_attributes_for(attributes, semantics)?
-            .with_execution_context_limit(grouping, execution_context_limit)
+        let mut shape = Self::from_attributes_for(attributes, semantics)?
+            .with_execution_context_limit(grouping, execution_context_limit)?;
+        shape.qsa_prefill = shape.qsa && qsa_prefill;
+        Ok(shape)
     }
 
     fn with_execution_context_limit(
@@ -1979,6 +2307,10 @@ impl CausalAttentionShape {
             post_attention_norm,
         ) = match semantics {
             CausalAttentionSemantics::Standard
+            | CausalAttentionSemantics::QsaWithinBudget
+            | CausalAttentionSemantics::QsaIndexed
+            | CausalAttentionSemantics::QsaWithinBudgetMrope
+            | CausalAttentionSemantics::QsaIndexedMrope
             | CausalAttentionSemantics::StandardInt8
             | CausalAttentionSemantics::ExplicitRope => (
                 rope_dim,
@@ -1999,7 +2331,14 @@ impl CausalAttentionShape {
                 true,
             ),
         };
+        let mxfp8 = semantics.is_qsa() && super::mxfp8::requested(attributes)?;
         let shape = Self {
+            qsa: semantics.is_qsa(),
+            qsa_prefill: false,
+            group_mask: (semantics.is_indexed())
+                .then(|| QsaGroupMask::from_attributes(attributes))
+                .transpose()?,
+            mxfp8,
             int8_kv: semantics.int8_kv(),
             hidden_size: unsigned_attribute(attributes, "hidden_size")?,
             query_heads: unsigned_attribute(attributes, "query_heads")?,
@@ -2014,6 +2353,10 @@ impl CausalAttentionShape {
             // semantics pad frequencies before rotating the complete head.
             rope_pair_offset: match semantics {
                 CausalAttentionSemantics::Standard
+                | CausalAttentionSemantics::QsaWithinBudget
+                | CausalAttentionSemantics::QsaIndexed
+                | CausalAttentionSemantics::QsaWithinBudgetMrope
+                | CausalAttentionSemantics::QsaIndexedMrope
                 | CausalAttentionSemantics::StandardInt8
                 | CausalAttentionSemantics::ExplicitRope => rope_dim / 2,
                 CausalAttentionSemantics::Gemma4 => head_dim / 2,
@@ -2029,6 +2372,18 @@ impl CausalAttentionShape {
             attention_k_eq_v,
             post_attention_norm,
         };
+        if shape.mxfp8 && (shape.hidden_size % 32 != 0 || shape.query_features % 32 != 0) {
+            return Err("MXFP8 projection inputs must have widths divisible by 32".into());
+        }
+        if shape.qsa
+            && ((shape.group_mask.is_none()
+                && shape.maximum_context_tokens
+                    > unsigned_attribute(attributes, "indexer_budget")?)
+                || !shape.output_gate
+                || shape.rope_interleaved)
+        {
+            return Err("QSA requires half-split RoPE, query gates and a group mask for contexts above the indexer budget".into());
+        }
         if !bool_attribute(attributes, "causal")? {
             return Err("causal attention requires causal=true".to_owned());
         }
@@ -2062,6 +2417,10 @@ impl CausalAttentionShape {
         )?;
         let maximum_head_dim = match semantics {
             CausalAttentionSemantics::Standard
+            | CausalAttentionSemantics::QsaWithinBudget
+            | CausalAttentionSemantics::QsaIndexed
+            | CausalAttentionSemantics::QsaWithinBudgetMrope
+            | CausalAttentionSemantics::QsaIndexedMrope
             | CausalAttentionSemantics::StandardInt8
             | CausalAttentionSemantics::ExplicitRope => MAXIMUM_STANDARD_HEAD_DIM,
             CausalAttentionSemantics::Gemma4 => MAXIMUM_HEAD_DIM,
@@ -2274,6 +2633,7 @@ impl CausalAttentionShape {
 
     fn cuda_shape(self) -> Result<CudaCausalAttentionShape, String> {
         Ok(CudaCausalAttentionShape {
+            qsa: i32::from(self.qsa),
             int8_kv: self.int8_kv,
             hidden_size: checked_i32(self.hidden_size, "causal attention hidden size")?,
             query_heads: checked_i32(self.query_heads, "causal attention query heads")?,
@@ -2310,6 +2670,7 @@ impl CausalAttentionShape {
 
 #[derive(Debug, Clone, Copy)]
 struct CudaCausalAttentionShape {
+    qsa: i32,
     int8_kv: bool,
     hidden_size: i32,
     query_heads: i32,
@@ -2407,6 +2768,10 @@ fn causal_projection_abi(
 
 #[derive(Debug, Clone, Copy)]
 enum CausalProjection {
+    Mxfp8 {
+        compact: [bool; 4],
+        max_width: u64,
+    },
     F16,
     Bf16,
     Native {
@@ -2423,20 +2788,80 @@ enum CausalProjection {
 }
 
 impl CausalProjection {
+    fn for_operation(
+        values: &[ResolvedValueBinding],
+        ports: [u32; 4],
+        support: ProjectionWeightSupport,
+        allow_mxfp8: bool,
+        #[cfg(feature = "vllm-marlin")] runtime: Option<MarlinProjectionRuntime>,
+    ) -> Result<Self, String> {
+        if allow_mxfp8 && support == ProjectionWeightSupport::DenseBf16 {
+            let mut compact = [false; 4];
+            let mut max_width = 0;
+            for (slot, port) in ports.into_iter().enumerate() {
+                let value = binding(values, ResolvedValueRole::Input, port)?;
+                if super::mxfp8_weights::components(value)?.is_some() {
+                    compact[slot] = true;
+                    max_width = max_width.max(value.tensor().dimensions()[1]);
+                } else {
+                    support.validate_values(values, &[port])?;
+                }
+            }
+            return Ok(if max_width > 0 {
+                Self::Mxfp8 { compact, max_width }
+            } else {
+                Self::Bf16
+            });
+        }
+        Self::from_values(
+            values,
+            ports,
+            support,
+            #[cfg(feature = "vllm-marlin")]
+            runtime,
+        )
+    }
+
+    fn compact(self) -> [bool; 4] {
+        match self {
+            Self::Mxfp8 { compact, .. } => compact,
+            _ => [false; 4],
+        }
+    }
+
+    // The value matrix has exactly M rows. UE8M0 scales use blocks of 128 rows.
+    // Round the per-row reservation to match the arena's 16-byte alignment.
+    fn mxfp8_scratch(self) -> Result<(u64, u64), String> {
+        let Self::Mxfp8 { max_width, .. } = self else {
+            return Ok((0, 0));
+        };
+        let fixed = (max_width / 32)
+            .checked_mul(128)
+            .ok_or("MXFP8 scale padding overflows")?;
+        let per_row = aligned_bytes(
+            max_width
+                .checked_add(max_width / 32)
+                .ok_or("MXFP8 row size overflows")?,
+            1,
+        )?;
+        Ok((fixed, per_row))
+    }
+
     fn from_values(
         values: &[ResolvedValueBinding],
+        ports: [u32; 4],
         support: ProjectionWeightSupport,
         #[cfg(feature = "vllm-marlin")] runtime: Option<MarlinProjectionRuntime>,
     ) -> Result<Self, String> {
         if support != ProjectionWeightSupport::LegacyFormats {
-            support.validate_values(values, &[2, 3, 4, 5])?;
+            support.validate_values(values, &ports)?;
             return Ok(if support == ProjectionWeightSupport::DenseBf16 {
                 Self::Bf16
             } else {
                 Self::F16
             });
         }
-        if native_matrix::uses_native(values, &[2, 3, 4, 5])? {
+        if native_matrix::uses_native(values, &ports)? {
             return Ok(Self::Native {
                 transform_bytes_per_token:
                     super::super::native_blocks::hadamard::workspace_bytes_per_token(values)?,
@@ -2449,7 +2874,7 @@ impl CausalProjection {
         #[cfg(feature = "vllm-marlin")]
         {
             let mut weights = Vec::with_capacity(4);
-            for ordinal in 2..=5 {
+            for ordinal in ports {
                 let value = binding(values, ResolvedValueRole::Input, ordinal)?;
                 let weight = value.weight().ok_or_else(|| {
                     format!(
@@ -2476,7 +2901,7 @@ impl CausalProjection {
 
     fn workspace_bytes(self) -> Result<u64, String> {
         match self {
-            Self::F16 | Self::Bf16 | Self::Native { .. } => Ok(0),
+            Self::F16 | Self::Bf16 | Self::Mxfp8 { .. } | Self::Native { .. } => Ok(0),
             #[cfg(feature = "vllm-marlin")]
             Self::MarlinFp8 { runtime } | Self::MarlinInt4 { runtime } => runtime.workspace_bytes(),
         }
@@ -2503,6 +2928,7 @@ impl CausalProjection {
         match self {
             Self::F16 => "f16-cublas",
             Self::Bf16 => "bf16-cublas",
+            Self::Mxfp8 { .. } => "mxfp8-group32",
             Self::Native { .. } => "native-compressed",
             #[cfg(feature = "vllm-marlin")]
             Self::MarlinFp8 { .. } => "mixed-fp8-marlin-f16-reduce",
@@ -2515,6 +2941,7 @@ impl CausalProjection {
 #[derive(Debug, Clone, Copy)]
 struct ScratchLayout {
     required_bytes: u64,
+    mxfp8_workspace: Option<u64>,
     transform_workspace: Option<u64>,
     projection_workspace: Option<u64>,
     normalized: u64,
@@ -2525,6 +2952,7 @@ struct ScratchLayout {
     context: u64,
     projected: u64,
     vllm: Option<VllmScratchLayout>,
+    indexed_partials: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2575,6 +3003,14 @@ impl ScratchLayout {
             .ok_or("causal Hadamard scratch size overflows")?;
         let transform_workspace = (transform_bytes > 0)
             .then(|| reserve_elements(&mut offset, transform_bytes, 1))
+            .transpose()?;
+        let (mx_fixed, mx_per_row) = projection.mxfp8_scratch()?;
+        let mx_bytes = mx_per_row
+            .checked_mul(total_tokens)
+            .and_then(|v| v.checked_add(mx_fixed))
+            .ok_or("MXFP8 scratch size overflows")?;
+        let mxfp8_workspace = (mx_bytes > 0)
+            .then(|| reserve_elements(&mut offset, mx_bytes, 1))
             .transpose()?;
         let normalized = reserve_tokens(&mut offset, shape.hidden_size, total_tokens)?;
         let query_raw = reserve_tokens(&mut offset, shape.query_projection_features, total_tokens)?;
@@ -2646,6 +3082,12 @@ impl ScratchLayout {
                 participants,
             })
         };
+        let indexed_bytes = indexed_qsa::scratch_bytes(shape)?;
+        // Participant-local attention launches share the same CUDA stream. Each
+        // merge consumes this single reservation before the next owner writes it.
+        let indexed_partials = (indexed_bytes > 0)
+            .then(|| reserve_elements(&mut offset, indexed_bytes, 1))
+            .transpose()?;
         let token_bytes = shape
             .scratch_bytes_per_token()?
             .checked_mul(total_tokens)
@@ -2654,12 +3096,15 @@ impl ScratchLayout {
             .checked_add(attention_policy_scratch_bytes)
             .and_then(|bytes| bytes.checked_add(projection_workspace_reservation_bytes))
             .and_then(|bytes| bytes.checked_add(transform_bytes))
+            .and_then(|bytes| bytes.checked_add(mx_bytes))
+            .and_then(|bytes| bytes.checked_add(indexed_bytes))
             .ok_or_else(|| "causal attention scratch size overflows".to_owned())?;
         if offset != expected {
             return Err("causal attention scratch layout differs from its estimate".to_owned());
         }
         Ok(Self {
             required_bytes: offset,
+            mxfp8_workspace,
             transform_workspace,
             projection_workspace,
             normalized,
@@ -2670,7 +3115,27 @@ impl ScratchLayout {
             context,
             projected,
             vllm,
+            indexed_partials,
         })
+    }
+
+    fn mxfp8_pointers(
+        self,
+        base: u64,
+        rows: i32,
+        width: i32,
+    ) -> Result<[u64; 2], CudaDeviceRuntimeError> {
+        let offset = self
+            .mxfp8_workspace
+            .ok_or_else(|| CudaDeviceRuntimeError::contract("missing QSA MXFP8 workspace"))?;
+        let data = scratch_pointer(base, offset)?;
+        if rows <= 0 || width <= 0 {
+            return Err(CudaDeviceRuntimeError::contract(
+                "invalid MXFP8 activation dimensions",
+            ));
+        }
+        let bytes = rows as u64 * width as u64;
+        Ok([data, scratch_pointer(data, bytes)?])
     }
 
     fn token_offset(self, base: u64, token_start: u64, width: u64) -> Result<u64, String> {
@@ -2722,7 +3187,7 @@ impl BindingLayout {
 
 #[derive(Debug, Clone)]
 struct SharedRegions {
-    input_norm: usize,
+    input_norm: Option<usize>,
     query_weight: SharedProjectionWeight,
     key_weight: SharedProjectionWeight,
     value_weight: SharedProjectionWeight,
@@ -2736,6 +3201,10 @@ struct SharedRegions {
 
 #[derive(Debug, Clone)]
 enum SharedProjectionWeight {
+    Mxfp8 {
+        values: usize,
+        scales: usize,
+    },
     Native(native_matrix::SharedNativeMatrix),
     F16 {
         region: usize,
@@ -2758,6 +3227,7 @@ impl SharedProjectionWeight {
         match *self {
             Self::F16 { .. } => "f16",
             Self::Bf16 { .. } => "bf16",
+            Self::Mxfp8 { .. } => "mxfp8-group32",
             Self::Native(_) => "native-compressed",
             #[cfg(feature = "vllm-marlin")]
             Self::Marlin { weight_type, .. } => marlin_projection_replay_tag(weight_type),
@@ -2771,6 +3241,7 @@ impl SharedProjectionWeight {
         let replay_key = replay_key.bytes(self.replay_tag().as_bytes());
         match *self {
             Self::F16 { .. } | Self::Bf16 { .. } => replay_key.i32(0),
+            Self::Mxfp8 { values, scales } => replay_key.u64(values as u64).u64(scales as u64),
             Self::Native(ref matrix) => {
                 weights::key(replay_key.u64(matrix.first_region as u64), &matrix.parts)
             }
@@ -2786,6 +3257,31 @@ const fn marlin_projection_replay_tag(weight_type: MarlinF16WeightType) -> &'sta
         MarlinF16WeightType::E4M3Fn => "marlin-fp8-e4m3fn",
         MarlinF16WeightType::U4 => "compressed-tensors-marlin-u4-zp",
         MarlinF16WeightType::U4B8 => "gptq-marlin-u4b8",
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RotarySource<T> {
+    Tables([T; 2]),
+    ThreeAxis { offsets: T, height: i32, width: i32 },
+}
+
+impl RotarySource<usize> {
+    fn pointers(self, regions: &[CudaBufferRegion]) -> RotarySource<u64> {
+        match self {
+            Self::Tables([cos, sin]) => {
+                RotarySource::Tables([regions[cos].device_ptr(), regions[sin].device_ptr()])
+            }
+            Self::ThreeAxis {
+                offsets,
+                height,
+                width,
+            } => RotarySource::ThreeAxis {
+                offsets: regions[offsets].device_ptr(),
+                height,
+                width,
+            },
+        }
     }
 }
 
@@ -2807,11 +3303,15 @@ struct CausalAttentionLaunch {
     table_entries_i32: i32,
     replay_topology: CausalAttentionReplayTopology,
     path: CausalAttentionKernelPath,
-    rotary: Option<[usize; 2]>,
+    rotary: Option<RotarySource<usize>>,
+    group_mask: Option<(usize, QsaGroupMask)>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct PackedCausalAttentionLaunch {
+    parallel_attention: bool,
+    group_mixed_qsa_decode: bool,
+    shared_rotary: Option<RotarySource<usize>>,
     input_region: usize,
     output_region: usize,
     tokens: u64,
@@ -2845,11 +3345,19 @@ impl PackedFallbackLaunch {
     }
 }
 
+// Each one-token row retains its own control record and KV page table.
+fn adjacent_qsa_decode(a: &CausalAttentionLaunch, b: &CausalAttentionLaunch) -> bool {
+    a.path == CausalAttentionKernelPath::QsaDecode256
+        && b.path == CausalAttentionKernelPath::QsaDecode256
+}
+
 fn packed_fallback_launch(
     launches: &[CausalAttentionLaunch],
     binding_layout: BindingLayout,
 ) -> Result<Option<PackedFallbackLaunch>, String> {
-    if launches.iter().any(|launch| launch.rotary.is_some()) {
+    if launches.iter().any(|launch| {
+        matches!(launch.rotary, Some(RotarySource::Tables(_))) || launch.group_mask.is_some()
+    }) {
         return Ok(None);
     }
     packed_fallback_geometry(launches, binding_layout)
@@ -2863,7 +3371,8 @@ fn packed_fallback_geometry(
         return Err("packed causal attention has no participants".to_owned());
     };
     if launches.len() <= 1
-        || !first.path.is_fallback()
+        || launches.len() > 65_535
+        || !first.path.supports_packed_portable()
         || launches.iter().any(|launch| launch.path != first.path)
     {
         return Ok(None);
@@ -2951,10 +3460,13 @@ fn encode_attention(
         semantics,
         decode_attention_grouping,
         execution_context_limit,
+        functions.qsa_prefill.is_some(),
     )?;
-    let projection = CausalProjection::from_values(
+    let projection = CausalProjection::for_operation(
         first.bindings(),
+        semantics.projection_ports(),
         functions.weight_support,
+        shape.qsa && shape.mxfp8,
         #[cfg(feature = "vllm-marlin")]
         projection_runtime,
     )?;
@@ -2965,25 +3477,22 @@ fn encode_attention(
             semantics,
             decode_attention_grouping,
             execution_context_limit,
+            functions.qsa_prefill.is_some(),
         )? != shape
         {
             return Err("CUDA causal attention participant attributes disagree".to_owned());
         }
-        functions
-            .weight_support
-            .validate_values(participant.bindings(), &[2, 3, 4, 5])?;
-        #[cfg(feature = "vllm-marlin")]
-        if CausalProjection::from_values(
+        let other = CausalProjection::for_operation(
             participant.bindings(),
+            semantics.projection_ports(),
             functions.weight_support,
+            shape.qsa && shape.mxfp8,
+            #[cfg(feature = "vllm-marlin")]
             projection_runtime,
-        )?
-        .replay_tag()
-            != projection.replay_tag()
+        )?;
+        if other.replay_tag() != projection.replay_tag() || other.compact() != projection.compact()
         {
-            return Err(
-                "CUDA causal attention participants use different projection ABIs".to_owned(),
-            );
+            return Err("CUDA causal attention participants use different projection ABIs".into());
         }
         validate_signature(participant, shape, semantics, precision)?;
     }
@@ -3010,34 +3519,37 @@ fn encode_attention(
     let output_packed = super::token_binding_is_packed(&invocation, ResolvedValueRole::Output, 0)?;
 
     let mut compute_regions = Vec::new();
+    let [q, k, v, o] = semantics.projection_ports();
     let shared = SharedRegions {
-        input_norm: push_shared_weight(&mut compute_regions, &invocation, 1)?,
+        input_norm: (!shape.qsa)
+            .then(|| push_shared_weight(&mut compute_regions, &invocation, 1))
+            .transpose()?,
         query_weight: push_shared_projection_weight(
             &mut compute_regions,
             &invocation,
-            2,
+            q,
             &[shape.query_projection_features, shape.hidden_size],
         )?,
         key_weight: push_shared_projection_weight(
             &mut compute_regions,
             &invocation,
-            3,
+            k,
             &[shape.kv_features, shape.hidden_size],
         )?,
         value_weight: push_shared_projection_weight(
             &mut compute_regions,
             &invocation,
-            4,
+            v,
             &[shape.kv_features, shape.hidden_size],
         )?,
         output_weight: push_shared_projection_weight(
             &mut compute_regions,
             &invocation,
-            5,
+            o,
             &[shape.hidden_size, shape.query_features],
         )?,
-        query_norm: push_shared_weight(&mut compute_regions, &invocation, 6)?,
-        key_norm: push_shared_weight(&mut compute_regions, &invocation, 7)?,
+        query_norm: push_shared_weight(&mut compute_regions, &invocation, o + 1)?,
+        key_norm: push_shared_weight(&mut compute_regions, &invocation, o + 2)?,
         post_attention_norm: semantics
             .has_post_attention_norm()
             .then(|| push_shared_weight(&mut compute_regions, &invocation, 9))
@@ -3079,12 +3591,12 @@ fn encode_attention(
         decode_attention_grouping,
         CausalDecodeAttentionGrouping::FixedCapacity
             | CausalDecodeAttentionGrouping::FixedExecutionCapacity
-    ) && semantics != CausalAttentionSemantics::ExplicitRope
+    ) && !semantics.uses_sequence_local_attention()
         && !shape.int8_kv
         && token_ranges
             .iter()
             .all(|range| range.immediate_tokens() == 1);
-    let packed =
+    let mut packed =
         if input_packed && output_packed && (invocation.participants().len() > 1 || fixed_decode) {
             let input_region = compute_regions.len();
             compute_regions.push(super::shared_token_region(
@@ -3102,7 +3614,34 @@ fn encode_attention(
                 precision.hidden(),
                 total_tokens,
             )?);
+            let shared_rotary = if semantics == CausalAttentionSemantics::QsaWithinBudgetMrope
+                && super::token_binding_is_packed(
+                    &invocation,
+                    ResolvedValueRole::Input,
+                    semantics.input_count() - 1,
+                )? {
+                let offsets = compute_regions.len();
+                compute_regions.push(super::shared_token_region(
+                    &invocation,
+                    ResolvedValueRole::Input,
+                    semantics.input_count() - 1,
+                    ElementType::I32,
+                    total_tokens,
+                )?);
+                let attrs = invocation.participants()[0].attributes();
+                let pairs = |name| checked_i32(unsigned_attribute(attrs, name)?, name);
+                Some(RotarySource::ThreeAxis {
+                    offsets,
+                    height: pairs("mrope_height_pairs")?,
+                    width: pairs("mrope_width_pairs")?,
+                })
+            } else {
+                None
+            };
             Some(PackedCausalAttentionLaunch {
+                parallel_attention: true,
+                group_mixed_qsa_decode: false,
+                shared_rotary,
                 input_region,
                 output_region,
                 tokens: total_tokens,
@@ -3168,7 +3707,11 @@ fn encode_attention(
         };
 
         let first_page_region = binding_regions.len();
-        let state = binding(participant.bindings(), ResolvedValueRole::Input, 8)?;
+        let state = binding(
+            participant.bindings(),
+            ResolvedValueRole::Input,
+            semantics.kv_port(),
+        )?;
         let pages = paged_state_regions(
             participant,
             state,
@@ -3178,7 +3721,10 @@ fn encode_attention(
             )?,
             shape.kv_element_type_for(precision),
         )?;
-        if packed_decode_prepare_gate || semantics == CausalAttentionSemantics::ExplicitRope {
+        if packed_decode_prepare_gate
+            || semantics == CausalAttentionSemantics::ExplicitRope
+            || semantics.is_mrope()
+        {
             independent_sequence_kv &= state_is_sequence_owned(participant, state);
         }
         let scale_pages = scale_state_regions(participant, shape, source.end)?;
@@ -3202,7 +3748,15 @@ fn encode_attention(
         let sequence_tokens_i32 = checked_i32(source.end, "causal attention sequence token count")?;
         let table_entries_i32 =
             checked_i32(table_entries, "causal attention address-table entry count")?;
-        let path = CausalAttentionKernelPath::select(attention_policy, shape, tokens, source.end)?;
+        let mut path =
+            CausalAttentionKernelPath::select(attention_policy, shape, tokens, source.end)?;
+        if path == CausalAttentionKernelPath::QsaDecode256
+            && packed.is_some()
+            && !state_is_sequence_owned(participant, state)
+        {
+            // A preparation launch may only update independently owned sequences in parallel.
+            path = CausalAttentionKernelPath::VllmAddressedVarlen;
+        }
         let replay_topology = CausalAttentionReplayTopology::new(shape, path, source.end)?;
         let host_binding = host_storage.len();
         host_storage.push(binding_payload(
@@ -3258,11 +3812,54 @@ fn encode_attention(
                 *slot = compute_regions.len();
                 compute_regions.push(region);
             }
-            Some(indices)
+            Some(RotarySource::Tables(indices))
+        } else if semantics.is_mrope() {
+            let port = semantics.input_count() - 1;
+            let packed_offsets =
+                super::token_binding_is_packed(&invocation, ResolvedValueRole::Input, port)?;
+            let offsets = compute_regions.len();
+            compute_regions.push(contiguous_token_region(
+                participant,
+                binding(participant.bindings(), ResolvedValueRole::Input, port)?,
+                ElementType::I32,
+                if packed_offsets {
+                    packed_range.start
+                } else {
+                    source.start
+                },
+                tokens,
+            )?);
+            let pairs =
+                |name| checked_i32(unsigned_attribute(participant.attributes(), name)?, name);
+            Some(RotarySource::ThreeAxis {
+                offsets,
+                height: pairs("mrope_height_pairs")?,
+                width: pairs("mrope_width_pairs")?,
+            })
+        } else {
+            None
+        };
+        let group_mask = if let Some(mask) = shape.group_mask {
+            let packed = super::token_binding_is_packed(&invocation, ResolvedValueRole::Input, 8)?;
+            let region = contiguous_token_region(
+                participant,
+                binding(participant.bindings(), ResolvedValueRole::Input, 8)?,
+                ElementType::U32,
+                if packed {
+                    packed_range.start
+                } else {
+                    source.start
+                },
+                tokens,
+            )?;
+            let index = compute_regions.len();
+            compute_regions.push(region);
+            Some((index, mask))
         } else {
             None
         };
         launches.push(CausalAttentionLaunch {
+            group_mask,
             input_region,
             output_region,
             binding_offset,
@@ -3490,8 +4087,25 @@ fn encode_attention(
         .filter(|path| launches.iter().all(|launch| launch.path == *path))
         .map(CausalAttentionKernelPath::operation)
         .unwrap_or(COMPUTE_MIXED_OPERATION);
+    let adjacent_qsa_decodes = if semantics == CausalAttentionSemantics::QsaWithinBudgetMrope
+        && independent_sequence_kv
+        && packed.is_some_and(|p| p.shared_rotary.is_some())
+        && launches.len() <= u16::MAX as usize
+        && total_tokens > launches.len() as u64
+    {
+        launches
+            .windows(2)
+            .filter(|p| adjacent_qsa_decode(&p[0], &p[1]))
+            .count() as u64
+    } else {
+        0
+    };
+    if let Some(packed) = &mut packed {
+        packed.parallel_attention = !semantics.is_mrope() || independent_sequence_kv;
+        packed.group_mixed_qsa_decode = adjacent_qsa_decodes > 0;
+    }
     let packed_enabled = packed.is_some();
-    let batch_decode = if semantics == CausalAttentionSemantics::ExplicitRope {
+    let batch_decode = if semantics.uses_sequence_local_attention() {
         None
     } else {
         batch_decode::PreparedBatchDecode::for_launches(
@@ -3539,13 +4153,34 @@ fn encode_attention(
         batch.dispatch_count(&launches, shape.output_gate, shape.post_attention_norm)
     } else if let Some(batch) = &explicit_decode {
         batch.dispatch_count(shape.output_gate, shape.post_attention_norm)
-    } else if semantics == CausalAttentionSemantics::ExplicitRope {
-        sequence_local_dispatch_count(
+    } else if semantics == CausalAttentionSemantics::QsaWithinBudgetMrope
+        && packed_enabled
+        && independent_sequence_kv
+        && packed_fallback_launch(&launches, binding_layout)?.is_some()
+    {
+        physical_dispatch_count(
+            launches.iter().map(|l| l.path),
+            shape.output_gate,
+            shape.post_attention_norm,
+            true,
+            None,
+        ) + if packed.and_then(|p| p.shared_rotary).is_none() {
+            launches.len() as u64 - 1
+        } else {
+            0
+        }
+    } else if semantics.uses_sequence_local_attention() {
+        let local = sequence_local_dispatch_count(
             launches.iter().map(|l| l.path),
             shape.output_gate,
             shape.post_attention_norm,
             packed_enabled,
-        )
+        );
+        if packed.is_some_and(|p| p.group_mixed_qsa_decode) {
+            local - adjacent_qsa_decodes * (2 + u64::from(shape.output_gate))
+        } else {
+            local
+        }
     } else {
         physical_dispatch_count(
             launches.iter().map(|launch| launch.path),
@@ -3555,6 +4190,34 @@ fn encode_attention(
             None,
         )
     };
+    let compute_dispatch_count = if shape.qsa && !shape.mxfp8 {
+        // QSA omits input RMS and residual. With MXFP8, two dynamic input
+        // conversions replace those dispatches (once per packed batch or sequence).
+        compute_dispatch_count
+            .checked_sub(
+                2 * if packed_enabled {
+                    1
+                } else {
+                    launches.len() as u64
+                },
+            )
+            .ok_or_else(|| "QSA dispatch count underflow".to_owned())?
+    } else {
+        compute_dispatch_count
+    };
+    let compact = projection.compact();
+    let extra_rounds = if compact[..3].contains(&true) && compact[..3].contains(&false) {
+        if packed_enabled {
+            1
+        } else {
+            launches.len() as u64
+        }
+    } else {
+        0
+    };
+    let compute_dispatch_count = compute_dispatch_count
+        .checked_add(extra_rounds)
+        .ok_or("MXFP8 dispatch count overflow")?;
     let projection_extra = if packed_enabled {
         native_projection_extra_dispatches(&shared, total_tokens)?
     } else {
@@ -3589,9 +4252,38 @@ fn encode_attention(
         upstream_work.2,
     )?;
     let q8_replay_bytes = q8act.as_ref().map(|plan| plan.replay_bytes()).transpose()?;
+    // Keep the original single-row prepare/attention launches. Unlike a local
+    // source-position slice, row zero of a packed offsets buffer stays put as
+    // the frontier advances. Seal its actual rotary ABI into the compute key.
+    let replay_rotary = match (semantics, launches.as_slice(), token_ranges) {
+        (CausalAttentionSemantics::QsaWithinBudgetMrope, [row], [range])
+            if has_compiled_program_slot
+                && input_packed
+                && output_packed
+                && single_mrope_decode(
+                    row.path,
+                    range.source_token_range(),
+                    range.full_input_tokens(),
+                )
+                && super::token_binding_is_packed(
+                    &invocation,
+                    ResolvedValueRole::Input,
+                    semantics.input_count() - 1,
+                )? =>
+        {
+            row.rotary
+        }
+        _ => packed.and_then(|p| p.shared_rotary),
+    };
     let replay_key = (!shape.int8_kv || has_compiled_program_slot)
         .then_some(())
-        .filter(|_| semantics != CausalAttentionSemantics::ExplicitRope)
+        .filter(|_| {
+            !semantics.uses_sequence_local_attention()
+                || (semantics == CausalAttentionSemantics::QsaWithinBudgetMrope
+                    && independent_sequence_kv
+                    && matches!(replay_rotary, Some(RotarySource::ThreeAxis { .. }))
+                    && launches.iter().all(|l| l.path.supports_packed_portable()))
+        })
         .filter(|_| {
             launches
                 .iter()
@@ -3632,9 +4324,11 @@ fn encode_attention(
                 .boolean(shape.value_rms_norm)
                 .boolean(shape.attention_k_eq_v)
                 .boolean(shape.post_attention_norm)
+                .boolean(shape.mxfp8)
                 .boolean(shape.int8_kv)
                 .u64(total_tokens)
                 .boolean(packed_enabled)
+                .boolean(packed.is_some_and(|p| p.group_mixed_qsa_decode))
                 .u64(
                     packed
                         .map(|launch| launch.input_region as u64)
@@ -3648,6 +4342,7 @@ fn encode_attention(
                 .u64(layout.required_bytes)
                 .u64(layout.projection_workspace.unwrap_or(u64::MAX))
                 .u64(layout.normalized)
+                .u64(layout.mxfp8_workspace.unwrap_or(u64::MAX))
                 .u64(layout.query_raw)
                 .u64(layout.key_raw)
                 .u64(layout.value_raw)
@@ -3670,6 +4365,18 @@ fn encode_attention(
             );
             if let Some(batch) = &batch_decode {
                 replay_key = batch.bind_replay(replay_key);
+            }
+            if let Some(RotarySource::ThreeAxis {
+                offsets,
+                height,
+                width,
+            }) = replay_rotary
+            {
+                replay_key = replay_key
+                    .bytes(b"packed_three_axis")
+                    .u64(offsets as u64)
+                    .i32(height)
+                    .i32(width);
             }
             for launch in &launches {
                 let replay_envelope = launch.replay_topology.envelope();
@@ -3862,12 +4569,21 @@ fn physical_dispatch_count(
     }
     let packed_fallback = packed
         && paths.len() > 1
-        && paths.first().is_some_and(|path| path.is_fallback())
+        && paths.len() <= 65_535
+        && paths
+            .first()
+            .is_some_and(|path| path.supports_packed_portable())
         && paths.iter().all(|path| Some(path) == paths.first());
     if packed_fallback {
         return (6 + u64::from(post_attention_norm))
             .saturating_add(2)
-            .saturating_add(if output_gate { paths.len() as u64 } else { 0 });
+            .saturating_add(if !output_gate {
+                0
+            } else if paths[0] == CausalAttentionKernelPath::QsaDecode256 {
+                1
+            } else {
+                paths.len() as u64
+            });
     }
     sequence_local_dispatch_count(paths, output_gate, post_attention_norm, packed)
 }
@@ -3942,6 +4658,7 @@ fn encode_reusable_attention_bindings(
     precision: CausalPrecision,
     grouping: CausalDecodeAttentionGrouping,
     execution_context_limit: Option<usize>,
+    qsa_prefill: bool,
     program_binding_upload_strategy: ProgramBindingUploadStrategy,
     operation_id: &str,
 ) -> Result<EncodedReusableExecutionBindings<CudaDeviceCommand>, String> {
@@ -3956,6 +4673,7 @@ fn encode_reusable_attention_bindings(
         semantics,
         grouping,
         execution_context_limit,
+        qsa_prefill,
     )?;
     let total_tokens = invocation.work_shape().immediate_tokens();
     let participant_count = u32::try_from(invocation.participants().len())
@@ -3989,7 +4707,11 @@ fn encode_reusable_attention_bindings(
         {
             return Err("causal attention token range exceeds its admitted context".to_owned());
         }
-        let state = binding(participant.bindings(), ResolvedValueRole::Input, 8)?;
+        let state = binding(
+            participant.bindings(),
+            ResolvedValueRole::Input,
+            semantics.kv_port(),
+        )?;
         let pages = paged_state_regions(
             participant,
             state,
@@ -4196,16 +4918,33 @@ fn enqueue_packed_attention(
     let context = scratch_pointer(scratch_base, layout.context)?;
     let projected = scratch_pointer(scratch_base, layout.projected)?;
 
-    launch_rms_norm(
-        stream,
-        &functions.rms_norm,
-        input,
-        regions[shared.input_norm].device_ptr(),
-        normalized,
-        packed.tokens,
-        cuda.hidden_size,
-        cuda.epsilon,
-    )?;
+    let qkv_input = if let Some(norm) = shared.input_norm {
+        launch_rms_norm(
+            stream,
+            &functions.rms_norm,
+            input,
+            regions[norm].device_ptr(),
+            normalized,
+            packed.tokens,
+            cuda.hidden_size,
+            cuda.epsilon,
+        )?;
+        normalized
+    } else if logical.mxfp8 {
+        prepare_mxfp8(
+            stream,
+            functions,
+            layout,
+            scratch_base,
+            input,
+            normalized,
+            packed.tokens_i32,
+            cuda.hidden_size,
+            &projection.compact()[..3],
+        )?
+    } else {
+        input
+    };
     launch_causal_qkv(
         stream,
         blas,
@@ -4213,7 +4952,7 @@ fn enqueue_packed_attention(
         projection,
         shared,
         q8act,
-        normalized,
+        qkv_input,
         [query_raw, key_raw, value_raw],
         scratch,
         #[cfg(feature = "vllm-marlin")]
@@ -4224,151 +4963,234 @@ fn enqueue_packed_attention(
         cuda,
     )?;
 
-    if let Some(batch_decode) = batch_decode {
-        batch_decode.enqueue(
-            stream,
-            functions,
-            launches,
-            binding.device_ptr(),
-            binding_layout,
-            cuda,
-            layout,
-            scratch_base,
-            regions[shared.query_norm].device_ptr(),
-            regions[shared.key_norm].device_ptr(),
-            logical.output_gate,
-        )?;
-    } else if let Some(batch) = explicit_decode {
-        batch.enqueue(
-            stream,
-            functions,
-            launches,
-            binding.device_ptr(),
-            cuda,
-            layout,
-            scratch_base,
-            regions[shared.query_norm].device_ptr(),
-            regions[shared.key_norm].device_ptr(),
-            regions,
-            logical.output_gate,
-        )?;
-    } else if let Some(packed_fallback) = packed_fallback_launch(launches, binding_layout)
-        .map_err(CudaDeviceRuntimeError::contract)?
-    {
-        let launch = launches[0];
-        let control = binding.device_ptr();
-        let page_table = control.checked_add(BINDING_CONTROL_BYTES).ok_or_else(|| {
-            CudaDeviceRuntimeError::contract("packed causal attention page-table pointer overflows")
-        })?;
-        launch_prepare_with_rope(
-            stream,
-            &functions.prepare,
-            query_raw,
-            key_raw,
-            value_raw,
-            regions[shared.query_norm].device_ptr(),
-            regions[shared.key_norm].device_ptr(),
-            scratch_pointer(scratch_base, layout.query)?,
-            control,
-            page_table,
-            launch,
-            cuda,
-            i32::from(packed_fallback.path.uses_vllm_layout()),
-            Some(packed_fallback.prepare_geometry()),
-            None,
-        )?;
-        launch_fallback_attention(
-            stream,
-            functions,
-            scratch_pointer(scratch_base, layout.query)?,
-            query_raw,
-            control,
-            page_table,
-            context,
-            launch,
-            cuda,
-            i32::from(packed_fallback.path.uses_vllm_layout()),
-            Some(packed_fallback),
-        )?;
-        if logical.output_gate {
-            for launch in launches {
-                launch_attention_gate(
-                    stream,
-                    &functions.attention_gate,
-                    scratch_pointer(scratch_base, launch.packed_context)?,
-                    scratch_pointer(scratch_base, launch.packed_query_raw)?,
-                    launch.tokens,
-                    cuda,
-                )?;
-            }
-        }
-    } else {
-        for launch in launches {
+    // Decode runs share preparation, attention and gating. Packed kernels read
+    // the absolute token row from each participant's binding control[4].
+    // Prompt rows keep their own kernel and rotary/cache ownership.
+    let mut remaining = launches;
+    while let Some(first) = remaining.first() {
+        let count = if !packed.group_mixed_qsa_decode {
+            remaining.len()
+        } else if first.path == CausalAttentionKernelPath::QsaDecode256 {
+            remaining
+                .iter()
+                .take_while(|row| row.path == first.path)
+                .count()
+        } else {
+            1
+        };
+        let (launches, tail) = remaining.split_at(count);
+        remaining = tail;
+        if let Some(batch_decode) = batch_decode {
+            batch_decode.enqueue(
+                stream,
+                functions,
+                launches,
+                binding.device_ptr(),
+                binding_layout,
+                cuda,
+                layout,
+                scratch_base,
+                regions[shared.query_norm].device_ptr(),
+                regions[shared.key_norm].device_ptr(),
+                logical.output_gate,
+            )?;
+        } else if let Some(batch) = explicit_decode {
+            batch.enqueue(
+                stream,
+                functions,
+                launches,
+                binding.device_ptr(),
+                cuda,
+                layout,
+                scratch_base,
+                regions[shared.query_norm].device_ptr(),
+                regions[shared.key_norm].device_ptr(),
+                regions,
+                logical.output_gate,
+            )?;
+        } else if let Some(packed_fallback) = packed_fallback_launch(launches, binding_layout)
+            .map_err(CudaDeviceRuntimeError::contract)?
+            .filter(|_| packed.parallel_attention)
+        {
+            let launch = launches[0];
             let control = scratch_pointer(binding.device_ptr(), launch.binding_offset)?;
             let page_table = control.checked_add(BINDING_CONTROL_BYTES).ok_or_else(|| {
                 CudaDeviceRuntimeError::contract(
                     "packed causal attention page-table pointer overflows",
                 )
             })?;
-            let participant_query_raw = scratch_pointer(scratch_base, launch.packed_query_raw)?;
-            let participant_key_raw = scratch_pointer(scratch_base, launch.packed_key_raw)?;
-            let participant_value_raw = scratch_pointer(scratch_base, launch.packed_value_raw)?;
-            let participant_query = scratch_pointer(scratch_base, launch.packed_query)?;
-            let participant_context = scratch_pointer(scratch_base, launch.packed_context)?;
-
-            launch_prepare_with_rope(
-                stream,
-                &functions.prepare,
-                participant_query_raw,
-                participant_key_raw,
-                participant_value_raw,
-                regions[shared.query_norm].device_ptr(),
-                regions[shared.key_norm].device_ptr(),
-                participant_query,
-                control,
-                page_table,
-                *launch,
-                cuda,
-                i32::from(launch.path.uses_vllm_layout()),
-                None,
-                launch
-                    .rotary
-                    .map(|[cos, sin]| [regions[cos].device_ptr(), regions[sin].device_ptr()]),
-            )?;
-            launch_selected_attention(
-                stream,
-                functions,
-                participant_query,
-                participant_query_raw,
-                control,
-                page_table,
-                participant_context,
-                *launch,
-                cuda,
-                layout,
-                scratch_base,
-            )?;
-            if logical.output_gate {
-                launch_attention_gate(
+            if launch.rotary.is_some() && packed.shared_rotary.is_none() {
+                // Independent offset buffers are sliced for each participant. Q/K
+                // rotation remains local; the attention below still consumes one batch.
+                for &row in launches {
+                    let local_control = scratch_pointer(binding.device_ptr(), row.binding_offset)?;
+                    launch_prepare_with_rope(
+                        stream,
+                        &functions.prepare,
+                        scratch_pointer(scratch_base, row.packed_query_raw)?,
+                        scratch_pointer(scratch_base, row.packed_key_raw)?,
+                        scratch_pointer(scratch_base, row.packed_value_raw)?,
+                        regions[shared.query_norm].device_ptr(),
+                        regions[shared.key_norm].device_ptr(),
+                        scratch_pointer(scratch_base, row.packed_query)?,
+                        local_control,
+                        scratch_pointer(local_control, BINDING_CONTROL_BYTES)?,
+                        row,
+                        cuda,
+                        i32::from(row.path.uses_vllm_layout()),
+                        None,
+                        row.rotary.map(|r| r.pointers(regions)),
+                    )?;
+                }
+            } else {
+                launch_prepare_with_rope(
                     stream,
-                    &functions.attention_gate,
-                    participant_context,
-                    participant_query_raw,
-                    launch.tokens,
+                    &functions.prepare,
+                    query_raw,
+                    key_raw,
+                    value_raw,
+                    regions[shared.query_norm].device_ptr(),
+                    regions[shared.key_norm].device_ptr(),
+                    scratch_pointer(scratch_base, layout.query)?,
+                    control,
+                    page_table,
+                    launch,
                     cuda,
+                    i32::from(packed_fallback.path.uses_vllm_layout()),
+                    Some(packed_fallback.prepare_geometry()),
+                    packed.shared_rotary.map(|r| r.pointers(regions)),
                 )?;
+            }
+            if packed_fallback.path == CausalAttentionKernelPath::QsaDecode256 {
+                launch_qsa_decode_256(
+                    stream,
+                    functions,
+                    scratch_pointer(scratch_base, layout.query)?,
+                    control,
+                    page_table,
+                    context,
+                    cuda,
+                    logical.qsa_decode_capacity(),
+                    packed_fallback.participant_grid,
+                    packed_fallback.binding_slot_bytes,
+                )?;
+                if logical.output_gate {
+                    launch_attention_gate(
+                        stream,
+                        &functions.attention_gate,
+                        scratch_pointer(scratch_base, launch.packed_context)?,
+                        scratch_pointer(scratch_base, launch.packed_query_raw)?,
+                        packed_fallback.packed_token_grid,
+                        cuda,
+                    )?;
+                }
+            } else {
+                launch_fallback_attention(
+                    stream,
+                    functions,
+                    scratch_pointer(scratch_base, layout.query)?,
+                    query_raw,
+                    control,
+                    page_table,
+                    context,
+                    launch,
+                    cuda,
+                    i32::from(packed_fallback.path.uses_vllm_layout()),
+                    Some(packed_fallback),
+                )?;
+                if logical.output_gate {
+                    for launch in launches {
+                        launch_attention_gate(
+                            stream,
+                            &functions.attention_gate,
+                            scratch_pointer(scratch_base, launch.packed_context)?,
+                            scratch_pointer(scratch_base, launch.packed_query_raw)?,
+                            launch.tokens,
+                            cuda,
+                        )?;
+                    }
+                }
+            }
+        } else {
+            for launch in launches {
+                let control = scratch_pointer(binding.device_ptr(), launch.binding_offset)?;
+                let page_table = control.checked_add(BINDING_CONTROL_BYTES).ok_or_else(|| {
+                    CudaDeviceRuntimeError::contract(
+                        "packed causal attention page-table pointer overflows",
+                    )
+                })?;
+                let participant_query_raw = scratch_pointer(scratch_base, launch.packed_query_raw)?;
+                let participant_key_raw = scratch_pointer(scratch_base, launch.packed_key_raw)?;
+                let participant_value_raw = scratch_pointer(scratch_base, launch.packed_value_raw)?;
+                let participant_query = scratch_pointer(scratch_base, launch.packed_query)?;
+                let participant_context = scratch_pointer(scratch_base, launch.packed_context)?;
+
+                launch_prepare_with_rope(
+                    stream,
+                    &functions.prepare,
+                    participant_query_raw,
+                    participant_key_raw,
+                    participant_value_raw,
+                    regions[shared.query_norm].device_ptr(),
+                    regions[shared.key_norm].device_ptr(),
+                    participant_query,
+                    control,
+                    page_table,
+                    *launch,
+                    cuda,
+                    i32::from(launch.path.uses_vllm_layout()),
+                    None,
+                    launch.rotary.map(|table| table.pointers(regions)),
+                )?;
+                launch_selected_attention(
+                    stream,
+                    functions,
+                    participant_query,
+                    participant_query_raw,
+                    control,
+                    page_table,
+                    participant_context,
+                    *launch,
+                    cuda,
+                    layout,
+                    scratch_base,
+                    regions,
+                )?;
+                if logical.output_gate {
+                    launch_attention_gate(
+                        stream,
+                        &functions.attention_gate,
+                        participant_context,
+                        participant_query_raw,
+                        launch.tokens,
+                        cuda,
+                    )?;
+                }
             }
         }
     }
 
+    if logical.mxfp8 {
+        prepare_mxfp8(
+            stream,
+            functions,
+            layout,
+            scratch_base,
+            context,
+            context,
+            packed.tokens_i32,
+            cuda.query_features,
+            &projection.compact()[3..],
+        )?;
+    }
     launch_causal_projection(
         stream,
         blas,
         projection,
         &shared.output_weight,
-        &functions.native,
+        functions,
         context,
-        projected,
+        if logical.qsa { output } else { projected },
         scratch,
         #[cfg(feature = "vllm-marlin")]
         marlin_workspace.as_ref(),
@@ -4381,6 +5203,9 @@ fn enqueue_packed_attention(
         q8act.map(|plan| (plan, ProjectionRole::CausalOutput, None)),
         functions.q8act.as_ref(),
     )?;
+    if logical.qsa {
+        return Ok(());
+    }
     let residual_branch = if logical.post_attention_norm {
         let norm_region = shared.post_attention_norm.ok_or_else(|| {
             CudaDeviceRuntimeError::contract(
@@ -4455,16 +5280,33 @@ fn enqueue_attention(
     let context = scratch_pointer(scratch_base, layout.context)?;
     let projected = scratch_pointer(scratch_base, layout.projected)?;
 
-    launch_rms_norm(
-        stream,
-        &functions.rms_norm,
-        input,
-        regions[shared.input_norm].device_ptr(),
-        normalized,
-        launch.tokens,
-        cuda.hidden_size,
-        cuda.epsilon,
-    )?;
+    let qkv_input = if let Some(norm) = shared.input_norm {
+        launch_rms_norm(
+            stream,
+            &functions.rms_norm,
+            input,
+            regions[norm].device_ptr(),
+            normalized,
+            launch.tokens,
+            cuda.hidden_size,
+            cuda.epsilon,
+        )?;
+        normalized
+    } else if logical.mxfp8 {
+        prepare_mxfp8(
+            stream,
+            functions,
+            layout,
+            scratch_base,
+            input,
+            normalized,
+            launch.tokens_i32,
+            cuda.hidden_size,
+            &projection.compact()[..3],
+        )?
+    } else {
+        input
+    };
     launch_causal_qkv(
         stream,
         blas,
@@ -4472,7 +5314,7 @@ fn enqueue_attention(
         projection,
         shared,
         q8act,
-        normalized,
+        qkv_input,
         [query_raw, key_raw, value_raw],
         scratch,
         #[cfg(feature = "vllm-marlin")]
@@ -4497,9 +5339,7 @@ fn enqueue_attention(
         cuda,
         i32::from(launch.path.uses_vllm_layout()),
         None,
-        launch
-            .rotary
-            .map(|[cos, sin]| [regions[cos].device_ptr(), regions[sin].device_ptr()]),
+        launch.rotary.map(|table| table.pointers(regions)),
     )?;
     launch_selected_attention(
         stream,
@@ -4513,6 +5353,7 @@ fn enqueue_attention(
         cuda,
         layout,
         scratch_base,
+        regions,
     )?;
     if logical.output_gate {
         launch_attention_gate(
@@ -4524,14 +5365,27 @@ fn enqueue_attention(
             cuda,
         )?;
     }
+    if logical.mxfp8 {
+        prepare_mxfp8(
+            stream,
+            functions,
+            layout,
+            scratch_base,
+            context,
+            context,
+            launch.tokens_i32,
+            cuda.query_features,
+            &projection.compact()[3..],
+        )?;
+    }
     launch_causal_projection(
         stream,
         blas,
         projection,
         &shared.output_weight,
-        &functions.native,
+        functions,
         context,
-        projected,
+        if logical.qsa { output } else { projected },
         scratch,
         #[cfg(feature = "vllm-marlin")]
         marlin_workspace.as_ref(),
@@ -4544,6 +5398,9 @@ fn enqueue_attention(
         q8act.map(|plan| (plan, ProjectionRole::CausalOutput, None)),
         functions.q8act.as_ref(),
     )?;
+    if logical.qsa {
+        return Ok(());
+    }
     let residual_branch = if logical.post_attention_norm {
         let norm_region = shared.post_attention_norm.ok_or_else(|| {
             CudaDeviceRuntimeError::contract(
@@ -4577,6 +5434,40 @@ fn enqueue_attention(
         output,
         elements,
     )
+}
+
+/// Keep an independently rounded BF16 copy for any fallback projection. The
+/// compact and dense representations are both derived from the original input.
+#[allow(clippy::too_many_arguments)]
+fn prepare_mxfp8(
+    stream: &CudaStream,
+    functions: &CausalAttentionFunctions,
+    layout: ScratchLayout,
+    scratch: u64,
+    input: u64,
+    rounded: u64,
+    rows: i32,
+    width: i32,
+    compact: &[bool],
+) -> Result<u64, CudaDeviceRuntimeError> {
+    let mx = functions
+        .mxfp8
+        .as_ref()
+        .ok_or_else(|| CudaDeviceRuntimeError::contract("QSA has no MXFP8 activation kernel"))?;
+    if compact.contains(&true) {
+        mx.pack(
+            stream,
+            input,
+            layout.mxfp8_pointers(scratch, rows, width)?,
+            rows,
+            width,
+        )?;
+    }
+    if compact.contains(&false) {
+        mx.round(stream, input, rounded, rows, width)?;
+        return Ok(rounded);
+    }
+    Ok(input)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4625,7 +5516,7 @@ fn launch_causal_qkv(
                 blas,
                 projection,
                 weight,
-                &functions.native,
+                functions,
                 input,
                 outputs[index],
                 scratch,
@@ -4672,7 +5563,7 @@ fn launch_causal_projection(
     blas: &CudaBlas,
     projection: CausalProjection,
     weight: &SharedProjectionWeight,
-    native: &CudaNativeBlockKernels,
+    functions: &CausalAttentionFunctions,
     input: u64,
     output: u64,
     scratch: &CudaBufferRegion,
@@ -4690,6 +5581,7 @@ fn launch_causal_projection(
     )>,
     q8_kernels: Option<&Q8ActKernels>,
 ) -> Result<(), CudaDeviceRuntimeError> {
+    let native = &functions.native;
     if let Some((plan, role, packed)) = q8act {
         if plan.is_upstream_for_rows(rows as u32)
             && matches!(weight, SharedProjectionWeight::Native(_))
@@ -4776,6 +5668,23 @@ fn launch_causal_projection(
         }
     }
     match *weight {
+        SharedProjectionWeight::Mxfp8 { values, scales } => {
+            let packed = layout.mxfp8_pointers(scratch.device_ptr(), rows, input_features)?;
+            functions
+                .mxfp8
+                .as_ref()
+                .ok_or_else(|| {
+                    CudaDeviceRuntimeError::contract("native QSA weight has no MXFP8 projector")
+                })?
+                .project_packed(
+                    stream,
+                    [regions[values].device_ptr(), regions[scales].device_ptr()],
+                    packed,
+                    output,
+                    [rows, output_features, input_features],
+                    output_features,
+                )
+        }
         SharedProjectionWeight::Native(ref matrix) => native_matrix::launch(
             stream,
             native,
@@ -4911,7 +5820,7 @@ fn launch_prepare_with_rope(
     shape: CudaCausalAttentionShape,
     kv_layout: i32,
     packed: Option<PackedPrepareLaunch>,
-    rotary: Option<[u64; 2]>,
+    rotary: Option<RotarySource<u64>>,
 ) -> Result<(), CudaDeviceRuntimeError> {
     let page_elements = checked_i32_runtime(
         VNEXT_KV_PAGE_BYTES
@@ -4961,10 +5870,22 @@ fn launch_prepare_with_rope(
     builder.arg(&shape.value_rms_norm);
     let binding_slot_bytes = packed.map_or(0, |packed| packed.binding_slot_bytes);
     builder.arg(&binding_slot_bytes);
-    let [explicit_cos, explicit_sin] = rotary.unwrap_or([0, 0]);
+    let ([explicit_cos, explicit_sin], offsets, height_pairs, width_pairs) = match rotary {
+        Some(RotarySource::Tables(tables)) => (tables, 0, 0, 0),
+        Some(RotarySource::ThreeAxis {
+            offsets,
+            height,
+            width,
+        }) => ([0, 0], offsets, height, width),
+        None => ([0, 0], 0, 0, 0),
+    };
     if !shape.int8_kv {
         builder.arg(&explicit_cos);
         builder.arg(&explicit_sin);
+        builder.arg(&shape.qsa);
+        if matches!(rotary, Some(RotarySource::ThreeAxis { .. })) {
+            builder.arg(&offsets).arg(&height_pairs).arg(&width_pairs);
+        }
     }
     let token_grid = packed.map_or(launch.tokens, |packed| packed.token_grid);
     let participant_grid = packed.map_or(1, |packed| packed.participant_grid);
@@ -4998,15 +5919,69 @@ fn launch_selected_attention(
     shape: CudaCausalAttentionShape,
     layout: ScratchLayout,
     scratch_base: u64,
+    regions: &[CudaBufferRegion],
 ) -> Result<(), CudaDeviceRuntimeError> {
+    let selection = launch
+        .group_mask
+        .map(|(index, mask)| (regions[index].device_ptr(), mask));
+    let indexed = matches!(
+        launch.path,
+        CausalAttentionKernelPath::QsaIndexedSplit256
+            | CausalAttentionKernelPath::QsaIndexedPrefill256
+    );
+    if selection.is_some() && !(launch.path.is_fallback() || indexed) {
+        return Err(CudaDeviceRuntimeError::contract(
+            "QSA group masks require the indexed attention kernel",
+        ));
+    }
     match launch.path {
-        CausalAttentionKernelPath::TokenMajorFallback => launch_fallback_attention(
-            stream, functions, query, query_raw, control, page_table, output, launch, shape, 0,
-            None,
+        CausalAttentionKernelPath::QsaIndexedSplit256
+        | CausalAttentionKernelPath::QsaIndexedPrefill256 => indexed_qsa::launch(
+            stream,
+            functions,
+            query,
+            control,
+            page_table,
+            selection.ok_or_else(|| {
+                CudaDeviceRuntimeError::contract("indexed QSA requires a group mask")
+            })?,
+            output,
+            launch,
+            shape,
+            layout,
+            scratch_base,
         ),
-        CausalAttentionKernelPath::VllmAddressedFallback => launch_fallback_attention(
+        CausalAttentionKernelPath::QsaPrefill256 => qsa_prefill::launch(
+            stream,
+            functions.qsa_prefill.as_ref().ok_or_else(|| {
+                CudaDeviceRuntimeError::contract("QSA prefill kernel is unavailable")
+            })?,
+            query,
+            control,
+            page_table,
+            output,
+            launch.tokens,
+            shape,
+        ),
+        CausalAttentionKernelPath::QsaDecode256 => launch_qsa_decode_256(
+            stream,
+            functions,
+            query,
+            control,
+            page_table,
+            output,
+            shape,
+            launch.replay_topology.envelope().sequence_capacity_tokens,
+            1,
+            0,
+        ),
+        CausalAttentionKernelPath::TokenMajorFallback => launch_attention_scan(
+            stream, functions, query, query_raw, control, page_table, output, launch, shape, 0,
+            None, selection,
+        ),
+        CausalAttentionKernelPath::VllmAddressedFallback => launch_attention_scan(
             stream, functions, query, query_raw, control, page_table, output, launch, shape, 1,
-            None,
+            None, selection,
         ),
         CausalAttentionKernelPath::VllmAddressedVarlen => launch_addressed_varlen_attention(
             stream,
@@ -5090,6 +6065,44 @@ fn launch_selected_attention(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_qsa_decode_256(
+    stream: &CudaStream,
+    functions: &CausalAttentionFunctions,
+    query: u64,
+    control: u64,
+    pages: u64,
+    output: u64,
+    shape: CudaCausalAttentionShape,
+    capacity_tokens: u64,
+    rows: u32,
+    slot_bytes: u64,
+) -> Result<(), CudaDeviceRuntimeError> {
+    // The captured launch reserves scores for the whole envelope. The kernel
+    // reads each row's current length and page addresses from its live bindings.
+    let capacity = u32::try_from(capacity_tokens)
+        .map_err(|_| CudaDeviceRuntimeError::contract("invalid QSA decode capacity"))?;
+    let mut builder = stream.launch_builder(&functions.decode_256_bf16);
+    builder
+        .arg(&query)
+        .arg(&control)
+        .arg(&pages)
+        .arg(&output)
+        .arg(&shape.query_heads)
+        .arg(&shape.key_value_heads)
+        .arg(&shape.attention_scale)
+        .arg(&slot_bytes);
+    unsafe {
+        builder.launch(LaunchConfig {
+            grid_dim: (shape.query_heads as u32, 1, rows),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: capacity.next_multiple_of(VLLM_BLOCK_TOKENS as u32) * 4,
+        })
+    }
+    .map(|_| ())
+    .map_err(|e| CudaDeviceRuntimeError::driver("BF16 addressed decode", e))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5213,11 +6226,32 @@ fn launch_fallback_attention(
     kv_layout: i32,
     packed: Option<PackedFallbackLaunch>,
 ) -> Result<(), CudaDeviceRuntimeError> {
+    launch_attention_scan(
+        stream, functions, query, query_raw, control, page_table, output, launch, shape, kv_layout,
+        packed, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_attention_scan(
+    stream: &CudaStream,
+    functions: &CausalAttentionFunctions,
+    query: u64,
+    query_raw: u64,
+    control: u64,
+    page_table: u64,
+    output: u64,
+    launch: CausalAttentionLaunch,
+    shape: CudaCausalAttentionShape,
+    kv_layout: i32,
+    packed: Option<PackedFallbackLaunch>,
+    selection: Option<(u64, QsaGroupMask)>,
+) -> Result<(), CudaDeviceRuntimeError> {
     // A scalar launch already exposes its Q heads as independent blocks and
     // has no cross-request dispatch overhead to amortize. Keep that latency
     // path unchanged; group Q heads only when multiple packed participants can
     // fill the wider KV-head grid and reuse each loaded K/V tile.
-    if packed.is_some() && launch.rotary.is_none() && !shape.int8_kv {
+    if packed.is_some() && !shape.int8_kv {
         if let Some(block_threads) = grouped_fallback_block_threads(shape) {
             return launch_grouped_fallback_attention(
                 stream,
@@ -5267,6 +6301,11 @@ fn launch_fallback_attention(
     builder.arg(&shape.sliding_window_tokens);
     let binding_slot_bytes = packed.map_or(0, |packed| packed.binding_slot_bytes);
     builder.arg(&binding_slot_bytes);
+    // The masked BF16 export extends the original portable kernel ABI.
+    if let Some((pointer, mask)) = selection.as_ref() {
+        builder.arg(pointer).arg(&mask.group_size).arg(&mask.words);
+    }
+
     let token_grid = packed.map_or(launch.tokens, |packed| packed.token_grid);
     let participant_grid = packed.map_or(1, |packed| packed.participant_grid);
     // Decode's small head grid benefits from parallel KV scans within each CTA.
@@ -5694,18 +6733,21 @@ fn validate_signature(
     let [tokens, hidden_width] = hidden.tensor().dimensions() else {
         return Err("causal attention hidden input is not two-dimensional".to_owned());
     };
+    let [q, k, v, o] = semantics.projection_ports();
     let mut expected = vec![
-        (value(1)?, vec![shape.hidden_size]),
         (
-            value(2)?,
+            value(q)?,
             vec![shape.query_projection_features, shape.hidden_size],
         ),
-        (value(3)?, vec![shape.kv_features, shape.hidden_size]),
-        (value(4)?, vec![shape.kv_features, shape.hidden_size]),
-        (value(5)?, vec![shape.hidden_size, shape.query_features]),
-        (value(6)?, vec![shape.head_dim]),
-        (value(7)?, vec![shape.head_dim]),
+        (value(k)?, vec![shape.kv_features, shape.hidden_size]),
+        (value(v)?, vec![shape.kv_features, shape.hidden_size]),
+        (value(o)?, vec![shape.hidden_size, shape.query_features]),
+        (value(o + 1)?, vec![shape.head_dim]),
+        (value(o + 2)?, vec![shape.head_dim]),
     ];
+    if !shape.qsa {
+        expected.push((value(1)?, vec![shape.hidden_size]));
+    }
     if semantics.has_post_attention_norm() {
         expected.push((value(9)?, vec![shape.hidden_size]));
     }
@@ -5715,7 +6757,23 @@ fn validate_signature(
             (value(10)?, vec![*tokens, shape.rope_dim / 2]),
         ]);
     }
-    if shape.attention_k_eq_v && value(3)?.value_id() != value(4)?.value_id() {
+    if semantics.is_mrope() {
+        let offsets = value(semantics.input_count() - 1)?;
+        if !super::typed_contiguous(offsets, ElementType::I32)
+            || offsets.tensor().dimensions() != [*tokens, 3]
+        {
+            return Err("QSA M-RoPE requires three signed position offsets per token".into());
+        }
+    }
+    if let Some(mask) = shape.group_mask {
+        let bits = value(8)?;
+        if !super::typed_contiguous(bits, ElementType::U32)
+            || bits.tensor().dimensions() != [*tokens, mask.words as u64]
+        {
+            return Err("QSA group mask must have one contiguous U32 row per query".into());
+        }
+    }
+    if shape.attention_k_eq_v && value(k)?.value_id() != value(v)?.value_id() {
         return Err(
             "causal attention attention_k_eq_v=true requires K and V to bind one typed value"
                 .to_owned(),
@@ -5732,10 +6790,12 @@ fn validate_signature(
             binding.tensor().dimensions() != dimensions.as_slice()
                 || !super::typed_contiguous(binding, precision.storage())
         })
-        || value(8)?.tensor().dimensions() != [2, shape.key_value_heads, shape.head_dim]
-        || value(8)?.tensor().element_type() != shape.kv_element_type_for(precision)
+        || value(semantics.kv_port())?.tensor().dimensions()
+            != [2, shape.key_value_heads, shape.head_dim]
+        || value(semantics.kv_port())?.tensor().element_type()
+            != shape.kv_element_type_for(precision)
         || !matches!(
-            value(8)?.tensor().layout(),
+            value(semantics.kv_port())?.tensor().layout(),
             ResolvedTensorLayout::Contiguous
         )
         || (shape.int8_kv
@@ -5766,6 +6826,16 @@ fn push_shared_projection_weight(
     .element_type()
         == ElementType::Bf16
     {
+        if let Some([w, scale]) =
+            super::mxfp8_weights::shared_regions(invocation, ordinal, logical_dimensions)?
+        {
+            let values = regions.len();
+            regions.extend([w, scale]);
+            return Ok(SharedProjectionWeight::Mxfp8 {
+                values,
+                scales: values + 1,
+            });
+        }
         for participant in invocation.participants() {
             ProjectionWeightSupport::DenseBf16
                 .validate_values(participant.bindings(), &[ordinal])?;
@@ -6249,6 +7319,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let projection = CausalProjection::from_values(
                 &values,
+                [2, 3, 4, 5],
                 ProjectionWeightSupport::DenseF16,
                 #[cfg(feature = "vllm-marlin")]
                 None,
@@ -6262,6 +7333,7 @@ mod tests {
                 values[index] = value(ordinal, ElementType::F32, stored);
                 assert!(CausalProjection::from_values(
                     &values,
+                    [2, 3, 4, 5],
                     ProjectionWeightSupport::DenseF16,
                     #[cfg(feature = "vllm-marlin")]
                     None
@@ -6272,6 +7344,7 @@ mod tests {
             values.pop();
             assert!(CausalProjection::from_values(
                 &values,
+                [2, 3, 4, 5],
                 ProjectionWeightSupport::DenseF16,
                 #[cfg(feature = "vllm-marlin")]
                 None
@@ -6524,7 +7597,7 @@ mod tests {
         ])
     }
 
-    fn goal_shape(
+    pub(super) fn goal_shape(
         query_heads: u64,
         key_value_heads: u64,
         head_dim: u64,
@@ -6554,6 +7627,10 @@ mod tests {
             value_rms_norm: false,
             attention_k_eq_v: false,
             post_attention_norm: false,
+            qsa: false,
+            qsa_prefill: false,
+            group_mask: None,
+            mxfp8: false,
         }
     }
 
@@ -6734,6 +7811,29 @@ mod tests {
         assert!(transformed.transform_workspace.is_some());
     }
 
+    #[test]
+    fn mxfp8_attention_workspace_covers_padded_scale_tiles_for_each_projection() {
+        let shape = CausalAttentionShape::from_attributes(&attributes(true)).unwrap();
+        let projection = CausalProjection::Mxfp8 {
+            compact: [true; 4],
+            max_width: 4096,
+        };
+        for rows in [1u64, 127, 128, 129] {
+            let layout = ScratchLayout::new(
+                shape,
+                rows,
+                projection,
+                AttentionExecutionPolicy::NativeAdaptive,
+            )
+            .unwrap();
+            for width in [2048u64, 4096] {
+                let [data, scales] = layout.mxfp8_pointers(0, rows as i32, width as i32).unwrap();
+                assert_eq!(scales - data, rows * width);
+                assert!(scales + rows.div_ceil(128) * 128 * (width / 32) <= layout.normalized);
+            }
+        }
+    }
+
     #[cfg(feature = "vllm-marlin")]
     #[test]
     fn l40s_marlin_workspace_keeps_causal_scratch_estimator_and_layout_identical() {
@@ -6872,6 +7972,7 @@ mod tests {
             CausalAttentionSemantics::Gemma4,
             CausalDecodeAttentionGrouping::FixedExecutionCapacity,
             Some(512),
+            false,
         )
         .unwrap();
         assert_eq!(local.maximum_context_tokens, 512);
@@ -6886,6 +7987,7 @@ mod tests {
             CausalAttentionSemantics::Gemma4,
             CausalDecodeAttentionGrouping::FixedExecutionCapacity,
             Some(256),
+            false,
         )
         .is_err());
     }
@@ -7074,6 +8176,7 @@ mod tests {
             ),
             path,
             rotary: None,
+            group_mask: None,
         };
 
         let packed = packed_fallback_launch(

@@ -15,7 +15,7 @@
 //! implied by the storage type.
 use super::*;
 
-fn bf16_boundaries(
+pub(super) fn bf16_boundaries(
     mut contract: StandardOperationContract,
     operation: &str,
     capability: &str,
@@ -112,6 +112,42 @@ bf16_operation!(
     gated_delta_recurrent_attention_contract,
     "gated_delta_recurrent_attention"
 );
+// Older dense graph descriptions omit this attribute and use BF16 projections.
+fn projection_precision_attribute() -> Result<(AttributeId, AttributeSpec), VNextError> {
+    let (id, mut spec) = text_choices_attribute("projection_precision", ["bf16", "mxfp8_group32"])?;
+    spec.required = false;
+    Ok((id, spec))
+}
+/// A recurrent block inside a hyper-connection. The caller supplies the mixed
+/// hidden input and applies the residual injection after output projection.
+/// Its output gate is sigmoid, while the depthwise convolution retains SiLU.
+pub const GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID: &str =
+    "operation.gated_delta.sigmoid_block.bf16";
+pub const GATED_DELTA_SIGMOID_BLOCK_BF16_CAPABILITY_ID: &str =
+    "capability.operation.gated_delta.sigmoid_block.bf16";
+pub fn gated_delta_sigmoid_block_bf16_contract() -> Result<StandardOperationContract, VNextError> {
+    let mut contract = gated_delta_recurrent_attention_contract()?;
+    // Standard recurrent attention's input 1 is the fused input RMS coefficient.
+    contract.descriptor.inputs.remove(1);
+    let mut attributes = contract.descriptor.attributes.entries().clone();
+    attributes.extend([
+        projection_precision_attribute()?,
+        text_choices_attribute(
+            "decay_parameterization",
+            [GatedDeltaDecayParameterization::LogRate.as_str()],
+        )?,
+        text_choices_attribute(
+            "value_head_mapping",
+            [GatedDeltaValueHeadMapping::GroupedByKeyHead.as_str()],
+        )?,
+    ]);
+    contract.descriptor.attributes = AttributeSchema::new(attributes)?;
+    bf16_boundaries(
+        contract,
+        GATED_DELTA_SIGMOID_BLOCK_BF16_OPERATION_ID,
+        GATED_DELTA_SIGMOID_BLOCK_BF16_CAPABILITY_ID,
+    )
+}
 bf16_operation!(
     causal_paged_attention_bf16_contract,
     CAUSAL_PAGED_ATTENTION_BF16_OPERATION_ID,
@@ -119,6 +155,69 @@ bf16_operation!(
     causal_paged_attention_contract,
     "causal_paged_attention"
 );
+/// BF16 normalized Q/K/V and output for long Blackwell prefill, with FP32
+/// recurrent state. Short, decode and candidate waves retain the scalar FP32 rule.
+pub const GATED_DELTA_SIGMOID_BLOCK_BF16_PREFILL_OPERATION_ID: &str =
+    "operation.gated_delta.sigmoid_block.bf16_prefill";
+pub const GATED_DELTA_SIGMOID_BLOCK_BF16_PREFILL_CAPABILITY_ID: &str =
+    "capability.operation.gated_delta.sigmoid_block.bf16_prefill";
+pub fn gated_delta_sigmoid_block_bf16_prefill_contract(
+) -> Result<StandardOperationContract, VNextError> {
+    bf16_boundaries(
+        gated_delta_sigmoid_block_bf16_contract()?,
+        GATED_DELTA_SIGMOID_BLOCK_BF16_PREFILL_OPERATION_ID,
+        GATED_DELTA_SIGMOID_BLOCK_BF16_PREFILL_CAPABILITY_ID,
+    )
+}
+
+/// Sparse attention over compressed groups reduces to ordinary causal attention while every
+/// complete compression group fits the token budget. The residual streams
+/// supply an already mixed hidden input. Q/K norm coefficients are zero-centered.
+pub const QSA_WITHIN_BUDGET_BF16_OPERATION_ID: &str = "operation.qsa.within_budget.bf16";
+pub const QSA_WITHIN_BUDGET_BF16_CAPABILITY_ID: &str =
+    "capability.operation.qsa.within_budget.bf16";
+
+pub fn qsa_within_budget_bf16_contract() -> Result<StandardOperationContract, VNextError> {
+    let mut contract = causal_paged_attention_contract()?;
+    contract.descriptor.inputs.remove(1);
+    let mut attributes = contract.descriptor.attributes.entries().clone();
+    attributes.extend([
+        projection_precision_attribute()?,
+        unsigned_attribute("indexer_budget")?,
+        true_bool_attribute("output_gate")?,
+    ]);
+    contract.descriptor.attributes = AttributeSchema::new(attributes)?;
+    bf16_boundaries(
+        contract,
+        QSA_WITHIN_BUDGET_BF16_OPERATION_ID,
+        QSA_WITHIN_BUDGET_BF16_CAPABILITY_ID,
+    )
+}
+pub const QSA_INDEXED_BF16_OPERATION_ID: &str = "operation.qsa.indexed.bf16";
+pub const QSA_INDEXED_BF16_CAPABILITY_ID: &str = "capability.operation.qsa.indexed.bf16";
+
+/// Each query row selects complete compression groups. Its causal suffix,
+/// including the current token, is visible until that group becomes complete.
+pub fn qsa_indexed_bf16_contract() -> Result<StandardOperationContract, VNextError> {
+    let mut contract = qsa_within_budget_bf16_contract()?;
+    contract.descriptor.inputs.push(contiguous_tensor(
+        vec![symbol("tokens"), symbol("indexer_mask_words")],
+        [ElementType::U32],
+        TensorAccess::Read,
+    )?);
+    let mut attributes = contract.descriptor.attributes.entries().clone();
+    attributes.extend([
+        unsigned_attribute("indexer_compress_ratio")?,
+        unsigned_attribute("indexer_mask_words")?,
+    ]);
+    contract.descriptor.attributes = AttributeSchema::new(attributes)?;
+    bf16_boundaries(
+        contract,
+        QSA_INDEXED_BF16_OPERATION_ID,
+        QSA_INDEXED_BF16_CAPABILITY_ID,
+    )
+}
+
 bf16_operation!(
     row_select_bf16_contract,
     ROW_SELECT_BF16_OPERATION_ID,

@@ -287,33 +287,46 @@ __device__ __forceinline__ void vnext_store_prepared_value(
   }
 }
 
-extern "C" __global__ void vnext_causal_prepare_f16(
-    const CausalScalar* __restrict__ query_raw,
-    const CausalScalar* __restrict__ key_raw,
-    const CausalScalar* __restrict__ value_raw,
-    const CausalScalar* __restrict__ query_norm_weight,
-    const CausalScalar* __restrict__ key_norm_weight,
-    CausalScalar* __restrict__ query,
-    const int* __restrict__ control,
-    const unsigned long long* __restrict__ page_pointers,
-    const int page_elements,
-    const int kv_layout,
-    const int query_heads,
-    const int kv_heads,
-    const int head_dim,
-    const int rope_dim,
-    const int rope_frequency_denominator,
-    const int rope_pair_offset,
-    const int query_projection_stride,
-    const int query_head_stride,
-    const int kv_projection_stride,
-    const float epsilon,
-    const float rope_theta,
-    const int rope_interleaved,
-    const int value_rms_norm,
-    const unsigned long long binding_slot_bytes,
-    const CausalScalar* __restrict__ explicit_cos,
-    const CausalScalar* __restrict__ explicit_sin) {
+#define VNEXT_PREPARE_PARAMETERS \
+    const CausalScalar* __restrict__ query_raw, \
+    const CausalScalar* __restrict__ key_raw, \
+    const CausalScalar* __restrict__ value_raw, \
+    const CausalScalar* __restrict__ query_norm_weight, \
+    const CausalScalar* __restrict__ key_norm_weight, \
+    CausalScalar* __restrict__ query, \
+    const int* __restrict__ control, \
+    const unsigned long long* __restrict__ page_pointers, \
+    const int page_elements, \
+    const int kv_layout, \
+    const int query_heads, \
+    const int kv_heads, \
+    const int head_dim, \
+    const int rope_dim, \
+    const int rope_frequency_denominator, \
+    const int rope_pair_offset, \
+    const int query_projection_stride, \
+    const int query_head_stride, \
+    const int kv_projection_stride, \
+    const float epsilon, \
+    const float rope_theta, \
+    const int rope_interleaved, \
+    const int value_rms_norm, \
+    const unsigned long long binding_slot_bytes, \
+    const CausalScalar* __restrict__ explicit_cos, \
+    const CausalScalar* __restrict__ explicit_sin, \
+    const int qsa
+#define VNEXT_PREPARE_INPUTS \
+    query_raw, key_raw, value_raw, query_norm_weight, key_norm_weight, \
+    query, control, page_pointers, page_elements, kv_layout, \
+    query_heads, kv_heads, head_dim, rope_dim, rope_frequency_denominator, \
+    rope_pair_offset, query_projection_stride, query_head_stride, kv_projection_stride, epsilon, \
+    rope_theta, rope_interleaved, value_rms_norm, binding_slot_bytes, explicit_cos, \
+    explicit_sin, qsa
+
+template<bool ThreeAxis>
+__device__ __forceinline__ void vnext_prepare_rows(
+    VNEXT_PREPARE_PARAMETERS, const int* axis_offsets, int height_pairs, int width_pairs) {
+
   const int participant = blockIdx.z;
   if (binding_slot_bytes != 0) {
     control = vnext_participant_control(
@@ -390,23 +403,47 @@ extern "C" __global__ void vnext_causal_prepare_f16(
   }
   sum_squares = warp_reduce_sum(sum_squares);
   const float norm_scale = rsqrtf(sum_squares / (float)head_dim + epsilon);
+  // Packed offsets follow packed Q/K rows. For a participant-local launch
+  // packed_token is the local token and the offset pointer is already sliced.
+  // M-RoPE affects the Q/K phase only: physical KV writes use absolute_position.
+  const auto rotary_position = [&](int pair) -> float {
+    if constexpr (ThreeAxis) {
+      const int lane_axis = pair % 3;
+      const int slot = pair / 3;
+      const bool spatial = (lane_axis == 1 && slot < height_pairs) ||
+                           (lane_axis == 2 && slot < width_pairs);
+      const int axis = spatial ? lane_axis : 0;
+      return float((long long)absolute_position + axis_offsets[(long long)packed_token * 3 + axis]);
+    }
+    return float(absolute_position);
+  };
   const int half_rope = rope_dim / 2;
+  // QSA stores the zero-centered Q/K norm coefficient directly in BF16.
+  // Round the normalized Q/K before the separate partial rotary operation.
+  auto normalized = [&](int channel) {
+    float x = causal_float(source[channel]) * norm_scale;
+    float coefficient = causal_float(weight[channel]);
+    return qsa ? causal_float(causal_round(x * (1.0f + coefficient)))
+               : x * coefficient;
+  };
 
   if (rope_interleaved != 0) {
     for (int pair = lane; pair < half_rope; pair += VNEXT_WARP_SIZE) {
       const int low = 2 * pair;
       const int high = low + 1;
-      const float x0 = causal_float(source[low]) * norm_scale *
-                       causal_float(weight[low]);
-      const float x1 = causal_float(source[high]) * norm_scale *
-                       causal_float(weight[high]);
+      const float x0 = normalized(low);
+      const float x1 = normalized(high);
       const float exponent =
           -(2.0f * pair) / (float)rope_frequency_denominator;
       const float angle =
-          absolute_position * powf(rope_theta, exponent);
+          rotary_position(pair) * powf(rope_theta, exponent);
       float sine = 0.0f;
       float cosine = 0.0f;
       sincosf(angle, &sine, &cosine);
+      if (qsa) {
+        cosine = causal_float(causal_round(cosine));
+        sine = causal_float(causal_round(sine));
+      }
       vnext_store_prepared_value(
           query, page_pointers, page_count, page_elements, kv_layout, is_query,
           packed_token, absolute_position, head, low, query_heads, kv_heads,
@@ -423,14 +460,12 @@ extern "C" __global__ void vnext_causal_prepare_f16(
       // partial RoPE splits the active prefix, while proportional RoPE
       // splits the full head with inactive frequencies left unrotated.
       const int high = pair + rope_pair_offset;
-      const float x0 = causal_float(source[low]) * norm_scale *
-                       causal_float(weight[low]);
-      const float x1 = causal_float(source[high]) * norm_scale *
-                       causal_float(weight[high]);
+      const float x0 = normalized(low);
+      const float x1 = normalized(high);
       const float exponent =
           -(2.0f * pair) / (float)rope_frequency_denominator;
       const float angle =
-          absolute_position * powf(rope_theta, exponent);
+          rotary_position(pair) * powf(rope_theta, exponent);
       float sine = 0.0f;
       float cosine = 0.0f;
       if (explicit_cos != nullptr) {
@@ -440,6 +475,10 @@ extern "C" __global__ void vnext_causal_prepare_f16(
         sine = causal_float(explicit_sin[(long long)token * half_rope + pair]);
       } else {
         sincosf(angle, &sine, &cosine);
+      }
+      if (qsa) {
+        cosine = causal_float(causal_round(cosine));
+        sine = causal_float(causal_round(sine));
       }
       vnext_store_prepared_value(
           query, page_pointers, page_count, page_elements, kv_layout, is_query,
@@ -461,8 +500,7 @@ extern "C" __global__ void vnext_causal_prepare_f16(
     if (rotated) {
       continue;
     }
-    const float value = causal_float(source[dim]) * norm_scale *
-                        causal_float(weight[dim]);
+    const float value = normalized(dim);
     vnext_store_prepared_value(
         query, page_pointers, page_count, page_elements, kv_layout, is_query,
         packed_token, absolute_position, head, dim, query_heads, kv_heads,
@@ -470,7 +508,21 @@ extern "C" __global__ void vnext_causal_prepare_f16(
   }
 }
 
-extern "C" __global__ void vnext_causal_attention_f16(
+extern "C" __global__ void vnext_causal_prepare_f16(VNEXT_PREPARE_PARAMETERS) {
+  vnext_prepare_rows<false>(VNEXT_PREPARE_INPUTS, nullptr, 0, 0);
+}
+
+#ifdef FERRUM_QSA_INDEXED_BF16
+extern "C" __global__ void vnext_causal_prepare_mrope_bf16(
+    VNEXT_PREPARE_PARAMETERS, const int* offsets, int height_pairs, int width_pairs) {
+  vnext_prepare_rows<true>(VNEXT_PREPARE_INPUTS, offsets, height_pairs, width_pairs);
+}
+#endif
+#undef VNEXT_PREPARE_PARAMETERS
+#undef VNEXT_PREPARE_INPUTS
+
+template<bool Indexed>
+static __device__ __forceinline__ void causal_attention_scan(
     const CausalScalar* __restrict__ query,
     const CausalScalar* __restrict__ query_raw,
     const int* __restrict__ control,
@@ -485,7 +537,8 @@ extern "C" __global__ void vnext_causal_attention_f16(
     const int output_gate,
     const float attention_scale,
     const int sliding_window,
-    const unsigned long long binding_slot_bytes) {
+    const unsigned long long binding_slot_bytes,
+    const uint32_t* selected_groups, const int group_size, const int mask_words) {
   const int participant = blockIdx.z;
   if (binding_slot_bytes != 0) {
     control = vnext_participant_control(
@@ -541,6 +594,14 @@ extern "C" __global__ void vnext_causal_attention_f16(
   float running_sum = 0.0f;
   for (long long key_position = (long long)key_start + warp;
        key_position <= absolute_position; key_position += warps) {
+    if constexpr (Indexed) {
+      const long long group = key_position / group_size;
+      const long long completed_groups = ((long long)absolute_position + 1) / group_size;
+      if (group < completed_groups) {
+        const uint32_t word = selected_groups[(long long)packed_token * mask_words + group / 32];
+        if ((word & (1u << (group % 32))) == 0) continue;
+      }
+    }
     float partial_dot = 0.0f;
 #pragma unroll
     for (int chunk = 0; chunk < VNEXT_MAX_HEAD_CHUNKS; ++chunk) {
@@ -637,6 +698,51 @@ extern "C" __global__ void vnext_causal_attention_f16(
     }
   }
 }
+
+extern "C" __global__ void vnext_causal_attention_f16(
+    const CausalScalar* __restrict__ query,
+    const CausalScalar* __restrict__ query_raw,
+    const int* __restrict__ control,
+    const unsigned long long* __restrict__ page_pointers,
+    CausalScalar* __restrict__ output,
+    const int page_elements,
+    const int kv_layout,
+    const int query_heads,
+    const int kv_heads,
+    const int head_dim,
+    const int query_projection_stride,
+    const int output_gate,
+    const float attention_scale,
+    const int sliding_window,
+    const unsigned long long binding_slot_bytes) {
+  causal_attention_scan<false>(query, query_raw, control, page_pointers, output, page_elements,
+      kv_layout, query_heads, kv_heads, head_dim, query_projection_stride,
+      output_gate, attention_scale, sliding_window, binding_slot_bytes, nullptr, 0, 0);
+}
+
+#ifdef FERRUM_QSA_INDEXED_BF16
+extern "C" __global__ void vnext_qsa_indexed_attention_bf16(
+    const CausalScalar* __restrict__ query,
+    const CausalScalar* __restrict__ query_raw,
+    const int* __restrict__ control,
+    const unsigned long long* __restrict__ page_pointers,
+    CausalScalar* __restrict__ output,
+    const int page_elements,
+    const int kv_layout,
+    const int query_heads,
+    const int kv_heads,
+    const int head_dim,
+    const int query_projection_stride,
+    const int output_gate,
+    const float attention_scale,
+    const int sliding_window,
+    const unsigned long long binding_slot_bytes,
+    const uint32_t* __restrict__ selected_groups, const int group_size, const int mask_words) {
+  causal_attention_scan<true>(query, query_raw, control, page_pointers, output, page_elements,
+      kv_layout, query_heads, kv_heads, head_dim, query_projection_stride,
+      output_gate, attention_scale, sliding_window, binding_slot_bytes, selected_groups, group_size, mask_words);
+}
+#endif
 
 // INT8 KV uses independent token-major I8 payload and F32 scale page tables.
 // The scale table follows control[0] payload pointers. Its length follows from

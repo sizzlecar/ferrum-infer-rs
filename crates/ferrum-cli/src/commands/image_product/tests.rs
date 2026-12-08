@@ -1361,13 +1361,13 @@ fn run_image_controls_reject_explicit_text_defaults_and_keep_text_commands() {
     assert!(validate(&[
         "ferrum",
         "run",
-        "text-model",
+        "causal-model",
         "--image",
         "input.png",
         "--prompt",
         "edit"
     ])
-    .is_err());
+    .is_ok());
     assert!(validate(&[
         "ferrum",
         "serve",

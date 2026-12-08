@@ -55,6 +55,7 @@ struct TokenPreparationFailure {
 struct PreparedTokenBatch {
     inputs: Vec<TokenBatchInput>,
     failures: Vec<TokenPreparationFailure>,
+    has_short_new_prompt: bool,
 }
 
 #[derive(Default)]
@@ -80,6 +81,7 @@ impl EngineInner {
     ) -> PreparedTokenBatch {
         let mut inputs = Vec::with_capacity(batch.requests.len());
         let mut failures = Vec::new();
+        let mut has_short_new_prompt = false;
         for scheduled in &batch.requests {
             let request_id = &scheduled.request.id;
             let handle = self.sequences.get(request_id);
@@ -156,13 +158,20 @@ impl EngineInner {
             let prepared = prepared.and_then(|(context_tokens, generated_empty, work, policy)| {
                 let work = match work {
                     TokenWork::Prefill(chunk) => {
-                        TokenWork::Prefill(self.plan_prompt_tail_prefill_chunk(
+                        let chunk = self.plan_prompt_tail_prefill_chunk(
                             request_id,
                             chunk,
                             generated_empty,
                             shape_policy,
                             already_projected,
-                        )?)
+                        )?;
+                        // Use the actual, final policy-projected range. A short chunk
+                        // of a longer prompt or a recompute is a different workload.
+                        has_short_new_prompt |= generated_empty
+                            && chunk.tokens_processed() == 0
+                            && chunk.is_final()
+                            && chunk.tokens_to_process() <= 128;
+                        TokenWork::Prefill(chunk)
                     }
                     decode => decode,
                 };
@@ -187,7 +196,11 @@ impl EngineInner {
                 }),
             }
         }
-        PreparedTokenBatch { inputs, failures }
+        PreparedTokenBatch {
+            inputs,
+            failures,
+            has_short_new_prompt,
+        }
     }
 
     pub(super) async fn process_token_batch(
@@ -196,8 +209,11 @@ impl EngineInner {
         shape_policy: PrefillShapePolicy,
         already_projected: bool,
     ) -> Result<()> {
-        let PreparedTokenBatch { inputs, failures } =
-            self.prepare_token_batch(batch, shape_policy, already_projected);
+        let PreparedTokenBatch {
+            inputs,
+            failures,
+            has_short_new_prompt,
+        } = self.prepare_token_batch(batch, shape_policy, already_projected);
         let decode_root_width = inputs
             .iter()
             .filter(|input| matches!(input.work, TokenWork::Decode { .. }))
@@ -205,16 +221,23 @@ impl EngineInner {
         let mut capacity_pressure_root_width = None;
         let mut decode_root_eligible = true;
         let mut decode_root_completed = false;
-        let mut pending = if self.config.batching.prefill_decode_execution
-            == ferrum_types::PrefillDecodeExecution::Split
-        {
+        let mixed = match self.config.batching.prefill_decode_execution {
+            ferrum_types::PrefillDecodeExecution::Split => false,
+            ferrum_types::PrefillDecodeExecution::Mixed => true,
+            ferrum_types::PrefillDecodeExecution::SingleShortPrefill => {
+                has_short_new_prompt
+                    && decode_root_width != 0
+                    && inputs.len() - decode_root_width == 1
+            }
+        };
+        let mut pending = if mixed {
+            vec![(0..inputs.len()).collect::<Vec<_>>()]
+        } else {
             let (prefills, decodes): (Vec<_>, Vec<_>) = (0..inputs.len())
                 .partition(|&index| matches!(inputs[index].work, TokenWork::Prefill(_)));
             // The stack visits prefill first, preserving the declared phase
             // policy while both phases use the same token execution protocol.
             vec![decodes, prefills]
-        } else {
-            vec![(0..inputs.len()).collect::<Vec<_>>()]
         };
         let mut first_error = None;
         while let Some(mut indices) = pending.pop() {

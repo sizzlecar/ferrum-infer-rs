@@ -465,3 +465,48 @@ fn sharegpt_natural_eos_requires_usage_within_each_request_budget() {
         );
     }
 }
+
+#[test]
+fn frozen_chat_manifest_checks_dispatch_order_hashes_budgets_and_wrapped_lengths() {
+    let mut f = Fixture::records(&[record("one", 4, 5), record("two", 8, 6)]);
+    f.command.warmup_requests = 1;
+    f.command.num_prompts = 1;
+    f.command.n_repeats = 1;
+    let (prompts, evidence) = load(&f.command, &f.tokenizer, 0, 2).unwrap();
+    let samples = &evidence.repeats[0].samples;
+    let records=samples.iter().enumerate().map(|(i,s)|json!({
+        "phase":s.phase,"request_index":s.request_index,"source_record_index":s.source_record_index,
+        "prompt_sha256":s.prompt_sha256,"reference_sha256":s.assistant_sha256,
+        "input_ids":vec![17u32;12+i],"server_input_tokens":12+i,"max_tokens":s.requested_output_tokens
+    })).collect::<Vec<_>>();
+    let path = f._directory.path().join("native-input-ids.json");
+    let write = |rows: &[Value]| std::fs::write(&path, serde_json::to_vec(rows).unwrap()).unwrap();
+    let mut repeat = PreparedRepeat { prompts, evidence };
+    write(&records);
+    prompt_manifest::verify(&path, &mut repeat).unwrap();
+    assert_eq!(
+        repeat
+            .prompts
+            .iter()
+            .map(|p| p.expected_prompt_tokens)
+            .collect::<Vec<_>>(),
+        [Some(12), Some(13)]
+    );
+    assert!(repeat.evidence.repeats[0].prompt_manifest_sha256.is_some());
+    for (key, v) in [
+        ("phase", json!("measured")),
+        ("max_tokens", json!(100)),
+        ("server_input_tokens", json!(7)),
+        ("reference_sha256", json!("changed")),
+    ] {
+        let mut changed = records.clone();
+        changed[0][key] = v;
+        write(&changed);
+        assert!(
+            prompt_manifest::verify(&path, &mut repeat).is_err(),
+            "{key}"
+        );
+    }
+    write(&records.into_iter().rev().collect::<Vec<_>>());
+    assert!(prompt_manifest::verify(&path, &mut repeat).is_err());
+}

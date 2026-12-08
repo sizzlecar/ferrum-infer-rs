@@ -69,6 +69,33 @@ Point any OpenAI client to `http://127.0.0.1:8000/v1` with model `ferrum`. Execu
 
 Optional bearer auth: pass `--api-key KEY`, set `FERRUM_API_KEY`, or configure `[server] api_key = "KEY"` (applies to text, image, and video APIs; `/health` and static `/playground` assets remain public).
 
+#### Qwen4-35B-A3B on DGX Spark
+
+`Qwen/Qwen4-35B-A3B` runs on a single GB10 with the 42.5 GiB ModelOpt SafeTensors checkpoint. It uses NVFP4 routed experts and MXFP8 attention projections. Ferrum reads the 19.1 GiB of FP8 per-layer embedding (PLE) tables from host memory. The commands below set a 32 GiB device execution budget. [Tested checkpoint](https://huggingface.co/local-inference-lab/Qwen4-35B-A3B-NVFP4/tree/2dcbb0bfb2aa3144d979d588ed01c97732aa5bee)
+
+The Spark build runs on Linux aarch64. Configure Rust, CUDA Toolkit 13.0 and a native operator set built for GB10, then run the commands from the Ferrum source directory. [Build the CUDA native operator set](native-operators/cuda/README.md)
+
+```sh
+export FERRUM_NATIVE_OPERATOR_SET_LOCK=/path/to/native-operator-set.lock.json
+CUDA_COMPUTE_CAP=121 cargo build --release --locked -p ferrum-cli --bin ferrum --features cuda
+export PATH="${CARGO_TARGET_DIR:-$PWD/target}/release:$PATH"
+
+model=/path/to/Qwen4-35B-A3B-NVFP4
+ferrum run "$model" --backend cuda --max-model-len 2048 --max-num-seqs 1 \
+  --max-num-batched-tokens 512 --runtime-memory-budget-bytes 34359738368 \
+  --disable-thinking --temperature 0 --max-tokens 32 --prompt 'What is 2 + 2?'
+
+ferrum serve "$model" --backend cuda --served-model-name Qwen/Qwen4-35B-A3B \
+  --max-model-len 2048 --max-num-batched-tokens 2048 --max-num-seqs 32 \
+  --runtime-memory-budget-bytes 34359738368 --no-enable-prefix-caching --port 8000
+```
+
+For a GB10 build with the optional GDN prefill package, both commands accept `--numerical-profile qwen4.modelopt-nvfp4.bf16.gdn-prefill-bf16`. This profile uses BF16 for the long-prompt GDN scan and retains FP32 recurrent state. [Build the optional GDN package](crates/ferrum-kernels/native/flashinfer-gdn-prefill/README.md)
+
+The final Spark build `ef4e86b41` completed 512/512 valid ShareGPT requests across C1, C8, C16 and C32, with two rounds per tier using the optional BF16 GDN profile. At C32, effective output throughput was 277.1 / 298.5 tokens/s for Ferrum and 258.8 / 284.7 for vLLM. Ferrum's P95 time per visible output token was 107.8 / 103.5 ms, versus 98.1 / 96.4 ms for vLLM. Full latency parity remains open. The same service passed text extraction, tool calling and ordered video-frame checks. [Spark results and measurement method](docs/goal-qwen4-35b-a3b-spark.zh.md)
+
+For scheduling experiments, `--prefill-decode-execution single-short-prefill` combines one complete new prompt of at most 128 tokens with active decodes. The default is `split`.
+
 ### Image Generation & Editing
 
 Supports **Qwen-Image-2.1-Turbo** (up to 10 ordered PNG references on Linux CUDA and Apple Silicon Metal) and **P-H3-Image** (up to 8 ordered references with continuous batching on Linux CUDA SM89/SM120). Open `http://127.0.0.1:8000/playground` after starting an image server.
@@ -192,9 +219,10 @@ $W$ is the fixed request schedule over window $T$; $N_{\mathrm{out}}$ counts val
 
 | Scope | Models, Formats & Backend Limits |
 |---|---|
-| Text architectures | Llama, Mistral, Qwen2, Qwen3 dense/MoE, Qwen3.5 hybrid dense/MoE, Gemma 3 text |
+| Text architectures | Llama, Mistral, Qwen2, Qwen3 dense/MoE, Qwen3.5 hybrid dense/MoE, Qwen4-35B-A3B (CUDA), Gemma 3 text |
 | Weight formats | GGUF (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`), SafeTensors |
-| CUDA quantization | Selected paths: GPTQ INT4, compressed-tensors INT4, block-FP8; Gemma 4 CT W4A16; GPT-OSS MXFP4 |
+| CUDA quantization | Selected paths: GPTQ INT4, compressed-tensors INT4, block-FP8; Gemma 4 CT W4A16; GPT-OSS MXFP4; Qwen4 ModelOpt mixed NVFP4/MXFP8 with host FP8 PLE |
+| Multimodal chat input | Qwen4-35B-A3B on DGX Spark CUDA, validated with ordered images and video color-sequence questions |
 | PQ2_0 | Complete-model validation on Metal; CUDA operator coverage only |
 | Images | Qwen-Image-2.1-Turbo (CUDA & Metal, up to 10 refs); P-H3-Image (Linux CUDA SM89/SM120, up to 8 refs) |
 | Video | FastH3-Omni-NVFP4-QAD (Linux CUDA RTX 5090; image/video/audio refs, H.264/AAC MP4) |

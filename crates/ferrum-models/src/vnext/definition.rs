@@ -15,6 +15,9 @@ use super::{
 };
 
 pub struct DefinedProductionModel {
+    history_inputs: Vec<ferrum_execution::TokenHistoryInput>,
+    vision: Option<Arc<super::qwen4::Qwen4VisionSource>>,
+    host_weight_ranges: super::source::HostWeightRanges,
     definition: ModelFamilyDefinition,
     registration: Arc<dyn ModelFamilyRegistration>,
     weights: Arc<dyn WeightComponentSource>,
@@ -49,12 +52,61 @@ impl DefinedProductionModel {
             .causal_language()
             .map_err(|error| FerrumError::model(error.to_string()))?;
         Ok(Self {
+            history_inputs: Vec::new(),
+            vision: None,
+            host_weight_ranges: Default::default(),
             definition,
             registration: Arc::new(registration),
             weights: Arc::new(weights),
             descriptor,
             sources,
         })
+    }
+
+    pub(super) fn with_token_history_inputs(
+        mut self,
+        history_inputs: Vec<ferrum_execution::TokenHistoryInput>,
+        host_weight_ranges: super::source::HostWeightRanges,
+    ) -> Self {
+        self.history_inputs = history_inputs;
+        self.host_weight_ranges = host_weight_ranges;
+        self
+    }
+
+    pub(super) fn with_vision_source(
+        mut self,
+        source: Option<super::qwen4::Qwen4VisionSource>,
+    ) -> Self {
+        self.vision = source.map(Arc::new);
+        self
+    }
+
+    pub fn vision_source(&self) -> Option<&Arc<super::qwen4::Qwen4VisionSource>> {
+        self.vision.as_ref()
+    }
+
+    /// Release clean fingerprint pages while preserving file-backed tables
+    /// used during inference. Returns whether any checkpoint ranges were retained.
+    #[cfg(target_os = "linux")]
+    pub fn advise_unused_weight_fingerprints(&self) -> bool {
+        self.sources
+            .advise_unused_weight_ranges(&self.host_weight_ranges);
+        !self.host_weight_ranges.is_empty()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn has_host_lookup_tables(&self) -> bool {
+        !self.host_weight_ranges.is_empty()
+    }
+
+    /// Materialize hot lookup tables only when their full host backing fits.
+    #[cfg(target_os = "linux")]
+    pub fn install_host_lookup_tables(&self, available_bytes: u64) -> Result<u64> {
+        self.host_weight_ranges.install_resident(available_bytes)
+    }
+
+    pub fn estimated_device_weight_bytes(&self) -> Result<u64> {
+        self.descriptor.estimated_device_weight_bytes(&self.sources)
     }
 
     pub fn definition(&self) -> &ModelFamilyDefinition {
@@ -102,6 +154,7 @@ impl DefinedProductionModel {
             self.descriptor.clone(),
             self.sources.clone(),
         )
+        .map(|prepared| prepared.with_token_history_inputs(self.history_inputs.clone()))
     }
 
     /// Conservative startup facts for the requested candidates. No placeholder
@@ -151,7 +204,9 @@ impl DefinedProductionModel {
             .stored_weight_schema()
             .map_err(|error| FerrumError::model(error.to_string()))?
             .quantization_formats();
-        let weight_bytes = self.sources.weight_payload_bytes()?;
+        let weight_bytes = self
+            .descriptor
+            .estimated_device_weight_bytes(&self.sources)?;
         Ok(ModelCapabilities {
             architecture: self.descriptor.architecture().to_owned(),
             quantization: (!formats.is_empty()).then(|| {

@@ -16,6 +16,26 @@ pub(super) enum ProductReadbackModes {
 }
 
 impl ProductReadbackModes {
+    /// Intermediate chunks only need the terminal receipt. Use the graph's
+    /// scalar output as its completion readback and retire the row without sampling.
+    pub(super) fn intermediate_prefill<'a>(
+        kind: VNextExecutionWaveKind,
+        roles: impl ExactSizeIterator<Item = &'a VNextParticipantOutputRole>,
+        capture_logits: bool,
+    ) -> Option<Self> {
+        let participant_count = roles.len();
+        (kind == VNextExecutionWaveKind::Prefill
+            && !capture_logits
+            && participant_count > 0
+            && roles
+                .into_iter()
+                .all(|role| matches!(role, VNextParticipantOutputRole::IntermediatePrefill)))
+        .then_some(Self::Uniform {
+            mode: VNextProductOutputMode::GreedyToken,
+            participant_count,
+        })
+    }
+
     pub(super) fn resolve<'a>(
         strategy: SamplingReadbackMode,
         kind: VNextExecutionWaveKind,

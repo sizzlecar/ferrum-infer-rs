@@ -412,6 +412,7 @@ pub(super) fn reject_unknown_object_fields(
 
 fn chat_message(role: MessageRole, content: String) -> ChatMessage {
     ChatMessage {
+        content_parts: Vec::new(),
         role,
         content,
         reasoning: None,

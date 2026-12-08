@@ -163,6 +163,7 @@ impl EngineInner {
             product_prompt_tokens,
             replayed_output_tokens,
             existing_frontier,
+            causal_inputs,
             closing,
         )) = pending.handle.as_ref().and_then(|handle| {
             let mut state = handle.lock();
@@ -182,6 +183,7 @@ impl EngineInner {
                     sequence.input_tokens.len(),
                     sequence.generated_tokens.len(),
                     sequence.execution_frontier.clone(),
+                    sequence.causal_inputs.clone(),
                     sequence.execution_close.is_some(),
                 ))
             })
@@ -271,14 +273,18 @@ impl EngineInner {
                 maintenance: None,
             };
         }
-        match self
-            .model_executor
-            .admit_tokens(ExecutionAdmission {
-                context: admission,
-                adapter,
-            })
-            .await
-        {
+        let admission = ExecutionAdmission {
+            context: admission,
+            adapter,
+        };
+        let outcome = if let Some(inputs) = causal_inputs {
+            self.model_executor
+                .admit_tokens_with_inputs(admission, inputs)
+                .await
+        } else {
+            self.model_executor.admit_tokens(admission).await
+        };
+        match outcome {
             Ok(TokenAdmissionOutcome::Admitted(frontier)) => {
                 let valid_initial =
                     frontier.consumed_tokens() == 0 && frontier.sequence().observed_end().is_none();

@@ -22,6 +22,26 @@ pub fn cuda_device_name(ordinal: usize) -> Result<String, String> {
         .map_err(|error| format!("failed to query CUDA device {ordinal} name: {error}"))
 }
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub fn cuda_device_is_integrated(ordinal: usize) -> Result<bool, String> {
+    use cudarc::driver::{result, sys};
+    // Device attributes are available before a primary context is retained.
+    // A full page cache on an integrated device may prevent that allocation.
+    result::init().map_err(|error| format!("initialize CUDA driver: {error}"))?;
+    let index = i32::try_from(ordinal).map_err(|error| format!("invalid CUDA ordinal: {error}"))?;
+    let device = result::device::get(index)
+        .map_err(|error| format!("get CUDA device {ordinal}: {error}"))?;
+    // SAFETY: device was just resolved by the CUDA driver for this ordinal.
+    unsafe {
+        result::device::get_attribute(
+            device,
+            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED,
+        )
+    }
+    .map(|value| value != 0)
+    .map_err(|error| format!("query CUDA device {ordinal} memory architecture: {error}"))
+}
+
 pub mod backend;
 pub use backend::probe_device_memory;
 pub mod gguf_blocks;
@@ -33,6 +53,9 @@ pub(crate) mod hadamard;
 pub mod native_ops;
 #[cfg(any(feature = "cuda", test))]
 mod retained_plan_cache;
+#[cfg(any(feature = "cuda", test))]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+mod routed_nvfp4_materializer;
 
 pub mod linear;
 pub use linear::{Linear, LinearMetadata, LinearProjectionRole};
@@ -46,6 +69,7 @@ pub mod marlin_expert_stack;
 pub mod marlin_fp8_materializer;
 pub mod marlin_repack;
 pub mod mxfp4_marlin_materializer;
+pub mod mxfp8_materializer;
 pub use marlin_expert_stack::MarlinExpertStack;
 
 pub mod quant_linear;

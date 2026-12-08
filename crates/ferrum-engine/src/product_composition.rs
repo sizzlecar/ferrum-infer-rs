@@ -96,6 +96,9 @@ pub(crate) fn create_program_executor_with_configuration<R: DeviceRuntime>(
     mut q8_predecoded_composition: Option<&mut dyn FnMut() -> Result<RuntimeComposition<R>>>,
     executor_config: impl Fn(&EngineConfig, &ModelInfo, &R) -> Result<ProgramExecutorConfig>,
 ) -> ferrum_execution::ExecutorBuildResult<ProgramExecutor<R>> {
+    let causal_inputs = defined
+        .vision_source()
+        .map(|source| source.causal_input_schema());
     let requested_kv_storage = ferrum_types::KvStorageFormat::try_from(engine.kv_cache.dtype)
         .map_err(FerrumError::config)?;
     let composition =
@@ -204,12 +207,13 @@ pub(crate) fn create_program_executor_with_configuration<R: DeviceRuntime>(
                 continue;
             }
         };
-        let compiled = match composition.compile_model(
+        let compiled = match composition.compile_model_with_optional_causal_inputs(
             prepared.execution_input()?,
             model_info.clone(),
             &selected_engine,
             config,
             materializer.clone(),
+            causal_inputs,
         ) {
             Ok(compiled) => compiled,
             Err(error) => {
@@ -253,12 +257,13 @@ pub(crate) fn create_program_executor_with_configuration<R: DeviceRuntime>(
             } else {
                 drop(compiled);
                 let config = executor_config(&selected_engine, &model_info, composition.runtime())?;
-                composition.compile_model(
+                composition.compile_model_with_optional_causal_inputs(
                     prepared.execution_input()?,
                     model_info.clone(),
                     &selected_engine,
                     config,
                     materializer.clone(),
+                    causal_inputs,
                 )?
             };
             // Compilation may select different provider layouts for the final
@@ -789,8 +794,11 @@ pub(crate) fn resolve_model_plan_with_registry(
         .sha256
         .clone();
     let tokenizer_sha256 = sources
-        .fingerprint(ModelArtifactSourceRole::Tokenizer, "tokenizer.json")
-        .ok_or_else(|| FerrumError::internal("tokenizer.json fingerprint was lost"))?
+        .fingerprint(
+            ModelArtifactSourceRole::Tokenizer,
+            sources.tokenizer_filename(),
+        )
+        .ok_or_else(|| FerrumError::internal("tokenizer source fingerprint was lost"))?
         .sha256
         .clone();
     let original_sources = sources.original_sources().clone();
@@ -830,9 +838,9 @@ pub(crate) fn resolve_model_plan_with_registry(
         prepared_family: family.clone(),
         numerical_execution: numerical_execution.clone(),
         tokenizer: TokenizerDescriptor {
-            tokenizer_id: TokenizerId::new("tokenizer.huggingface.json")
+            tokenizer_id: TokenizerId::new(sources.tokenizer_format().descriptor_id())
                 .map_err(|error| FerrumError::tokenizer(error.to_string()))?,
-            source_file: "tokenizer.json".to_owned(),
+            source_file: sources.tokenizer_filename().to_owned(),
             sha256: tokenizer_sha256,
             vocabulary_size: prepared.descriptor().vocabulary_size() as u64,
         },

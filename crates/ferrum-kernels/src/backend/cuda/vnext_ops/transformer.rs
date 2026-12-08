@@ -63,7 +63,15 @@ use moe_weights::{
 };
 
 mod attention;
+pub(super) mod bf16_gemv;
 mod causal_attention;
+pub(super) mod hyper_connection;
+mod mxfp8;
+mod mxfp8_lt;
+mod mxfp8_weights;
+pub(super) mod ple_inject;
+pub(super) mod qsa_index;
+pub(super) mod routed_shared_bf16;
 mod visual_row_select_f16;
 pub(super) use visual_row_select_f16::CudaVisualRowSelectF16Provider;
 #[cfg(test)]
@@ -4528,6 +4536,7 @@ pub(super) fn launch_gemm_f16(
         rows,
         out_features,
         in_features,
+        out_features,
         cudaDataType_t::CUDA_R_16F,
         operation,
     )
@@ -4551,6 +4560,7 @@ pub(super) fn launch_gemm_bf16(
         rows,
         out_features,
         in_features,
+        out_features,
         cudaDataType_t::CUDA_R_16BF,
         operation,
     )
@@ -4564,6 +4574,7 @@ fn launch_gemm_dense_16(
     rows: i32,
     out_features: i32,
     in_features: i32,
+    output_stride: i32,
     storage_type: cudaDataType_t,
     operation: &'static str,
 ) -> Result<(), CudaDeviceRuntimeError> {
@@ -4585,7 +4596,7 @@ fn launch_gemm_dense_16(
             &CUDA_GEMM_BETA_F32 as *const f32 as *const c_void,
             output as *mut c_void,
             storage_type,
-            out_features,
+            output_stride,
             // F16 storage with F32 accumulation uses COMPUTE_32F. The FAST_16F
             // mode instead permits down-converting F32 input/output matrices;
             // combining it with F16 storage is not a supported cuBLAS ABI tuple.
@@ -5012,17 +5023,10 @@ fn contiguous_scratch_region(
     {
         return Err("CUDA dense SwiGLU scratch differs from its estimate".to_owned());
     }
-    let translated = view
+    let (buffer, range, retention) = view
         .translate(0, view.descriptor().size_bytes)
+        .and_then(|regions| regions.into_single_physical_range())
         .map_err(|error| error.to_string())?;
-    let mut physical = translated.iter();
-    let region = physical
-        .next()
-        .ok_or_else(|| "CUDA dense SwiGLU scratch has no physical region".to_owned())?;
-    if physical.next().is_some() {
-        return Err("CUDA dense SwiGLU scratch is not physically contiguous".to_owned());
-    }
-    let (buffer, range, retention) = region.buffer_and_physical_range();
     buffer
         .retained_region(range, retention)
         .map_err(|error| error.to_string())
@@ -5040,17 +5044,10 @@ fn contiguous_binding_region(
     {
         return Err("CUDA binding workspace differs from its estimate".to_owned());
     }
-    let translated = view
+    let (buffer, range, retention) = view
         .translate(0, view.descriptor().size_bytes)
+        .and_then(|regions| regions.into_single_physical_range())
         .map_err(|error| error.to_string())?;
-    let mut physical = translated.iter();
-    let region = physical
-        .next()
-        .ok_or_else(|| "CUDA binding workspace has no physical region".to_owned())?;
-    if physical.next().is_some() {
-        return Err("CUDA binding workspace is not physically contiguous".to_owned());
-    }
-    let (buffer, range, retention) = region.buffer_and_physical_range();
     buffer
         .retained_region(range, retention)
         .map_err(|error| error.to_string())

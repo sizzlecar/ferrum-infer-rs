@@ -430,6 +430,24 @@ impl FamilyNumericalProfiles {
             })
     }
 
+    /// KV storage for a request that leaves its dtype unspecified. An explicit
+    /// profile owns its format; Auto follows the family's declared preference.
+    pub fn default_kv_storage(
+        &self,
+        policy: &NumericalExecutionPolicy,
+    ) -> Result<KvStorageFormat, VNextError> {
+        let id = match policy {
+            NumericalExecutionPolicy::Require(id) => id,
+            NumericalExecutionPolicy::Auto => self.auto_preference.first().ok_or_else(|| {
+                invalid(
+                    &self.profiles[0].family_id,
+                    "no numerical profile is qualified for Auto",
+                )
+            })?,
+        };
+        Ok(self.resolve(id)?.kv_storage_format()?.unwrap_or_default())
+    }
+
     pub fn candidates(
         &self,
         policy: &NumericalExecutionPolicy,
@@ -464,9 +482,12 @@ impl FamilyNumericalProfiles {
             }
         }
         if candidates.is_empty() {
-            return Err(invalid(&self.profiles[0].family_id, format!(
-                "no qualified numerical profile supports KV storage {kv_storage}; it may be unsupported or not applicable to this family; use fp16"
-            )));
+            return Err(invalid(
+                &self.profiles[0].family_id,
+                format!(
+                "no qualified numerical profile supports KV storage {kv_storage} for this family"
+            ),
+            ));
         }
         Ok(candidates)
     }

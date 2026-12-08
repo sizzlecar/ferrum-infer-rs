@@ -529,7 +529,7 @@ impl HostMemoryReservation {
     /// Allocate and fully initialize an admitted backing from an exact source.
     /// No uninitialized buffer or byte slice is exposed, including on failure.
     /// The source and its owners remain independently charged while copying.
-    pub(crate) fn allocate_copy(self, source: &[u8]) -> Result<ManagedHostBuffer, HostMemoryError> {
+    pub fn allocate_copy(self, source: &[u8]) -> Result<ManagedHostBuffer, HostMemoryError> {
         let length = self.bytes();
         if length == 0 || source.len() != length {
             return Err(HostMemoryError::InvalidReservation);

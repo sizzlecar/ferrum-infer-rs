@@ -276,7 +276,9 @@ impl NativeTextExpansion {
             FerrumError::model("prompt expansion requires its original processor Jinja template")
         })?;
         let protocol = PH3ImagePromptExpansionProtocol::from_source_bytes(
-            sources.tokenizer_json(),
+            sources.tokenizer_json().ok_or_else(|| {
+                FerrumError::model("prompt expansion requires the original tokenizer.json")
+            })?,
             config,
             template,
             limits,

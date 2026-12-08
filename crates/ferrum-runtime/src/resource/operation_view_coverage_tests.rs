@@ -174,6 +174,9 @@ fn retained_materialization_rechecks_exact_authority_and_pool_poison() {
     let (harness, authority) = paged_window_fixture();
     let pools = &harness.root.dynamic_pools;
     let backing = pools.view(&authority).unwrap();
+    let mut same_wave = pools.wave_shared_view(&authority).unwrap();
+    let original = same_wave.view();
+    assert!(Arc::ptr_eq(&original, &same_wave.retain().unwrap()));
     pools.revalidate_view(&authority, &backing).unwrap();
     let pool = Arc::clone(&pools.pools[&harness.pool_ids[0]]);
     harness
@@ -186,8 +189,14 @@ fn retained_materialization_rechecks_exact_authority_and_pool_poison() {
     // A retained chunk keeps memory alive; it cannot make a poisoned pool usable.
     pool.state.lock().unwrap().poisoned = true;
     assert!(pools.revalidate_view(&authority, &backing).is_err());
+    assert!(same_wave.retain().is_err());
     pool.state.lock().unwrap().poisoned = false;
     pools.revalidate_view(&authority, &backing).unwrap();
+    let ordinal = authority.evidence().segments()[0].chunk_ordinal();
+    let chunk = pool.state.lock().unwrap().chunks.remove(&ordinal).unwrap();
+    assert!(same_wave.retain().is_err());
+    pool.state.lock().unwrap().chunks.insert(ordinal, chunk);
+    assert!(Arc::ptr_eq(&original, &same_wave.retain().unwrap()));
 }
 
 #[test]
@@ -249,6 +258,8 @@ fn retained_materialization_rechecks_current_chunk_generation_bounds_and_identit
     let pools = &harness.root.dynamic_pools;
     let pool = &pools.pools[&harness.pool_ids[0]];
     let mut backing = pools.view(&authority).unwrap();
+    let mut shared = pools.wave_shared_view(&authority).unwrap();
+    shared.retain().unwrap();
     let index = 1;
     let ordinal = authority.evidence().segments()[index].chunk_ordinal();
     let original = pool.state.lock().unwrap().chunks.remove(&ordinal).unwrap();
@@ -308,6 +319,7 @@ fn retained_materialization_rechecks_current_chunk_generation_bounds_and_identit
         .insert(ordinal, replacement);
     // Equal chunk identity and bounds cannot substitute a different allocation.
     assert!(pools.revalidate_view(&authority, &backing).is_err());
+    assert!(shared.retain().is_err());
 
     let mut replacement = pool.state.lock().unwrap().chunks.remove(&ordinal).unwrap();
     let current = Arc::get_mut(&mut replacement.backing).unwrap();
@@ -321,6 +333,7 @@ fn retained_materialization_rechecks_current_chunk_generation_bounds_and_identit
         .insert(ordinal, replacement);
     pool.state.lock().unwrap().chunks.insert(ordinal, original);
     pools.revalidate_view(&authority, &backing).unwrap();
+    shared.retain().unwrap();
 }
 
 #[test]

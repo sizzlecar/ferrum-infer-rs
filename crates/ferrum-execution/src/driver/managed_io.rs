@@ -67,6 +67,7 @@ pub(super) struct ManagedCausalIo {
 }
 
 struct ManagedRowInputs {
+    history: Vec<ManagedHostBytes>,
     causal: Vec<causal_inputs::PreparedInput>,
     tokens: ManagedHostBytes,
     token_start: u64,
@@ -78,6 +79,7 @@ struct ManagedRowInputs {
 /// Actual allocations, not a nested scope or a second reservation ledger.
 /// The caller's account may itself be a previously admitted phase-scope view.
 pub(super) struct ManagedWaveIo {
+    pub(super) output_mode: VNextProductOutputMode,
     rows: Vec<ManagedRowInputs>,
     outputs: Option<Vec<(CompletionReadbackRequest, ManagedHostBuffer)>>,
 }
@@ -133,15 +135,16 @@ pub(super) fn requirements(
     profile: ManagedCausalIoProfile,
     work: &[ManagedCausalIoWork],
 ) -> Result<ManagedCausalIoRequirements> {
-    requirements_with_inputs(host, vocabulary, profile, work, None)
+    requirements_with_inputs(host, vocabulary, profile, work, None, [].iter())
 }
 
-pub(super) fn requirements_with_inputs(
+pub(super) fn requirements_with_inputs<'a>(
     host: &HostMemoryAccount,
     vocabulary: usize,
     profile: ManagedCausalIoProfile,
     work: &[ManagedCausalIoWork],
     inputs: Option<&CausalInputSchema>,
+    history_inputs: impl Iterator<Item = &'a TokenHistoryInput> + Clone,
 ) -> Result<ManagedCausalIoRequirements> {
     if work.is_empty() || vocabulary == 0 {
         return Err(FerrumError::config(
@@ -178,6 +181,14 @@ pub(super) fn requirements_with_inputs(
                         .map_err(|e| FerrumError::resource_exhausted(e.to_string()))?,
                 )
                 .ok_or_else(|| FerrumError::config("managed Input demand overflow"))?;
+        }
+        for input in history_inputs.clone() {
+            let physical = host
+                .backing_bytes(input.bytes(row.immediate_tokens)?)
+                .map_err(|e| FerrumError::resource_exhausted(e.to_string()))?;
+            input_bytes = input_bytes
+                .checked_add(physical)
+                .ok_or_else(|| FerrumError::config("token-history input demand overflows"))?;
         }
         if let Some(schema) = inputs {
             input_bytes = input_bytes
@@ -304,7 +315,9 @@ fn managed_product_mode(
         .collect::<Vec<_>>();
     // Use the ordinary driver's exact role rule: an intermediate prefill does
     // not force full logits on a simultaneous greedy decode; a final one does.
-    product_output_mode_for_roles(kind, roles.iter())
+    ProductReadbackModes::intermediate_prefill(kind, roles.iter(), false)
+        .and_then(|modes| modes.uniform())
+        .unwrap_or_else(|| product_output_mode_for_roles(kind, roles.iter()))
 }
 
 impl<R: DeviceRuntime> ProgramExecutor<R> {
@@ -324,6 +337,7 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
             io.profile,
             work,
             self.io.causal_inputs.as_ref().map(|i| &i.schema),
+            self.io.history_inputs.iter().map(|b| &b.input),
         )
     }
 
@@ -387,6 +401,12 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                     .map_err(|_| FerrumError::config("managed Output exceeds address space"))?,
                 ),
             ]);
+            for binding in &self.io.history_inputs {
+                demand.push((
+                    HostMemoryClass::InputPreprocess,
+                    binding.input.bytes(range.len())?,
+                ));
+            }
             match (&self.io.causal_inputs, inputs) {
                 (None, None) => (),
                 (Some(binding), Some(inputs))
@@ -434,11 +454,22 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
             let mut penalty = allocate()?;
             penalty.as_mut().copy_from_slice(&1.0f32.to_le_bytes());
             let output = allocate()?;
+            let history = self
+                .io
+                .history_inputs
+                .iter()
+                .map(|binding| {
+                    let mut destination = allocate()?;
+                    binding.fill(tokens, range.clone(), destination.as_mut())?;
+                    Ok(destination.freeze())
+                })
+                .collect::<Result<Vec<_>>>()?;
             let causal = match inputs {
                 Some(inputs) => inputs.prepare(range.clone(), &mut allocate)?,
                 None => Vec::new(),
             };
             rows.push(ManagedRowInputs {
+                history,
                 causal,
                 tokens: ids.freeze(),
                 token_start: range.start as u64,
@@ -449,6 +480,7 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
             outputs.push((request.clone(), output));
         }
         Ok(Some(ManagedWaveIo {
+            output_mode,
             rows,
             outputs: Some(outputs),
         }))
@@ -496,6 +528,17 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 )
                 .map_err(|e| FerrumError::backend(e.to_string()))?,
             );
+            let participant_index = u32::try_from(index)
+                .map_err(|_| FerrumError::backend("managed input participant exceeds u32"))?;
+            for (binding, bytes) in self.io.history_inputs.iter().zip(&row.history) {
+                binding.managed_uploads(
+                    &mut uploads,
+                    participant_index,
+                    range.start,
+                    length / 4,
+                    bytes,
+                )?;
+            }
             if let Some(binding) = &self.io.causal_inputs {
                 uploads.extend(
                     binding.uploads(

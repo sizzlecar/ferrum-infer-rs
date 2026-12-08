@@ -1421,15 +1421,18 @@ mod tests {
     fn numerical_request_cannot_be_silently_ignored_by_unregistered_sources() {
         assert!(crate::source_resolver::define_registered_product_model(
             None,
-            &ferrum_types::NumericalExecutionPolicy::Auto,
-            ferrum_types::KvCacheDtype::Fp16,
+            &mut ferrum_types::EngineConfig::default(),
+            None,
         )
         .unwrap()
         .is_none());
         assert!(crate::source_resolver::define_registered_product_model(
             None,
-            &"qwen3_5.f16".parse().unwrap(),
-            ferrum_types::KvCacheDtype::Fp16,
+            &mut ferrum_types::EngineConfig {
+                numerical_execution: "qwen3_5.f16".parse().unwrap(),
+                ..Default::default()
+            },
+            None,
         )
         .is_err());
     }

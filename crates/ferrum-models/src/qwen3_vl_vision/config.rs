@@ -103,6 +103,34 @@ impl Qwen3VLVisionArchitecture {
         }
         Ok(architecture)
     }
+    /// Original BF16 patch/block/merger encoders. Qwen4 publishes only the main
+    /// merger. Existing callers requiring Qwen3VL's three DeepStack stages
+    /// can continue to use `from_hf_value`.
+    pub fn from_hf_encoder_value(raw: &Value) -> Result<Self, VNextError> {
+        if raw.get("model_type").and_then(Value::as_str) != Some("qwen4_moe") {
+            return Self::from_hf_value(raw);
+        }
+        let vision = &raw["vision_config"];
+        if raw["architectures"] != serde_json::json!(["Qwen4MoeForConditionalGeneration"])
+            || vision["model_type"].as_str() != Some("qwen4_moe_vision")
+        {
+            return Err(invalid(
+                "architecture",
+                "inconsistent Qwen4 MoE vision declaration",
+            ));
+        }
+        metadata::check_bf16_vision_arithmetic(vision)?;
+        let architecture = Self::from_vision_value(vision)?;
+        if !architecture.deepstack_layers().is_empty()
+            || raw["text_config"]["hidden_size"].as_u64() != Some(architecture.output_size())
+        {
+            return Err(invalid(
+                "vision_config",
+                "Qwen4 requires one visual output matching the text embedding width",
+            ));
+        }
+        Ok(architecture)
+    }
     /// The Qwen3.5 image encoder shares this graph's patch, axial attention and
     /// main merger semantics, but declares no auxiliary DeepStack outputs.
     /// The metadata activation dtype does not select a Stored weight format or
@@ -296,7 +324,7 @@ impl Qwen3VLVisionConfig {
             ));
         }
         let v = serde_json::from_slice(bytes).map_err(|e| invalid("config", e.to_string()))?;
-        Self::new(Qwen3VLVisionArchitecture::from_hf_value(&v)?, grids)
+        Self::new(Qwen3VLVisionArchitecture::from_hf_encoder_value(&v)?, grids)
     }
     pub fn architecture(&self) -> &Qwen3VLVisionArchitecture {
         &self.architecture

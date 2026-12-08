@@ -69,6 +69,7 @@ mod q6_head;
 pub use q6_head::CudaQ6MmqF32LastTokenProvider;
 mod concat_columns_f16;
 mod dense_f16_causal;
+pub(super) mod residual_stream_decoder;
 mod selection;
 mod tail_two_greedy;
 pub use dense_f16_causal::{
@@ -1569,6 +1570,8 @@ pub fn cuda_vnext_capabilities() -> Result<BTreeSet<CapabilityId>, VNextError> {
         DENSE_SWIGLU_F16_CAPABILITY_ID,
         ferrum_runtime::DENSE_SWIGLU_GGUF_RN_F16_FRAGMENT_M1_TO8_CAPABILITY_ID,
         crate::gguf_rn_fragment_materializer::GGUF_RN_FRAGMENT_CAPABILITY_ID,
+        crate::routed_nvfp4_materializer::CAPABILITY,
+        crate::routed_nvfp4_materializer::GDN_CAPABILITY,
         ferrum_runtime::GATED_DELTA_RECURRENT_ATTENTION_F32_MASTER_GGUF_F16_PROJECTIONS_CAPABILITY_ID,
         ferrum_runtime::CAUSAL_PAGED_ATTENTION_F32_MASTER_GGUF_F16_PROJECTIONS_CAPABILITY_ID,
         DENSE_GEGLU_TANH_F16_CAPABILITY_ID,
@@ -1633,6 +1636,9 @@ pub fn cuda_vnext_capabilities() -> Result<BTreeSet<CapabilityId>, VNextError> {
             ferrum_runtime::LAST_TOKEN_DENSE_LINEAR_Q6_MMQ_F32_CAPABILITY_ID,
         )?);
     }
+    for id in residual_stream_decoder::capabilities() {
+        capabilities.insert(CapabilityId::new(id)?);
+    }
     for profile in [
         ferrum_runtime::Q8ActSwiGluProfile::Iq4Xs,
         ferrum_runtime::Q8ActSwiGluProfile::Q4KQ5KIq4Xs,
@@ -1693,6 +1699,59 @@ pub fn cuda_vnext_capabilities() -> Result<BTreeSet<CapabilityId>, VNextError> {
         });
     }
     Ok(capabilities)
+}
+
+#[derive(Clone, Copy)]
+pub struct CudaNativeWeightLayouts {
+    experts: bool,
+    gdn: bool,
+}
+
+impl CudaNativeWeightLayouts {
+    fn supported(runtime: &CudaDeviceRuntime) -> Result<Self, CudaDeviceRuntimeError> {
+        Ok(Self {
+            experts: native_routed_nvfp4_supported(runtime)?,
+            gdn: crate::mxfp8_materializer::device_supported(runtime),
+        })
+    }
+    pub fn select(
+        self,
+        family: &PreparedModelFamily,
+    ) -> Result<WeightMaterializerSelection, VNextError> {
+        let selection = cuda_weight_materializer_selection(family)?;
+        if selection.materializer_id().as_str() != IDENTITY_WEIGHT_MATERIALIZER_ID {
+            return Ok(selection);
+        }
+        let experts = self.experts && crate::routed_nvfp4_materializer::eligible(family)?;
+        let gdn = self.gdn && crate::mxfp8_materializer::eligible(family)?;
+        match crate::routed_nvfp4_materializer::NativeLayout::for_features(experts, gdn) {
+            Some(layout) => Ok(WeightMaterializerSelection::exact(
+                WeightMaterializerId::new(layout.id())?,
+            )),
+            None => Ok(selection),
+        }
+    }
+}
+
+fn native_routed_nvfp4_supported(
+    runtime: &CudaDeviceRuntime,
+) -> Result<bool, CudaDeviceRuntimeError> {
+    use cudarc::driver::sys::CUdevice_attribute::{
+        CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+    };
+    let Some(target) = option_env!("FERRUM_ROUTED_NVFP4_COMPUTE_CAP") else {
+        return Ok(false);
+    };
+    let attr = |kind| {
+        runtime
+            .context()
+            .attribute(kind)
+            .map_err(|e| CudaDeviceRuntimeError::driver("query NVFP4 device architecture", e))
+    };
+    Ok((10 * attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?
+        + attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?)
+    .to_string()
+        == target)
 }
 
 pub fn cuda_weight_materializer_selection(
@@ -1984,6 +2043,9 @@ pub fn cuda_vnext_operation_registry(
         providers
     };
     let mut providers = providers;
+    if residual_stream_decoder::enabled(&runtime.descriptor().capabilities) {
+        residual_stream_decoder::install(runtime, &mut contracts, &mut providers)?;
+    }
     if runtime
         .descriptor()
         .capabilities
@@ -2204,6 +2266,10 @@ fn cuda_text_native_build_units() -> Vec<crate::native_ops::CudaNativeBuildUnit>
             crate::native_ops::flashinfer_xqa::compiled(),
             CudaNativeBuildUnit::FlashinferXqa,
         ),
+        (
+            cfg!(ferrum_native_flashinfer_gdn),
+            CudaNativeBuildUnit::FlashinferGdnPrefill,
+        ),
     ]
     .into_iter()
     .filter_map(|(enabled, unit)| enabled.then_some(unit))
@@ -2371,6 +2437,20 @@ impl CudaVNextComposition {
             crate::gguf_rn_fragment_materializer::gguf_rn_fragment_materializer()
                 .map_err(contract_error)?,
         ];
+        let native_layouts = CudaNativeWeightLayouts::supported(&runtime)?;
+        use crate::routed_nvfp4_materializer::NativeLayout;
+        for (layout, supported) in [
+            (NativeLayout::Experts, native_layouts.experts),
+            (NativeLayout::GatedDelta, native_layouts.gdn),
+            (
+                NativeLayout::Both,
+                native_layouts.gdn && native_layouts.experts,
+            ),
+        ] {
+            if supported {
+                weight_materializers.push(layout.materializer().map_err(contract_error)?);
+            }
+        }
         #[cfg(feature = "vllm-marlin")]
         weight_materializers.extend([
             crate::marlin_fp8_materializer::marlin_fp8_weight_materializer()
@@ -2695,6 +2775,15 @@ impl CudaVNextComposition {
             &cuda_text_native_build_units(),
         )
         .map_err(CudaDeviceRuntimeError::contract)
+    }
+
+    pub fn native_weight_layouts(
+        &self,
+        max_sequences: usize,
+    ) -> Result<CudaNativeWeightLayouts, CudaDeviceRuntimeError> {
+        let mut layouts = CudaNativeWeightLayouts::supported(&self.runtime)?;
+        layouts.experts &= max_sequences > 1;
+        Ok(layouts)
     }
 
     pub fn runtime(&self) -> &Arc<CudaDeviceRuntime> {
@@ -3250,6 +3339,7 @@ impl OperationProvider<CudaDeviceRuntime> for CudaTokenEmbeddingProvider {
 }
 
 pub struct CudaLastTokenDenseLinearProvider {
+    bf16_gemv: transformer::bf16_gemv::Bf16Gemv,
     descriptor: OperationProviderDescriptor,
     native: native_blocks::CudaNativeBlockKernels,
     precision: TokenPrecision,
@@ -3295,6 +3385,10 @@ impl CudaLastTokenDenseLinearProvider {
             runtime, &contract, provider, capability, estimator, precision,
         )?;
         Ok(Self {
+            bf16_gemv: transformer::bf16_gemv::Bf16Gemv::load(
+                runtime,
+                precision == TokenPrecision::Bf16,
+            )?,
             descriptor,
             native: native_blocks::CudaNativeBlockKernels::load(runtime.context())?,
             precision,
@@ -3367,6 +3461,7 @@ impl OperationProvider<CudaDeviceRuntime> for CudaLastTokenDenseLinearProvider {
             )
         } else {
             encode_last_token_dense_linear(
+                self.bf16_gemv.clone(),
                 self.descriptor.provider_implementation_fingerprint(),
                 self.precision,
                 invocation,
@@ -4039,6 +4134,7 @@ fn packed_last_token_rows(
 }
 
 fn encode_last_token_dense_linear(
+    bf16_gemv: transformer::bf16_gemv::Bf16Gemv,
     provider_fingerprint: &str,
     precision: TokenPrecision,
     invocation: BatchedOperationInvocation<'_, CudaDeviceBuffer>,
@@ -4211,12 +4307,22 @@ fn encode_last_token_dense_linear(
                 )?;
             }
             for launch in &launches {
-                let gemm = if precision == TokenPrecision::Bf16 {
-                    transformer::launch_gemm_bf16
-                } else {
-                    transformer::launch_gemm_f16
-                };
-                gemm(
+                if precision == TokenPrecision::Bf16 {
+                    bf16_gemv.project(
+                        stream,
+                        blas,
+                        regions[launch.input_region].device_ptr(),
+                        weight,
+                        regions[launch.output_region].device_ptr(),
+                        launch.rows,
+                        out_features,
+                        hidden_size,
+                        out_features,
+                        "vNext BF16 last-token projection",
+                    )?;
+                    continue;
+                }
+                transformer::launch_gemm_f16(
                     blas,
                     regions[launch.input_region].device_ptr(),
                     weight,
@@ -4689,17 +4795,10 @@ fn contiguous_region_range(
     // The invocation construction has already proved the resource view and
     // component describe the same allocation. The provider still translates
     // the logical slice instead of assuming an arena base pointer.
-    let translated = view
+    let (buffer, range, retention) = view
         .translate(logical_offset_bytes, logical_length_bytes)
+        .and_then(|regions| regions.into_single_physical_range())
         .map_err(|error| error.to_string())?;
-    let mut physical = translated.iter();
-    let region = physical
-        .next()
-        .ok_or_else(|| "CUDA operation translated to no physical region".to_owned())?;
-    if physical.next().is_some() {
-        return Err("CUDA operation requires contiguous physical storage".to_owned());
-    }
-    let (buffer, range, retention) = region.buffer_and_physical_range();
     let region = buffer
         .retained_region(range, retention)
         .map_err(|error| error.to_string())?;

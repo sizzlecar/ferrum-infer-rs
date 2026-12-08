@@ -470,9 +470,19 @@ impl AxumServer {
                 .as_ref()
                 .map_or(0, |images| images.service().maximum_reference_images()),
         );
+        let mut chat = post(chat_completions_handler);
+        if app_state
+            .prompt_template
+            .as_ref()
+            .is_some_and(|t| t.supports_image_input)
+        {
+            // Allow a full-size base64 image plus the ordinary JSON/text envelope.
+            let limit = crate::chat_media::image_byte_limit().div_ceil(3) * 4 + 2 * 1024 * 1024;
+            chat = chat.layer(axum::extract::DefaultBodyLimit::max(limit));
+        }
         Router::new()
             // OpenAI API routes
-            .route("/v1/chat/completions", post(chat_completions_handler))
+            .route("/v1/chat/completions", chat)
             .route("/v1/responses", post(responses::responses_handler))
             .route("/v1/completions", post(completions_handler))
             .route("/v1/images/generations", post(images::generations_handler))
@@ -2315,7 +2325,9 @@ fn redact_json_value(value: &mut serde_json::Value, key: Option<&str>) {
         *value = serde_json::json!("[redacted]");
         return;
     }
-    if matches!(key, Some("content" | "arguments")) && value.is_string() {
+    if (matches!(key, Some("content" | "arguments")) && value.is_string())
+        || (key == Some("content") && value.is_array())
+    {
         *value = serde_json::json!("[redacted]");
         return;
     }
@@ -2651,8 +2663,13 @@ async fn handle_chat_completions_sync(
             // here; malformed output must fail the response contract below.
             let stop_sequences = openai_request.stop.clone().unwrap_or_default();
             let content = strip_after_stop(&output_text, &stop_sequences);
-            let native_projected = request_chat_api.as_ref().zip(native_render_state).and_then(
-                |(request, started)| {
+            let qwen4 =
+                ferrum_types::Qwen4OutputChannels::from_metadata(&output.response().metadata);
+            let native_projected = request_chat_api
+                .as_ref()
+                .filter(|_| qwen4.is_none())
+                .zip(native_render_state)
+                .and_then(|(request, started)| {
                     ferrum_types::project_native_chat_output(
                         request,
                         model_output_protocol,
@@ -2660,9 +2677,13 @@ async fn handle_chat_completions_sync(
                         &content,
                         finish_reason,
                     )
-                },
-            );
-            let parsed_model_output = if let Some(projected) = native_projected.as_ref() {
+                });
+            let parsed_model_output = if let Some(channels) = qwen4 {
+                ParsedChatModelOutput {
+                    visible: channels.parsed(&content),
+                    harmony_response: None,
+                }
+            } else if let Some(projected) = native_projected.as_ref() {
                 ParsedChatModelOutput {
                     visible: projected.visible.clone(),
                     harmony_response: None,
@@ -2679,6 +2700,7 @@ async fn handle_chat_completions_sync(
             let visible_content =
                 normalize_structured_response_content(&openai_request, &parsed.content);
             let mut message = ChatMessage {
+                content_parts: Vec::new(),
                 role: MessageRole::Assistant,
                 content: visible_content,
                 reasoning: parsed.reasoning.clone(),
@@ -2696,6 +2718,19 @@ async fn handle_chat_completions_sync(
                         _ if model_output_protocol == ModelOutputProtocol::HarmonyGptOss => {
                             parsed_model_output.harmony_response.clone()
                         }
+                        _ if qwen4.is_some() => qwen4
+                            .and_then(|channels| channels.tool_text(&content))
+                            .and_then(|tool_text| {
+                                ferrum_types::chat_api_response_from_generated_text(
+                                    request_chat_api.as_ref()?,
+                                    tool_text,
+                                    finish_reason,
+                                )
+                            })
+                            .map(|mut response| {
+                                response.message.content = parsed.content.clone();
+                                response
+                            }),
                         Some(ferrum_types::ApiResponse::Chat(chat_response)) => {
                             Some(chat_response.clone())
                         }
@@ -2712,7 +2747,8 @@ async fn handle_chat_completions_sync(
                         },
                     })
                     .flatten();
-            if native_projected.is_none()
+            if qwen4.is_none()
+                && native_projected.is_none()
                 && matches!(api_response, Some(ferrum_types::ApiResponse::Chat(_)))
             {
                 if let Some(response) = structured_chat_response.as_mut() {
@@ -3049,6 +3085,13 @@ fn convert_chat_request_with_template_model_and_default(
     interleaved_system_coalescing: bool,
     message_phases: Option<&[Option<AssistantMessagePhase>]>,
 ) -> ferrum_types::Result<InferenceRequest> {
+    crate::chat_media::validate_parts(
+        request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content_parts),
+        model_template,
+    )?;
     let no_tools: &[ChatTool] = &[];
     let tools = if tool_choice_none_hides_tools(request.tool_choice.as_ref(), model_template) {
         no_tools
@@ -3139,13 +3182,39 @@ fn convert_chat_request_with_template_model_and_default(
     let prompt = rendered_prompt.text;
     let prompt_opened_thinking = rendered_prompt.reasoning_prefill;
     let mut metadata = HashMap::new();
+    if !rendered_prompt.segments.is_empty() {
+        ferrum_types::Qwen4OutputChannels {
+            started_in_reasoning: prompt_opened_thinking,
+            ..Default::default()
+        }
+        .insert(&mut metadata);
+        metadata.insert(
+            ferrum_types::PROMPT_SEGMENTS_METADATA_KEY.into(),
+            serde_json::to_value(rendered_prompt.segments)?,
+        );
+    }
     metadata.insert(
         PROMPT_OPENED_REASONING_METADATA_KEY.to_string(),
         serde_json::Value::Bool(prompt_opened_thinking),
     );
     metadata.insert(
         "openai_messages".to_string(),
-        serde_json::to_value(&request.messages)?,
+        // The executor owns the encoded media. Keep native request metadata
+        // compact and retain the existing plain-text history projection.
+        serde_json::Value::Array(
+            request
+                .messages
+                .iter()
+                .map(|message| {
+                    if message.content_parts.is_empty() {
+                        return serde_json::to_value(message);
+                    }
+                    let mut text_only = message.clone();
+                    text_only.content_parts.clear();
+                    serde_json::to_value(text_only)
+                })
+                .collect::<std::result::Result<_, _>>()?,
+        ),
     );
     if let Some(tools) = &request.tools {
         metadata.insert("openai_tools".to_string(), serde_json::to_value(tools)?);
@@ -3283,6 +3352,7 @@ fn convert_chat_request_with_template_model_and_default(
         session_id: None,
         created_at: chrono::Utc::now(),
         ingress: None,
+        prompt_media: rendered_prompt.media,
         api_request: Some(ferrum_types::ApiRequest::Chat(api_chat)),
         evidence_request: Default::default(),
         metadata,
@@ -3353,9 +3423,23 @@ fn chat_template_options_for_request(
         }
     }
     options.reasoning_effort = request.reasoning_effort.or(extension_effort);
-    let effort_thinking = request
-        .reasoning_effort
-        .map(|effort| effort != ReasoningEffort::None);
+    let native_qwen4 = model_template.is_some_and(ModelChatTemplate::uses_native_qwen4);
+    if native_qwen4 {
+        options.preserve_thinking = kwargs
+            .and_then(|k| k.get("preserve_thinking"))
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| Error::invalid_request("preserve_thinking must be a boolean"))
+            })
+            .transpose()?;
+    }
+    let effort_thinking = if native_qwen4 {
+        options.reasoning_effort
+    } else {
+        request.reasoning_effort
+    }
+    .map(|effort| !matches!(effort, ReasoningEffort::Off | ReasoningEffort::None));
     if let (Some(explicit), Some(derived)) = (explicit_thinking, effort_thinking) {
         if explicit != derived {
             return Err(Error::invalid_request(
@@ -3411,6 +3495,7 @@ fn render_messages_with_response_format_instruction(
     messages.insert(
         0,
         ChatMessage {
+            content_parts: Vec::new(),
             role: MessageRole::System,
             content: system_parts.join("\n\n"),
             reasoning: None,
@@ -3870,6 +3955,7 @@ fn api_function_call(function_call: &ChatFunctionCall) -> ferrum_types::ApiFunct
 
 fn openai_chat_message_from_api(message: &ferrum_types::ApiChatMessage) -> ChatMessage {
     ChatMessage {
+        content_parts: Vec::new(),
         role: openai_message_role_from_api(message.role),
         content: message.content.clone(),
         reasoning: None,
@@ -4505,6 +4591,7 @@ fn convert_completion_request(request: &CompletionsRequest) -> InferenceRequest 
         session_id: None,
         created_at: chrono::Utc::now(),
         ingress: None,
+        prompt_media: Vec::new(),
         api_request: Some(ferrum_types::ApiRequest::Completion(
             ferrum_types::ApiCompletionRequest {
                 prompt: prompt.to_string(),
@@ -9530,6 +9617,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_vision_chat_preserves_media_order_and_user_text_boundaries() {
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAOkpN4YAAAAASUVORK5CYII=";
+        let request = json!({"model":"served-alias","messages":[{"role":"user","content":[
+            {"type":"text","text":"A<|image_pad|>"},{"type":"image_url","image_url":{"url":url}},
+            {"type":"text","text":"B"},{"type":"image_url","image_url":{"url":url}},
+            {"type":"text","text":"C"}]}]});
+        let wire: ChatCompletionsRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&wire.messages[0]).unwrap()["content"],
+            request["messages"][0]["content"]
+        );
+        let sanitized = sanitized_chat_request_body(&wire).to_string();
+        assert!(!sanitized.contains("iVBORw0") && !sanitized.contains("A<|image_pad|>"));
+        let mut template = ModelChatTemplate::qwen4("tokenizer_config.json".into());
+        let (unsupported, _) = router_with_capturing_llm_and_template(template.clone());
+        assert_eq!(
+            post_json(unsupported, "/v1/chat/completions", request.clone())
+                .await
+                .status(),
+            AxumStatusCode::BAD_REQUEST
+        );
+        template.supports_image_input = true;
+        let (router, engine) = router_with_capturing_llm_and_template(template);
+        assert_eq!(
+            post_json(router, "/v1/chat/completions", request)
+                .await
+                .status(),
+            AxumStatusCode::OK
+        );
+        let req = engine.last_request();
+        let marker = "<|vision_start|><|image_pad|><|vision_end|>";
+        assert!(req
+            .prompt
+            .contains(&format!("A<|image_pad|>{marker}B{marker}C")));
+        assert_eq!(req.prompt_media.len(), 2);
+        assert!(req
+            .prompt_media
+            .iter()
+            .all(|m| m.kind == ferrum_types::PromptMediaKind::Image
+                && m.mime_type == "image/png"
+                && m.bytes.starts_with(b"\x89PNG")));
+        let parts: Vec<ferrum_types::PromptTokenSegment> = serde_json::from_value(
+            req.metadata[ferrum_types::PROMPT_SEGMENTS_METADATA_KEY].clone(),
+        )
+        .unwrap();
+        let mut start = 0;
+        let marked = parts
+            .iter()
+            .filter_map(|s| {
+                let text = &req.prompt[start..s.end];
+                start = s.end;
+                (text.contains("<|image_pad|>")).then_some((text, s.allow_special))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            marked,
+            vec![("A<|image_pad|>", false), (marker, true), (marker, true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn native_video_chat_requires_the_video_encoder_and_preserves_mixed_media_order() {
+        let video = "data:video/mp4;base64,AAAAEGZ0eXBpc29tAAAAAA==";
+        let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAOkpN4YAAAAASUVORK5CYII=";
+        let request = json!({"model":"served-alias","messages":[{"role":"user","content":[
+            {"type":"text","text":"A<|video_pad|>"},{"type":"video_url","video_url":{"url":video}},
+            {"type":"text","text":"B"},{"type":"image_url","image_url":{"url":image}},
+            {"type":"video_url","video_url":{"url":video}}
+        ]}]});
+        let mut template = ModelChatTemplate::qwen4("tokenizer_config.json".into());
+        template.supports_image_input = true;
+        let (router, _) = router_with_capturing_llm_and_template(template.clone());
+        assert_eq!(
+            post_json(router, "/v1/chat/completions", request.clone())
+                .await
+                .status(),
+            AxumStatusCode::BAD_REQUEST
+        );
+        template.supports_video_input = true;
+        let (router, engine) = router_with_capturing_llm_and_template(template);
+        assert_eq!(
+            post_json(router, "/v1/chat/completions", request)
+                .await
+                .status(),
+            AxumStatusCode::OK
+        );
+        let req = engine.last_request();
+        let video_marker = "<|vision_start|><|video_pad|><|vision_end|>";
+        let image_marker = "<|vision_start|><|image_pad|><|vision_end|>";
+        assert!(req.prompt.contains(&format!(
+            "A<|video_pad|>{video_marker}B{image_marker}{video_marker}"
+        )));
+        let kinds = req
+            .prompt_media
+            .iter()
+            .map(|m| (m.kind, m.mime_type.as_str()))
+            .collect::<Vec<_>>();
+        use ferrum_types::PromptMediaKind::{Image, Video};
+        assert_eq!(
+            kinds,
+            [
+                (Video, "video/mp4"),
+                (Image, "image/png"),
+                (Video, "video/mp4")
+            ]
+        );
+        assert_eq!(&req.prompt_media[0].bytes[4..8], b"ftyp");
+    }
+
+    #[tokio::test]
     async fn route_rejects_multimodal_content_with_400() {
         for content in [
             json!([{"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}]),
@@ -9553,10 +9750,9 @@ mod tests {
             let body = response_json(response).await;
             assert_eq!(body["error"]["type"], "invalid_request_error");
             let message = body["error"]["message"].as_str().unwrap();
-            assert!(message.contains("invalid chat completions request"));
             assert!(
-                message.contains("unsupported message content part type"),
-                "body: {body}"
+                message.contains("base64 data URL") || message.contains("PNG, JPEG or WebP"),
+                "{body}"
             );
         }
     }
@@ -12336,6 +12532,7 @@ mod tests {
     #[test]
     fn assistant_tool_call_serializes_openai_shape() {
         let message = ChatMessage {
+            content_parts: Vec::new(),
             role: MessageRole::Assistant,
             content: String::new(),
             reasoning: None,
@@ -12372,8 +12569,7 @@ mod tests {
         }))
         .expect_err("unsupported content part should fail parsing");
         assert!(
-            err.to_string()
-                .contains("unsupported message content part type"),
+            err.to_string().contains("PNG, JPEG or WebP"),
             "unexpected error: {err}"
         );
     }

@@ -355,6 +355,21 @@ impl<R: DeviceRuntime> ExecutionLane<R> {
         )
     }
 
+    pub(crate) fn can_reclaim_unpinned_slot_without_trim(&self) -> Result<bool, VNextError> {
+        let preparation = self
+            .try_with_quiescent_stream(
+                "inspect unpinned lane slot for reclamation",
+                true,
+                |runtime, stream| runtime.reusable_executable_preparation(stream),
+            )
+            .inspect_err(|_| self.fail_closed.store(true, Ordering::Release))?;
+        Ok(preparation.is_some_and(|report| {
+            report.state() == DeviceReusableExecutionPreparationState::Ready
+                && report.resident_executables() != 0
+                && report.catalog_lifetime() == ReusableExecutionCatalogLifetime::OnDemandBounded
+        }))
+    }
+
     pub(crate) fn trim_reusable_executables_if_quiescent(&self) -> Result<bool, VNextError> {
         if self.fail_closed.load(Ordering::Acquire) {
             return Err(invalid_completion(

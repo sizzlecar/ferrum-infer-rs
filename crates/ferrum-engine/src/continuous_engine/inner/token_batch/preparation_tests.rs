@@ -379,6 +379,7 @@ async fn token_preparation_failure_preserves_same_request_replacement_incarnatio
     let PreparedTokenBatch {
         inputs,
         mut failures,
+        ..
     } = engine
         .active_inner()
         .expect("engine execution is open")

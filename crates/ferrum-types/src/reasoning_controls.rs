@@ -11,6 +11,7 @@ use std::str::FromStr;
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
     None,
+    Off,
     Minimal,
     Low,
     Medium,
@@ -23,6 +24,7 @@ impl ReasoningEffort {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::Off => "off",
             Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
@@ -45,6 +47,7 @@ impl FromStr for ReasoningEffort {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "none" => Ok(Self::None),
+            "off" => Ok(Self::Off),
             "minimal" => Ok(Self::Minimal),
             "low" => Ok(Self::Low),
             "medium" => Ok(Self::Medium),
@@ -52,7 +55,7 @@ impl FromStr for ReasoningEffort {
             "xhigh" => Ok(Self::XHigh),
             "max" => Ok(Self::Max),
             _ => Err(format!(
-                "unsupported reasoning effort {value:?}; expected none, minimal, low, medium, high, xhigh, or max"
+                "unsupported reasoning effort {value:?}; expected none, off, minimal, low, medium, high, xhigh, or max"
             )),
         }
     }
@@ -102,6 +105,7 @@ mod tests {
     fn effort_wire_values_agree_with_text_parsing_and_display() {
         for (wire, effort) in [
             ("none", ReasoningEffort::None),
+            ("off", ReasoningEffort::Off),
             ("minimal", ReasoningEffort::Minimal),
             ("low", ReasoningEffort::Low),
             ("medium", ReasoningEffort::Medium),

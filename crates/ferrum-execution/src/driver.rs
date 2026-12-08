@@ -75,6 +75,9 @@ pub use causal_inputs::{
 };
 mod determinism;
 mod input_uploads;
+mod token_history_inputs;
+use token_history_inputs::BoundTokenHistoryInput;
+pub use token_history_inputs::{TokenHistoryInput, TokenHistoryRows};
 mod managed_io;
 use managed_io::{ManagedCausalIo, ManagedWaveIo};
 pub use managed_io::{
@@ -1378,6 +1381,7 @@ impl VNextStartupPreparationState {
 
 #[derive(Debug, Clone)]
 struct VNextLanguageIoIds {
+    history_inputs: Vec<TokenHistoryInput>,
     causal_inputs: Option<CausalInputSchema>,
     token_input: ProgramValueId,
     token_mask_input: ProgramValueId,
@@ -1402,6 +1406,7 @@ fn is_language_masked_argmax_operation(operation_id: &str) -> bool {
 
 #[derive(Debug, Clone)]
 struct VNextIoBinding {
+    history_inputs: Vec<BoundTokenHistoryInput>,
     causal_inputs: Option<causal_inputs::ResolvedInputs>,
     input_node_id: NodeId,
     input_ordinal: u32,
@@ -4649,6 +4654,7 @@ impl<R: DeviceRuntime> Drop for VNextPrefillExecutionGuard<'_, R> {
 /// Backend-neutral executor over one concrete device runtime and operation
 /// registry. CUDA and Metal factories differ only in composition creation.
 pub struct ProgramExecutor<R: DeviceRuntime> {
+    vision_encoder: Option<Arc<dyn crate::causal_vision::CausalVisionEncoder>>,
     token_issuer: ExecutorSequenceIssuer,
     info: ModelInfo,
     resolved_plan: ResolvedModelPlan,
@@ -4830,6 +4836,18 @@ impl<R: DeviceRuntime> Drop for VNextStartupSequenceGuard<'_, R> {
 }
 
 impl<R: DeviceRuntime> ProgramExecutor<R> {
+    pub fn device_descriptor(&self) -> &ferrum_runtime::DeviceDescriptor {
+        self.runtime.descriptor()
+    }
+
+    pub fn with_vision_encoder(
+        mut self,
+        encoder: Arc<dyn crate::causal_vision::CausalVisionEncoder>,
+    ) -> Self {
+        self.vision_encoder = Some(encoder);
+        self
+    }
+
     fn claim_prefill_resource_diagnostic_fault(
         &self,
         participants: &[VNextExecutionParticipant<'_, R>],
@@ -4846,13 +4864,10 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 .is_ok()
     }
 
-    fn resolve_language_io_ids(program: &ModelProgram) -> Result<VNextLanguageIoIds> {
-        Self::resolve_language_io_ids_with_inputs(program, None)
-    }
-
     fn resolve_language_io_ids_with_inputs(
         program: &ModelProgram,
         causal_inputs: Option<&CausalInputSchema>,
+        history_inputs: &[TokenHistoryInput],
     ) -> Result<VNextLanguageIoIds> {
         let embedding_nodes = program
             .blocks()
@@ -4901,16 +4916,19 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
             repetition_offsets_input,
             repetition_penalty_input,
         ];
-        if let Some(schema) = causal_inputs {
+        let extra_inputs = causal_inputs
+            .into_iter()
+            .flat_map(CausalInputSchema::specs)
+            .chain(history_inputs.iter().map(|i| &i.spec))
+            .map(|s| &s.value_id)
+            .collect::<Vec<_>>();
+        if !extra_inputs.is_empty() {
             let checkpoint = program.checkpoint_inputs().ok_or_else(|| {
                 FerrumError::model("extra causal inputs require declared conditioning roles")
             })?;
-            let declared = schema
-                .specs()
-                .iter()
-                .map(|s| &s.value_id)
-                .collect::<BTreeSet<_>>();
-            if declared.iter().any(|id| expected_inputs.contains(id))
+            let declared = extra_inputs.iter().copied().collect::<BTreeSet<_>>();
+            if extra_inputs.len() != declared.len()
+                || declared.iter().any(|id| expected_inputs.contains(id))
                 || declared
                     != checkpoint
                         .conditioning_inputs()
@@ -4921,7 +4939,7 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                     "causal input schema differs from exact non-token conditioning roles",
                 ));
             }
-            expected_inputs.extend(schema.specs().iter().map(|s| &s.value_id));
+            expected_inputs.extend(extra_inputs);
         }
         if program.inputs().len() != expected_inputs.len()
             || expected_inputs
@@ -4943,6 +4961,7 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
             ));
         }
         Ok(VNextLanguageIoIds {
+            history_inputs: history_inputs.to_vec(),
             causal_inputs: causal_inputs.cloned(),
             token_input,
             token_mask_input: token_mask_input.clone(),
@@ -5091,13 +5110,15 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 checkpoint_selection.is_some(),
             )?;
         }
-        if io.causal_inputs.is_some()
-            && (managed_io.is_none()
-                || (config.device_reusable_execution_enabled
-                    && !config.supports_causal_input_replay()))
+        if io
+            .causal_inputs
+            .as_ref()
+            .is_some_and(|inputs| !inputs.schema.has_zero_default())
+            && config.device_reusable_execution_enabled
+            && !config.supports_causal_input_replay()
         {
             return Err(FerrumError::unsupported(
-                "extra causal inputs require managed I/O and either eager or on-demand decode-only execution",
+                "extra causal inputs require either eager or on-demand decode-only execution",
             )
             .into());
         }
@@ -5235,6 +5256,7 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 completion_readback_policy: config.completion_readback_policy,
                 sampling_readback_mode: config.sampling_readback_mode,
                 managed_io,
+                vision_encoder: None,
                 plan_resources,
                 lane,
                 submission_wave_identity,
@@ -6275,6 +6297,11 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
         let token_mask_residency_eligible =
             Self::token_mask_residency_eligible(executable, token_mask_input);
         Ok(VNextIoBinding {
+            history_inputs: language_io
+                .history_inputs
+                .iter()
+                .map(|input| BoundTokenHistoryInput::resolve(executable, input))
+                .collect::<Result<_>>()?,
             causal_inputs: language_io
                 .causal_inputs
                 .as_ref()
@@ -6460,14 +6487,7 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
         {
             let bind = || -> Result<()> {
                 let inputs = match &causal_inputs {
-                    Some(inputs) => {
-                        let managed = self.managed_io.as_ref().ok_or_else(|| {
-                            FerrumError::config(
-                                "selected-prefix conditioning requires managed causal I/O",
-                            )
-                        })?;
-                        inputs.sequence_conditioning(&managed.host)?
-                    }
+                    Some(inputs) => inputs.sequence_conditioning(inputs.host())?,
                     None => SequenceConditioningInputs::new(Vec::new())
                         .map_err(|error| FerrumError::backend(error.to_string()))?,
                 };
@@ -7515,6 +7535,21 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
         }
     }
 
+    /// Optional media rows may introduce transfers absent from a text capture.
+    /// Keep ordinary text batches eligible for the configured replay policy.
+    fn wave_has_optional_conditioning(
+        &self,
+        participants: &[VNextExecutionParticipant<'_, R>],
+    ) -> bool {
+        self.io
+            .causal_inputs
+            .as_ref()
+            .is_some_and(|inputs| inputs.schema.has_zero_default())
+            && participants
+                .iter()
+                .any(|participant| participant.sequence.causal_inputs.is_some())
+    }
+
     fn dispatch_participant_wave(
         &self,
         participants: &[VNextExecutionParticipant<'_, R>],
@@ -7585,13 +7620,20 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 phase: phase_timing,
             };
             let device_timing_mode = self.device_timing_mode();
-            let replay_wave = !self.device_reusable_execution_decode_only
-                || matches!(kind, VNextExecutionWaveKind::Decode);
-            let execution_policy = submission_execution_policy_for_wave(
-                device_timing_mode,
-                self.device_reusable_execution_decode_only,
-                kind,
-            );
+            let optional_conditioning = self.wave_has_optional_conditioning(participants);
+            let replay_wave = !optional_conditioning
+                && (!self.device_reusable_execution_decode_only
+                    || matches!(kind, VNextExecutionWaveKind::Decode));
+            let execution_policy =
+                if optional_conditioning && device_timing_mode != DeviceTimingMode::Verification {
+                    SubmissionExecutionPolicy::eager()
+                } else {
+                    submission_execution_policy_for_wave(
+                        device_timing_mode,
+                        self.device_reusable_execution_decode_only,
+                        kind,
+                    )
+                };
             let mut reusable_catalog_miss = None;
             let catalog_snapshot = self.reusable_execution_catalog.read().clone();
             let catalog = catalog_snapshot.as_deref();
@@ -8051,12 +8093,13 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                     batch,
                     spans,
                     kind,
-                    output_roles.iter().all(|role| {
-                        matches!(
-                            role.logits_policy(),
-                            Some(LogitsReturnPolicy::GreedyArgmax { .. })
-                        )
-                    }),
+                    !self.wave_has_optional_conditioning(&participants)
+                        && output_roles.iter().all(|role| {
+                            matches!(
+                                role.logits_policy(),
+                                Some(LogitsReturnPolicy::GreedyArgmax { .. })
+                            )
+                        }),
                 )
                 .map_err(WaveFailure::not_submitted)?
             {
@@ -8189,17 +8232,30 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 .map_err(|error| guard.fail(error))?,
             _ => None,
         };
-        let output_modes = ProductReadbackModes::resolve(
-            self.sampling_readback_mode,
-            kind,
-            self.io.output_layout.element_type(),
-            self.io.output_elements,
-            self.checkpoint_capture.is_some(),
-            teacher_forced_decision.is_some(),
-            participants
-                .iter()
-                .map(|participant| participant.output_role),
-        );
+        let roles = participants
+            .iter()
+            .map(|participant| participant.output_role);
+        // Managed output buffers are reserved before a capacity retry can narrow
+        // a final prompt chunk. Honor the already-bound full output in that case.
+        let preserve_logits = self.checkpoint_capture.is_some()
+            || self.retained_output_capture.is_some()
+            || managed_wave
+                .as_ref()
+                .is_some_and(|wave| wave.output_mode == VNextProductOutputMode::FullLogits);
+        let intermediate_readback =
+            ProductReadbackModes::intermediate_prefill(kind, roles.clone(), preserve_logits);
+        let completion_only = intermediate_readback.is_some();
+        let output_modes = intermediate_readback.unwrap_or_else(|| {
+            ProductReadbackModes::resolve(
+                self.sampling_readback_mode,
+                kind,
+                self.io.output_layout.element_type(),
+                self.io.output_elements,
+                self.checkpoint_capture.is_some(),
+                teacher_forced_decision.is_some(),
+                roles,
+            )
+        });
         let readbacks = self
             .prepare_terminal_readbacks(participants, capture_claim, &output_modes)
             .map_err(|error| guard.fail(error))?;
@@ -8712,13 +8768,12 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                             "vNext terminal readback returned duplicate participant output",
                         ));
                     }
-                    *slot = Some(if output_modes.uniform().is_none()
+                    *slot = Some(if (completion_only || output_modes.uniform().is_none())
                         && output_mode == VNextProductOutputMode::GreedyToken
                         && output.bytes() == u32::MAX.to_le_bytes()
                     {
-                        // The scalar sentinel describes this request's sampling
-                        // result. Preserve the previous mixed host path's error
-                        // isolation instead of aborting other completed rows.
+                        // The no-finite-logit sentinel cannot fail a non-sampling
+                        // intermediate chunk, or abort a different sampling row.
                         ExecutorSamplingOutput::NoSelectableFiniteLogit
                     } else {
                         self.decode_product_output(output.bytes(), output_mode)?
@@ -8828,7 +8883,8 @@ impl<R: DeviceRuntime> ProgramExecutor<R> {
                 logits
                     .iter()
                     .filter(|output| {
-                        matches!(output, ExecutorSamplingOutput::NoSelectableFiniteLogit)
+                        !completion_only
+                            && matches!(output, ExecutorSamplingOutput::NoSelectableFiniteLogit)
                     })
                     .count() as u64,
                 Ordering::Relaxed,
@@ -9344,6 +9400,7 @@ impl<R: DeviceRuntime> ModelExecutor for ProgramExecutor<R> {
                 &self.plan_resources,
                 self.resolved_plan.execution_plan().payload().memory(),
                 self.pool_preparation,
+                self.runtime.prefers_prepared_contiguous_scratch(),
                 self.maximum_model_tokens,
                 self.policy.maximum_scheduled_tokens().map_err(|error| {
                     FerrumError::config(format!("runtime pool preparation token bound: {error}"))
@@ -9690,6 +9747,9 @@ impl<R: DeviceRuntime> ModelExecutor for ProgramExecutor<R> {
         }
     }
 
+    fn vision_encoder(&self) -> Option<&dyn crate::causal_vision::CausalVisionEncoder> {
+        self.vision_encoder.as_deref()
+    }
     fn capabilities(&self) -> ExecutorCapabilities {
         ExecutorCapabilities {
             max_batch_size: self.policy.memory().maximum_active_sequences as usize,

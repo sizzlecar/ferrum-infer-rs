@@ -876,6 +876,7 @@ mod tests {
                             message: None,
                             finish_reason: None,
                             delta: Some(ChatMessage {
+                                content_parts: Vec::new(),
                                 role: MessageRole::Assistant,
                                 content: "x".repeat(4096),
                                 reasoning: None,

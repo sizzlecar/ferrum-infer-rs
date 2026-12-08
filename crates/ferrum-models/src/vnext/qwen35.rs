@@ -3290,7 +3290,9 @@ fn load_safetensors_family_config(
     let metadata = parse_hf_model_semantic_metadata_with_tokenizer(
         &hf_config,
         tokenizer_config_bytes,
-        sources.tokenizer_json(),
+        sources
+            .tokenizer_json()
+            .ok_or("Qwen3.5 requires a Hugging Face tokenizer.json")?,
         sources.chat_template_jinja(),
         sources.chat_template_json(),
     )?;
@@ -3438,7 +3440,9 @@ fn load_gguf_family_config(
     let metadata = parse_hf_model_semantic_metadata_with_tokenizer(
         &hf_config,
         tokenizer_config_bytes,
-        sources.tokenizer_json(),
+        sources
+            .tokenizer_json()
+            .ok_or("Qwen3.5 requires a Hugging Face tokenizer.json")?,
         sources.chat_template_jinja(),
         sources.chat_template_json(),
     )?;

@@ -430,9 +430,20 @@ impl ComponentFactory<Arc<dyn Tokenizer + Send + Sync>> for HuggingFaceTokenizer
             .decode_cache
             .validate()?;
         if let Some(sources) = config.model_sources.as_ref() {
+            if let Some(ranks) = sources.qwen4_tiktoken_ranks() {
+                return Ok(Arc::new(ferrum_tokenizer::Qwen4Tokenizer::from_bytes(
+                    ranks,
+                    sources.tokenizer_config_json().ok_or_else(|| {
+                        FerrumError::tokenizer("missing Qwen4 tokenizer_config.json")
+                    })?,
+                    sources.generation_config_json(),
+                )?));
+            }
             let tokenizer =
                 ferrum_tokenizer::implementations::HuggingFaceTokenizer::from_source_bytes(
-                    sources.tokenizer_json(),
+                    sources
+                        .tokenizer_json()
+                        .ok_or_else(|| FerrumError::tokenizer("missing tokenizer.json"))?,
                     sources.tokenizer_config_json(),
                     sources.generation_config_json(),
                 )
@@ -1140,6 +1151,42 @@ fn validate_registered_vnext_backend(
     }
 }
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn install_cuda_host_tables(
+    model: &DefinedProductionModel,
+    plan: &ferrum_types::StartupMemoryPlan,
+    ordinal: usize,
+) -> Result<()> {
+    if plan.selected.max_sequences <= 1 || !model.has_host_lookup_tables() {
+        return Ok(());
+    }
+    // On an integrated GPU, future KV and workspace allocations compete with
+    // the filesystem cache. Release the uploaded checkpoint pages and keep the
+    // remainder of the admitted device budget available for those allocations.
+    let device_reserve =
+        if ferrum_kernels::cuda_device_is_integrated(ordinal).map_err(FerrumError::device)? {
+            model.advise_unused_weight_fingerprints();
+            plan.request
+                .usable_capacity_bytes
+                .saturating_sub(model.estimated_device_weight_bytes()?)
+        } else {
+            0
+        };
+    let available = ferrum_kernels::backend::cpu::vnext_runtime::host_memory_available()
+        .map_err(|error| FerrumError::device(error.to_string()))?;
+    let cache_budget = available.saturating_sub(device_reserve);
+    let start = std::time::Instant::now();
+    let bytes = model.install_host_lookup_tables(cache_budget)?;
+    info!(
+        bytes,
+        host_budget = cache_budget,
+        device_reserve,
+        elapsed_ms = start.elapsed().as_millis(),
+        "Installed host lookup weight backing for concurrent generation"
+    );
+    Ok(())
+}
+
 fn create_registered_program_executor(
     config: &ComponentConfig,
     model_path: &std::path::Path,
@@ -1183,8 +1230,12 @@ fn create_registered_program_executor(
             prepared
         }
         None => Arc::new(match sources {
-            Some(sources) => registration.define_from_sources(sources)?,
-            None => registration.define(model_path)?,
+            Some(sources) => registration.define_from_sources_with_context(
+                sources,
+                config.engine_config.runtime.max_model_len,
+            )?,
+            None => registration
+                .define_with_context(model_path, config.engine_config.runtime.max_model_len)?,
         }),
     };
 
@@ -1232,6 +1283,9 @@ fn create_registered_program_executor(
                     })
                 };
                 let composition = create_composition(config.engine_config.runtime.q8_projection_weight_preparation)?;
+                let native_layouts = composition
+                    .native_weight_layouts(config.engine_config.scheduler.max_running_requests)
+                    .map_err(|error| FerrumError::device(error.to_string()))?;
                 let mut optional_q8_composition = || {
                     let (runtime, operations, materializers, catalog) = create_composition(
                         ferrum_types::Q8ProjectionWeightPreparation::PredecodedF32,
@@ -1244,6 +1298,8 @@ fn create_registered_program_executor(
                     weight_materializers,
                     catalog,
                 ) = composition.into_parts();
+                let visual_capacity = config.engine_config.memory.usable_capacity_bytes.map(|n| n as u64)
+                    .unwrap_or_else(|| ferrum_runtime::DeviceRuntime::descriptor(runtime.as_ref()).total_memory_bytes);
                 let executor = crate::product_composition::create_program_executor(
                     &config.engine_config,
                     prepared.as_ref(),
@@ -1251,9 +1307,19 @@ fn create_registered_program_executor(
                     operation_registry,
                     weight_materializers,
                     catalog,
-                    ferrum_kernels::backend::cuda::vnext_ops::cuda_weight_materializer_selection,
+                    |family| native_layouts.select(family),
                     Some(&mut optional_q8_composition),
                 )?;
+                let executor = if let Some(source) = prepared.vision_source() {
+                    let encoder = crate::causal_vision::create(source.clone(), &config.device, visual_capacity, executor.device_descriptor().clone())?;
+                    executor.with_vision_encoder(encoder)
+                } else { executor };
+                #[cfg(target_os = "linux")]
+                if let Some(plan) = executor.startup_memory_plan() {
+                    if let Err(error) = install_cuda_host_tables(&prepared, plan, *ordinal) {
+                        debug!(target: "ferrum.startup", %error, "Host lookup tables will be paged on demand");
+                    }
+                }
                 info!(
                     resolved_plan_fingerprint = executor
                         .resolved_model_plan()
@@ -1305,6 +1371,8 @@ fn create_registered_program_executor(
                 ferrum_runtime::WeightMaterializerSelection::exact(
                     weight_materializer_id,
                 );
+            let visual_capacity = config.engine_config.memory.usable_capacity_bytes.map(|n| n as u64)
+                .unwrap_or_else(|| ferrum_runtime::DeviceRuntime::descriptor(runtime.as_ref()).total_memory_bytes);
             let executor = crate::product_composition::create_program_executor(
                 &config.engine_config,
                 prepared.as_ref(),
@@ -1315,6 +1383,10 @@ fn create_registered_program_executor(
                 |_| Ok(weight_materializer_selection.clone()),
                 None,
             )?;
+            let executor = if let Some(source) = prepared.vision_source() {
+                let encoder = crate::causal_vision::create(source.clone(), &config.device, visual_capacity, executor.device_descriptor().clone())?;
+                    executor.with_vision_encoder(encoder)
+            } else { executor };
             info!(
                 resolved_plan_fingerprint = executor
                     .resolved_model_plan()

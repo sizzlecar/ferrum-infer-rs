@@ -201,3 +201,32 @@ fn colocated_roles_reuse_the_preflight_read_after_config_replacement() {
         br#"{"architectures":["ChangedAfterPreflight"]}"#
     );
 }
+
+#[test]
+fn native_tokenizer_binds_the_ranks_selected_by_tokenizer_metadata() {
+    let files = SourceFiles::new(THIRD_PARTY, None);
+    let config = br#"{"tokenizer_class":"Qwen4Tokenizer"}"#;
+    std::fs::write(files.tokenizer.join("tokenizer_config.json"), config).unwrap();
+    assert!(
+        files.open().is_err(),
+        "a neighboring JSON tokenizer cannot supply native ranks"
+    );
+    std::fs::write(files.tokenizer.join("tiktoken.model"), b"AA== 0\n").unwrap();
+    let bundle = files.open().unwrap();
+    assert_eq!(bundle.qwen4_tiktoken_ranks(), Some(b"AA== 0\n".as_slice()));
+    assert!(bundle.tokenizer_json().is_none());
+    assert_eq!(
+        bundle.tokenizer_file(),
+        files
+            .tokenizer
+            .join("tiktoken.model")
+            .canonicalize()
+            .unwrap()
+    );
+    assert!(bundle
+        .fingerprint(ModelArtifactSourceRole::Tokenizer, "tiktoken.model")
+        .is_some());
+    assert!(bundle
+        .fingerprint(ModelArtifactSourceRole::Tokenizer, "tokenizer.json")
+        .is_none());
+}

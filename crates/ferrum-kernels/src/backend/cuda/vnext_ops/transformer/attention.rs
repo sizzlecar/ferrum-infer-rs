@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use super::replay_encoding::{Encoding, EncodingTarget};
 use super::{
     attach_invocation_binding, contiguous_bindings, ensure_estimator_request, estimate,
-    launch_gemm_bf16, launch_gemm_f16, provider_failure, ProjectionWeightSupport,
+    launch_gemm_f16, provider_failure, ProjectionWeightSupport,
 };
 #[cfg(feature = "vllm-marlin")]
 use super::{
@@ -65,6 +65,10 @@ use crate::marlin_fp8_materializer::{
 };
 
 mod candidate_scan;
+mod chunked_scan;
+#[cfg(ferrum_native_flashinfer_gdn)]
+mod fused_prefill;
+mod mxfp8_qkvzba;
 mod native_projection;
 mod precision;
 pub(in crate::backend::cuda::vnext_ops) mod segment_bindings;
@@ -106,6 +110,8 @@ pub(in crate::backend::cuda::vnext_ops) struct CudaGatedDeltaRecurrentAttentionP
 
 #[derive(Clone)]
 struct AttentionFunctions {
+    bf16_gemv: super::bf16_gemv::Bf16Gemv,
+    mxfp8: Option<super::mxfp8::RoundActivations>,
     weight_support: ProjectionWeightSupport,
     candidates: Option<candidate_scan::Functions>,
     native: CudaNativeBlockKernels,
@@ -117,8 +123,12 @@ struct AttentionFunctions {
     prepare_negative_rate: CudaFunction,
     conv_state_commit: CudaFunction,
     qk_norm: CudaFunction,
+    chunked_scan: Option<chunked_scan::Functions>,
+    #[cfg(ferrum_native_flashinfer_gdn)]
+    bf16_prefill: Option<fused_prefill::Functions>,
     delta: CudaFunction,
     delta_tiled: CudaFunction,
+    delta_decode128: Option<CudaFunction>,
     delta_interleaved: CudaFunction,
     delta_tiled_interleaved: CudaFunction,
     gated_norm: CudaFunction,
@@ -206,6 +216,27 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
         )
     }
 
+    pub(in crate::backend::cuda::vnext_ops) fn new_sigmoid_block_bf16(
+        runtime: &CudaDeviceRuntime,
+    ) -> Result<Self, CudaDeviceRuntimeError> {
+        Self::with_precision_and_weights(
+            runtime,
+            AttentionPrecision::Bf16SigmoidBlock,
+            ProjectionWeightSupport::DenseBf16,
+        )
+    }
+
+    #[cfg(ferrum_native_flashinfer_gdn)]
+    pub(in crate::backend::cuda::vnext_ops) fn new_bf16_gdn_prefill(
+        runtime: &CudaDeviceRuntime,
+    ) -> Result<Self, CudaDeviceRuntimeError> {
+        Self::with_precision_and_weights(
+            runtime,
+            AttentionPrecision::Bf16GdnPrefill,
+            ProjectionWeightSupport::DenseBf16,
+        )
+    }
+
     pub(in crate::backend::cuda::vnext_ops) fn new_candidate(
         runtime: &CudaDeviceRuntime,
         f32_master: bool,
@@ -251,7 +282,12 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
         weight_support: ProjectionWeightSupport,
     ) -> Result<Self, CudaDeviceRuntimeError> {
         let contract = precision.contract().map_err(contract_error)?;
-        let execution_capabilities = GatedDeltaExecutionCapabilities::recurrent_only();
+        let delta_module = runtime
+            .context()
+            .load_module(Ptx::from_src(crate::ptx::GATED_DELTA_RULE.to_owned()))
+            .map_err(|error| CudaDeviceRuntimeError::driver("gated delta module", error))?;
+        let chunked_scan = chunked_scan::Functions::load(runtime, precision, &delta_module)?;
+        let execution_capabilities = chunked_scan::Functions::capabilities(chunked_scan.is_some())?;
         let capability = CapabilityId::new(precision.capability()).map_err(contract_error)?;
         if !runtime.descriptor().capabilities.contains(&capability) {
             return Err(CudaDeviceRuntimeError::contract(
@@ -280,6 +316,7 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             include_bytes!("attention/native_projection.rs"),
             include_bytes!("native_matrix.rs"),
             include_bytes!("attention/segment_bindings.rs"),
+            include_bytes!("segment_bindings/state_addresses.rs"),
             include_bytes!("segment_bindings.rs"),
             include_bytes!("../native_blocks.rs"),
             include_bytes!("../native_blocks/linear.rs"),
@@ -303,6 +340,28 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             COMPRESSED_TENSORS_MARLIN_QUANTIZATION_FORMAT_ID.as_bytes(),
         ]);
 
+        if precision.activation() == ElementType::Bf16 {
+            provider_fingerprint_parts.extend([
+                include_bytes!("bf16_gemv.rs").as_slice(),
+                crate::ptx::DENSE_GEMV_BF16.as_bytes(),
+            ]);
+        }
+        if precision.sigmoid_block() {
+            provider_fingerprint_parts.extend([
+                include_bytes!("mxfp8.rs").as_slice(),
+                include_bytes!("mxfp8_lt.rs").as_slice(),
+                include_bytes!("mxfp8_weights.rs").as_slice(),
+                include_bytes!("attention/mxfp8_qkvzba.rs").as_slice(),
+                include_bytes!("attention/chunked_scan.rs").as_slice(),
+                crate::ptx::GATED_DELTA_CHUNK32.as_bytes(),
+                if chunked_scan.is_some() {
+                    b"chunked-gdn-available"
+                } else {
+                    b"recurrent-gdn-only"
+                },
+                crate::ptx::MXFP8_ROUND.as_bytes(),
+            ]);
+        }
         if precision.upstream() {
             provider_fingerprint_parts.push(
                 runtime
@@ -326,7 +385,11 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
                     .as_bytes(),
             );
         }
-        let provider_fingerprint = implementation_fingerprint(&provider_fingerprint_parts);
+        let provider_fingerprint = if matches!(precision, AttentionPrecision::Bf16GdnPrefill) {
+            crate::native_ops::flashinfer_gdn::provider_source_fingerprint()
+        } else {
+            implementation_fingerprint(&provider_fingerprint_parts)
+        };
         let estimator_fingerprint = implementation_fingerprint(&[
             runtime
                 .q8_projection_weight_preparation()
@@ -356,6 +419,12 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             } else {
                 BTreeSet::new()
             };
+        if precision.sigmoid_block() && crate::mxfp8_materializer::device_supported(runtime) {
+            accepted_quantization_formats.insert(
+                QuantizationFormatId::new(crate::mxfp8_materializer::FORMAT)
+                    .map_err(contract_error)?,
+            );
+        }
         if weight_support == ProjectionWeightSupport::LegacyFormats {
             accepted_weight_formats.insert(
                 WeightFormatId::new("weight-format.gguf.native-block").map_err(contract_error)?,
@@ -434,7 +503,10 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             provider_capabilities,
             accepted_weight_formats,
             accepted_quantization_formats,
-            candidate_scan::storage_bindings(precision.candidate_scan()),
+            candidate_scan::storage_bindings(
+                precision.inputs().delta_state + 1,
+                precision.candidate_scan(),
+            ),
             precision.estimator(),
             ContractVersion::new(1, 0),
             estimator_fingerprint,
@@ -458,13 +530,13 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
         .with_state_ports(vec![
             ProviderCheckpointStatePort::new(
                 ResolvedValueRole::Input,
-                8,
+                precision.inputs().conv_state,
                 storage,
                 ProviderCheckpointStateLayout::ContiguousBoundaryValue,
             ),
             ProviderCheckpointStatePort::new(
                 ResolvedValueRole::Input,
-                9,
+                precision.inputs().delta_state,
                 storage,
                 ProviderCheckpointStateLayout::ContiguousBoundaryValue,
             ),
@@ -486,10 +558,6 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             .context()
             .load_module(Ptx::from_src(crate::ptx::LINEAR_ATTENTION.to_owned()))
             .map_err(|error| CudaDeviceRuntimeError::driver("linear attention module", error))?;
-        let delta_module = runtime
-            .context()
-            .load_module(Ptx::from_src(crate::ptx::GATED_DELTA_RULE.to_owned()))
-            .map_err(|error| CudaDeviceRuntimeError::driver("gated delta module", error))?;
         let sandwich_module = runtime
             .context()
             .load_module(Ptx::from_src(crate::ptx::SANDWICH_NORM.to_owned()))
@@ -500,6 +568,11 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             .map_err(|error| CudaDeviceRuntimeError::driver("attention residual module", error))?;
         let bf16 = precision.activation() == ElementType::Bf16;
         let functions = AttentionFunctions {
+            bf16_gemv: super::bf16_gemv::Bf16Gemv::load(runtime, bf16)?,
+            mxfp8: precision
+                .sigmoid_block()
+                .then(|| super::mxfp8::RoundActivations::load(runtime))
+                .transpose()?,
             weight_support,
             candidates: if precision.candidate_scan() {
                 Some(candidate_scan::Functions::load(
@@ -533,7 +606,9 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             rms_norm: load_function(&rms_module, precision.norm(), "attention RMSNorm")?,
             prepare: load_function(
                 &linear_module,
-                if bf16 {
+                if precision.sigmoid_block() {
+                    "gated_delta_block_prepare_bf16"
+                } else if bf16 {
                     "linear_attention_prepare_varlen_packed_qkvzba_bf16_params_f32_state_bf16_z_bf16_indirect"
                 } else {
                     PREPARE_FUNCTION
@@ -559,12 +634,26 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
                 "attention convolution-state commit",
             )?,
             qk_norm: load_function(&linear_module, QK_NORM_FUNCTION, "attention QK norm")?,
+            chunked_scan,
+            #[cfg(ferrum_native_flashinfer_gdn)]
+            bf16_prefill: matches!(precision, AttentionPrecision::Bf16GdnPrefill)
+                .then(|| fused_prefill::Functions::new(runtime, &linear_module))
+                .transpose()?,
             delta: load_function(&delta_module, DELTA_FUNCTION, "attention delta")?,
             delta_tiled: load_function(
                 &delta_module,
                 DELTA_TILED_FUNCTION,
                 "attention tiled delta",
             )?,
+            delta_decode128: bf16
+                .then(|| {
+                    load_function(
+                        &delta_module,
+                        "vnext_gated_delta_decode128_f32_indirect",
+                        "attention K128 decode",
+                    )
+                })
+                .transpose()?,
             delta_interleaved: load_function(
                 &delta_module,
                 DELTA_INTERLEAVED_FUNCTION,
@@ -586,7 +675,9 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             )?,
             gated_norm_f16: load_function(
                 &linear_module,
-                if bf16 {
+                if precision.sigmoid_block() {
+                    "gated_rms_norm_sigmoid_bf16"
+                } else if bf16 {
                     "gated_rms_norm_bf16_z_f32_weight_to_bf16"
                 } else {
                     GATED_NORM_F16_FUNCTION
@@ -676,6 +767,8 @@ impl OperationResourceEstimator for CudaGatedDeltaRecurrentAttentionProvider {
         let shape = AttentionShape::from_attributes(request.attributes()).map_err(invalid_plan)?;
         let projection = AttentionProjection::from_values(
             request.values(),
+            self.precision.inputs().projections(),
+            shape.mxfp8 && self.precision.sigmoid_block(),
             self.functions.weight_support,
             #[cfg(feature = "vllm-marlin")]
             self.projection_runtime,
@@ -790,14 +883,20 @@ impl OperationProvider<CudaDeviceRuntime> for CudaGatedDeltaRecurrentAttentionPr
         {
             return Ok(ReusableExecutionTopology::EagerBoundary);
         }
-        let mut values = (0..8)
+        let mut values = (0..self.precision.inputs().conv_state)
             .map(|ordinal| {
                 ReusableExecutionValueAddress::captured(ResolvedValueRole::Input, ordinal)
             })
             .collect::<Vec<_>>();
         values.extend([
-            ReusableExecutionValueAddress::program_binding(ResolvedValueRole::Input, 8),
-            ReusableExecutionValueAddress::program_binding(ResolvedValueRole::Input, 9),
+            ReusableExecutionValueAddress::program_binding(
+                ResolvedValueRole::Input,
+                self.precision.inputs().conv_state,
+            ),
+            ReusableExecutionValueAddress::program_binding(
+                ResolvedValueRole::Input,
+                self.precision.inputs().delta_state,
+            ),
             ReusableExecutionValueAddress::captured(ResolvedValueRole::Output, 0),
         ]);
         if self.precision.candidate_scan() {
@@ -919,16 +1018,20 @@ impl OperationProvider<CudaDeviceRuntime> for CudaGatedDeltaRecurrentAttentionPr
             });
         }
         for participant in invocation.participants() {
-            self.functions
-                .weight_support
-                .validate_values(participant.bindings(), &[2, 7])
-                .map_err(|message| {
-                    provider_failure(
-                        identity.clone(),
-                        "cuda.gated_delta_recurrent_attention.bindings",
-                        message,
-                    )
-                })?;
+            validate_projection_weights(
+                self.functions.weight_support,
+                participant.bindings(),
+                self.precision.inputs().projections(),
+                self.precision.sigmoid_block()
+                    && super::mxfp8::requested(participant.attributes()).unwrap_or(false),
+            )
+            .map_err(|message| {
+                provider_failure(
+                    identity.clone(),
+                    "cuda.gated_delta_recurrent_attention.bindings",
+                    message,
+                )
+            })?;
         }
         let small_hybrid = self
             .functions
@@ -1010,6 +1113,7 @@ fn reusable_attention_topology_for_tokens<I>(
 ) -> Result<DeviceReusableExecutionTopologyFingerprint, String>
 where
     I: IntoIterator<Item = u64>,
+    I::IntoIter: Clone,
 {
     if participant_count == 0 {
         return Err("CUDA recurrent topology has no participants".to_owned());
@@ -1021,6 +1125,12 @@ where
     digest.update((participant_count as u64).to_le_bytes());
     let mut observed_participants = 0_usize;
     let mut total_tokens = 0_u64;
+    let token_counts = token_counts.into_iter();
+    let execution_form = chunked_scan::select(execution_capabilities, shape, token_counts.clone())?;
+    if let GatedDeltaExecutionForm::ChunkedScan(plan) = execution_form {
+        digest.update(plan.chunk_size().to_le_bytes());
+        digest.update(plan.chunk_count().to_le_bytes());
+    }
     for tokens in token_counts {
         observed_participants = observed_participants
             .checked_add(1)
@@ -1029,16 +1139,6 @@ where
         total_tokens = total_tokens
             .checked_add(tokens)
             .ok_or_else(|| "CUDA recurrent topology token count overflows".to_owned())?;
-        let execution_form = execution_capabilities
-            .select(tokens, GatedDeltaExecutionPreference::RecurrentScan)
-            .map_err(|error| error.to_string())?;
-        if let GatedDeltaExecutionForm::ChunkedScan(plan) = execution_form {
-            return Err(format!(
-                "CUDA gated-delta provider selected an uninstalled {} form for {} tokens",
-                execution_form.as_str(),
-                plan.token_count()
-            ));
-        }
         digest.update(tokens.to_le_bytes());
         digest.update((execution_form.as_str().len() as u64).to_le_bytes());
         digest.update(execution_form.as_str().as_bytes());
@@ -1054,6 +1154,7 @@ where
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct AttentionShape {
+    mxfp8: bool,
     hidden_size: u64,
     key_heads: u64,
     value_heads: u64,
@@ -1075,6 +1176,7 @@ struct AttentionShape {
 impl AttentionShape {
     fn from_attributes(attributes: &BTreeMap<AttributeId, SemanticValue>) -> Result<Self, String> {
         let shape = Self {
+            mxfp8: super::mxfp8::requested(attributes)?,
             hidden_size: unsigned_attribute(attributes, "hidden_size")?,
             key_heads: unsigned_attribute(attributes, "key_heads")?,
             value_heads: unsigned_attribute(attributes, "value_heads")?,
@@ -1128,6 +1230,9 @@ impl AttentionShape {
             || shape.conv_state_width != shape.conv_kernel - 1
         {
             return Err("recurrent attention attributes are inconsistent".to_owned());
+        }
+        if shape.mxfp8 && (shape.hidden_size % 32 != 0 || shape.value_features % 32 != 0) {
+            return Err("MXFP8 GDN projections require group-32 input widths".into());
         }
         shape.cuda_shape()?;
         Ok(shape)
@@ -1201,6 +1306,9 @@ impl AttentionShape {
     }
 
     fn validate_launch_extents(self, tokens: u64) -> Result<(), String> {
+        if tokens == 0 {
+            return Err("CUDA recurrent attention requires a nonempty participant".into());
+        }
         let qk_features = self.qk_features()?;
         for (name, extent) in [
             ("token count", tokens),
@@ -1283,15 +1391,17 @@ enum AttentionProjection {
 impl AttentionProjection {
     fn from_values(
         values: &[ResolvedValueBinding],
+        projections: [u32; 2],
+        allow_mxfp8: bool,
         weight_support: ProjectionWeightSupport,
         #[cfg(feature = "vllm-marlin")] runtime: Option<MarlinProjectionRuntime>,
     ) -> Result<Self, String> {
         if weight_support == ProjectionWeightSupport::DenseF16 {
-            weight_support.validate_values(values, &[2, 7])?;
+            weight_support.validate_values(values, &projections)?;
             return Ok(Self::F16);
         }
         if weight_support == ProjectionWeightSupport::DenseBf16 {
-            weight_support.validate_values(values, &[2, 7])?;
+            validate_projection_weights(weight_support, values, projections, allow_mxfp8)?;
             return Ok(Self::Bf16);
         }
         if native_projection::uses_native(values)? {
@@ -1309,7 +1419,7 @@ impl AttentionProjection {
             let mut uses_fp8 = false;
             let mut uses_segmented_fp8 = false;
             let mut uses_compressed_tensors = false;
-            for ordinal in [2, 7] {
+            for ordinal in projections {
                 let binding = binding(values, ResolvedValueRole::Input, ordinal)?;
                 let weight = binding.weight().ok_or_else(|| {
                     format!("attention projection input {ordinal} lacks its physical weight layout")
@@ -1627,7 +1737,7 @@ impl StateBindingLayout {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct AttentionLaunch {
     input_region: usize,
     output_region: usize,
@@ -1636,10 +1746,30 @@ struct AttentionLaunch {
     host_control: usize,
     host_token_seq_indices: Option<usize>,
     execution_form: GatedDeltaExecutionForm,
+    mixed_chunked: bool,
+    #[cfg(ferrum_native_flashinfer_gdn)]
+    fused_runs: Vec<fused_prefill::Run>,
     batch_i32: i32,
     tokens: u64,
     tokens_i32: i32,
     fused_gated_norm: bool,
+}
+
+impl AttentionLaunch {
+    fn gates_bf16_prefill_output(&self) -> bool {
+        self.fused_gated_norm && self.normalizes_in_bf16_pack()
+    }
+
+    fn normalizes_in_bf16_pack(&self) -> bool {
+        #[cfg(ferrum_native_flashinfer_gdn)]
+        {
+            !self.mixed_chunked && !self.fused_runs.is_empty()
+        }
+        #[cfg(not(ferrum_native_flashinfer_gdn))]
+        {
+            false
+        }
+    }
 }
 
 fn fused_gated_norm_for(
@@ -1647,6 +1777,9 @@ fn fused_gated_norm_for(
     weights: ProjectionWeightSupport,
     participant_tokens: &[u64],
 ) -> bool {
+    if precision.sigmoid_block() {
+        return true;
+    }
     matches!(
         (precision.hidden(), weights),
         (ElementType::F16, ProjectionWeightSupport::DenseF16)
@@ -1666,7 +1799,7 @@ struct AttentionStateBinding {
 
 #[derive(Debug, Clone)]
 struct SharedRegions {
-    input_norm: usize,
+    input_norm: Option<usize>,
     qkvzba: SharedProjectionWeight,
     conv: usize,
     a_log: usize,
@@ -1679,6 +1812,15 @@ struct SharedRegions {
 
 #[derive(Debug, Clone)]
 enum SharedProjectionWeight {
+    Mxfp8Qkvzba {
+        values: usize,
+        scales: usize,
+        ba: usize,
+    },
+    Mxfp8 {
+        values: usize,
+        scales: usize,
+    },
     Native {
         first_region: usize,
         parts: Arc<[weights::MatrixPart]>,
@@ -1732,6 +1874,8 @@ impl SharedProjectionWeight {
         match *self {
             Self::F16 { .. } => "f16",
             Self::Bf16 { .. } => "bf16",
+            Self::Mxfp8 { .. } => "mxfp8-group32",
+            Self::Mxfp8Qkvzba { .. } => "mxfp8-qkvz-bf16-ba",
             Self::Native { .. } => "native-compressed",
             #[cfg(feature = "vllm-marlin")]
             Self::MarlinFp8 { .. } => "marlin-fp8",
@@ -1744,7 +1888,10 @@ impl SharedProjectionWeight {
 
     fn dispatch_count(&self, rows: u64) -> Result<u64, String> {
         match *self {
-            Self::F16 { .. } | Self::Bf16 { .. } => Ok(1),
+            Self::F16 { .. }
+            | Self::Bf16 { .. }
+            | Self::Mxfp8 { .. }
+            | Self::Mxfp8Qkvzba { .. } => Ok(1),
             Self::Native { ref parts, .. } => {
                 native_projection::dispatch_count(weights::dispatches(parts) as usize, rows)
             }
@@ -1772,7 +1919,11 @@ impl SharedProjectionWeight {
 
     fn marlin_workspace_zero_count(&self) -> Result<u64, String> {
         match *self {
-            Self::F16 { .. } | Self::Bf16 { .. } | Self::Native { .. } => Ok(0),
+            Self::F16 { .. }
+            | Self::Bf16 { .. }
+            | Self::Mxfp8 { .. }
+            | Self::Mxfp8Qkvzba { .. }
+            | Self::Native { .. } => Ok(0),
             #[cfg(feature = "vllm-marlin")]
             Self::MarlinFp8 { .. } => Ok(1),
             #[cfg(feature = "vllm-marlin")]
@@ -1803,7 +1954,10 @@ impl SharedProjectionWeight {
     ) -> CudaCommandReplayKeyBuilder {
         replay_key = replay_key.bytes(self.replay_tag().as_bytes());
         match *self {
-            Self::F16 { .. } | Self::Bf16 { .. } => replay_key,
+            Self::F16 { .. }
+            | Self::Bf16 { .. }
+            | Self::Mxfp8 { .. }
+            | Self::Mxfp8Qkvzba { .. } => replay_key,
             Self::Native {
                 first_region,
                 ref parts,
@@ -1857,10 +2011,11 @@ fn attention_dispatches_per_launch(
     output: &SharedProjectionWeight,
     rows: u64,
     fused_gated_norm: bool,
+    includes_norm_and_residual: bool,
 ) -> Result<u64, String> {
     let qkvzba = qkvzba.dispatch_count(rows)?;
     let output = output.dispatch_count(rows)?;
-    (8_u64 - u64::from(fused_gated_norm))
+    (6 + 2 * u64::from(includes_norm_and_residual) - u64::from(fused_gated_norm))
         .checked_add(qkvzba)
         .and_then(|count| count.checked_add(output))
         .ok_or_else(|| "attention dispatch count overflows".to_owned())
@@ -1946,15 +2101,20 @@ fn encode_attention(
     let shape = AttentionShape::from_attributes(first.attributes())?;
     let projection = AttentionProjection::from_values(
         first.bindings(),
+        precision.inputs().projections(),
+        shape.mxfp8 && precision.sigmoid_block(),
         functions.weight_support,
         #[cfg(feature = "vllm-marlin")]
         projection_runtime,
     )?;
     validate_signature(first, shape, precision)?;
     for participant in &invocation.participants()[1..] {
-        functions
-            .weight_support
-            .validate_values(participant.bindings(), &[2, 7])?;
+        validate_projection_weights(
+            functions.weight_support,
+            participant.bindings(),
+            precision.inputs().projections(),
+            shape.mxfp8 && precision.sigmoid_block(),
+        )?;
         if AttentionShape::from_attributes(participant.attributes())? != shape {
             return Err("CUDA recurrent attention participant attributes disagree".to_owned());
         }
@@ -1993,30 +2153,58 @@ fn encode_attention(
     let output_packed = super::token_binding_is_packed(&invocation, ResolvedValueRole::Output, 0)?;
     let use_packed = participant_count_usize > 1 && input_packed && output_packed;
 
+    let ports = precision.inputs();
     let mut compute_regions = Vec::new();
     let shared = SharedRegions {
-        input_norm: push_shared_weight(
-            &mut compute_regions,
-            &invocation,
-            1,
-            precision.activation(),
-        )?,
+        input_norm: ports
+            .input_norm
+            .map(|ordinal| {
+                push_shared_weight(
+                    &mut compute_regions,
+                    &invocation,
+                    ordinal,
+                    precision.activation(),
+                )
+            })
+            .transpose()?,
         qkvzba: push_shared_projection_weight(
             &mut compute_regions,
             &invocation,
-            2,
+            ports.qkvzba,
             &[shape.qkvzba_features, shape.hidden_size],
+            shape.mxfp8.then_some(shape.qkvz_features),
             precision.activation(),
         )?,
-        conv: push_shared_weight(&mut compute_regions, &invocation, 3, precision.activation())?,
-        a_log: push_shared_weight(&mut compute_regions, &invocation, 4, ElementType::F32)?,
-        dt_bias: push_shared_weight(&mut compute_regions, &invocation, 5, ElementType::F32)?,
-        norm: push_shared_weight(&mut compute_regions, &invocation, 6, ElementType::F32)?,
+        conv: push_shared_weight(
+            &mut compute_regions,
+            &invocation,
+            ports.conv,
+            precision.activation(),
+        )?,
+        a_log: push_shared_weight(
+            &mut compute_regions,
+            &invocation,
+            ports.a_log,
+            ElementType::F32,
+        )?,
+        dt_bias: push_shared_weight(
+            &mut compute_regions,
+            &invocation,
+            ports.dt_bias,
+            ElementType::F32,
+        )?,
+        norm: push_shared_weight(
+            &mut compute_regions,
+            &invocation,
+            ports.norm,
+            ElementType::F32,
+        )?,
         output: push_shared_projection_weight(
             &mut compute_regions,
             &invocation,
-            7,
+            ports.output,
             &[shape.hidden_size, shape.value_features],
+            None,
             precision.activation(),
         )?,
         scratch: {
@@ -2086,7 +2274,23 @@ fn encode_attention(
     });
     let mut participant_token_counts = Vec::with_capacity(participant_count_usize);
     let mut packed_token_cursor = 0_u64;
-    let mut packed_execution_form = None;
+    let execution_form = chunked_scan::select(
+        execution_capabilities,
+        shape,
+        token_ranges.iter().map(|range| range.immediate_tokens()),
+    )?;
+    #[cfg(ferrum_native_flashinfer_gdn)]
+    let fused_runs = |lengths: &[u64]| {
+        if functions.bf16_prefill.is_some()
+            && !candidate
+            && matches!(execution_form, GatedDeltaExecutionForm::ChunkedScan(_))
+            && fused_prefill::supports_shape(cuda_shape)
+        {
+            fused_prefill::runs(lengths)
+        } else {
+            Vec::new()
+        }
+    };
     for (participant_index, (participant, token_range)) in invocation
         .participants()
         .iter()
@@ -2110,12 +2314,20 @@ fn encode_attention(
         participant_token_counts.push(tokens);
         let conv_state = contiguous_region(
             participant,
-            binding(participant.bindings(), ResolvedValueRole::Input, 8)?,
+            binding(
+                participant.bindings(),
+                ResolvedValueRole::Input,
+                precision.inputs().conv_state,
+            )?,
             precision.activation(),
         )?;
         let delta_state = contiguous_region(
             participant,
-            binding(participant.bindings(), ResolvedValueRole::Input, 9)?,
+            binding(
+                participant.bindings(),
+                ResolvedValueRole::Input,
+                precision.inputs().delta_state,
+            )?,
             ElementType::F32,
         )?;
         let first_state_region = binding_regions.len();
@@ -2134,27 +2346,7 @@ fn encode_attention(
             delta_state_bytes: delta_state.length_bytes(),
         });
         let tokens_i32 = checked_i32(tokens, "attention participant token count")?;
-        let execution_form = execution_capabilities
-            .select(tokens, GatedDeltaExecutionPreference::RecurrentScan)
-            .map_err(|error| error.to_string())?;
-        if let GatedDeltaExecutionForm::ChunkedScan(plan) = execution_form {
-            return Err(format!(
-                "CUDA gated-delta provider selected an uninstalled {} form for {} tokens",
-                execution_form.as_str(),
-                plan.token_count()
-            ));
-        }
-        if use_packed {
-            if packed_execution_form
-                .replace(execution_form)
-                .is_some_and(|previous| previous != execution_form)
-            {
-                return Err(
-                    "CUDA packed recurrent attention participants selected different execution forms"
-                        .to_owned(),
-                );
-            }
-        } else {
+        if !use_packed {
             let source = token_range.source_token_range();
             let packed = token_range.immediate_token_range();
             let input_region = compute_regions.len();
@@ -2194,7 +2386,14 @@ fn encode_attention(
                 },
                 host_control,
                 host_token_seq_indices: None,
-                execution_form,
+                execution_form: if tokens < chunked_scan::MIN_PREFILL_TOKENS {
+                    GatedDeltaExecutionForm::RecurrentScan
+                } else {
+                    execution_form
+                },
+                mixed_chunked: false,
+                #[cfg(ferrum_native_flashinfer_gdn)]
+                fused_runs: fused_runs(&[tokens]),
                 batch_i32: 1,
                 tokens,
                 tokens_i32,
@@ -2227,9 +2426,13 @@ fn encode_attention(
             },
             host_control,
             host_token_seq_indices: Some(host_token_seq_indices),
-            execution_form: packed_execution_form.ok_or_else(|| {
-                "CUDA packed recurrent attention has no execution form".to_owned()
-            })?,
+            execution_form,
+            #[cfg(ferrum_native_flashinfer_gdn)]
+            fused_runs: fused_runs(&participant_token_counts),
+            mixed_chunked: matches!(execution_form, GatedDeltaExecutionForm::ChunkedScan(_))
+                && participant_token_counts
+                    .iter()
+                    .any(|&tokens| tokens < chunked_scan::MIN_PREFILL_TOKENS),
             batch_i32: checked_i32(participant_count_u64, "attention packed participant count")?,
             tokens: total_tokens,
             tokens_i32: checked_i32(total_tokens, "attention packed token count")?,
@@ -2406,7 +2609,7 @@ fn encode_attention(
     if let Some(declaration) = segment_declaration.filter(|_| !candidate) {
         *declaration = segment_bindings::declare(
             &invocation,
-            precision.activation(),
+            precision,
             segment_validations.unwrap_or_default(),
         )?;
     }
@@ -2419,6 +2622,7 @@ fn encode_attention(
         "vnext_gated_delta_recurrent_attention",
     )
     .bytes(projection.replay_tag().as_bytes())
+    .boolean(shape.mxfp8)
     .u64(shape.hidden_size)
     .u64(shape.key_heads)
     .u64(shape.value_heads)
@@ -2462,18 +2666,41 @@ fn encode_attention(
                     .map_or(u64::MAX, |index| index as u64),
             )
             .bytes(launch.execution_form.as_str().as_bytes())
+            .boolean(launch.mixed_chunked)
             .i32(launch.batch_i32)
             .u64(launch.tokens)
             .i32(launch.tokens_i32);
-        replay_key = replay_key.boolean(launch.fused_gated_norm);
+        replay_key = replay_key
+            .boolean(launch.fused_gated_norm)
+            .boolean(launch.gates_bf16_prefill_output());
     }
     let logical_compute_dispatches = launches.iter().try_fold(0_u64, |total, launch| {
+        // The BF16 recurrent scan packs inputs and commits outputs around one
+        // native dispatch. The F32 chunked path launches coefficients and scan.
+        #[cfg(ferrum_native_flashinfer_gdn)]
+        let bf16_extra = (3 * launch.fused_runs.len() as u64)
+            .saturating_sub(2 + u64::from(launch.normalizes_in_bf16_pack()));
+        #[cfg(not(ferrum_native_flashinfer_gdn))]
+        let bf16_extra = 0;
         let count = attention_dispatches_per_launch(
             &shared.qkvzba,
             &shared.output,
             launch.tokens,
             launch.fused_gated_norm,
+            shared.input_norm.is_some(),
         )?
+        // Quantize the QKVZ and output GEMM activations, then project B/A separately.
+        .checked_add(
+            u64::from(matches!(
+                launch.execution_form,
+                GatedDeltaExecutionForm::ChunkedScan(_)
+            )) + u64::from(launch.mixed_chunked)
+                + 3 * u64::from(shape.mxfp8)
+                + bf16_extra,
+        )
+        .ok_or("GDN dispatch count overflow")?
+        .checked_sub(u64::from(launch.gates_bf16_prefill_output()))
+        .ok_or("GDN gated output dispatch count underflow")?
         .checked_add(
             q8act
                 .as_ref()
@@ -2526,7 +2753,7 @@ fn encode_attention(
                 &shared,
                 projection,
                 q8act.as_ref(),
-                *launch,
+                launch,
                 regions,
                 host_storage,
             )?;
@@ -2613,12 +2840,20 @@ fn encode_reusable_attention_bindings(
     for (participant_index, participant) in invocation.participants().iter().enumerate() {
         let conv_state = contiguous_region(
             participant,
-            binding(participant.bindings(), ResolvedValueRole::Input, 8)?,
+            binding(
+                participant.bindings(),
+                ResolvedValueRole::Input,
+                precision.inputs().conv_state,
+            )?,
             precision.activation(),
         )?;
         let delta_state = contiguous_region(
             participant,
-            binding(participant.bindings(), ResolvedValueRole::Input, 9)?,
+            binding(
+                participant.bindings(),
+                ResolvedValueRole::Input,
+                precision.inputs().delta_state,
+            )?,
             ElementType::F32,
         )?;
         writes.push(
@@ -2740,7 +2975,7 @@ fn enqueue_attention(
     shared: &SharedRegions,
     projection: AttentionProjection,
     q8act: Option<&PreparedAttentionProjections>,
-    launch: AttentionLaunch,
+    launch: &AttentionLaunch,
     regions: &[CudaBufferRegion],
     host_storage: &[Box<[u8]>],
 ) -> Result<(), CudaDeviceRuntimeError> {
@@ -2820,7 +3055,11 @@ fn enqueue_attention(
 
     let input = regions[launch.input_region].device_ptr();
     let output = regions[launch.output_region].device_ptr();
-    let normalized = scratch_pointer(scratch_base, layout.normalized)?;
+    let normalized = if shared.input_norm.is_some() || shape.mxfp8 {
+        scratch_pointer(scratch_base, layout.normalized)?
+    } else {
+        input
+    };
     let qkvzba = scratch_pointer(scratch_base, layout.qkvzba)?;
     let z = scratch_pointer(scratch_base, layout.z_or_activation)?;
     let query = scratch_pointer(scratch_base, layout.query)?;
@@ -2830,42 +3069,139 @@ fn enqueue_attention(
     let beta = scratch_pointer(scratch_base, layout.beta)?;
     let core = scratch_pointer(scratch_base, layout.core)?;
     let gated = scratch_pointer(scratch_base, layout.gated)?;
-    let projected = scratch_pointer(scratch_base, layout.projected)?;
+    let projected = if shared.input_norm.is_some() {
+        scratch_pointer(scratch_base, layout.projected)?
+    } else {
+        output
+    };
     let final_conv_state = scratch_pointer(scratch_base, layout.conv_state)?;
 
-    launch_rms_norm(
-        stream,
-        &functions.rms_norm,
-        input,
-        regions[shared.input_norm].device_ptr(),
-        normalized,
-        launch.tokens,
-        cuda.hidden_size,
-        cuda.epsilon,
-    )?;
-    launch_attention_projection(
-        stream,
-        blas,
-        projection,
-        &shared.qkvzba,
-        &functions.native,
-        #[cfg(feature = "vllm-marlin")]
-        &functions.projection_stitch,
-        normalized,
-        qkvzba,
-        scratch,
-        #[cfg(feature = "vllm-marlin")]
-        marlin_workspace.as_ref(),
-        layout,
-        regions,
-        launch.tokens_i32,
-        checked_i32(shape.qkvzba_features, "attention QKVZBA width")
-            .map_err(CudaDeviceRuntimeError::contract)?,
-        cuda.hidden_size,
-        "attention QKVZBA GEMM",
-        q8act.map(|plan| (plan, ProjectionRole::GatedDeltaInput)),
-        functions.q8act.as_ref(),
-    )?;
+    if let Some(weight) = shared.input_norm {
+        launch_rms_norm(
+            stream,
+            &functions.rms_norm,
+            input,
+            regions[weight].device_ptr(),
+            normalized,
+            launch.tokens,
+            cuda.hidden_size,
+            cuda.epsilon,
+        )?;
+    }
+    let mx = if shape.mxfp8 {
+        Some(functions.mxfp8.as_ref().ok_or_else(|| {
+            CudaDeviceRuntimeError::contract("MXFP8 unavailable for recurrent operation")
+        })?)
+    } else {
+        None
+    };
+    if let Some(mx) = mx {
+        let packed = checked_i32(shape.qkvzba_features, "GDN output stride")
+            .map_err(CudaDeviceRuntimeError::contract)?;
+        let qkvz = checked_i32(shape.qkvz_features, "GDN QKVZ width")
+            .map_err(CudaDeviceRuntimeError::contract)?;
+        let ba_weight = match &shared.qkvzba {
+            SharedProjectionWeight::Bf16 { region } => {
+                let weight = regions[*region].device_ptr();
+                mx.round(
+                    stream,
+                    input,
+                    normalized,
+                    launch.tokens_i32,
+                    cuda.hidden_size,
+                )?;
+                functions.bf16_gemv.project(
+                    stream,
+                    blas,
+                    normalized,
+                    weight,
+                    qkvzba,
+                    launch.tokens_i32,
+                    qkvz,
+                    cuda.hidden_size,
+                    packed,
+                    "MXFP8 GDN QKVZ projection",
+                )?;
+                weight
+                    .checked_add(shape.qkvz_features * shape.hidden_size * 2)
+                    .ok_or_else(|| {
+                        CudaDeviceRuntimeError::contract("GDN BA weight pointer overflow")
+                    })?
+            }
+            SharedProjectionWeight::Mxfp8Qkvzba { values, scales, ba } => {
+                // Normalization scratch is at least K BF16s/token. Until the recurrence starts,
+                // value scratch has 4*V bytes/token; native selection requires V >= K.
+                if shape.value_features < shape.hidden_size {
+                    return Err(CudaDeviceRuntimeError::contract(
+                        "MXFP8 activation scales exceed GDN value scratch",
+                    ));
+                }
+                let activation = [normalized, value];
+                mx.pack(
+                    stream,
+                    input,
+                    activation,
+                    launch.tokens_i32,
+                    cuda.hidden_size,
+                )?;
+                mx.project_packed(
+                    stream,
+                    [regions[*values].device_ptr(), regions[*scales].device_ptr()],
+                    activation,
+                    qkvzba,
+                    [launch.tokens_i32, qkvz, cuda.hidden_size],
+                    packed,
+                )?;
+                regions[*ba].device_ptr()
+            }
+            _ => {
+                return Err(CudaDeviceRuntimeError::contract(
+                    "invalid MXFP8 GDN QKVZBA physical layout",
+                ))
+            }
+        };
+        // B and A have original BF16 coefficients and consume the original input.
+        let ba_output = qkvzba
+            .checked_add(shape.qkvz_features * 2)
+            .ok_or_else(|| CudaDeviceRuntimeError::contract("GDN BA output pointer overflow"))?;
+        super::launch_gemm_dense_16(
+            blas,
+            input,
+            ba_weight,
+            ba_output,
+            launch.tokens_i32,
+            packed - qkvz,
+            cuda.hidden_size,
+            packed,
+            super::cudaDataType_t::CUDA_R_16BF,
+            "BF16 GDN BA projection",
+        )?;
+    } else {
+        launch_attention_projection(
+            stream,
+            blas,
+            projection,
+            &shared.qkvzba,
+            &functions.bf16_gemv,
+            &functions.native,
+            #[cfg(feature = "vllm-marlin")]
+            &functions.projection_stitch,
+            normalized,
+            qkvzba,
+            scratch,
+            #[cfg(feature = "vllm-marlin")]
+            marlin_workspace.as_ref(),
+            layout,
+            regions,
+            launch.tokens_i32,
+            checked_i32(shape.qkvzba_features, "attention QKVZBA width")
+                .map_err(CudaDeviceRuntimeError::contract)?,
+            cuda.hidden_size,
+            "attention QKVZBA GEMM",
+            q8act.map(|plan| (plan, ProjectionRole::GatedDeltaInput)),
+            functions.q8act.as_ref(),
+        )?;
+    }
 
     launch_prepare(AttentionPrepareRequest {
         stream,
@@ -2927,64 +3263,177 @@ fn enqueue_attention(
             conv_state_elements,
         )?;
     }
-    launch_qk_norm(
-        stream,
-        &functions.qk_norm,
-        query,
-        key,
-        launch.tokens,
-        launch.tokens_i32,
-        cuda,
-    )?;
-    launch_delta_with_candidates(
-        stream,
-        functions,
-        query,
-        key,
-        value,
-        g,
-        beta,
-        state_binding,
-        cu_seqlens,
-        core,
-        launch.batch_i32,
-        launch.tokens_i32,
-        cuda,
-        candidate_binding,
-    )?;
-    let projection_input = launch_gated_norm_epilogue(
-        stream,
-        functions,
-        core,
-        z,
-        regions[shared.norm].device_ptr(),
-        gated,
-        launch.tokens,
-        cuda,
-        launch.fused_gated_norm,
-    )?;
-    launch_attention_projection(
-        stream,
-        blas,
-        projection,
-        &shared.output,
-        &functions.native,
-        #[cfg(feature = "vllm-marlin")]
-        &functions.projection_stitch,
-        projection_input,
-        projected,
-        scratch,
-        #[cfg(feature = "vllm-marlin")]
-        marlin_workspace.as_ref(),
-        layout,
-        regions,
-        launch.tokens_i32,
-        cuda.hidden_size,
-        cuda.value_features,
-        "attention output GEMM",
-        q8act.map(|plan| (plan, ProjectionRole::GatedDeltaOutput)),
-        functions.q8act.as_ref(),
-    )?;
+    let normalize_in_pack = launch.normalizes_in_bf16_pack();
+    if !normalize_in_pack {
+        launch_qk_norm(
+            stream,
+            &functions.qk_norm,
+            query,
+            key,
+            launch.tokens,
+            launch.tokens_i32,
+            cuda,
+        )?;
+    }
+    match launch.execution_form {
+        #[cfg(ferrum_native_flashinfer_gdn)]
+        _ if !launch.fused_runs.is_empty() => {
+            // The short recurrence consumes and commits only its own rows.
+            // Finish it before reusing long participant workspaces for BF16 packing.
+            if launch.mixed_chunked {
+                functions
+                    .chunked_scan
+                    .as_ref()
+                    .ok_or_else(|| {
+                        CudaDeviceRuntimeError::contract("mixed GDN short scan is unavailable")
+                    })?
+                    .launch_short(
+                        stream,
+                        [query, key, value, g, beta],
+                        state_binding,
+                        cu_seqlens,
+                        core,
+                        launch.batch_i32,
+                        cuda,
+                    )?;
+            }
+            let fused = functions.bf16_prefill.as_ref().ok_or_else(|| {
+                CudaDeviceRuntimeError::contract("fused GDN prefill is unavailable")
+            })?;
+            let gated_output =
+                launch
+                    .gates_bf16_prefill_output()
+                    .then(|| fused_prefill::GatedOutput {
+                        z,
+                        weight: regions[shared.norm].device_ptr(),
+                        destination: gated,
+                    });
+            for run in &launch.fused_runs {
+                fused.launch(
+                    stream,
+                    *run,
+                    cuda,
+                    [query, key, value, g, beta],
+                    state_binding,
+                    cu_seqlens,
+                    core,
+                    qkvzba,
+                    normalize_in_pack,
+                    gated_output,
+                )?;
+            }
+        }
+        GatedDeltaExecutionForm::ChunkedScan(plan) => {
+            functions
+                .chunked_scan
+                .as_ref()
+                .ok_or_else(|| {
+                    CudaDeviceRuntimeError::contract("chunked GDN functions are unavailable")
+                })?
+                .launch(
+                    stream,
+                    query,
+                    key,
+                    value,
+                    g,
+                    beta,
+                    state_binding,
+                    cu_seqlens,
+                    core,
+                    qkvzba,
+                    shape.qkvzba_features,
+                    launch.batch_i32,
+                    plan.token_count().min(launch.tokens),
+                    launch.mixed_chunked,
+                    cuda,
+                )?;
+        }
+        _ => {
+            launch_delta_with_candidates(
+                stream,
+                functions,
+                query,
+                key,
+                value,
+                g,
+                beta,
+                state_binding,
+                cu_seqlens,
+                core,
+                launch.batch_i32,
+                launch.tokens_i32,
+                cuda,
+                candidate_binding,
+            )?;
+        }
+    }
+    let projection_input = if launch.gates_bf16_prefill_output() {
+        gated
+    } else {
+        launch_gated_norm_epilogue(
+            stream,
+            functions,
+            core,
+            z,
+            regions[shared.norm].device_ptr(),
+            gated,
+            launch.tokens,
+            cuda,
+            launch.fused_gated_norm,
+        )?
+    };
+    if let SharedProjectionWeight::Mxfp8 { values, scales } = shared.output {
+        // The recurrence has consumed QKVZBA and F32 value scratch. Their per-token
+        // reservations provide at least K bytes of coefficients and 4*K scale bytes
+        // (one padded 128-row tile at C1), independently of the request count.
+        mx.ok_or_else(|| {
+            CudaDeviceRuntimeError::contract("MXFP8 GDN requires declared group-32 activations")
+        })?
+        .project(
+            stream,
+            projection_input,
+            [regions[values].device_ptr(), regions[scales].device_ptr()],
+            [qkvzba, value],
+            projected,
+            [launch.tokens_i32, cuda.hidden_size, cuda.value_features],
+        )?;
+    } else {
+        if let Some(mx) = mx {
+            mx.round(
+                stream,
+                projection_input,
+                projection_input,
+                launch.tokens_i32,
+                cuda.value_features,
+            )?;
+        }
+        launch_attention_projection(
+            stream,
+            blas,
+            projection,
+            &shared.output,
+            &functions.bf16_gemv,
+            &functions.native,
+            #[cfg(feature = "vllm-marlin")]
+            &functions.projection_stitch,
+            projection_input,
+            projected,
+            scratch,
+            #[cfg(feature = "vllm-marlin")]
+            marlin_workspace.as_ref(),
+            layout,
+            regions,
+            launch.tokens_i32,
+            cuda.hidden_size,
+            cuda.value_features,
+            "attention output GEMM",
+            q8act.map(|plan| (plan, ProjectionRole::GatedDeltaOutput)),
+            functions.q8act.as_ref(),
+        )?;
+    }
+    if shared.input_norm.is_none() {
+        return Ok(());
+    }
     launch_residual(
         stream,
         &functions.residual_add,
@@ -3004,6 +3453,7 @@ fn launch_attention_projection(
     blas: &CudaBlas,
     projection: AttentionProjection,
     weight: &SharedProjectionWeight,
+    bf16_gemv: &super::bf16_gemv::Bf16Gemv,
     native: &CudaNativeBlockKernels,
     #[cfg(feature = "vllm-marlin")] projection_stitch: &CudaFunction,
     input: u64,
@@ -3111,6 +3561,11 @@ fn launch_attention_projection(
                 .transpose()?
                 .unwrap_or(0),
         ),
+        SharedProjectionWeight::Mxfp8 { .. } | SharedProjectionWeight::Mxfp8Qkvzba { .. } => {
+            Err(CudaDeviceRuntimeError::contract(
+                "MXFP8 GDN requires the group-scaled projection launcher",
+            ))
+        }
         SharedProjectionWeight::F16 { region } => launch_gemm_f16(
             blas,
             input,
@@ -3121,7 +3576,8 @@ fn launch_attention_projection(
             input_features,
             operation,
         ),
-        SharedProjectionWeight::Bf16 { region } => launch_gemm_bf16(
+        SharedProjectionWeight::Bf16 { region } => bf16_gemv.project(
+            stream,
             blas,
             input,
             regions[region].device_ptr(),
@@ -3129,6 +3585,7 @@ fn launch_attention_projection(
             rows,
             output_features,
             input_features,
+            output_features,
             operation,
         ),
         #[cfg(feature = "vllm-marlin")]
@@ -3651,6 +4108,8 @@ fn launch_rms_norm(
     .map_err(|error| CudaDeviceRuntimeError::driver("attention RMSNorm launch", error))
 }
 
+const GDN_QK_NORM_EPSILON: f32 = 1.0e-6;
+
 fn launch_qk_norm(
     stream: &CudaStream,
     function: &CudaFunction,
@@ -3660,7 +4119,6 @@ fn launch_qk_norm(
     tokens_i32: i32,
     shape: CudaAttentionShape,
 ) -> Result<(), CudaDeviceRuntimeError> {
-    let epsilon = 1.0e-6_f32;
     let rows = tokens
         .checked_mul(shape.key_heads as u64)
         .ok_or_else(|| CudaDeviceRuntimeError::contract("attention QK rows overflow"))?;
@@ -3670,7 +4128,7 @@ fn launch_qk_norm(
     builder.arg(&tokens_i32);
     builder.arg(&shape.key_heads);
     builder.arg(&shape.key_head_dim);
-    builder.arg(&epsilon);
+    builder.arg(&GDN_QK_NORM_EPSILON);
     unsafe {
         builder.launch(LaunchConfig {
             grid_dim: (checked_u32(rows, "attention QK rows")?, 1, 1),
@@ -3742,7 +4200,15 @@ fn launch_delta_with_candidates(
             "attention delta batch is not positive",
         ));
     }
-    let function = if candidate_binding.is_some() {
+    let decode128 = functions.delta_decode128.as_ref().filter(|_| {
+        shape.tiled_delta
+            && candidate_binding.is_none()
+            && tokens == batch
+            && (4..=32).contains(&batch)
+    });
+    let function = if let Some(decode) = decode128 {
+        decode
+    } else if candidate_binding.is_some() {
         let candidates = functions.candidates.as_ref().ok_or_else(|| {
             CudaDeviceRuntimeError::contract("candidate delta kernels are unavailable")
         })?;
@@ -3789,35 +4255,36 @@ fn launch_delta_with_candidates(
     for dimension in &dimensions {
         builder.arg(dimension);
     }
-    let grid_dim = if shape.tiled_delta {
+    let interleaved =
+        i32::from(shape.value_head_mapping == GatedDeltaValueHeadMapping::InterleavedByKeyHead);
+    let (grid_dim, threads) = if decode128.is_some() {
+        builder.arg(&shape.scale).arg(&interleaved);
+        ((16, shape.value_heads as u32, batch as u32), 128)
+    } else if shape.tiled_delta {
         builder.arg(&shape.scale);
         (
-            (shape.value_head_dim as u32).div_ceil(16),
-            shape.value_heads as u32,
-            batch as u32,
+            (
+                (shape.value_head_dim as u32).div_ceil(16),
+                shape.value_heads as u32,
+                batch as u32,
+            ),
+            256,
         )
     } else {
         builder.arg(&use_qk_l2norm);
         builder.arg(&shape.scale);
-        (shape.value_heads as u32, batch as u32, 1)
+        (
+            (shape.value_heads as u32, batch as u32, 1),
+            shape.value_head_dim.min(256) as u32,
+        )
     };
-    let interleaved =
-        i32::from(shape.value_head_mapping == GatedDeltaValueHeadMapping::InterleavedByKeyHead);
     if let Some(ref pointer) = candidate_binding {
         builder.arg(pointer).arg(&interleaved);
     }
     unsafe {
         builder.launch(LaunchConfig {
             grid_dim,
-            block_dim: (
-                if shape.tiled_delta {
-                    256
-                } else {
-                    shape.value_head_dim.min(256) as u32
-                },
-                1,
-                1,
-            ),
+            block_dim: (threads, 1, 1),
             shared_mem_bytes: 0,
         })
     }
@@ -3975,33 +4442,53 @@ fn validate_signature(
     let [tokens, hidden_width] = hidden.tensor().dimensions() else {
         return Err("recurrent attention hidden input is not two-dimensional".to_owned());
     };
+    let ports = precision.inputs();
+    if let Some(ordinal) = ports.input_norm {
+        let norm = value(ordinal)?;
+        if norm.tensor().dimensions() != [shape.hidden_size]
+            || !contiguous(norm, precision.activation())
+        {
+            return Err("recurrent attention input norm shape or dtype differs".to_owned());
+        }
+    }
     let expected = [
-        (value(1)?, vec![shape.hidden_size], precision.activation()),
         (
-            value(2)?,
+            value(ports.qkvzba)?,
             vec![shape.qkvzba_features, shape.hidden_size],
             precision.activation(),
         ),
         (
-            value(3)?,
+            value(ports.conv)?,
             vec![shape.qkv_features, shape.conv_kernel],
             precision.activation(),
         ),
-        (value(4)?, vec![shape.value_heads], ElementType::F32),
-        (value(5)?, vec![shape.value_heads], ElementType::F32),
-        (value(6)?, vec![shape.value_head_dim], ElementType::F32),
         (
-            value(7)?,
+            value(ports.a_log)?,
+            vec![shape.value_heads],
+            ElementType::F32,
+        ),
+        (
+            value(ports.dt_bias)?,
+            vec![shape.value_heads],
+            ElementType::F32,
+        ),
+        (
+            value(ports.norm)?,
+            vec![shape.value_head_dim],
+            ElementType::F32,
+        ),
+        (
+            value(ports.output)?,
             vec![shape.hidden_size, shape.value_features],
             precision.activation(),
         ),
         (
-            value(8)?,
+            value(ports.conv_state)?,
             vec![shape.qkv_features, shape.conv_state_width],
             precision.activation(),
         ),
         (
-            value(9)?,
+            value(ports.delta_state)?,
             vec![shape.value_heads, shape.value_head_dim, shape.key_head_dim],
             ElementType::F32,
         ),
@@ -4421,11 +4908,33 @@ fn push_shared_marlin_fp8_projection(
     })
 }
 
+fn validate_projection_weights(
+    support: ProjectionWeightSupport,
+    values: &[ResolvedValueBinding],
+    ports: [u32; 2],
+    allow: bool,
+) -> Result<(), String> {
+    if allow && support == ProjectionWeightSupport::DenseBf16 {
+        if mxfp8_qkvzba::components(binding(values, ResolvedValueRole::Input, ports[0])?)?.is_none()
+        {
+            support.validate_values(values, &ports[..1])?;
+        }
+        if super::mxfp8_weights::components(binding(values, ResolvedValueRole::Input, ports[1])?)?
+            .is_none()
+        {
+            support.validate_values(values, &ports[1..])?;
+        }
+        return Ok(());
+    }
+    support.validate_values(values, &ports)
+}
+
 fn push_shared_projection_weight(
     regions: &mut Vec<CudaBufferRegion>,
     invocation: &BatchedOperationInvocation<'_, CudaDeviceBuffer>,
     ordinal: u32,
     logical_dimensions: &[u64],
+    qkvz: Option<u64>,
     activation: ElementType,
 ) -> Result<SharedProjectionWeight, String> {
     let [expected_output_features, expected_input_features] = logical_dimensions else {
@@ -4434,6 +4943,27 @@ fn push_shared_projection_weight(
         ));
     };
     if activation == ElementType::Bf16 {
+        if let Some(q) = qkvz {
+            if let Some(parts) = mxfp8_qkvzba::shared(invocation, ordinal, q, logical_dimensions)? {
+                let values = regions.len();
+                regions.extend(parts);
+                return Ok(SharedProjectionWeight::Mxfp8Qkvzba {
+                    values,
+                    scales: values + 1,
+                    ba: values + 2,
+                });
+            }
+        }
+        if let Some(pair) =
+            super::mxfp8_weights::shared_regions(invocation, ordinal, logical_dimensions)?
+        {
+            let values = regions.len();
+            regions.extend(pair);
+            return Ok(SharedProjectionWeight::Mxfp8 {
+                values,
+                scales: values + 1,
+            });
+        }
         return Ok(SharedProjectionWeight::Bf16 {
             region: push_shared_weight(regions, invocation, ordinal, ElementType::Bf16)?,
         });
@@ -4800,6 +5330,7 @@ mod tests {
 
     pub(super) fn test_shape() -> AttentionShape {
         AttentionShape {
+            mxfp8: false,
             hidden_size: 16,
             key_heads: 2,
             value_heads: 8,
@@ -5036,7 +5567,7 @@ mod tests {
         };
         assert_eq!(qkvzba.dispatch_count(3).unwrap(), 8);
         assert_eq!(
-            attention_dispatches_per_launch(&qkvzba, &output, 3, false).unwrap(),
+            attention_dispatches_per_launch(&qkvzba, &output, 3, false, true).unwrap(),
             17
         );
         assert_eq!(qkvzba.marlin_workspace_zero_count().unwrap(), 2);

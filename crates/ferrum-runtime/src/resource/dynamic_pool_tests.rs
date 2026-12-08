@@ -1492,22 +1492,34 @@ fn idle_reusable_step_slot_harness_with_pin() -> (
     Arc<ExecutionLane<TestRuntime>>,
     Vec<LogicalBackingSliceAuthority>,
 ) {
+    let (harness, lane, mut pins) = idle_reusable_step_slots_with_pins(1);
+    (harness, lane, pins.pop().unwrap())
+}
+
+fn idle_reusable_step_slots_with_pins(
+    count: u64,
+) -> (
+    Harness,
+    Arc<ExecutionLane<TestRuntime>>,
+    Vec<Vec<LogicalBackingSliceAuthority>>,
+) {
+    let capacity = 256 * count;
     let catalog = pool_catalog(
         linear_profile(),
         AllocationLifetime::Step,
         'a',
         1,
-        256,
+        capacity,
         TestDemand::Tokens,
     );
     let (memory_plan, bucket) = reusable_step_memory_plan(catalog.pool_id.clone());
-    let runtime = new_runtime(&catalog, 256);
-    let harness = harness_with_reusable(runtime, catalog, 256, memory_plan);
+    let runtime = new_runtime(&catalog, capacity);
+    let harness = harness_with_reusable(runtime, catalog, capacity, memory_plan);
     let lane = harness.root.create_execution_lane().unwrap();
     harness
         .root
         .maintenance_controller
-        .grow_pool(&harness.pool_ids[0], 256)
+        .grow_pool(&harness.pool_ids[0], capacity)
         .unwrap();
     let binding = harness.root.trusted_runtime_binding().unwrap();
     let (_, requests) = binding
@@ -1521,23 +1533,32 @@ fn idle_reusable_step_slot_harness_with_pin() -> (
             AdmissionPressureAction::WaitForRelease,
         )
         .unwrap();
-    let LaneBackingPrepareDecision::Prepared(prepared) = harness
-        .root
-        .dynamic_pools
-        .prepare_lane_stable_claim(&lane, &requests)
-        .unwrap()
-    else {
-        panic!("resident reusable capacity bucket must prepare")
-    };
-    let (slices, slot) = prepared.commit().into_parts();
-    drop(slot);
+    let mut pins = Vec::new();
+    let mut leases = Vec::new();
+    for _ in 0..count {
+        let LaneBackingPrepareDecision::Prepared(prepared) = harness
+            .root
+            .dynamic_pools
+            .prepare_lane_stable_claim(&lane, &requests)
+            .unwrap()
+        else {
+            panic!("resident reusable capacity bucket must prepare")
+        };
+        let (slices, lease) = prepared.commit().into_parts();
+        pins.push(slices);
+        leases.push(lease);
+    }
+    // Make the first slot the oldest idle candidate.
+    for lease in leases {
+        drop(lease);
+    }
     drop(binding);
 
     let status = harness.root.maintenance_controller.status().unwrap();
     let occupancy = status.pools()[0].live_occupancy();
-    assert_eq!(occupancy.lane_stable().total().claim_count(), 1);
-    assert_eq!(occupancy.lane_stable().total().physical_bytes(), 256);
-    (harness, lane, slices)
+    assert_eq!(occupancy.lane_stable().total().claim_count(), count);
+    assert_eq!(occupancy.lane_stable().total().physical_bytes(), capacity);
+    (harness, lane, pins)
 }
 
 #[test]

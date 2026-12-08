@@ -98,6 +98,7 @@ fn chat_template_goldens_match_transformers() {
         let options = ChatTemplateOptions {
             enable_thinking: meta.render_kwargs.enable_thinking,
             reasoning_effort: None,
+            preserve_thinking: None,
             now_override: meta.now.as_deref().map(|s| {
                 chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
                     .unwrap_or_else(|e| panic!("{}: bad meta.json now {s:?}: {e}", meta.model_id))
@@ -122,6 +123,7 @@ fn chat_template_goldens_match_transformers() {
                     .enable_thinking
                     .or(options.enable_thinking),
                 reasoning_effort: options.reasoning_effort,
+                preserve_thinking: options.preserve_thinking,
                 now_override: options.now_override,
                 ..Default::default()
             };

@@ -1,10 +1,109 @@
 use super::super::{
-    classify_device_error, BufferUsage, DeviceRuntime, ExecutionIdentityEnvelope,
+    classify_device_error, BufferUsage, CopyRegion, DeviceRuntime, ExecutionIdentityEnvelope,
     HostTransferLayout, LogicalBackingBufferView,
 };
 use super::dispatch_contract::SubmissionWaveDispatchError;
 use super::foundation::invalid_operation;
 use super::storage_profile::ElementType;
+
+/// Small uploads take fewer commands as one host copy. Only consider a
+/// large, consecutive group whose *complete* row bytes agree.
+pub(super) fn bulk_repeated_rows<T>(
+    rows: &[T],
+    bytes: impl Fn(&T) -> &[u8],
+) -> Option<std::ops::Range<usize>> {
+    const MIN_ROWS: usize = 8;
+    if rows.len() < MIN_ROWS {
+        return None;
+    }
+    let mut start = 0;
+    for run in rows.chunk_by(|a, b| bytes(a) == bytes(b)) {
+        let end = start + run.len();
+        if run.len() >= MIN_ROWS && bytes(&run[0]).len() >= 64 * 1024 {
+            return Some(start..end);
+        }
+        start = end;
+    }
+    None
+}
+
+/// The caller has validated every row's source, translated destination and
+/// byte equality. Seed the first row and double the initialized prefix using
+/// disjoint device copies on the same stream, all within this wave.
+pub(super) fn encode_repeated_byte_rows<R: DeviceRuntime>(
+    runtime: &R,
+    identity: &ExecutionIdentityEnvelope,
+    backing: &LogicalBackingBufferView<'_, R::Buffer>,
+    destination: std::ops::Range<u64>,
+    row: &[u8],
+    mut push: impl FnMut(R::Command),
+) -> Result<bool, SubmissionWaveDispatchError<R>> {
+    let contract = |reason| SubmissionWaveDispatchError::Contract(invalid_operation(reason));
+    let row_bytes = row.len() as u64;
+    let total = destination
+        .end
+        .checked_sub(destination.start)
+        .ok_or_else(|| contract("repeated upload range is reversed"))?;
+    if row_bytes == 0
+        || total <= row_bytes
+        || total % row_bytes != 0
+        || destination.end > backing.size_bytes()
+        || backing.element_type() != ElementType::U8
+    {
+        return Err(contract("repeated upload differs from its validated rows"));
+    }
+    let mut logical_start = 0_u64;
+    for segment in backing.segment_bindings() {
+        let logical_end = logical_start
+            .checked_add(segment.segment().length_bytes())
+            .ok_or_else(|| contract("repeated upload backing length overflows"))?;
+        if logical_start <= destination.start && destination.end <= logical_end {
+            let buffer = segment.buffer();
+            let base = segment
+                .segment()
+                .offset_bytes()
+                .checked_add(destination.start - logical_start)
+                .ok_or_else(|| contract("repeated upload physical offset overflows"))?;
+            let descriptor = runtime.buffer_descriptor(buffer);
+            if &descriptor != segment.descriptor()
+                || base
+                    .checked_add(total)
+                    .is_none_or(|end| end > descriptor.size_bytes)
+            {
+                return Err(contract("repeated upload backing descriptor drifted"));
+            }
+            let device_error = |error: R::Error| {
+                classify_device_error(runtime, identity.clone(), &error)
+                    .map(SubmissionWaveDispatchError::InputUpload)
+                    .unwrap_or_else(SubmissionWaveDispatchError::Contract)
+            };
+            let layout = HostTransferLayout::new(ElementType::U8, row_bytes)
+                .map_err(SubmissionWaveDispatchError::Contract)?;
+            push(
+                runtime
+                    .encode_upload(row, layout, buffer, base)
+                    .map_err(device_error)?,
+            );
+            let mut initialized = row_bytes;
+            while initialized < total {
+                let length = initialized.min(total - initialized);
+                let region = CopyRegion::new(base, base + initialized, length)
+                    .map_err(SubmissionWaveDispatchError::Contract)?;
+                push(
+                    runtime
+                        .encode_copy(buffer, buffer, region)
+                        .map_err(device_error)?,
+                );
+                initialized += length;
+            }
+            return Ok(true);
+        }
+        logical_start = logical_end;
+    }
+    // An aggregate spanning multiple physical segments takes the normal
+    // segmented upload route before any command has been encoded here.
+    Ok(false)
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_submission_wave_backing_upload<R>(

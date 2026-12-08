@@ -544,12 +544,7 @@ where
         &self,
         resource_id: &ResourceId,
     ) -> Result<LogicalBackingBufferView<'_, R::Buffer>, VNextError> {
-        if let Some(authority) = self
-            .claimed_backing
-            .backing_slices()
-            .iter()
-            .find(|authority| authority.resource_id() == resource_id)
-        {
+        if let Some(authority) = self.claimed_backing.backing_slice(resource_id) {
             return self.participants[0]
                 .session
                 .resources()
@@ -563,16 +558,13 @@ where
         )))
     }
 
-    pub(crate) fn revalidate_backing_view(
+    pub(crate) fn wave_shared_backing_view(
         &self,
         resource_id: &ResourceId,
-        retained: &LogicalBackingBufferView<'_, R::Buffer>,
-    ) -> Result<(), VNextError> {
+    ) -> Result<super::WaveSharedBacking<'_, R>, VNextError> {
         let authority = self
             .claimed_backing
-            .backing_slices()
-            .iter()
-            .find(|authority| authority.resource_id() == resource_id)
+            .backing_slice(resource_id)
             .ok_or_else(|| invalid_resource("retained resource is not step-shared backing"))?;
         self.participants[0]
             .session
@@ -580,7 +572,7 @@ where
             .request
             .plan
             .dynamic_pools()
-            .revalidate_view(authority, retained)
+            .wave_shared_view(authority)
     }
 
     pub(crate) fn dynamic_descriptor(
@@ -1921,16 +1913,13 @@ impl<'w, R: DeviceRuntime> SegmentBackingContext<'w, R> {
             AllocationLifetime::Step => self
                 .wave
                 .step
-                .backing_slices()
-                .iter()
-                .find(|authority| authority.resource_id() == resource)
+                .claimed_backing
+                .backing_slice(resource)
                 .map(std::slice::from_ref),
             AllocationLifetime::Invocation => self
                 .wave
                 .claimed_backing
-                .backing_slices()
-                .iter()
-                .find(|authority| authority.resource_id() == resource)
+                .backing_slice(resource)
                 .map(std::slice::from_ref),
             AllocationLifetime::Plan => None,
         };
@@ -2249,15 +2238,12 @@ where
                 }
                 AllocationLifetime::Step => self
                     .step
-                    .backing_slices()
-                    .iter()
-                    .find(|authority| authority.resource_id() == resource_id)
+                    .claimed_backing
+                    .backing_slice(resource_id)
                     .map(std::slice::from_ref),
                 AllocationLifetime::Invocation => self
                     .claimed_backing
-                    .backing_slices()
-                    .iter()
-                    .find(|authority| authority.resource_id() == resource_id)
+                    .backing_slice(resource_id)
                     .map(std::slice::from_ref),
                 AllocationLifetime::Plan => None,
             }
@@ -2280,12 +2266,7 @@ where
             .nodes
             .get(node_index)
             .ok_or_else(|| invalid_resource("submission wave node index is out of bounds"))?;
-        if let Some(authority) = self
-            .claimed_backing
-            .backing_slices()
-            .iter()
-            .find(|authority| authority.resource_id() == resource_id)
-        {
+        if let Some(authority) = self.claimed_backing.backing_slice(resource_id) {
             return node.participant_authority.participants[0]
                 .request
                 .plan
@@ -2295,29 +2276,23 @@ where
         self.step.backing_view(resource_id)
     }
 
-    pub(crate) fn revalidate_backing_view(
+    pub(crate) fn wave_shared_backing_view(
         &self,
         node_index: usize,
         resource_id: &ResourceId,
-        retained: &LogicalBackingBufferView<'_, R::Buffer>,
-    ) -> Result<(), VNextError> {
+    ) -> Result<super::WaveSharedBacking<'_, R>, VNextError> {
         let node = self
             .nodes
             .get(node_index)
             .ok_or_else(|| invalid_resource("submission wave node index is out of bounds"))?;
-        if let Some(authority) = self
-            .claimed_backing
-            .backing_slices()
-            .iter()
-            .find(|authority| authority.resource_id() == resource_id)
-        {
+        if let Some(authority) = self.claimed_backing.backing_slice(resource_id) {
             return node.participant_authority.participants[0]
                 .request
                 .plan
                 .dynamic_pools()
-                .revalidate_view(authority, retained);
+                .wave_shared_view(authority);
         }
-        self.step.revalidate_backing_view(resource_id, retained)
+        self.step.wave_shared_backing_view(resource_id)
     }
 
     pub(crate) fn begin_dispatch(&mut self) -> Result<(), VNextError> {
@@ -2828,12 +2803,7 @@ where
         &self,
         resource_id: &ResourceId,
     ) -> Result<LogicalBackingBufferView<'_, R::Buffer>, VNextError> {
-        if let Some(authority) = self
-            .claimed_backing
-            .backing_slices()
-            .iter()
-            .find(|authority| authority.resource_id() == resource_id)
-        {
+        if let Some(authority) = self.claimed_backing.backing_slice(resource_id) {
             return self.step.participants[0]
                 .session
                 .resources()

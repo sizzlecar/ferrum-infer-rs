@@ -27,6 +27,7 @@ __device__ __forceinline__ CausalScalar causal_round(float value) { return __flo
 }
 
 namespace ferrum_causal_bf16 {
+#define FERRUM_QSA_INDEXED_BF16
 #define grouped_kv_tile grouped_kv_tile_bf16
 using CausalScalar = __nv_bfloat16;
 __device__ __forceinline__ float causal_float(CausalScalar value) { return __bfloat162float(value); }
@@ -50,5 +51,6 @@ __device__ __forceinline__ CausalScalar causal_round(float value) { return __flo
 #undef vnext_causal_prepare_int8_kv
 #undef vnext_causal_attention_int8_kv
 #undef vnext_causal_attention_grouped_f16
+#undef FERRUM_QSA_INDEXED_BF16
 #undef grouped_kv_tile
 }

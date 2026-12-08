@@ -139,7 +139,7 @@ pub struct ServeCommand {
     #[arg(long, value_name = "N")]
     pub max_num_batched_tokens: Option<usize>,
 
-    /// Native plan-runtime prefill/decode execution: split (default) or mixed.
+    /// Native plan-runtime prefill/decode execution policy (default: split).
     /// Applies only to native plan runtimes; legacy execution follows its existing policy.
     #[arg(long, value_enum)]
     pub prefill_decode_execution: Option<crate::commands::PrefillDecodeExecutionArg>,
@@ -182,7 +182,7 @@ pub struct ServeCommand {
     #[arg(long, value_enum)]
     pub sequence_backing_growth: Option<crate::commands::SequenceBackingGrowthArg>,
     /// Prepare physical pools before readiness if the compiled workload fits:
-    /// on-demand (default) or within-budget. Admission limits remain unchanged.
+    /// auto (default), on-demand or within-budget. Admission limits remain unchanged.
     #[arg(long, value_parser = ferrum_types::RuntimePoolPreparation::parse_runtime_value)]
     pub runtime_pool_preparation: Option<ferrum_types::RuntimePoolPreparation>,
     /// Q4_K MMVQ weight decode (default: baseline). Shared M8 requires a CUDA plan runtime.
@@ -254,9 +254,8 @@ pub struct ServeCommand {
     #[arg(long, value_name = "N")]
     pub session_cache_max_tokens: Option<usize>,
 
-    /// KV cache storage: `fp16` (default) or `int8` on supported model/backend
-    /// combinations. INT8 uses separate per-token/head K/V scales; unsupported
-    /// combinations fail during planning. Also configurable as runtime.kv_dtype.
+    /// KV cache storage (fp16, bf16, or int8). The registered numerical profile
+    /// supplies the default. Also configurable as runtime.kv_dtype.
     #[arg(long, value_name = "DTYPE")]
     pub kv_dtype: Option<String>,
 
@@ -790,22 +789,30 @@ async fn run_serve_lifecycle(
     non_env_runtime_entries.extend(config_runtime_entries);
     let mut non_env_runtime_entries =
         RuntimeConfigSnapshot::from_entries(non_env_runtime_entries).entries;
-    let kv_runtime_snapshot = merge_runtime_config_sources(
+    let mut model_cli_entries = Vec::new();
+    push_cli_runtime_usize(
+        &mut model_cli_entries,
+        "FERRUM_MAX_MODEL_LEN",
+        max_model_len,
+    );
+    let model_runtime_snapshot = merge_runtime_config_sources(
         non_env_runtime_entries.clone(),
         user_environment.clone(),
-        Vec::new(),
+        model_cli_entries,
     );
+    product_engine_config
+        .apply_model_context_limit(&model_runtime_snapshot)
+        .map_err(FerrumError::config)?;
     let effective_kv_dtype = resolve_effective_kv_dtype(
         kv_dtype.as_deref(),
-        runtime_snapshot_value(&kv_runtime_snapshot, "FERRUM_KV_DTYPE"),
+        runtime_snapshot_value(&model_runtime_snapshot, "FERRUM_KV_DTYPE"),
         config.runtime.kv_dtype.as_deref(),
     );
-    super::run::apply_kv_dtype_override(&mut product_engine_config, effective_kv_dtype)?;
     let model_sources = product_input.model_sources;
     let defined_model = crate::source_resolver::define_registered_product_model(
         model_sources.as_ref(),
-        &product_engine_config.numerical_execution,
-        product_engine_config.kv_cache.dtype,
+        &mut product_engine_config,
+        effective_kv_dtype,
     )?;
     let vnext_plan_owns_context_capacity = defined_model.is_some();
     let model_chat_template = match defined_model.as_deref() {
@@ -1082,6 +1089,7 @@ async fn run_serve_lifecycle(
         user_environment,
         startup_cli_runtime_entries,
     );
+    crate::source_resolver::record_family_kv_default(&mut runtime_config, &product_engine_config);
     if execution_planning_model == ferrum_types::ExecutionPlanningModel::ExecutorManaged {
         let entries = crate::gpu_mem_autosize::auto_size_runtime_entries(
             &source.local_path,
@@ -1098,6 +1106,7 @@ async fn run_serve_lifecycle(
         execution_planning_model,
         gpu_memory_utilization,
         &runtime_config,
+        defined_model.as_deref(),
     )?;
     let hardware = crate::startup::hardware_for_request(&device, startup_memory_request.as_ref());
     let typed_model_capabilities = defined_model
@@ -1201,7 +1210,6 @@ async fn run_serve_lifecycle(
             &startup_auto_config.runtime_config,
             &mut engine_config.backend.backend_options,
         )?;
-        super::run::apply_kv_dtype_override(&mut engine_config, effective_kv_dtype)?;
         let journals = crate::observability_product::ProductJournalSession::prepare(
             &product_observability,
             &engine_config,

@@ -78,6 +78,45 @@ fn released_vision_wire_preserves_real_4b_shapes_and_bf16_profile() {
 }
 
 #[test]
+fn qwen4_publishes_only_the_main_merger_at_the_decoder_width() {
+    let mut raw = json!({
+        "architectures": ["Qwen4MoeForConditionalGeneration"], "model_type": "qwen4_moe",
+        "text_config": { "hidden_size": 2048 },
+        "vision_config": {
+            "model_type": "qwen4_moe_vision", "hidden_act": "gelu_pytorch_tanh",
+            "depth": 27, "hidden_size": 1152, "intermediate_size": 4304, "num_heads": 16,
+            "num_position_embeddings": 2304, "out_hidden_size": 2048,
+            "deepstack_visual_indexes": [], "in_channels": 3, "patch_size": 16,
+            "temporal_patch_size": 2, "spatial_merge_size": 2
+        }
+    });
+    let config = Qwen3VLVisionConfig::from_hf_json(
+        &serde_json::to_vec(&raw).unwrap(),
+        vec![Qwen3VLVisionGrid::new(1, 16, 16).unwrap()],
+    )
+    .unwrap();
+    let family = Qwen3VLVisionFamily::new().unwrap();
+    let profile = family.numerical_profiles(&config).unwrap();
+    let program = family
+        .semantic_program(&config, &profile.profiles()[0])
+        .unwrap();
+    assert_eq!(
+        program
+            .outputs()
+            .iter()
+            .map(|id| id.as_str())
+            .collect::<Vec<_>>(),
+        [Qwen3VLVisionFamily::OUTPUT_ID]
+    );
+    assert_eq!(config.merged_rows().unwrap(), 64);
+    raw["text_config"]["hidden_size"] = json!(4096);
+    assert!(Qwen3VLVisionArchitecture::from_hf_encoder_value(&raw).is_err());
+    raw["text_config"]["hidden_size"] = json!(2048);
+    raw["vision_config"]["deepstack_visual_indexes"] = json!([5, 11, 17]);
+    assert!(Qwen3VLVisionArchitecture::from_hf_encoder_value(&raw).is_err());
+}
+
+#[test]
 fn legacy_implicit_and_current_explicit_axial_declarations_normalize_identically() {
     let current = released();
     let expected = Qwen3VLVisionArchitecture::from_hf_value(&current).unwrap();

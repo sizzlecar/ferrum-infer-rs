@@ -1,6 +1,12 @@
 //! Request and response types for inference
 
 mod native_projection;
+mod prompt_media;
+pub use prompt_media::{PromptMedia, PromptMediaKind};
+mod qwen4_channels;
+pub use qwen4_channels::{
+    qwen4_reasoning_efforts, Qwen4OutputChannels, QWEN4_CHANNELS_KEY, QWEN4_NATIVE_TEMPLATE,
+};
 mod xml_parameter_schema;
 mod xml_tool_calls;
 
@@ -18,6 +24,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const PROMPT_TOKENS_METADATA_KEY: &str = "ferrum_prompt_tokens";
+/// Native chat encoders keep tokenization boundaries even when adjacent
+/// segments have the same policy. Offsets index the UTF-8 rendered prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTokenSegment {
+    pub end: usize,
+    pub allow_special: bool,
+}
+
+pub const PROMPT_SEGMENTS_METADATA_KEY: &str = "ferrum_prompt_token_segments";
 pub const DEFAULT_MAX_TOKENS_METADATA_KEY: &str = "ferrum_default_max_tokens";
 /// Actual rendered generation-suffix state, supplied by the prompt renderer.
 pub const PROMPT_OPENED_REASONING_METADATA_KEY: &str = "ferrum_prompt_opened_reasoning";
@@ -156,6 +171,9 @@ pub struct InferenceRequest {
     pub id: RequestId,
     /// Input prompt text
     pub prompt: String,
+    /// Media payloads in the same order as their model-generated prompt placeholders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_media: Vec<PromptMedia>,
     /// Model to use for inference
     pub model_id: ModelId,
     /// Sampling parameters
@@ -1049,6 +1067,7 @@ impl InferenceRequest {
             session_id: None,
             created_at: Utc::now(),
             ingress: None,
+            prompt_media: Vec::new(),
             api_request: None,
             evidence_request: InferenceEvidenceRequest::default(),
             metadata: HashMap::new(),

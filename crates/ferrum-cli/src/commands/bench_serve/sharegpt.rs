@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 mod cache;
 mod export;
+mod prompt_manifest;
 
 #[derive(Args, Clone, Debug)]
 pub struct ShareGptArgs {
@@ -50,6 +51,15 @@ pub struct ShareGptArgs {
     /// and selection settings. Omitted by default; does not change warmup.
     #[arg(long)]
     pub sharegpt_prepared_cache_dir: Option<PathBuf>,
+    /// Verify frozen native prompt-ID records in dispatch order. Supply one
+    /// JSON file per repeat. Require server usage.prompt_tokens to equal the
+    /// wrapped ID count for every warmup and measured chat request.
+    #[arg(
+        long = "sharegpt-prompt-manifest",
+        value_name = "JSON",
+        conflicts_with = "export_sharegpt_pool"
+    )]
+    pub sharegpt_prompt_manifests: Vec<PathBuf>,
     /// Export a new fixed ShareGPT pool and provenance receipt, then return
     /// before creating an HTTP client. The directory must not already exist.
     #[arg(
@@ -76,6 +86,7 @@ impl Default for ShareGptArgs {
             sharegpt_fixed_output_tokens: None,
             sharegpt_selection_pool_size: None,
             sharegpt_prepared_cache_dir: None,
+            sharegpt_prompt_manifests: Vec::new(),
             export_sharegpt_pool: None,
             sharegpt_source_sha256: None,
         }
@@ -111,6 +122,14 @@ impl ShareGptArgs {
 
 pub(super) fn validate(cmd: &BenchServeCommand) -> Result<()> {
     export::validate(cmd)?;
+    if !cmd.sharegpt.sharegpt_prompt_manifests.is_empty()
+        && (cmd.dataset != "sharegpt"
+            || cmd.sharegpt.sharegpt_prompt_manifests.len() != cmd.n_repeats as usize)
+    {
+        return Err(FerrumError::config(
+            "--sharegpt-prompt-manifest requires --dataset sharegpt and one manifest per repeat",
+        ));
+    }
     if cmd.dataset != "sharegpt" {
         if cmd.sharegpt.sharegpt_selection_pool_size.is_some() {
             return Err(FerrumError::model(
@@ -192,10 +211,13 @@ pub(super) fn prepare(cmd: &BenchServeCommand) -> Result<Option<Vec<PreparedRepe
             let (prompts, evidence) = load(cmd, &tokenizer, repeat, count)?;
             Ok(PreparedRepeat { prompts, evidence })
         };
-        let entry = match &cache {
+        let mut entry = match &cache {
             Some(cache) => cache.get_or_prepare(repeat, prepare_repeat)?,
             None => prepare_repeat()?,
         };
+        if let Some(path) = cmd.sharegpt.sharegpt_prompt_manifests.get(repeat as usize) {
+            prompt_manifest::verify(path, &mut entry)?;
+        }
         append_evidence(&mut identity, entry.evidence.clone())?;
         prepared.push(entry);
     }
@@ -295,6 +317,7 @@ pub(super) fn load(
             repeat_index: repeat,
             rng_seed: repeat_seed(seed, repeat),
             selection_sha256,
+            prompt_manifest_sha256: None,
             samples,
         }],
     };
@@ -391,6 +414,7 @@ impl Selector<'_> {
                 };
                 let candidate = (
                     PromptCase {
+                        expected_prompt_tokens: None,
                         text: prompt.to_owned(),
                         input_tokens: input,
                         sha256: prompt_sha256,

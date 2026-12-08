@@ -31,11 +31,11 @@ fn gated_norm_fusion_scope_and_physical_work_follow_each_participant_span() {
     let weight = SharedProjectionWeight::F16 { region: 0 };
     // Includes the two original dense projections and all recurrent work.
     assert_eq!(
-        attention_dispatches_per_launch(&weight, &weight, 4, true).unwrap(),
+        attention_dispatches_per_launch(&weight, &weight, 4, true, true).unwrap(),
         9
     );
     assert_eq!(
-        attention_dispatches_per_launch(&weight, &weight, 66, false).unwrap(),
+        attention_dispatches_per_launch(&weight, &weight, 66, false, true).unwrap(),
         10
     );
 }
