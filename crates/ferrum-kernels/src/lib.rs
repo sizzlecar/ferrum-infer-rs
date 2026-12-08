@@ -54,6 +54,7 @@ pub mod native_ops;
 #[cfg(any(feature = "cuda", test))]
 mod retained_plan_cache;
 #[cfg(any(feature = "cuda", test))]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod routed_nvfp4_materializer;
 
 pub mod linear;
