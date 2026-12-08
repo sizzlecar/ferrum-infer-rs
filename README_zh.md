@@ -90,9 +90,11 @@ ferrum serve "$model" --backend cuda --served-model-name Qwen/Qwen4-35B-A3B \
   --runtime-memory-budget-bytes 34359738368 --no-enable-prefix-caching --port 8000
 ```
 
-构建时加入 GB10 的可选 GDN 预填充算子包后，以上两条命令均可指定 `--numerical-profile qwen4.modelopt-nvfp4.bf16.gdn-prefill-bf16`。这一配置对长提示的 GDN 扫描使用 BF16，递推状态使用 FP32。下列成绩使用默认数值配置。[可选 GDN 算子包的构建方法](crates/ferrum-kernels/native/flashinfer-gdn-prefill/README.md)
+构建时加入 GB10 的可选 GDN 预填充算子包后，以上两条命令均可指定 `--numerical-profile qwen4.modelopt-nvfp4.bf16.gdn-prefill-bf16`。这一配置对长提示的 GDN 扫描使用 BF16，递推状态使用 FP32。[可选 GDN 算子包的构建方法](crates/ferrum-kernels/native/flashinfer-gdn-prefill/README.md)
 
-Spark 上的 C32 ShareGPT 两轮对照中，Ferrum 构建 `d5931a21c` 的有效请求为 128/128，vLLM 为 118/128。Ferrum 两轮有效输出吞吐为 272.6、298.3 tok/s，vLLM 为 258.8、284.7 tok/s。Ferrum 每输出 token 的 P95 耗时为 111.0、103.8 毫秒，vLLM 为 98.1、96.4 毫秒。流式间隔和端到端延迟也仍高于验收门槛。[Spark 实测与测量口径](docs/goal-qwen4-35b-a3b-spark.zh.md)
+最终 Spark 构建 `ef4e86b41` 使用可选 BF16 GDN 配置，在 C1、C8、C16、C32 每档两轮 ShareGPT 中完成 512/512 条有效请求。C32 两轮有效输出吞吐为 Ferrum 277.1 / 298.5、vLLM 258.8 / 284.7 tok/s。Ferrum 每个可见输出 token 的 P95 耗时为 107.8 / 103.5 毫秒，vLLM 为 98.1 / 96.4 毫秒。延迟全面打平仍待完成。同一服务通过了文本提取、工具调用及有序视频帧检查。[Spark 实测与测量口径](docs/goal-qwen4-35b-a3b-spark.zh.md)
+
+调度实验可指定 `--prefill-decode-execution single-short-prefill`，将一条完整且不超过 128 token 的新提示与已有解码合批。默认配置为 `split`。
 
 ### 图像生成与编辑
 

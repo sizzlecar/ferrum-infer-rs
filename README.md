@@ -90,9 +90,11 @@ ferrum serve "$model" --backend cuda --served-model-name Qwen/Qwen4-35B-A3B \
   --runtime-memory-budget-bytes 34359738368 --no-enable-prefix-caching --port 8000
 ```
 
-For a GB10 build with the optional GDN prefill package, both commands accept `--numerical-profile qwen4.modelopt-nvfp4.bf16.gdn-prefill-bf16`. This profile uses BF16 for the long-prompt GDN scan and retains FP32 recurrent state. The timings below use the default profile. [Build the optional GDN package](crates/ferrum-kernels/native/flashinfer-gdn-prefill/README.md)
+For a GB10 build with the optional GDN prefill package, both commands accept `--numerical-profile qwen4.modelopt-nvfp4.bf16.gdn-prefill-bf16`. This profile uses BF16 for the long-prompt GDN scan and retains FP32 recurrent state. [Build the optional GDN package](crates/ferrum-kernels/native/flashinfer-gdn-prefill/README.md)
 
-On Spark at C32, Ferrum build `d5931a21c` completed 128/128 ShareGPT requests across two runs. vLLM completed 118/128 with valid output. Effective output throughput was 272.6 and 298.3 tokens/s for Ferrum and 258.8 and 284.7 for vLLM. Ferrum's P95 time per output token was 111.0 and 103.8 ms, versus 98.1 and 96.4 ms for vLLM. Streaming and end-to-end latency also remain above the acceptance thresholds. [Spark results and measurement method](docs/goal-qwen4-35b-a3b-spark.zh.md)
+The final Spark build `ef4e86b41` completed 512/512 valid ShareGPT requests across C1, C8, C16 and C32, with two rounds per tier using the optional BF16 GDN profile. At C32, effective output throughput was 277.1 / 298.5 tokens/s for Ferrum and 258.8 / 284.7 for vLLM. Ferrum's P95 time per visible output token was 107.8 / 103.5 ms, versus 98.1 / 96.4 ms for vLLM. Full latency parity remains open. The same service passed text extraction, tool calling and ordered video-frame checks. [Spark results and measurement method](docs/goal-qwen4-35b-a3b-spark.zh.md)
+
+For scheduling experiments, `--prefill-decode-execution single-short-prefill` combines one complete new prompt of at most 128 tokens with active decodes. The default is `split`.
 
 ### Image Generation & Editing
 
