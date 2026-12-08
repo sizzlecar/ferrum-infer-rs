@@ -170,7 +170,7 @@ pub fn gated_delta_sigmoid_block_bf16_prefill_contract(
     )
 }
 
-/// Qwen sparse attention reduces to ordinary causal attention while every
+/// Sparse attention over compressed groups reduces to ordinary causal attention while every
 /// complete compression group fits the token budget. The residual streams
 /// supply an already mixed hidden input. Q/K norm coefficients are zero-centered.
 pub const QSA_WITHIN_BUDGET_BF16_OPERATION_ID: &str = "operation.qsa.within_budget.bf16";
