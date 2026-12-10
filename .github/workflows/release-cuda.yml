@@ -49,10 +49,7 @@ on:
         value: ${{ jobs.linux-x86_64-cuda-sm120.outputs.asset_id }}
       cuda_sm120_runtime_policy:
         description: Candidate-bound SM120 runtime validation scope
-        value: not_run_hardware_unavailable
-      cuda_sm120_runtime_reason:
-        description: Why this candidate has no SM120 runtime validation
-        value: 'The RTX 5090 was unreachable for v0.21.0. DGX Spark uses Linux arm64 and SM121. The Linux x86_64 SM120 archive has no device execution result for this release.'
+        value: required
       windows_asset_id:
         description: Windows ZIP, installer, stable launcher and staging byte receipts
         value: ${{ jobs.windows-x86_64-cuda-sm89.outputs.asset_id }}
