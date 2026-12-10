@@ -35,6 +35,24 @@
 
 **其余三档，Spark 第一轮长输出**　`dfb26a5cb` 的 C1、C8、C16 依次为 36.11、124.45、157.53 有效 tok/s，均 64/64 成功。主存 PLE 版三档依次为 36.89、137.54、192.80，也均 64/64 成功。vLLM 三档依次为 25.00（59/64）、120.61（54/64）、197.14（61/64）有效 tok/s，其中 C16 采用独立时段复测。主存 PLE 版 C8、C16 的首字 P95 分别为 716 和 1084 毫秒，vLLM 对应 398 和 715 毫秒。主存 PLE 版 C1 的首字 P95 是 308 毫秒，可见 TPOT P95 是 27.6 毫秒，vLLM 对应 201 毫秒和 36.7 毫秒。各构建在同一进程内先测较高并发再降档。主存版在四档完成后重放同一轮 C32，64/64 正确，247.42 tok/s，首字 P95 1754 毫秒，可见 TPOT P95 121.0 毫秒。该次重放复用了已热身的服务。
 
+<a id="spark-build"></a>
+
+## Spark 构建与运行
+
+在 Linux aarch64 上配置 Rust、CUDA Toolkit 13.0 和 GB10 原生算子集，然后在仓库根目录执行。[原生算子构建](../native-operators/cuda/README.md)
+
+```sh
+export FERRUM_NATIVE_OPERATOR_SET_LOCK=/path/to/native-operator-set.lock.json
+CUDA_COMPUTE_CAP=121 cargo build --release --locked -p ferrum-cli --bin ferrum --features cuda
+export PATH="${CARGO_TARGET_DIR:-$PWD/target}/release:$PATH"
+
+ferrum run /path/to/Qwen4-35B-A3B-NVFP4 --backend cuda --max-model-len 2048 \
+  --max-num-seqs 1 --max-num-batched-tokens 512 --runtime-memory-budget-bytes 34359738368 \
+  --disable-thinking --temperature 0 --max-tokens 32 --prompt '2 加 2 等于多少？'
+```
+
+复现实测时，两种入口均使用 `--numerical-profile qwen4.modelopt-nvfp4.bf16.gdn-prefill-bf16`，服务另加 `--no-enable-prefix-caching`。构建时需一并加入可选的 GDN 算子包。[GDN 算子构建](../crates/ferrum-kernels/native/flashinfer-gdn-prefill/README.md)
+
 ## Spark 四档长输出实测
 
 默认数值配置 `d5931a21c` 支持整图解码回放和小批次专家 gate/up 融合。每格依次为 Ferrum / vLLM。两端同轮的提示清单、抽样哈希相同，两轮分别重放不同样本，每轮 10 条预热、64 条正式请求。两端的活跃请求峰值依次为 1、8、16、32。Ferrum 正式输出有效 512/512，vLLM 为 466/512，后者 46 条因正文出现保留标记被判无效。有效吞吐只累计有效输出 token，分母包含全部正式请求的耗时。C32 原始吞吐也应同时参考，Ferrum 是 272.62 / 298.27，vLLM 是 286.07 / 302.51 tok/s。
