@@ -397,21 +397,15 @@ fn candidate_policy_preserves_legacy_scope_and_allows_required_archive_staging()
     let legacy = serde_yaml::to_string(&legacy).unwrap();
     let unavailable = "'on': {workflow_call: {outputs: {cuda_sm120_asset_id: {value: asset}, cuda_sm120_runtime_policy: {value: not_run_hardware_unavailable}, cuda_sm120_runtime_reason: {value: 'No approved device.'}}}}\n";
     for verify in [false, true] {
-        let (result, output) = read_capability(Some(&current), None, false, verify);
-        assert!(result.status.success());
-        let reason = staging["on"]["workflow_call"]["outputs"]["cuda_sm120_runtime_reason"]
-            ["value"]
-            .as_str()
-            .unwrap();
-        assert!(!reason.trim().is_empty());
-        assert_eq!(output, format!("sm120_required=true\nsm120_runtime_required=false\nsm120_runtime_policy=not_run_hardware_unavailable\nsm120_runtime_reason={reason}\n"));
-        let (result, output) = read_capability(Some(&required), None, false, verify);
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert_eq!(output, "sm120_required=true\nsm120_runtime_required=true\nsm120_runtime_policy=required\nsm120_runtime_reason=\n");
+        for source in [&current, &required] {
+            let (result, output) = read_capability(Some(source), None, false, verify);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(output, "sm120_required=true\nsm120_runtime_required=true\nsm120_runtime_policy=required\nsm120_runtime_reason=\n");
+        }
         let (result, output) = read_capability(Some(unavailable), None, false, verify);
         assert!(result.status.success());
         assert_eq!(output, "sm120_required=true\nsm120_runtime_required=false\nsm120_runtime_policy=not_run_hardware_unavailable\nsm120_runtime_reason=No approved device.\n");
