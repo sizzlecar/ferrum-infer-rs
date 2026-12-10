@@ -554,23 +554,35 @@
   "readme_reviews": [
     {
       "path": "README.md",
-      "before_sha256": "5a9384146df0387b4097031cd20dd2375e6a7cc7f7c397a80927ef41e1a1b9ee",
-      "after_sha256": "b1eaac1048b69fe5dea6c72fef04a036e9860f16389fdbae961d84dd87de27d2",
+      "before_sha256": "b1eaac1048b69fe5dea6c72fef04a036e9860f16389fdbae961d84dd87de27d2",
+      "after_sha256": "de98546701e1bf3b3227f8c8b7d73acdc8966844c13eaf701c2dd390758729f9",
       "areas": [
         "build",
-        "backend_submission"
+        "backend_submission",
+        "template",
+        "termination",
+        "structured",
+        "tools",
+        "scheduler",
+        "kv"
       ],
-      "rationale": "The change since v0.20.0 links the P-H3 runtime installation instructions and asks users to configure model paths. The image backend now discovers its cuDNN library during startup. Distribution and GPU submission require regression coverage, including an actual P-H3 generation and edit on the final SM120 executable."
+      "rationale": "The v0.21.0 quick start documents CUDA source builds, text and multimodal input, tool calls, streaming, and the 32 GiB Spark configuration. Retain distribution, GPU submission, protocol, and capacity checks. Performance figures describe their cited development runs."
     },
     {
       "path": "README_zh.md",
-      "before_sha256": "83980d5b16aca2905f13da766eea162135bf01deafb690d351318e022fcff789",
-      "after_sha256": "f7d054e2339b2fa270816bc1058b92754c13b99730be0dc097377f82f5363424",
+      "before_sha256": "f7d054e2339b2fa270816bc1058b92754c13b99730be0dc097377f82f5363424",
+      "after_sha256": "1d7fddb4f70566397b0ef2a487290d15c293ce1e9b90ec58cfe5f8937d3b4501",
       "areas": [
         "build",
-        "backend_submission"
+        "backend_submission",
+        "template",
+        "termination",
+        "structured",
+        "tools",
+        "scheduler",
+        "kv"
       ],
-      "rationale": "The change since v0.20.0 links the P-H3 runtime installation instructions and asks users to configure model paths. The image backend now discovers its cuDNN library during startup. Distribution and GPU submission require regression coverage, including an actual P-H3 generation and edit on the final SM120 executable."
+      "rationale": "The v0.21.0 quick start documents CUDA source builds, text and multimodal input, tool calls, streaming, and the 32 GiB Spark configuration. Retain distribution, GPU submission, protocol, and capacity checks. Performance figures describe their cited development runs."
     }
   ],
   "release_profile_ids": [
