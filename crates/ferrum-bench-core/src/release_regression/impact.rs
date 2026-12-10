@@ -768,6 +768,7 @@ fn classify_bench_core(relative: &str) -> Option<(Vec<ChangeArea>, &'static str)
             | "examples/video_job_bench.rs"
             | "examples/video_job_bench/client.rs"
             | "examples/video_job_bench/client_tests.rs"
+            | "examples/video_job_bench/comfy.rs"
             | "examples/video_job_bench/input.rs"
             | "examples/video_job_bench/lifecycle.rs"
             | "examples/video_job_bench/lifecycle_tests.rs"
@@ -1485,6 +1486,7 @@ mod tests {
             "crates/ferrum-bench-core/src/sse_text_event_gap/tests.rs",
             "crates/ferrum-bench-core/examples/video_job_bench.rs",
             "crates/ferrum-bench-core/examples/video_job_bench/client.rs",
+            "crates/ferrum-bench-core/examples/video_job_bench/comfy.rs",
             "crates/ferrum-bench-core/examples/video_job_bench/lifecycle.rs",
             "crates/ferrum-bench-core/examples/video_job_compare.rs",
             "crates/ferrum-bench-core/src/resource_usage.rs",
