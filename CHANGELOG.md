@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0]
+
+### Added
+
+- Qwen4-35B-A3B text, image and video prompts on DGX Spark, with native ModelOpt NVFP4/MXFP8 inference through the CLI and HTTP API.
+- Native Wan-Animate-2 video generation and base Qwen-Image 2.1 image generation and editing.
+
 ## [0.20.1] - 2026-11-18
 
 ### Fixed

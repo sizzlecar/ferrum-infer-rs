@@ -69,32 +69,17 @@ ferrum serve --model qwen3.5:4b-q4_k_m \
 
 可选鉴权：支持 `--api-key KEY`、`FERRUM_API_KEY` 环境变量或 `[server] api_key = "KEY"`，统一覆盖文本、图像和视频接口；`/health` 与 `/playground` 静态资源保持公开。
 
-#### 在 DGX Spark 上运行 Qwen4-35B-A3B
+#### DGX Spark 上的 Qwen4-35B-A3B
 
-`Qwen/Qwen4-35B-A3B` 已在单颗 GB10 上运行，使用 42.5 GiB 的 ModelOpt SafeTensors 混合精度权重。路由专家采用 NVFP4，注意力投影采用 MXFP8。Ferrum 从主机内存读取 19.1 GiB 的 FP8 逐层嵌入（PLE）表。以下命令将设备执行预算设为 32 GiB。[实测权重](https://huggingface.co/local-inference-lab/Qwen4-35B-A3B-NVFP4/tree/2dcbb0bfb2aa3144d979d588ed01c97732aa5bee)
-
-Spark 使用 Linux aarch64 源码构建。配置 Rust、CUDA Toolkit 13.0 和为 GB10 构建的原生算子集后，在 Ferrum 仓库根目录运行。[CUDA 原生算子集构建说明](native-operators/cuda/README.md)
+在 GB10 上用 CUDA 13.0 编译，加载 NVFP4 权重。[构建步骤](docs/goal-qwen4-35b-a3b-spark.zh.md#spark-build) · [模型权重](https://huggingface.co/local-inference-lab/Qwen4-35B-A3B-NVFP4/tree/2dcbb0bfb2aa3144d979d588ed01c97732aa5bee)
 
 ```sh
-export FERRUM_NATIVE_OPERATOR_SET_LOCK=/path/to/native-operator-set.lock.json
-CUDA_COMPUTE_CAP=121 cargo build --release --locked -p ferrum-cli --bin ferrum --features cuda
-export PATH="${CARGO_TARGET_DIR:-$PWD/target}/release:$PATH"
-
-model=/path/to/Qwen4-35B-A3B-NVFP4
-ferrum run "$model" --backend cuda --max-model-len 2048 --max-num-seqs 1 \
-  --max-num-batched-tokens 512 --runtime-memory-budget-bytes 34359738368 \
-  --disable-thinking --temperature 0 --max-tokens 32 --prompt '2 加 2 等于多少？'
-
-ferrum serve "$model" --backend cuda --served-model-name Qwen/Qwen4-35B-A3B \
-  --max-model-len 2048 --max-num-batched-tokens 2048 --max-num-seqs 32 \
-  --runtime-memory-budget-bytes 34359738368 --no-enable-prefix-caching --port 8000
+ferrum serve /path/to/Qwen4-35B-A3B-NVFP4 --backend cuda \
+  --served-model-name Qwen/Qwen4-35B-A3B --max-model-len 2048 \
+  --max-num-seqs 32 --max-num-batched-tokens 2048 --runtime-memory-budget-bytes 34359738368
 ```
 
-构建时加入 GB10 的可选 GDN 预填充算子包后，以上两条命令均可指定 `--numerical-profile qwen4.modelopt-nvfp4.bf16.gdn-prefill-bf16`。这一配置对长提示的 GDN 扫描使用 BF16，递推状态使用 FP32。[可选 GDN 算子包的构建方法](crates/ferrum-kernels/native/flashinfer-gdn-prefill/README.md)
-
-最终 Spark 构建 `ef4e86b41` 使用可选 BF16 GDN 配置，在 C1、C8、C16、C32 每档两轮 ShareGPT 中完成 512/512 条有效请求。C32 两轮有效输出吞吐为 Ferrum 277.1 / 298.5、vLLM 258.8 / 284.7 tok/s。Ferrum 每个可见输出 token 的 P95 耗时为 107.8 / 103.5 毫秒，vLLM 为 98.1 / 96.4 毫秒。延迟全面打平仍待完成。同一服务通过了文本提取、工具调用及有序视频帧检查。[Spark 实测与测量口径](docs/goal-qwen4-35b-a3b-spark.zh.md)
-
-调度实验可指定 `--prefill-decode-execution single-short-prefill`，将一条完整且不超过 128 token 的新提示与已有解码合批。默认配置为 `split`。
+Spark 上 C32 有效吞吐为 277–298 tok/s，vLLM 为 259–285。可见 token 耗时 P95 为 104–108 ms，vLLM 为 96–98 ms。[实测详情](docs/goal-qwen4-35b-a3b-spark.zh.md)
 
 ### 图像生成与编辑
 

@@ -71,30 +71,15 @@ Optional bearer auth: pass `--api-key KEY`, set `FERRUM_API_KEY`, or configure `
 
 #### Qwen4-35B-A3B on DGX Spark
 
-`Qwen/Qwen4-35B-A3B` runs on a single GB10 with the 42.5 GiB ModelOpt SafeTensors checkpoint. It uses NVFP4 routed experts and MXFP8 attention projections. Ferrum reads the 19.1 GiB of FP8 per-layer embedding (PLE) tables from host memory. The commands below set a 32 GiB device execution budget. [Tested checkpoint](https://huggingface.co/local-inference-lab/Qwen4-35B-A3B-NVFP4/tree/2dcbb0bfb2aa3144d979d588ed01c97732aa5bee)
-
-The Spark build runs on Linux aarch64. Configure Rust, CUDA Toolkit 13.0 and a native operator set built for GB10, then run the commands from the Ferrum source directory. [Build the CUDA native operator set](native-operators/cuda/README.md)
+Build for GB10 with CUDA 13.0 and use the NVFP4 checkpoint. [Build instructions](docs/goal-qwen4-35b-a3b-spark.zh.md#spark-build) · [Model weights](https://huggingface.co/local-inference-lab/Qwen4-35B-A3B-NVFP4/tree/2dcbb0bfb2aa3144d979d588ed01c97732aa5bee)
 
 ```sh
-export FERRUM_NATIVE_OPERATOR_SET_LOCK=/path/to/native-operator-set.lock.json
-CUDA_COMPUTE_CAP=121 cargo build --release --locked -p ferrum-cli --bin ferrum --features cuda
-export PATH="${CARGO_TARGET_DIR:-$PWD/target}/release:$PATH"
-
-model=/path/to/Qwen4-35B-A3B-NVFP4
-ferrum run "$model" --backend cuda --max-model-len 2048 --max-num-seqs 1 \
-  --max-num-batched-tokens 512 --runtime-memory-budget-bytes 34359738368 \
-  --disable-thinking --temperature 0 --max-tokens 32 --prompt 'What is 2 + 2?'
-
-ferrum serve "$model" --backend cuda --served-model-name Qwen/Qwen4-35B-A3B \
-  --max-model-len 2048 --max-num-batched-tokens 2048 --max-num-seqs 32 \
-  --runtime-memory-budget-bytes 34359738368 --no-enable-prefix-caching --port 8000
+ferrum serve /path/to/Qwen4-35B-A3B-NVFP4 --backend cuda \
+  --served-model-name Qwen/Qwen4-35B-A3B --max-model-len 2048 \
+  --max-num-seqs 32 --max-num-batched-tokens 2048 --runtime-memory-budget-bytes 34359738368
 ```
 
-For a GB10 build with the optional GDN prefill package, both commands accept `--numerical-profile qwen4.modelopt-nvfp4.bf16.gdn-prefill-bf16`. This profile uses BF16 for the long-prompt GDN scan and retains FP32 recurrent state. [Build the optional GDN package](crates/ferrum-kernels/native/flashinfer-gdn-prefill/README.md)
-
-The final Spark build `ef4e86b41` completed 512/512 valid ShareGPT requests across C1, C8, C16 and C32, with two rounds per tier using the optional BF16 GDN profile. At C32, effective output throughput was 277.1 / 298.5 tokens/s for Ferrum and 258.8 / 284.7 for vLLM. Ferrum's P95 time per visible output token was 107.8 / 103.5 ms, versus 98.1 / 96.4 ms for vLLM. Full latency parity remains open. The same service passed text extraction, tool calling and ordered video-frame checks. [Spark results and measurement method](docs/goal-qwen4-35b-a3b-spark.zh.md)
-
-For scheduling experiments, `--prefill-decode-execution single-short-prefill` combines one complete new prompt of at most 128 tokens with active decodes. The default is `split`.
+On Spark at C32, Ferrum delivered 277–298 valid output tok/s versus 259–285 for vLLM. P95 time per visible token was higher (104–108 vs. 96–98 ms). [Benchmark details](docs/goal-qwen4-35b-a3b-spark.zh.md)
 
 ### Image Generation & Editing
 
