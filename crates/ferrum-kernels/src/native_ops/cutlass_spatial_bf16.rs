@@ -3,7 +3,7 @@
 //! The runtime separately verifies its compiled artifact and binds that actual
 //! identity plus its prepared native plan into each admitted implementation.
 
-use ferrum_native_ops::cutlass_spatial_bf16::NUMERICAL_IDENTITY;
+use ferrum_native_ops::cutlass_spatial_bf16::{ABI_SOURCE, NUMERICAL_IDENTITY};
 use ferrum_runtime::*;
 use ferrum_types::{
     NativeOperatorBackend, NativeOperatorContractVersion, NativeOperatorProviderCatalog,
@@ -22,7 +22,7 @@ pub fn source_declaration_fingerprint() -> String {
         NUMERICAL_PROFILE_ID.as_bytes(),
         NUMERICAL_IDENTITY.as_bytes(),
         include_bytes!("cutlass_spatial_bf16.rs"),
-        include_bytes!("../../../ferrum-native-ops/src/cutlass_spatial_bf16.rs"),
+        ABI_SOURCE,
         include_bytes!("../backend/cuda/vnext_ops/tensor_silu/spatial_fmha.rs"),
         include_bytes!("../backend/cuda/vnext_runtime/tensor_eager/optional_module.rs"),
         include_bytes!("../../native/cutlass-spatial-bf16-attention/abi.h"),
