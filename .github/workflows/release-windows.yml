@@ -211,7 +211,7 @@ jobs:
             ~/.cargo/git
             target
             ${{ env.WINDOWS_DOWNLOAD_CACHE }}
-          key: stage-windows-${{ inputs.backend }}-rust-v4-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/ferrum-native-ops-builder/**', 'crates/ferrum-native-ops/**', 'native-operators/cuda/**') }}
+          key: stage-windows-${{ inputs.backend }}-rust-v4-${{ hashFiles('Cargo.toml', 'Cargo.lock', '.github/workflows/release-windows.yml', 'crates/ferrum-native-ops-builder/**', 'crates/ferrum-native-ops/**', 'native-operators/cuda/**') }}
           restore-keys: |
             stage-windows-${{ inputs.backend }}-rust-v4-
             stage-windows-${{ inputs.backend }}-rust-v3-
@@ -544,7 +544,7 @@ jobs:
             if ((Get-FileHash $cudaLicense -Algorithm SHA256).Hash -ne 'e2c71babfd18a8e69542dd7e9ca018f9caa438094001a58e6bc4d8c999bf0d07') { throw 'CUDA license hash mismatch' }
           }
           $vcLicense = Join-Path $inputs 'Microsoft-VC-Runtime-2015-2022-License.docx'
-          & './target/release-tools/release_delivery.exe' fetch-verified --url 'https://visualstudio.microsoft.com/wp-content/uploads/2021/09/Visual-C-Runtime-2015-2022-License-1.docx' --sha256 'f1e3d56ceb2ad68aae0711b910375009e651ac5530fa0760f0dea6e81e54fae1' --cache-dir $env:WINDOWS_DOWNLOAD_CACHE --output $vcLicense | Tee-Object -FilePath (Join-Path $assets 'vc-license-download.json')
+          & './target/release-tools/release_delivery.exe' fetch-verified --url 'https://visualstudio.microsoft.com/wp-content/uploads/2026/07/Visual-C-Runtime-2015-2022-License-1-2-1.docx' --sha256 'f1e3d56ceb2ad68aae0711b910375009e651ac5530fa0760f0dea6e81e54fae1' --cache-dir $env:WINDOWS_DOWNLOAD_CACHE --output $vcLicense | Tee-Object -FilePath (Join-Path $assets 'vc-license-download.json')
           if ((Get-FileHash $vcLicense -Algorithm SHA256).Hash -ne 'f1e3d56ceb2ad68aae0711b910375009e651ac5530fa0760f0dea6e81e54fae1') { throw 'VC runtime license hash mismatch' }
           # Use release redistributables from VS, never System32 or debug_nonredist.
           # The runtime may be newer than the selected compiler; record its actual bytes.
