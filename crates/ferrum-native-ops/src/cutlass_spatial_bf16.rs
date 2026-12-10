@@ -4,6 +4,8 @@ pub const EXPORTS: [&str; 2] = [
     "ferrum_cutlass_spatial_bf16_prepare_v1",
     "ferrum_cutlass_spatial_bf16_run_v1",
 ];
+/// Rust ABI declaration used to fingerprint this provider across crate boundaries.
+pub const ABI_SOURCE: &[u8] = include_bytes!("cutlass_spatial_bf16.rs");
 pub const NUMERICAL_IDENTITY: &str = "NCHW BF16 fused QKV; single head C384; full unmasked keys; finite input; supplied FP32 scale; CUTLASS cb4247394 SM80 32x128 aligned gmem online softmax with BF16 probability fragments and FP32 partial outputs; BF16 final; no dropout; per-sample scratch reused in stream order";
 
 #[repr(C)]

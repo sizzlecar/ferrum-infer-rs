@@ -1,6 +1,8 @@
 //! Locked ABI for centered two-pass F32 LayerNorm with BF16 activation ports.
 pub const OPERATOR: &str = "ferrum.cuda.layer_norm_f32_affine_bf16_io";
 pub const EXPORTS: [&str; 1] = ["ferrum_layer_norm_f32_affine_bf16_io_launch"];
+/// Rust ABI declaration used to fingerprint this provider across crate boundaries.
+pub const ABI_SOURCE: &[u8] = include_bytes!("layer_norm_f32_affine_bf16_io.rs");
 pub const NUMERICAL_IDENTITY: &str = "BF16 input widened to F32; same 256-lane two-pass population variance, F32 mean, sqrt, division and independent affine multiplies/add as layer_norm.f32; one RN BF16 output conversion; no global workspace or implicit stream";
 
 #[repr(C)]
