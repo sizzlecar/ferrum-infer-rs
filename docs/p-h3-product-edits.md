@@ -103,19 +103,24 @@ still has one image. The generator rejects identical decoded pixels.
 
 For a multi-picture request, use the [ordered mug control](bench-images.md#two-references-in-one-request).
 It exercises a different path. Only stop the test server after its queue
-drains. Graceful shutdown seals the trace.
+drains. Graceful shutdown seals the trace. Allow room for the footer beyond
+the 128 MiB event budget. The report join identifies the hot requests, while
+the timing summary includes the cold edit and any other requests.
 
 ```bash
 kill -INT "$PID"
 wait "$PID"
 cargo run --locked -q -p ferrum-devtools --bin image_trace -- \
-  --input "$RUN/trace.jsonl" --summary --bench-report "$RUN/hot.json"
+  --input "$RUN/trace.jsonl" --maximum-bytes 135266304 \
+  --summary --bench-report "$RUN/hot.json"
 ```
 
 ## Run the single-picture ComfyUI control
 
 Start ComfyUI on loopback port 18189 in an isolated environment with the
 same P-H3 archives, the built-in PH3ImageConditioning node and `--cache-ram`.
+Expose both the W4A8 text encoder and the BF16 prompt upsampler under
+`text_encoders`, the DiT under `diffusion_models` and the VAE under `vae`.
 Set `COMFY_PID` to its process ID. Keep Ferrum's server stopped. Keep the
 [protocol](../crates/ferrum-cli/examples/bench-images/comfy-ph3.json) and
 [workflow](../crates/ferrum-cli/examples/bench-images/comfy-ph3-edit.json)

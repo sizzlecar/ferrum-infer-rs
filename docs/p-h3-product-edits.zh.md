@@ -60,7 +60,7 @@ PID=$!
 curl -fsS http://127.0.0.1:28739/health | jq '.status, .images.scheduler'
 ```
 
-先用一条独立提示词测冷请求，再测热服务。冷请求计时从发起请求开始，进程启动单独计时。
+先用一条独立提示词测冷请求，再测热服务。冷请求计时不含进程启动。
 C8 指客户端最多同时等待八个请求，服务端每次去噪实际处理的图片数量可能变化。
 
 ```bash
@@ -92,18 +92,21 @@ jq '.complete, .endpoints[0].measured' "$RUN/hot.json"
 
 要测试单次请求传多图，请使用[双杯图序对照](bench-images.md#two-references-in-one-request)。
 所有压测结束并确认队列排空后，再正常停止本次测试服务，让它写完跟踪文件。
+读取上限在 128 MiB 事件预算外给文件尾留了空间。`--bench-report` 关联热请求，计时摘要仍包含冷请求及该进程处理的其他请求。
 
 ```bash
 kill -INT "$PID"
 wait "$PID"
 cargo run --locked -q -p ferrum-devtools --bin image_trace -- \
-  --input "$RUN/trace.jsonl" --summary --bench-report "$RUN/hot.json"
+  --input "$RUN/trace.jsonl" --maximum-bytes 135266304 \
+  --summary --bench-report "$RUN/hot.json"
 ```
 
 ## 在同一台机器运行 ComfyUI 单图对照
 
 先停止 Ferrum 测试服务。在独立环境里启动 ComfyUI，监听本机 18189 端口，启用 `--cache-ram`。
 需要相同的 P-H3 权重和内置的 PH3ImageConditioning 节点。将 `COMFY_PID` 设为该进程的 PID。
+让 ComfyUI 的 `text_encoders` 同时索引 W4A8 文本编码器与 BF16 扩写器，`diffusion_models` 索引 DiT，`vae` 索引 VAE。
 把[协议配置](../crates/ferrum-cli/examples/bench-images/comfy-ph3.json)和[工作流](../crates/ferrum-cli/examples/bench-images/comfy-ph3-edit.json)放在同一目录。
 工作流绑定图片、提示词、尺寸和种子，采用 8 步 Euler 采样，关闭 MTP。
 先把下方命令改为 `photo-warm.json`、并发 1、`cold-declared` 和单独的输出路径，执行一次冷请求，再按原命令执行热请求。
