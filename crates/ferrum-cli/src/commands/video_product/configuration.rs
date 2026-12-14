@@ -88,25 +88,26 @@ impl Default for Input {
     }
 }
 impl Input {
-    pub(super) fn prepare(
-        &self,
-        output: &Output,
-        output_ffmpeg: &Path,
-    ) -> Result<ferrum_models::video_input::VideoInputCodec> {
-        let (ffmpeg, ffprobe) = super::media::reference_tools(
+    pub(super) fn tools(&self, output_ffmpeg: &Path) -> Result<(PathBuf, PathBuf)> {
+        super::media::reference_tools(
             output_ffmpeg,
             self.ffmpeg.as_deref(),
             self.ffprobe.as_deref(),
             std::env::var_os("PATH").as_deref(),
-        )?;
+        )
+    }
+
+    pub(super) fn prepare(
+        &self,
+        staging_directory: PathBuf,
+        output_ffmpeg: &Path,
+    ) -> Result<ferrum_models::video_input::VideoInputCodec> {
+        let (ffmpeg, ffprobe) = self.tools(output_ffmpeg)?;
         ferrum_models::video_input::VideoInputCodec::new(
             ferrum_models::video_input::VideoInputCodecConfig {
                 ffmpeg,
                 ffprobe,
-                staging_directory: self
-                    .directory
-                    .clone()
-                    .unwrap_or_else(|| output.directory.join("reference-input")),
+                staging_directory: self.directory.clone().unwrap_or(staging_directory),
                 threads: self.threads,
                 timeout: Duration::from_secs(self.timeout_seconds),
                 maximum_duration: Duration::from_secs(16),
@@ -170,7 +171,6 @@ pub(super) enum Source {
     ModelDirectory { path: PathBuf },
     Files { assets: FastH3AssetPaths },
 }
-#[cfg(feature = "cuda-fast-h3")]
 impl Source {
     pub fn paths(&self) -> FastH3AssetPaths {
         match self {
@@ -336,6 +336,36 @@ impl Output {
         Ok(())
     }
     pub async fn prepare(&self, audio_profiles: &[Option<u32>]) -> Result<PreparedOutput> {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&self.directory).with_context(|| {
+            format!(
+                "create writable video output directory {}",
+                self.directory.display()
+            )
+        })?;
+        self.prepare_in(audio_profiles, &self.directory).await
+    }
+
+    /// Doctor uses the same bounded one-frame encoder check as startup. Its
+    /// private, temporary spool lives outside the user's persistent job store.
+    pub(super) async fn probe_encoder(&self, audio_profiles: &[Option<u32>]) -> Result<PathBuf> {
+        let probe = self
+            .prepare_in(audio_profiles, &std::env::temp_dir())
+            .await?;
+        Ok(probe.encoder.ffmpeg)
+    }
+
+    async fn prepare_in(
+        &self,
+        audio_profiles: &[Option<u32>],
+        directory: &Path,
+    ) -> Result<PreparedOutput> {
         let ffmpeg = super::media::output_ffmpeg(
             self.ffmpeg.as_deref(),
             std::env::var_os("PATH").as_deref(),
@@ -345,9 +375,8 @@ impl Output {
             engine_queue_items: self.maximum_jobs,
             ..OutputConfig::default()
         })?;
-        std::fs::create_dir_all(&self.directory)?;
         let spool = Mp4Spool::create(
-            self.directory.join(uuid::Uuid::new_v4().to_string()),
+            directory.join(uuid::Uuid::new_v4().to_string()),
             Mp4SpoolLimits {
                 maximum_bytes: self.maximum_spool_bytes,
                 maximum_files: self
@@ -356,7 +385,7 @@ impl Output {
                     .context("video spool file count overflow")?,
             },
         )
-        .map_err(|e| anyhow::anyhow!("create video spool: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("create video spool in {}: {e}", directory.display()))?;
         let encoder = Mp4EncoderConfig {
             ffmpeg,
             threads: self.threads,

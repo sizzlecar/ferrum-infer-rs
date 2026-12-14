@@ -44,6 +44,12 @@ irm https://ferrum.pandaailabs.com/install.ps1 | iex
 
 Installers verify release checksums. Open a new terminal after installation; rerun to upgrade.
 
+On Unix, a CDN transfer failure triggers a retry from GitHub. If both transfers
+fail, check the file, host and error reported for each attempt. A timeout or
+a single mirror's 404 leaves release availability unconfirmed. Retry the same
+command or pass `sh -s -- --version VERSION --release-base-url https://mirror.example/releases`
+after the pipe with a trusted mirror that serves `vVERSION/<asset>` and both checksums.
+
 | Platform | Backend |
 |---|---|
 | macOS Apple Silicon | Metal |
@@ -91,34 +97,62 @@ ferrum serve /path/to/Qwen-Image-2.1-Turbo --backend cuda \
   --image-precision fp8_linear_experimental_v1 \
   --served-model-name qwen-image --port 8000
 
-# P-H3-Image (Comfy W4A8 + INT8 VAE + native prompt expansion)
-ferrum serve --image-config p-h3-image-cuda.json --served-model-name P-H3-Image --port 8000
+# P-H3 on RTX 5090. Keep P-H3-Image-Comfy beside P-H3-Image.
+ferrum doctor /models/P-H3-Image
+ferrum run /models/P-H3-Image --prompt "A yellow mug on a wooden table" \
+  --width 1024 --height 1024 --output mug.png
+ferrum serve /models/P-H3-Image --port 8000
 ```
+
+For P-H3, use the local directory containing `modular_model_index.json` and the
+prompt upsampler. Ferrum selects the sibling Comfy W4A8 text encoder and DiT
+plus the INT8 VAE. Upload `mug.png` in the Playground and ask for a blue mug.
+For separate weight locations or custom SM89 budgets, use
+`ferrum serve --image-config p-h3-image-cuda.json` with your [edited configuration](crates/ferrum-cli/examples/config/p-h3-image-cuda.json).
 
 | Endpoint | Input |
 |---|---|
 | `POST /v1/images/generations` | JSON text prompt (returns `b64_json` PNG) |
 | `POST /v1/images/edits` | Multipart prompt + repeated `image[]` PNG references in order (e.g. character, then pose) |
 
-See the [image guide](docs/image-generation.md) for [P-H3 CUDA setup](docs/image-generation.md#p-h3-setup), [P-H3 config](crates/ferrum-cli/examples/config/p-h3-image-cuda.json), 16 GiB M4 Mac Metal GGUF setup, and Qwen CUDA LoRA.
+See the [image guide](docs/image-generation.md) for [P-H3 CUDA setup and layout](docs/image-generation.md#p-h3-setup), 16 GiB M4 Mac Metal GGUF setup, and Qwen CUDA LoRA.
 
-### Video Generation (FastH3-Omni)
+### Video generation on RTX 5090
 
-Native `FastVideo/FastH3-Omni-NVFP4-QAD` audio-video generation on Linux CUDA (RTX 5090) with image, video, and audio references, asynchronous `/v1/videos` jobs, and step-boundary continuous batching:
+Use the Linux SM120 build with CUDA 12, cuDNN 9 for CUDA 12 and FFmpeg with
+libx264 and AAC. Video inputs also require ffprobe. Run one service at a time.
+FastH3 reads the local checkpoint metadata. Give it at least one image or video.
 
 ```sh
-# CLI generation (5 s / 480p / 24 fps with synchronized audio)
-ferrum run --video-config fast-h3-rtx5090-ref2va.json \
-  --reference image=reference.png \
-  --prompt 'The person in <Picture 1> turns toward the lake.' \
+ferrum doctor /models/FastH3-Omni-NVFP4-QAD
+ferrum run /models/FastH3-Omni-NVFP4-QAD \
+  --reference image=mug.png \
+  --prompt 'The camera slowly approaches the mug in <Picture 1>.' \
   --width 832 --height 480 --num-frames 124 --fps 24 --seed 1101 \
   --output clip.mp4
 
 # Async HTTP server (/v1/videos)
-ferrum serve --video-config fast-h3-rtx5090-ref2va.json --port 8000
+ferrum serve /models/FastH3-Omni-NVFP4-QAD --port 8000
 ```
 
-See the [video guide](docs/video-generation.md) for [dependencies](docs/video-generation.md#setup), the [RTX 5090 preset](crates/ferrum-cli/examples/config/fast-h3-rtx5090-ref2va.json), and qualified limits. Direct directory startup without a JSON preset is tracked in [#528](https://github.com/sizzlecar/ferrum-infer-rs/issues/528).
+For Wan-Animate-2, put the [four components](docs/wan-animate-2.md#set-up-the-model)
+under the shared model root. Select the preset and supply a character image and a driving video.
+
+```sh
+ferrum doctor /models --video-preset wan-animate-2-rtx5090
+ferrum run /models --video-preset wan-animate-2-rtx5090 \
+  --reference image=character.png --reference video=driving.mp4 \
+  --prompt 'A dancer raises both hands.' --width 480 --height 832 \
+  --num-frames 81 --fps 24 --output dance.mp4
+ferrum serve /models --video-preset wan-animate-2-rtx5090 --port 8000
+```
+
+Submit jobs to `POST /v1/videos`. After restarting with the same account, model
+and preset, download a retained MP4 with `GET /v1/videos/{id}/content`. The
+service prints its [results directory](docs/video-generation.md#results-directory).
+Use `--video-output-dir /srv/ferrum/videos` to change the storage base or
+`--video-config FILE` for a custom [FastH3](docs/video-generation.md#setup)
+or [Wan](docs/wan-animate-2.md) deployment.
 
 ## Performance
 
@@ -210,7 +244,7 @@ $W$ is the fixed request schedule over window $T$; $N_{\mathrm{out}}$ counts val
 | Multimodal chat input | Qwen4-35B-A3B on DGX Spark CUDA, validated with ordered images and video color-sequence questions |
 | PQ2_0 | Complete-model validation on Metal; CUDA operator coverage only |
 | Images | Qwen-Image-2.1-Turbo (CUDA & Metal, up to 10 refs); P-H3-Image (Linux CUDA SM89/SM120, up to 8 refs) |
-| Video | FastH3-Omni-NVFP4-QAD (Linux CUDA RTX 5090; image/video/audio refs, H.264/AAC MP4) |
+| Video | FastH3-Omni-NVFP4-QAD and Wan-Animate-2 (Linux CUDA RTX 5090, MP4) |
 
 Support depends on the architecture, format, and backend combination; text support does not imply vision support, and CPU is a compatibility backend. See the [validation catalog](docs/release-regression-catalog.md). Embedding, ASR, TTS, and legacy execution APIs are retired ([migration notes](https://github.com/sizzlecar/ferrum-infer-rs/pull/441)).
 

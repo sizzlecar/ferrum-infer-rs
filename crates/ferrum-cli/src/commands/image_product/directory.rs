@@ -425,10 +425,24 @@ pub(super) fn automatic_candidate_limit(
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ImageDirectory {
+    QwenImage21(PathBuf),
+    PH3Image(PathBuf),
+}
+
+fn declaration_exists(path: &Path, name: &str) -> Result<bool> {
+    match std::fs::symlink_metadata(path.join(name)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("inspect {}", path.join(name).display())),
+        Ok(_) => Ok(true),
+    }
+}
+
 /// No model-name heuristic and no weight reads. A local pipeline declaration
 /// commits to pipeline preflight: malformed or incomplete packages never fall
 /// through to the text loader. A normal text directory keeps its original path.
-pub fn discover(model: Option<&str>) -> Result<Option<PathBuf>> {
+pub(super) fn discover(model: Option<&str>) -> Result<Option<ImageDirectory>> {
     let Some(model) = model else {
         return Ok(None);
     };
@@ -436,22 +450,37 @@ pub fn discover(model: Option<&str>) -> Result<Option<PathBuf>> {
     if !path.is_dir() {
         return Ok(None);
     }
-    match std::fs::symlink_metadata(path.join("model_index.json")) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("inspect local pipeline declaration"),
-        Ok(_) => {}
+    let model_index = declaration_exists(path, "model_index.json")?;
+    if declaration_exists(path, "modular_model_index.json")? {
+        ensure!(
+            !model_index,
+            "ambiguous image directory {} contains both modular_model_index.json and model_index.json; supply one pipeline directory or --image-config instead of MODEL",
+            path.display()
+        );
+        ferrum_engine::image_generation::p_h3::PH3ImageAssets::validate_directory_declaration(path)
+            .with_context(|| {
+                format!("check {}", path.join("modular_model_index.json").display())
+            })?;
+        return Ok(Some(ImageDirectory::PH3Image(std::fs::canonicalize(path)?)));
+    }
+    if !model_index {
+        return Ok(None);
     }
     let bundle = PipelineSourceBundle::open(path, PipelineSourceLimits::default())
         .context("local pipeline package metadata preflight")?;
     match bundle.declaration().architecture() {
         PipelineArchitecture::QwenImage21 => {}
     }
-    Ok(Some(bundle.root().to_owned()))
+    Ok(Some(ImageDirectory::QwenImage21(bundle.root().to_owned())))
 }
 
 #[derive(Debug, Clone)]
 pub enum ImageProductSource {
     ExplicitConfig(PathBuf),
+    PH3Directory {
+        path: PathBuf,
+        options: DirectoryOptions,
+    },
     LocalDirectory {
         path: PathBuf,
         options: DirectoryOptions,
@@ -472,6 +501,11 @@ pub(super) struct PreparedProduct {
 impl ImageProductSource {
     pub(super) fn prepare_for_run(&self) -> Result<PreparedProduct> {
         match self {
+            Self::PH3Directory { path, options } => Self::PH3Directory {
+                path: path.clone(),
+                options: options.single_request(),
+            }
+            .prepare(),
             Self::LocalDirectory { path, options } => {
                 // `run` has one request. Do not size initialization or resources
                 // for the serving ceiling even when the user supplied one.
@@ -494,8 +528,50 @@ impl ImageProductSource {
         self.prepare_with_trace(false)
     }
 
+    fn prepare_ph3(
+        config: super::PH3ImageProductConfig,
+        trace_allowed: bool,
+        utilization: Option<f64>,
+    ) -> Result<PreparedProduct> {
+        ensure!(
+            trace_allowed || config.continuous_trace.is_none(),
+            "continuous_trace is supported by image run/serve, not image profile"
+        );
+        let backend = super::factory::PreparedBackend::from_p_h3_config(&config, utilization)?;
+        #[cfg(feature = "cuda")]
+        {
+            let continuous_trace = config
+                .continuous_trace
+                .as_ref()
+                .map(super::trace_artifact::PreparedTraceArtifact::open)
+                .transpose()?
+                .map(|trace| {
+                    trace.with_prompt_expansion_diagnostics(config.prompt_expansion_diagnostics)
+                });
+            let assets = super::factory::PreparedAssets::PH3Image(config.prepare_assets()?);
+            Ok(PreparedProduct {
+                model: config.model,
+                profile: config.preset.identity(),
+                serving: config.serving,
+                backend,
+                assets,
+                continuous_trace,
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = backend;
+            anyhow::bail!("H3 Comfy preset requires a binary built with the cuda feature")
+        }
+    }
+
     fn prepare_with_trace(&self, trace_allowed: bool) -> Result<PreparedProduct> {
         match self {
+            Self::PH3Directory { path, options } => {
+                let config = super::PH3ImageProductConfig::for_directory(path, options)?;
+                config.check_startup(options)?;
+                Self::prepare_ph3(config, trace_allowed, Some(options.utilization))
+            }
             Self::ExplicitConfig(path) => {
                 match super::document::ImageProductDocument::load(path)? {
                     super::document::ImageProductDocument::QwenImage21(config) => {
@@ -513,41 +589,7 @@ impl ImageProductSource {
                         })
                     }
                     super::document::ImageProductDocument::PH3Image(config) => {
-                        ensure!(
-                            trace_allowed || config.continuous_trace.is_none(),
-                            "continuous_trace is supported by image run/serve, not image profile"
-                        );
-                        let backend = super::factory::PreparedBackend::from_p_h3_config(&config)?;
-                        #[cfg(feature = "cuda")]
-                        {
-                            let continuous_trace = config
-                                .continuous_trace
-                                .as_ref()
-                                .map(super::trace_artifact::PreparedTraceArtifact::open)
-                                .transpose()?
-                                .map(|trace| {
-                                    trace.with_prompt_expansion_diagnostics(
-                                        config.prompt_expansion_diagnostics,
-                                    )
-                                });
-                            let assets =
-                                super::factory::PreparedAssets::PH3Image(config.prepare_assets()?);
-                            Ok(PreparedProduct {
-                                model: config.model,
-                                profile: config.preset.identity(),
-                                serving: config.serving,
-                                backend,
-                                assets,
-                                continuous_trace,
-                            })
-                        }
-                        #[cfg(not(feature = "cuda"))]
-                        {
-                            let _ = backend;
-                            anyhow::bail!(
-                                "H3 Comfy preset requires a binary built with the cuda feature"
-                            )
-                        }
+                        Self::prepare_ph3(config, trace_allowed, None)
                     }
                 }
             }

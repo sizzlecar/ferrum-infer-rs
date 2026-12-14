@@ -1,6 +1,142 @@
 use super::*;
 use crate::commands::image_product::directory;
 
+fn modular_index() -> Value {
+    let mut index = json!({
+        "_class_name":"PH3ImageModularPipeline", "_blocks_class_name":"PH3ImageBlocks",
+        "reference_min_pixels":1, "reference_max_pixels":2, "canvas_min_pixels":1, "vision_pixels":1
+    });
+    for (slot, library, class) in [
+        (
+            "text_encoder",
+            "transformers",
+            "Qwen3VLForConditionalGeneration",
+        ),
+        ("text_connector", "diffusers", "PH3ImageTextConnector"),
+        ("tokenizer", "transformers", "Qwen2TokenizerFast"),
+        ("processor", "transformers", "Qwen3VLProcessor"),
+        ("transformer", "diffusers", "MiniMaxH3Transformer3DModel"),
+        ("vae", "diffusers", "AutoencoderKLPH3Image"),
+        ("scheduler", "diffusers", "MiniMaxH3Scheduler"),
+        ("audio_scheduler", "diffusers", "MiniMaxH3Scheduler"),
+    ] {
+        index[slot] = json!([library, class, {
+            "type_hint":[library, class], "subfolder":slot, "pretrained_model_name_or_path":"offline"
+        }]);
+    }
+    index
+}
+
+#[test]
+fn ph3_directory_routes_both_commands_by_component_declarations_and_rejects_qwen_controls() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("renamed");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("modular_model_index.json"),
+        modular_index().to_string(),
+    )
+    .unwrap();
+    let model = root.to_str().unwrap();
+    assert_eq!(
+        directory::discover(Some(model)).unwrap(),
+        Some(directory::ImageDirectory::PH3Image(
+            root.canonicalize().unwrap()
+        ))
+    );
+    let run = [
+        "ferrum",
+        "run",
+        model,
+        "--backend",
+        "cuda",
+        "--prompt",
+        "edit",
+        "--image",
+        "in.png",
+        "--output",
+        "out.png",
+    ];
+    let serve = ["ferrum", "serve", model, "--backend", "cuda"];
+    validate(&[&run[..], &["--width", "2720", "--height", "2048"]].concat()).unwrap();
+    assert!(validate(&[&run[..], &["--height", "2080"]].concat()).is_err());
+    validate(&serve).unwrap();
+    for command in [&run[..], &serve[..]] {
+        let conflict =
+            validate(&[command, &["--image-config", "custom.json"]].concat()).unwrap_err();
+        assert!(
+            conflict.to_string().contains("--image-config"),
+            "{conflict}"
+        );
+        for flag in [["--image-precision", "bf16"], ["--image-lora", "absent"]] {
+            let error = validate(&[command, &flag].concat())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("P-H3"), "{error}");
+        }
+    }
+    assert!(validate(&["ferrum", "serve", model, "--backend", "metal"]).is_err());
+    // The doctor uses the same declaration but also checks required files.
+    let error = format!("{:#}", inspect_ph3(Some(model)).unwrap_err());
+    assert!(
+        error.contains("text_encoder/config.json") && error.contains("--image-config"),
+        "{error}"
+    );
+    for file in [
+        "text_encoder/config.json",
+        "text_connector/config.json",
+        "transformer/config.json",
+        "vae/config.json",
+        "scheduler/scheduler_config.json",
+        "audio_scheduler/scheduler_config.json",
+        "tokenizer/tokenizer_config.json",
+        "tokenizer/tokenizer.json",
+    ] {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "{}").unwrap();
+    }
+    let error = format!("{:#}", inspect_ph3(Some(model)).unwrap_err());
+    assert!(
+        error.contains("P-H3-Image-Comfy")
+            && error.contains("text_encoder_w4a8.safetensors")
+            && error.contains("--image-config"),
+        "{error}"
+    );
+}
+
+#[test]
+fn ph3_damaged_or_ambiguous_metadata_never_falls_through_to_text() {
+    let root = tempfile::tempdir().unwrap();
+    let model = root.path().to_str().unwrap();
+    let path = root.path().join("modular_model_index.json");
+    let mut wrong = modular_index();
+    wrong["transformer"][2]["subfolder"] = json!("unrelated");
+    for bytes in ["{".to_owned(), wrong.to_string()] {
+        fs::write(&path, bytes).unwrap();
+        for error in [
+            inspect_ph3(Some(model)).unwrap_err(),
+            validate(&["ferrum", "serve", model]).unwrap_err(),
+            validate(&[
+                "ferrum", "run", model, "--prompt", "cat", "--output", "out.png",
+            ])
+            .unwrap_err(),
+        ] {
+            assert!(
+                format!("{error:#}").contains("modular_model_index.json"),
+                "{error:#}"
+            );
+        }
+    }
+    fs::write(path, modular_index().to_string()).unwrap();
+    metadata_fixture(root.path());
+    let error = directory::discover(Some(model)).unwrap_err().to_string();
+    assert!(
+        error.contains("ambiguous") && error.contains("--image-config"),
+        "{error}"
+    );
+}
+
 pub(super) fn metadata_fixture(root: &std::path::Path) {
     let write = |name: &str, value: Value| {
         let path = root.join(name);
@@ -180,7 +316,7 @@ fn local_pipeline_routes_both_commands_without_names_or_weight_payloads() {
     let model = root.path().to_str().unwrap();
     assert_eq!(
         directory::discover(Some(model)).unwrap().unwrap(),
-        fs::canonicalize(root.path()).unwrap()
+        directory::ImageDirectory::QwenImage21(fs::canonicalize(root.path()).unwrap())
     );
     assert!(validate(&[
         "ferrum",

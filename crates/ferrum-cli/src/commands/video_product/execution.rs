@@ -1,9 +1,11 @@
 use super::{
-    document::VideoProductDocument, VideoProductError, VideoReferencePath, VideoRunRequest,
+    directory::{self, Usage},
+    VideoProductError, VideoReferencePath, VideoRunRequest, VideoSource,
 };
 use anyhow::{ensure, Context, Result};
 use ferrum_engine::video_generation::{
-    VideoGenerationRequest, VideoOutputPlan, VideoReference, VideoReferenceKind, VideoServiceRun,
+    VideoGenerationRequest, VideoOutputPlan, VideoReference, VideoReferenceKind,
+    VideoRequestPreflight, VideoServiceRun,
 };
 use ferrum_models::image_input::ImageInputLimits;
 use ferrum_runtime::{HostMemoryAccount, HostMemoryClass};
@@ -83,28 +85,33 @@ fn read_reference(
     Ok(VideoReference::from_encoded(kind, bytes))
 }
 
-pub(super) async fn run(request: VideoRunRequest) -> Result<(), VideoProductError> {
-    let mut document = VideoProductDocument::load(&request.config)?;
+pub(super) async fn run(request: VideoRunRequest<VideoSource>) -> Result<(), VideoProductError> {
+    let mut document = request.config.document(Usage::Run)?;
+    let limits = document.product()?.service.ingress();
     if let Some(motion) = &request.motion_control {
-        let limits = document.product()?.service.ingress();
         motion
             .validate(limits.supports_motion_control, limits.maximum_prompt_bytes)
             .map_err(anyhow::Error::from)?;
     }
-    document.prepare_backend()?;
+    let files = reference_files(&request.references, limits.references)?;
+    ensure_destination(&request.destination)?;
+    request.config.prepare(&mut document)?;
     let config = document.product()?;
     let service_config = config.service;
     let output = config.output.prepare(config.audio_profiles).await?;
-    let files = reference_files(&request.references, service_config.ingress().references)?;
-    ensure_destination(&request.destination)?;
-    let input = config
-        .input
-        .prepare(config.output, &output.encoder.ffmpeg)?;
+    let staging = match &request.config {
+        VideoSource::ExplicitConfig(_) => {
+            config.output.directory.join(directory::REFERENCE_DIRECTORY)
+        }
+        _ => config.output.directory.clone(),
+    };
+    let input = config.input.prepare(staging, &output.encoder.ffmpeg)?;
     super::media::check_run_input(
         files.iter().map(|(kind, _, _)| *kind),
         &input.config().ffmpeg,
         &input.config().ffprobe,
-    )?;
+    )
+    .await?;
     let pipeline = document.open(input)?;
     let references = files
         .into_iter()
@@ -244,7 +251,7 @@ fn publish(reader: &mut impl Read, destination: &Path) -> Result<()> {
 }
 
 pub(super) async fn serve(
-    path: PathBuf,
+    source: VideoSource,
     host: String,
     port: u16,
     aliases: Vec<String>,
@@ -258,8 +265,8 @@ pub(super) async fn serve(
     if let Some(key) = &api_key {
         key.validate().map_err(anyhow::Error::from)?;
     }
-    let mut document = VideoProductDocument::load(&path)?;
-    document.prepare_backend()?;
+    let mut document = source.document(Usage::Serve)?;
+    source.prepare(&mut document)?;
     let config = document.product()?;
     ensure_aliases(&aliases)?;
     let model = aliases
@@ -284,13 +291,29 @@ pub(super) async fn serve(
     let listener = BoundHttpListener::bind(&host, port)
         .await
         .map_err(anyhow::Error::from)?;
-    let input = config
-        .input
-        .prepare(config.output, &output.encoder.ffmpeg)?;
+    let input = config.input.prepare(
+        config.output.directory.join(directory::REFERENCE_DIRECTORY),
+        &output.encoder.ffmpeg,
+    )?;
+    let tools =
+        directory::check_service_tools(&document, &input.config().ffmpeg, &input.config().ffprobe)
+            .await?;
     let pipeline = document.open(input)?;
-    let preflight = pipeline.request_preflight();
+    // Multipart and remote requests are accepted asynchronously after the
+    // static preflight. Inline requests go straight to the output planner.
+    let preflight: VideoRequestPreflight = {
+        let geometry = pipeline.request_preflight();
+        let tools = tools.clone();
+        Arc::new(move |parameters, motion, kinds| {
+            tools.check_http_input(kinds.iter().copied())?;
+            geometry(parameters, motion, kinds)
+        })
+    };
     let geometry = pipeline.output_spec_resolver();
     let resolve: VideoOutputPlanResolver = Arc::new(move |parameters| {
+        tools
+            .check_http_input(parameters.references.iter().map(VideoReference::kind))
+            .map_err(|error| VideoPlanError::Invalid(error.to_string()))?;
         let spec = geometry(parameters).map_err(|e| VideoPlanError::Invalid(e.to_string()))?;
         Ok(VideoOutputPlan::new(
             spec,
@@ -309,7 +332,7 @@ pub(super) async fn serve(
         service.clone(),
         VideoHttpConfig {
             maximum_jobs: config.output.maximum_jobs,
-            job_directory: config.output.directory.join("jobs-v1"),
+            job_directory: config.output.directory.join(directory::JOB_DIRECTORY),
             retention: ferrum_server::VideoJobRetention {
                 maximum_jobs: config.output.maximum_retained_jobs,
                 maximum_bytes: config.output.maximum_retained_bytes,
@@ -341,7 +364,10 @@ pub(super) async fn serve(
         Err(error) => {
             let shutdown = service.shutdown().await;
             return Err(VideoProductError::retain(
-                "video HTTP initialization failed",
+                format!(
+                    "video HTTP initialization failed for {}: {error:#}",
+                    config.output.directory.display()
+                ),
                 (error, service, shutdown),
             ));
         }
@@ -400,6 +426,40 @@ mod tests {
     use super::*;
     use ferrum_runtime::{HostMemoryClassLimits, HostMemoryLimits};
     use std::io::Seek;
+
+    #[tokio::test]
+    async fn missing_visual_reference_and_existing_destination_fail_before_backend_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preset.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "preset": "rtx5090_ref2va_v1",
+                "model_directory": dir.path(),
+                "output_directory": dir.path().join("store"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let request = |references| VideoRunRequest {
+            config: VideoSource::ExplicitConfig(path.clone()),
+            prompt: "turn".to_owned(),
+            motion_control: None,
+            seed: 0,
+            geometry: Default::default(),
+            references,
+            destination: path.clone(),
+        };
+        let error = run(request(vec![])).await.unwrap_err();
+        assert!(error.to_string().contains("visual reference"));
+        let reference = VideoReferencePath {
+            kind: VideoReferenceKind::Image,
+            path: path.clone(),
+        };
+        let error = run(request(vec![reference])).await.unwrap_err();
+        assert!(error.to_string().contains("destination already exists"));
+        assert!(!dir.path().join("store").exists());
+    }
 
     #[test]
     fn cli_accepts_webp_reference_and_preserves_its_encoded_backing() {

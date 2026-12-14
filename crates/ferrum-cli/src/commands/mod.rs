@@ -309,6 +309,7 @@ pub mod diagnostic_output_capture;
 pub mod doctor;
 pub mod image_product;
 pub mod list;
+mod media_preflight;
 pub mod pull;
 pub mod replay_bundle;
 pub mod run;

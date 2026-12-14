@@ -73,7 +73,7 @@ enum Commands {
     List(list::ListCommand),
 
     /// Inspect the binary, backend, cache, and a model source without downloading it
-    Doctor(doctor::DoctorCommand),
+    Doctor(doctor::DoctorCliCommand),
 }
 
 #[tokio::main]
@@ -82,7 +82,7 @@ async fn main() {
     let definition = Cli::command();
     let matches = definition.clone().get_matches();
     if let Err(error) = image_product::validate_cli_matches(&definition, &matches) {
-        eprintln!("{} {}", "Error:".red().bold(), error);
+        eprintln!("{} {error:#}", "Error:".red().bold());
         process::exit(2);
     }
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
@@ -171,7 +171,7 @@ fn command_future(
             Box::pin(async move { list::execute(cmd, config).await.map_err(Into::into) })
         }
         Commands::Doctor(cmd) => {
-            Box::pin(async move { doctor::execute(cmd, config).await.map_err(Into::into) })
+            Box::pin(async move { doctor::execute_cli(cmd, config).await.map_err(Into::into) })
         }
     }
 }

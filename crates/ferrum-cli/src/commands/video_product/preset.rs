@@ -3,6 +3,11 @@ use anyhow::{ensure, Result};
 use serde::Deserialize;
 use std::path::PathBuf;
 
+pub(super) const FAST_H3_5090: &[u8] =
+    include_bytes!("../../../examples/config/fast-h3-video-cuda.json");
+pub(super) const WAN_5090: &[u8] =
+    include_bytes!("../../../examples/config/wan-animate-2-rtx5090.json");
+
 #[derive(Deserialize)]
 enum Preset {
     #[serde(rename = "rtx5090_ref2va_v1")]
@@ -45,9 +50,7 @@ impl PresetConfig {
 
     pub(super) fn template(&self) -> &'static [u8] {
         match self.preset {
-            Preset::Rtx5090Ref2vaV1 => {
-                include_bytes!("../../../examples/config/fast-h3-video-cuda.json")
-            }
+            Preset::Rtx5090Ref2vaV1 => FAST_H3_5090,
         }
     }
 }

@@ -3,10 +3,11 @@ import powerShellInstaller from "../scripts/install.ps1";
 
 const SITE_ORIGIN = "https://ferrum.pandaailabs.com";
 const REPOSITORY = "https://github.com/sizzlecar/ferrum-infer-rs";
-const RELEASE_VERSION = "0.20.1";
+const RELEASE_VERSION = "0.22.0";
 const RELEASE_URL = `${REPOSITORY}/releases/tag/v${RELEASE_VERSION}`;
 const IMAGE_GUIDE_URL = `${REPOSITORY}/blob/v${RELEASE_VERSION}/docs/image-generation.md`;
 const VIDEO_GUIDE_URL = `${REPOSITORY}/blob/v${RELEASE_VERSION}/docs/video-generation.md`;
+const WAN_GUIDE_URL = `${REPOSITORY}/blob/v${RELEASE_VERSION}/docs/wan-animate-2.md`;
 const IMAGE_PERFORMANCE_URL = `${REPOSITORY}/releases/tag/v0.15.0#qwen-image-performance`;
 
 const css = String.raw`
@@ -245,20 +246,26 @@ const pages = {
     defaultsNote: 'Execution and capacity defaults adapt to available hardware memory; explicit flags take precedence. Compatible Qwen3.5 GGUF CUDA paths automatically use Q6 prefill acceleration. <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/numerical-execution.zh.md">Numerical profiles</a> · <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/cache-product.md">Caching</a>.',
     imageTitle: "Image generation and editing",
     imageLead: 'Native <a href="https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo">Qwen-Image-2.1-Turbo</a> (up to 10 ordered PNG references on Linux CUDA and Apple Silicon Metal) and <strong>P-H3-Image</strong> (up to 8 ordered references with continuous batching on Linux CUDA SM89/SM120). Open <code>/playground</code> on any running image server for browser generation and editing.',
-    ph3Setup: `P-H3 uses the Comfy W4A8 text encoder/DiT, INT8 VAE, and native prompt expansion. Copy the <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/p-h3-image-cuda.json">P-H3 CUDA config</a> and install CUDA 12.8 + cuDNN 9.20 for CUDA 12 (no FFmpeg needed for PNG). <a href="${IMAGE_GUIDE_URL}#p-h3-setup">P-H3 setup</a>.`,
-    ph3ServeLabel: "P-H3: image API server (continuous batching)",
-    ph3EditLabel: "P-H3: character + pose ordered edit (2720×1536)",
+    ph3Setup: `On RTX 5090, install CUDA 12.8 and cuDNN 9.20 for CUDA 12. Keep <code>modular_model_index.json</code> and the prompt upsampler in <code>/models/P-H3-Image</code>. Put the Comfy package (W4A8 text encoder and DiT, INT8 VAE) in the sibling directory <code>/models/P-H3-Image-Comfy</code>. With this <a href="${IMAGE_GUIDE_URL}#p-h3-setup">P-H3 layout</a>, pass the model directory directly. Use <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/p-h3-image-cuda.json">--image-config</a> for custom paths or SM89 budgets.`,
+    ph3DoctorLabel: "P-H3 · Check the model and GPU",
+    ph3RunLabel: "P-H3 · Generate a yellow mug",
+    ph3EditLabel: "P-H3 · Change the mug to blue",
+    ph3ServeLabel: "P-H3 · Start the image API server",
     imageMetalNote: `Metal runs Qwen-Image-2.1-Turbo with a Q4_K_M GGUF DiT, FP8 text encoder, and BF16 vision/VAE — validated at 1024×1024 on a 16 GiB M4 Mac mini. <a href="${IMAGE_GUIDE_URL}#metal">Metal setup &amp; commands</a>.`,
     imageRunLabel: "Qwen-Image CUDA: text to image (FP8)",
     imageEditLabel: "Qwen-Image CUDA: edit PNG reference",
     imageServeLabel: "Qwen-Image CUDA: image API server",
     imageApi: 'Endpoints: <code>POST /v1/images/generations</code> (JSON) and <code>POST /v1/images/edits</code> (multipart with repeated ordered <code>image[]</code> PNGs). Returns PNG in <code>b64_json</code>; masks are unsupported. P-H3 Metal is not supported.',
-    videoTitle: "Audio-video generation (FastH3-Omni)",
-    videoLead: "Native <code>FastVideo/FastH3-Omni-NVFP4-QAD</code> audio-video generation on Linux CUDA (RTX 5090), accepting image, video, and audio references with step-boundary continuous batching and asynchronous <code>/v1/videos</code> jobs.",
-    videoSetup: `Configure model and output directories in the <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/fast-h3-rtx5090-ref2va.json">RTX 5090 preset</a> (29 GiB managed GPU budget; shares P-H3 CUDA/cuDNN libraries; uses system FFmpeg for H.264/AAC MP4). Direct directory startup without JSON is tracked in <a href="${REPOSITORY}/issues/528">#528</a>. <a href="${VIDEO_GUIDE_URL}">Video guide</a>.`,
-    videoRunLabel: "CLI: 5 s 480p video + audio from PNG reference",
-    videoServeLabel: "HTTP: async /v1/videos server",
-    videoLimits: "Qualified workload: 832×480, 24 FPS, 124 frames (5 s) with synchronized audio. Capacity pressure can defer admission or reduce active batch size cleanly without failing accepted requests; long-reference runs complete but exceed the latency target, and 768p has single-run functional evidence only.",
+    videoTitle: "Video generation on RTX 5090",
+    videoLead: "Use the Linux SM120 build with CUDA 12.8, cuDNN 9 for CUDA 12 and FFmpeg with libx264 and AAC. Video inputs also need ffprobe. Stop the running service before using the same GPU for another example.",
+    videoSetup: `For <a href="${VIDEO_GUIDE_URL}#setup">FastH3-Omni</a>, pass the complete directory containing <code>fastvideo_inference.json</code> and supply at least one image or video. Try the <code>mug.png</code> generated above. For <a href="${WAN_GUIDE_URL}#set-up-the-model">Wan-Animate-2</a>, place the four components under <code>/models</code> and select the preset. Supply a character image and a driving video. For custom layouts, use <code>--video-config FILE</code>.`,
+    videoDoctorLabel: "FastH3 · Check the model, GPU and media tools",
+    videoRunLabel: "FastH3 · Generate a 480p clip with audio from a PNG",
+    videoServeLabel: "FastH3 · Start the video API server",
+    wanDoctorLabel: "Wan-Animate-2 · Check the preset and four components",
+    wanRunLabel: "Wan-Animate-2 · Animate a character from a driving video",
+    wanServeLabel: "Wan-Animate-2 · Start the video API server",
+    videoLimits: `Submit jobs to <code>POST /v1/videos</code>. To download a retained MP4 after a restart, use the same account, model path, preset and <a href="${VIDEO_GUIDE_URL}#results-directory">results directory</a>, then request <code>GET /v1/videos/{id}/content</code> with the original job ID. Use <code>--video-output-dir</code> to change the storage location.`,
     perfTitle: "Performance",
     perfLead: "Paired same-GPU measurements on RTX 5090 using identical source weights and pinned workloads. Both wins and gaps (such as Qwen3-30B GPTQ and GPT-OSS C16 vs vLLM) are reported below.",
     chartTextTitle: "Text Serving · Output tok/s (higher ↑)",
@@ -316,7 +323,7 @@ const pages = {
       ["CUDA quantization", "Selected paths: GPTQ INT4, compressed-tensors INT4, block-FP8; Gemma 4 CT W4A16; GPT-OSS MXFP4."],
       ["PQ2_0", "Complete-model validation on Metal; CUDA operator coverage only."],
       ["Images", "Qwen-Image-2.1-Turbo (CUDA & Metal, up to 10 refs); P-H3-Image (Linux CUDA SM89/SM120, up to 8 refs)."],
-      ["Video", "FastH3-Omni-NVFP4-QAD on Linux CUDA RTX 5090 (image, video, and audio references; H.264/AAC MP4)."],
+      ["Video", "FastH3-Omni-NVFP4-QAD and Wan-Animate-2 on Linux CUDA RTX 5090 (MP4)."],
     ],
     supportNote: 'Support depends on architecture, format, and backend; text support does not imply vision support, and CPU is a compatibility backend. Embedding, ASR, TTS, and legacy APIs were retired in v0.14.0. <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/release-regression-catalog.md">Validation catalog</a>.',
     projectTitle: "Engineering & transparency",
@@ -332,7 +339,7 @@ const pages = {
     alternatePath: "/",
     alternateLabel: "English",
     title: "Ferrum — 单 Rust 二进制完成文本、图像与视频推理",
-    description: "一个 Rust 二进制完成文本 LLM、图像生成/编辑与 FastH3 音视频推理，无 Python 运行时依赖，支持 Metal、CUDA（SM89/SM120）与 CPU。",
+    description: "一个 Rust 二进制完成文本推理、图像生成与编辑、FastH3 音视频生成和 Wan-Animate-2 角色动画，无 Python 运行时依赖，支持 Metal、CUDA（SM89/SM120）与 CPU。",
     nav: [
       ["安装", "#quick-start"],
       ["图像", "#images"],
@@ -368,20 +375,26 @@ const pages = {
     defaultsNote: '执行策略与容量默认按硬件内存自动适配，显式参数优先。兼容的 Qwen3.5 GGUF CUDA 路径自动启用 Q6 prefill 加速。<a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/numerical-execution.zh.md">数值执行策略</a> · <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/cache-product.md">缓存说明</a>。',
     imageTitle: "图像生成与多图编辑",
     imageLead: '原生支持 <a href="https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo">Qwen-Image-2.1-Turbo</a>（Linux CUDA 与 Apple Silicon Metal，最多 10 张有序 PNG 参考图）及 <strong>P-H3-Image</strong>（Linux CUDA SM89/SM120，最多 8 张参考图与连续批处理）。启动图像服务后可直接访问内置 <code>/playground</code> 页面。',
-    ph3Setup: `P-H3 使用 Comfy W4A8 文本编码器/DiT、INT8 VAE 与原生提示词扩写。复制 <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/p-h3-image-cuda.json">P-H3 CUDA 配置</a>，安装 CUDA 12.8 与 CUDA 12 版 cuDNN 9.20（纯 PNG 无需 FFmpeg）。<a href="${IMAGE_GUIDE_URL}#p-h3-setup">P-H3 安装指南</a>。`,
-    ph3ServeLabel: "P-H3：图像 API 服务（连续批处理）",
-    ph3EditLabel: "P-H3：人物 + 姿势有序编辑（2720×1536）",
+    ph3Setup: `在 RTX 5090 上安装 CUDA 12.8 和 CUDA 12 版 cuDNN 9.20。将 <code>modular_model_index.json</code> 和提示词扩写模型保留在 <code>/models/P-H3-Image</code> 中，将 Comfy 的 W4A8 文本编码器、DiT 和 INT8 VAE 放在同级目录 <code>/models/P-H3-Image-Comfy</code>。按<a href="${IMAGE_GUIDE_URL}#p-h3-setup">标准布局</a>放好后，直接传入模型目录即可。要自定义权重路径或 SM89 显存预算，可用 <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/p-h3-image-cuda.json">--image-config</a> 指定配置。`,
+    ph3DoctorLabel: "P-H3 · 检查模型和 GPU",
+    ph3RunLabel: "P-H3 · 生成一张黄色马克杯图片",
+    ph3EditLabel: "P-H3 · 把杯子改成蓝色",
+    ph3ServeLabel: "P-H3 · 启动图像 API 服务",
     imageMetalNote: `Metal 支持 Qwen-Image-2.1-Turbo（Q4_K_M GGUF DiT + FP8 文本编码器 + BF16 视觉/VAE），已在 16 GiB M4 Mac mini 上验证 1024×1024 生图与编辑。<a href="${IMAGE_GUIDE_URL}#metal">Metal 配置与命令</a>。`,
     imageRunLabel: "Qwen-Image CUDA：文生图（FP8）",
     imageEditLabel: "Qwen-Image CUDA：编辑参考 PNG",
     imageServeLabel: "Qwen-Image CUDA：图像 API 服务",
     imageApi: 'HTTP 接口：<code>POST /v1/images/generations</code>（JSON）与 <code>POST /v1/images/edits</code>（multipart 重复 <code>image[]</code> 有序参考图）。返回 <code>b64_json</code> PNG，不支持 mask；P-H3 暂不支持 Metal。',
-    videoTitle: "音视频联合生成（FastH3-Omni）",
-    videoLead: "在 Linux CUDA（RTX 5090）上原生运行 <code>FastVideo/FastH3-Omni-NVFP4-QAD</code>，支持图片、视频与音频有序参考、去噪步边界连续批处理与异步 <code>/v1/videos</code> 作业。",
-    videoSetup: `在 <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/fast-h3-rtx5090-ref2va.json">RTX 5090 预设</a>中设置模型与输出目录（29 GiB 托管显存预算，与 P-H3 共用 CUDA/cuDNN，系统 FFmpeg 输出 H.264/AAC MP4）。直接传模型目录免 JSON 启动由 <a href="${REPOSITORY}/issues/528">#528</a> 跟踪。<a href="${VIDEO_GUIDE_URL}">视频指南</a>。`,
-    videoRunLabel: "CLI：单参考图生成 5 秒 480p 音视频",
-    videoServeLabel: "HTTP：异步 /v1/videos 服务",
-    videoLimits: "已验证主负载为 832×480、24 FPS、124 帧（5 秒）含同步音频。容量受压时可自动延迟准入或缩批，不直接让已接纳请求失败；长参考可完成但超出延迟目标，768p 仅有单次功能验证。",
+    videoTitle: "在 RTX 5090 上生成视频",
+    videoLead: "使用 Linux SM120 构建，安装 CUDA 12.8、CUDA 12 版 cuDNN 9，以及支持 libx264 和 AAC 的 FFmpeg。输入视频还需要 ffprobe。在同一张卡上尝试其他示例前，先停止正在运行的服务。",
+    videoSetup: `运行 <a href="${VIDEO_GUIDE_URL}#setup">FastH3-Omni</a> 时，传入包含 <code>fastvideo_inference.json</code> 的完整模型目录，并提供至少一张图片或一段视频。可以用上面生成的 <code>mug.png</code>。使用 <a href="${WAN_GUIDE_URL}#set-up-the-model">Wan-Animate-2</a> 时，把四个组件放在 <code>/models</code> 下，选择预设后传入角色图和驱动视频。要自定义目录布局，可用 <code>--video-config FILE</code>。`,
+    videoDoctorLabel: "FastH3 · 检查模型、GPU 和音视频工具",
+    videoRunLabel: "FastH3 · 用 PNG 生成带音频的 480p 视频",
+    videoServeLabel: "FastH3 · 启动视频 API 服务",
+    wanDoctorLabel: "Wan-Animate-2 · 检查预设和四个组件",
+    wanRunLabel: "Wan-Animate-2 · 用视频驱动角色动作",
+    wanServeLabel: "Wan-Animate-2 · 启动视频 API 服务",
+    videoLimits: `通过 <code>POST /v1/videos</code> 提交异步任务。用同一账户、模型路径、预设和<a href="${VIDEO_GUIDE_URL}#results-directory">结果目录</a>重启服务后，可用原任务 ID 从 <code>GET /v1/videos/{id}/content</code> 下载保留期内的 MP4。可用 <code>--video-output-dir</code> 更改存储位置。`,
     perfTitle: "性能实测",
     perfLead: "以下均在同一张 RTX 5090、相同源权重和固定工作负载下完成同机配对测量；领先项与落后项（如 Qwen3-30B GPTQ、GPT-OSS C16 对比 vLLM）均如实保留。",
     chartTextTitle: "文本服务 · 输出吞吐 tok/s（越高越好 ↑）",
@@ -439,7 +452,7 @@ const pages = {
       ["CUDA 量化", "部分路径支持 GPTQ INT4、compressed-tensors INT4、block-FP8；Gemma 4 CT W4A16；GPT-OSS MXFP4。"],
       ["PQ2_0", "Metal 已验证完整模型；CUDA 仅有算子覆盖。"],
       ["图像", "Qwen-Image-2.1-Turbo（CUDA 与 Metal，最多 10 参考图）；P-H3-Image（Linux CUDA SM89/SM120，最多 8 参考图）。"],
-      ["视频", "FastH3-Omni-NVFP4-QAD（Linux CUDA RTX 5090，支持图/视/音参考，H.264/AAC MP4）。"],
+      ["视频", "FastH3-Omni-NVFP4-QAD 和 Wan-Animate-2（Linux CUDA RTX 5090，MP4）。"],
     ],
     supportNote: '支持范围取决于架构、格式与后端组合；文本支持不代表视觉支持，CPU 为兼容后端。Embedding、ASR、TTS 与旧 API 已于 v0.14.0 退役。<a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/release-regression-catalog.md">发布回归目录</a>。',
     projectTitle: "工程实践与透明度",
@@ -493,8 +506,10 @@ function render(page) {
     [page.serveLabel, "ferrum serve --model qwen3.5:4b-q4_k_m --served-model-name ferrum --disable-thinking --port 8000"],
   ].map(([label, command], index) => codeBlock(label, command, `run-command-${index}`)).join("");
   const ph3Commands = [
-    [page.ph3ServeLabel, "ferrum serve --image-config p-h3-image-cuda.json --served-model-name P-H3-Image --port 8000"],
-    [page.ph3EditLabel, 'ferrum run --image-config p-h3-image-cuda.json --image person.png --image pose.png --prompt "Keep the person from Picture 1 and adopt the pose from Picture 2." --width 2720 --height 1536 --output edited.png'],
+    [page.ph3DoctorLabel, "ferrum doctor /models/P-H3-Image"],
+    [page.ph3RunLabel, 'ferrum run /models/P-H3-Image --prompt "A yellow mug on a wooden table" --width 1024 --height 1024 --output mug.png'],
+    [page.ph3EditLabel, 'ferrum run /models/P-H3-Image --image mug.png --prompt "Change the mug to blue" --width 1024 --height 1024 --output blue-mug.png'],
+    [page.ph3ServeLabel, "ferrum serve /models/P-H3-Image --port 8000"],
   ].map(([label, command], index) => codeBlock(label, command, `ph3-command-${index}`)).join("");
   const imageCommands = [
     [page.imageRunLabel, 'ferrum run /path/to/Qwen-Image-2.1-Turbo --image-precision fp8_linear_experimental_v1 --prompt "A red fox in a snowy forest" --width 1024 --height 1024 --output fox.png'],
@@ -502,8 +517,12 @@ function render(page) {
     [page.imageServeLabel, "ferrum serve /path/to/Qwen-Image-2.1-Turbo --backend cuda --image-precision fp8_linear_experimental_v1 --served-model-name qwen-image --port 8000"],
   ].map(([label, command], index) => codeBlock(label, command, `image-command-${index}`)).join("");
   const videoCommands = [
-    [page.videoRunLabel, 'ferrum run --video-config fast-h3-rtx5090-ref2va.json --reference image=reference.png --prompt "The person in <Picture 1> turns toward the lake." --width 832 --height 480 --num-frames 124 --fps 24 --seed 1101 --output clip.mp4'],
-    [page.videoServeLabel, "ferrum serve --video-config fast-h3-rtx5090-ref2va.json --host 127.0.0.1 --port 8000"],
+    [page.videoDoctorLabel, "ferrum doctor /models/FastH3-Omni-NVFP4-QAD"],
+    [page.videoRunLabel, 'ferrum run /models/FastH3-Omni-NVFP4-QAD --reference image=mug.png --prompt "The camera slowly approaches the mug in <Picture 1>." --width 832 --height 480 --num-frames 124 --fps 24 --seed 1101 --output clip.mp4'],
+    [page.videoServeLabel, "ferrum serve /models/FastH3-Omni-NVFP4-QAD --port 8000"],
+    [page.wanDoctorLabel, "ferrum doctor /models --video-preset wan-animate-2-rtx5090"],
+    [page.wanRunLabel, 'ferrum run /models --video-preset wan-animate-2-rtx5090 --reference image=character.png --reference video=driving.mp4 --prompt "A dancer raises both hands." --width 480 --height 832 --num-frames 81 --fps 24 --output dance.mp4'],
+    [page.wanServeLabel, "ferrum serve /models --video-preset wan-animate-2-rtx5090 --port 8000"],
   ].map(([label, command], index) => codeBlock(label, command, `video-command-${index}`)).join("");
 
   const textBarRows = pairedTextBars

@@ -5,7 +5,10 @@ use std::{
     env,
     ffi::OsStr,
     path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
 };
+use tokio::{io::AsyncReadExt, process::Command};
 
 fn executable(path: &Path) -> bool {
     if !path.is_file() {
@@ -85,20 +88,109 @@ pub(super) fn reference_tools(
     Ok((ffmpeg.to_owned(), ffprobe))
 }
 
-/// CLI reference kinds are known before loading weights. A server discovers
-/// each reference at request time, where the decoder reports spawn failures.
-pub(super) fn check_run_input(
-    mut kinds: impl Iterator<Item = VideoReferenceKind>,
-    ffmpeg: &Path,
-    ffprobe: &Path,
-) -> Result<()> {
-    if kinds.any(|kind| kind == VideoReferenceKind::Video) {
+/// Close stdin and cap both output and wall time. A failed or cancelled
+/// probe must not leave an unobserved long-running child.
+async fn version_output(command: &mut Command, timeout: Duration) -> Result<Vec<u8>> {
+    const MAXIMUM_BYTES: u64 = 64 << 10;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdout = child.stdout.take().context("missing tool stdout")?;
+    let result = tokio::time::timeout(timeout, async {
+        let mut output = Vec::new();
+        stdout
+            .take(MAXIMUM_BYTES + 1)
+            .read_to_end(&mut output)
+            .await?;
+        ensure!(
+            output.len() as u64 <= MAXIMUM_BYTES,
+            "tool version output exceeds 64 KiB"
+        );
+        let status = child.wait().await?;
+        ensure!(status.success(), "tool exited with {status}");
+        Ok(output)
+    })
+    .await;
+    match result {
+        Ok(Ok(output)) => Ok(output),
+        error => {
+            // Bound cleanup too. Tokio retains kill-on-drop as a fallback.
+            if child.id().is_some() {
+                let _ = tokio::time::timeout(Duration::from_secs(1), child.kill()).await;
+            }
+            error.context("tool version probe timed out")?
+        }
+    }
+}
+
+async fn verify_version(tool: &str, path: &Path) -> Result<()> {
+    let banner = version_output(Command::new(path).arg("-version"), Duration::from_secs(5))
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "input.{tool} failed: {} -version: {error:#}",
+                path.display()
+            )
+        })?;
+    ensure!(
+        banner.starts_with(format!("{tool} version ").as_bytes()),
+        "input.{tool} returned an unexpected version banner: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Startup verifies both programs once. A later request only checks that
+/// those same paths are still executable, without blocking on a subprocess.
+#[derive(Clone)]
+pub(super) enum VideoInputTools {
+    Ready { ffmpeg: PathBuf, ffprobe: PathBuf },
+    Unavailable,
+}
+
+impl VideoInputTools {
+    pub(super) async fn probe(ffmpeg: &Path, ffprobe: &Path) -> Result<Self> {
         ensure!(
             executable(ffmpeg),
             "video reference requires input.ffmpeg to be executable: {}",
             ffmpeg.display()
         );
         ensure!(executable(ffprobe), "video reference requires ffprobe; install it beside input FFmpeg or on PATH, or set input.ffprobe ({})", ffprobe.display());
+        tokio::try_join!(
+            verify_version("ffmpeg", ffmpeg),
+            verify_version("ffprobe", ffprobe)
+        )?;
+        Ok(Self::Ready {
+            ffmpeg: ffmpeg.to_owned(),
+            ffprobe: ffprobe.to_owned(),
+        })
+    }
+
+    /// Keep the server's local executable paths out of HTTP client errors.
+    pub(super) fn check_http_input(
+        &self,
+        mut kinds: impl Iterator<Item = VideoReferenceKind>,
+    ) -> Result<()> {
+        if kinds.any(|kind| kind == VideoReferenceKind::Video) {
+            ensure!(
+                matches!(self, Self::Ready { ffmpeg, ffprobe } if executable(ffmpeg) && executable(ffprobe)),
+                "video references require working FFmpeg and ffprobe on the server"
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn check_run_input(
+    mut kinds: impl Iterator<Item = VideoReferenceKind>,
+    ffmpeg: &Path,
+    ffprobe: &Path,
+) -> Result<()> {
+    if kinds.any(|kind| kind == VideoReferenceKind::Video) {
+        VideoInputTools::probe(ffmpeg, ffprobe).await?;
     }
     Ok(())
 }
@@ -139,8 +231,8 @@ mod tests {
         assert!(error.to_string().contains("output.ffmpeg"));
     }
 
-    #[test]
-    fn reference_probe_is_optional_and_prefers_the_selected_decoder_sibling() {
+    #[tokio::test]
+    async fn reference_probe_is_optional_and_prefers_the_selected_decoder_sibling() {
         let root = tempfile::tempdir().unwrap();
         let encoder = installed(root.path(), "output-encoder");
         let decode_dir = tempfile::tempdir().unwrap();
@@ -154,9 +246,11 @@ mod tests {
             &input,
             &missing,
         )
+        .await
         .unwrap();
-        let error =
-            check_run_input([VideoReferenceKind::Video].into_iter(), &input, &missing).unwrap_err();
+        let error = check_run_input([VideoReferenceKind::Video].into_iter(), &input, &missing)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("input.ffprobe"));
         let system = installed(root.path(), FFPROBE);
         let (_, fallback) = reference_tools(&encoder, Some(&decoder), None, empty_path).unwrap();
@@ -164,11 +258,55 @@ mod tests {
         let sibling = installed(decode_dir.path(), FFPROBE);
         let (_, preferred) = reference_tools(&encoder, Some(&decoder), None, empty_path).unwrap();
         assert_eq!(preferred, sibling);
-        check_run_input([VideoReferenceKind::Video].into_iter(), &input, &preferred).unwrap();
+        // A cached successful probe avoids rerunning either tool on HTTP,
+        // but removal after startup must prevent the next video submission.
+        let tools = VideoInputTools::Ready {
+            ffmpeg: input,
+            ffprobe: preferred.clone(),
+        };
+        tools
+            .check_http_input([VideoReferenceKind::Video].into_iter())
+            .unwrap();
+        std::fs::remove_file(&preferred).unwrap();
+        assert!(tools
+            .check_http_input([VideoReferenceKind::Video].into_iter())
+            .is_err());
+        tools
+            .check_http_input([VideoReferenceKind::Image].into_iter())
+            .unwrap();
         let explicit = root.path().join("custom-probe");
         let (_, selected) =
             reference_tools(&encoder, Some(&decoder), Some(&explicit), empty_path).unwrap();
         assert_eq!(selected, explicit);
         assert!(reference_tools(&encoder, None, Some(Path::new(FFPROBE)), empty_path).is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn version_probes_reject_errors_unrelated_programs_and_unbounded_children() {
+        let failure = Path::new("/usr/bin/false");
+        assert!(verify_version("ffprobe", failure).await.is_err());
+        assert!(verify_version("ffprobe", Path::new("/usr/bin/true"))
+            .await
+            .is_err());
+        assert!(
+            check_run_input([VideoReferenceKind::Video].into_iter(), failure, failure)
+                .await
+                .is_err()
+        );
+        check_run_input([VideoReferenceKind::Image].into_iter(), failure, failure)
+            .await
+            .unwrap();
+        let error = version_output(
+            Command::new("/bin/sleep").arg("60"),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        let error = version_output(&mut Command::new("/usr/bin/yes"), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("64 KiB"));
     }
 }

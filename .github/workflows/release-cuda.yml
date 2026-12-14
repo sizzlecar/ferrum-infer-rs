@@ -741,7 +741,7 @@ jobs:
           CUTLASS source archive SHA256: ${CUTLASS_ARCHIVE_SHA256}
           Native operator lock SHA256: $(sha256sum "$FERRUM_NATIVE_OPERATOR_SET_LOCK" | cut -d ' ' -f 1)
           CUDA runtime libraries are not bundled. Install the NVIDIA driver and CUDA 12.8 or a compatible newer CUDA 12 runtime, and satisfy the shared-library list below.
-          FastH3 additionally requires its configured cuDNN libraries and FFmpeg/ffprobe; see docs/video-generation.md in the release source.
+          Media presets require cuDNN 9 for CUDA 12. Video output needs FFmpeg with libx264 and AAC. Video references also need ffprobe. See docs/video-generation.md and docs/wan-animate-2.md in the release source.
           Direct dynamic dependencies (the driver provides libcuda.so.1):
           ${runtime_dependencies}
           Use ldd ./ferrum to check for missing libraries before starting the server.

@@ -420,6 +420,19 @@ fn validate_discovered_cuda_major(
     Ok(())
 }
 
+impl CudaDeviceRuntime {
+    /// Check an automatically configured cuDNN library against this CUDA
+    /// build. Use the regular admitted owner so library loading, context
+    /// binding, version checks and cleanup obey the same rules as execution.
+    /// This submits no work and retains no handle on success.
+    pub fn check_cudnn_compatibility(
+        &self,
+        config: &CudaCudnnConfig,
+    ) -> Result<(), CudaDeviceRuntimeError> {
+        CudaCudnnOwner::new(self, CudnnLibrarySelection::Discovered(config)).map(drop)
+    }
+}
+
 impl CudaCudnnOwner {
     pub(crate) fn new<'a>(
         runtime: &CudaDeviceRuntime,

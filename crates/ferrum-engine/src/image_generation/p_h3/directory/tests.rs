@@ -232,6 +232,120 @@ fn archive(path: &Path, value: f32) {
     .unwrap();
 }
 
+fn projection(path: &Path, module: &str, w4: bool) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let metadata = serde_json::to_vec(&if w4 {
+        ComfyQuantizationMetadata::CodebookW4A8 {
+            group_size: 16,
+            convrot: true,
+            convrot_groupsize: 256,
+        }
+    } else {
+        ComfyQuantizationMetadata::Int8Tensorwise {
+            convrot: true,
+            convrot_groupsize: 256,
+        }
+    })
+    .unwrap();
+    let scale = 1.0f32.to_le_bytes();
+    let mut tensors = vec![(
+        "comfy_quant",
+        TensorView::new(Dtype::U8, vec![metadata.len()], &metadata).unwrap(),
+    )];
+    if w4 {
+        tensors.extend([
+            (
+                "weight",
+                TensorView::new(Dtype::I8, vec![1, 128], &[0; 128]).unwrap(),
+            ),
+            (
+                "weight_s_channel",
+                TensorView::new(Dtype::F32, vec![1], &scale).unwrap(),
+            ),
+            (
+                "weight_codebook",
+                TensorView::new(Dtype::F32, vec![16], &[0; 64]).unwrap(),
+            ),
+            (
+                "weight_s_rel",
+                TensorView::new(Dtype::F8_E4M3, vec![1, 16], &[0; 16]).unwrap(),
+            ),
+        ]);
+    } else {
+        tensors.extend([
+            (
+                "weight",
+                TensorView::new(Dtype::I8, vec![1, 256], &[0; 256]).unwrap(),
+            ),
+            (
+                "weight_scale",
+                TensorView::new(Dtype::F32, vec![1, 1], &scale).unwrap(),
+            ),
+        ]);
+    }
+    serialize_to_file(
+        tensors
+            .into_iter()
+            .map(|(suffix, view)| (format!("{module}.{suffix}"), view)),
+        &None,
+        path,
+    )
+    .unwrap();
+}
+
+#[test]
+fn comfy_preflight_checks_component_identity_precision_and_a_dit_storage_floor() {
+    let root = installation();
+    let paths = PH3ImageArchivePaths::comfy_layout(root.path());
+    let inspect = || {
+        PH3ImageAssets::preflight_comfy_directory(
+            root.path(),
+            &paths,
+            PipelineSourceLimits::default(),
+            PH3ImageAssetLimits::default(),
+        )
+    };
+    projection(
+        &paths.text_encoder,
+        "model.language_model.layers.0.mlp.down_proj",
+        true,
+    );
+    projection(&paths.transformer, "blocks.0.mlp.fc1", true);
+    projection(
+        &paths.vae,
+        "decoder.transformer_blocks.0.attn.to_qkv",
+        false,
+    );
+    // The other two components are installed in different phases.
+    assert_eq!(inspect().unwrap(), 128);
+    paths.open().unwrap();
+    for (path, module, w4, required) in [
+        (
+            &paths.vae,
+            "decoder.transformer_blocks.0.attn.to_qkv",
+            false,
+            "INT8",
+        ),
+        (&paths.transformer, "blocks.0.mlp.fc1", true, "W4A8"),
+        (
+            &paths.text_encoder,
+            "model.language_model.layers.0.mlp.down_proj",
+            true,
+            "W4A8",
+        ),
+    ] {
+        projection(path, module, !w4);
+        let error = format!("{:#}", inspect().unwrap_err());
+        assert!(
+            error.contains(required) && error.contains(&path.display().to_string()),
+            "{error}"
+        );
+        projection(path, module, w4);
+    }
+    fs::copy(&paths.text_encoder, &paths.transformer).unwrap();
+    assert!(inspect().unwrap_err().to_string().contains("transformer"));
+}
+
 #[test]
 fn explicit_archive_paths_keep_original_mmaps_and_never_discover_an_alternative() {
     let root = tempfile::tempdir().unwrap();

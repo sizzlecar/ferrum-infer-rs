@@ -1,4 +1,4 @@
-//! Explicit H3 product document. A public model alias never chooses this
+//! H3 product configuration. A public model alias never chooses this
 //! architecture or changes its original Comfy weight/activation precision.
 use super::configuration::{CudnnConfig, HostConfig, PipelineConfig, ServingConfig};
 use anyhow::{ensure, Context, Result};
@@ -16,8 +16,10 @@ use ferrum_models::{
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
+mod automatic;
 mod prompt_expansion;
 pub use super::trace_artifact::PH3ImageContinuousTraceConfig;
+pub(crate) use automatic::{inspect_ph3, PH3Preflight};
 pub use prompt_expansion::{PH3ImageCausalModuleConfig, PH3ImagePromptExpansionConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -187,9 +189,12 @@ impl PH3ImageProductConfig {
         config.validate_paths()?;
         let base = path.parent().context("H3 product document has no parent")?;
         config.resolve_paths(base);
-        config.validate()?;
-        let PH3ImageBackendConfig::Cuda(backend) = &config.backend;
-        if let Some(serving) = &mut config.serving {
+        config.validated()
+    }
+    fn validated(mut self) -> Result<Self> {
+        self.validate()?;
+        let PH3ImageBackendConfig::Cuda(backend) = &self.backend;
+        if let Some(serving) = &mut self.serving {
             serving.resolve_pending_bytes(&backend.host)?;
             serving.validate()?;
             ensure!(
@@ -197,7 +202,7 @@ impl PH3ImageProductConfig {
                 "H3 serving ceiling exceeds the declared pipeline batch capacity"
             );
         }
-        Ok(config)
+        Ok(self)
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -366,6 +371,9 @@ impl PH3ImageCudaBackendConfig {
     /// Pure wire-policy validation. The engine constructor performs complete
     /// native command-record and actual-family checks before its sole context.
     pub fn validate(&self) -> Result<()> {
+        self.validate_and_opaque_bytes().map(|_| ())
+    }
+    fn validate_and_opaque_bytes(&self) -> Result<u64> {
         let limits = self.pipeline.resolved_limits()?;
         if let Some(policy) = self.pinned_weight_upload {
             policy.validate()?;
@@ -495,7 +503,7 @@ impl PH3ImageCudaBackendConfig {
                 "H3 cuDNN workspace ceiling leaves no tensor storage"
             );
         }
-        Ok(())
+        Ok(opaque)
     }
     #[cfg(feature = "cuda")]
     pub fn resolved(
