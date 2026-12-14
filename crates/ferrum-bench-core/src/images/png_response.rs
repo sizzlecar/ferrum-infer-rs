@@ -115,7 +115,7 @@ pub fn validate_png_response(
 ) -> Result<ValidatedPngResponse, ImageBenchError> {
     limits.validate()?;
     limits.rgba_bytes(width, height)?;
-    let image = validate_png(&png_bytes, Some((width, height)), limits)?;
+    let image = validate_png(&png_bytes, Some((width, height)), limits, false)?;
     Ok(ValidatedPngResponse {
         image,
         png: png_bytes,
@@ -129,19 +129,29 @@ pub fn validate_reference_png(
     bytes: &[u8],
     limits: &ImageResponseLimits,
 ) -> Result<ValidatedImage, ImageBenchError> {
-    validate_png(bytes, None, limits)
+    validate_png(bytes, None, limits, false)
+}
+
+/// Apply Ferrum's edit input restrictions before palette or transparency
+/// expansion. Other servers may accept the wider reference PNG contract.
+pub fn validate_ferrum_reference_png(
+    bytes: &[u8],
+    limits: &ImageResponseLimits,
+) -> Result<ValidatedImage, ImageBenchError> {
+    validate_png(bytes, None, limits, true)
 }
 
 fn validate_png(
     png_bytes: &[u8],
     expected_dimensions: Option<(u32, u32)>,
     limits: &ImageResponseLimits,
+    ferrum_reference: bool,
 ) -> Result<ValidatedImage, ImageBenchError> {
     limits.validate()?;
     if png_bytes.len() > limits.maximum_png_bytes {
         return Err(invalid("PNG exceeds byte limit"));
     }
-    validate_container(png_bytes)?;
+    validate_container(png_bytes, ferrum_reference)?;
     let mut options = png::DecodeOptions::default();
     options.set_ignore_checksums(false);
     options.set_skip_ancillary_crc_failures(false);
@@ -158,6 +168,12 @@ fn validate_png(
         .map_err(|_| invalid("invalid PNG header or checksum"))?;
     let info = reader.info();
     let (width, height) = (info.width, info.height);
+    if ferrum_reference
+        && (info.bit_depth != png::BitDepth::Eight
+            || !matches!(info.color_type, png::ColorType::Rgb | png::ColorType::Rgba))
+    {
+        return Err(invalid("Ferrum edits require an 8-bit RGB or RGBA PNG"));
+    }
     let rgba_bytes = limits.rgba_bytes(width, height)?;
     if expected_dimensions.is_some_and(|expected| expected != (width, height)) {
         return Err(invalid("PNG dimensions differ from request"));
@@ -223,7 +239,7 @@ fn validate_png(
 
 // Validate exact framing before decompression, including rejecting bytes after
 // IEND. The png decoder independently checks all chunk and DEFLATE checksums.
-fn validate_container(bytes: &[u8]) -> Result<(), ImageBenchError> {
+fn validate_container(bytes: &[u8], ferrum_reference: bool) -> Result<(), ImageBenchError> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(invalid("image is not PNG"));
     }
@@ -247,6 +263,9 @@ fn validate_container(bytes: &[u8]) -> Result<(), ImageBenchError> {
             .and_then(|n| n.checked_add(length))
             .filter(|n| *n <= bytes.len())
             .ok_or_else(|| invalid("truncated PNG chunk"))?;
+        if ferrum_reference && matches!(kind, b"tRNS" | b"eXIf") {
+            return Err(invalid("Ferrum edits require PNG without tRNS or EXIF"));
+        }
         if kind == b"IEND" {
             if length != 0 || offset != bytes.len() {
                 return Err(invalid("invalid PNG IEND or trailing data"));

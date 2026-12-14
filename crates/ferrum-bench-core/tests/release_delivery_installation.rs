@@ -688,3 +688,99 @@ fn windows_public_script_checkout_preserves_committed_bytes_after_crlf_conversio
         "the actual workflow step must make fresh checkout equal the original blob"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn homebrew_receipts_preserve_each_probe_and_fail_closed_on_missing_or_wrong_evidence() {
+    use std::{fs, process::Command};
+
+    let workflow = workflow();
+    let jobs = &workflow["jobs"];
+    let step = |job: &str, id: &str| {
+        jobs[job]["steps"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|step| step["id"].as_str() == Some(id))
+            .unwrap()["run"]
+            .as_str()
+            .unwrap()
+    };
+    let run = |script: &str, directory: &std::path::Path, env: &[(&str, &str)]| {
+        Command::new("bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-e",
+                "-o",
+                "pipefail",
+                "-c",
+                script,
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+            .env("RUNNER_TEMP", directory)
+            .env("GITHUB_OUTPUT", directory.join("output"))
+            .envs(env.iter().copied())
+            .current_dir(directory)
+            .output()
+            .unwrap()
+    };
+    let produce = |backend: &str, version: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = serde_json::to_vec_pretty(&serde_json::json!({
+            "status":"passed", "version":version, "channel":"homebrew",
+            "requested_binary": format!("/{backend}/ferrum"),
+            "observations":[{"stdout":"usage\nMETAL=fake\n::error::probe output"}]
+        }))
+        .unwrap();
+        fs::write(dir.path().join("public-homebrew.json"), &bytes).unwrap();
+        let output = run(
+            step("install-homebrew", "receipt"),
+            dir.path(),
+            &[("BACKEND", backend)],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let line = fs::read_to_string(dir.path().join("output")).unwrap();
+        let value = line
+            .trim_end()
+            .strip_prefix(&format!("{backend}="))
+            .unwrap();
+        assert!(!value.contains('\n'));
+        (value.to_owned(), bytes)
+    };
+    let collect = |metal: &str, cuda: &str, directory: &std::path::Path| {
+        run(
+            step("complete", "homebrew-receipts"),
+            directory,
+            &[
+                ("METAL", metal),
+                ("CUDA", cuda),
+                ("VERSION", "1.2.3"),
+                ("BREW_INSTALL", "success"),
+            ],
+        )
+    };
+    let (metal, mac_bytes) = produce("metal", "1.2.3");
+    let (cuda, linux_bytes) = produce("cuda", "1.2.3");
+    let collector = tempfile::tempdir().unwrap();
+    let output = collect(&metal, &cuda, collector.path());
+    assert!(output.status.success(), "{output:?}");
+    for (backend, bytes) in [("metal", mac_bytes), ("cuda", linux_bytes)] {
+        assert_eq!(
+            fs::read(collector.path().join(backend).join("public-homebrew.json")).unwrap(),
+            bytes
+        );
+    }
+    let (stale, _) = produce("metal", "1.2.2");
+    for (mac, linux) in [
+        ("", cuda.as_str()),
+        (&metal, ""),
+        (&stale, &cuda),
+        (&metal, "!"),
+    ] {
+        assert!(!collect(mac, linux, tempfile::tempdir().unwrap().path())
+            .status
+            .success());
+    }
+}

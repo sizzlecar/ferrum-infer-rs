@@ -205,11 +205,9 @@ impl PreparedProtocol {
             if declaration.execution_audit.is_some() {
                 workflow.validate_execution_audit()?;
             }
-            if let Some(reference) = references.for_sample(index) {
-                upload_bytes = upload_bytes
-                    .checked_add(reference.identity.png_bytes as u64)
-                    .context("Comfy total encoded uploads overflow")?;
-            }
+            upload_bytes = upload_bytes
+                .checked_add(references.samples[index].encoded_bytes as u64)
+                .context("Comfy total encoded uploads overflow")?;
         }
         upload_bytes = upload_bytes
             .checked_mul(

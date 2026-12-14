@@ -2,11 +2,11 @@
 //! diagnostic fields are intentionally accepted; required evidence is checked.
 use ferrum_bench_core::images::{
     sha256, ImageDataset, ImageMetrics, ImageRequestMode, ImageRequestPhase, ImageRequestRecord,
-    ImageResponseLimits, ImageSloStatus, ValidatedImage,
+    ImageResponseLimits, ImageSampleReferences, ImageSloStatus, ValidatedImage,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -29,6 +29,9 @@ pub struct Workload {
     pub timeout_seconds: u64,
     pub latency_slo_p99_ms: f64,
     pub capture_enabled: bool,
+    /// Omitted by legacy plans, which always synced each captured PNG.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_durability: Option<CaptureDurability>,
     pub planned_pairs: usize,
     pub baseline: Arm,
     pub candidate: Arm,
@@ -70,6 +73,9 @@ impl Plan {
         }
         let mut ids = BTreeSet::new();
         for w in &self.workloads {
+            if !w.capture_enabled && w.capture_durability.is_some() {
+                return Err("capture_durability requires capture_enabled".into());
+            }
             if w.id.is_empty()
                 || !ids.insert(&w.id)
                 || !digest(&w.dataset_sha256)
@@ -152,12 +158,23 @@ pub struct BenchInput {
     pub configuration: Configuration,
     pub endpoints: Vec<EndpointReport>,
     pub reference_image: Option<ValidatedImage>,
+    #[serde(default)]
+    pub reference_images: Vec<ValidatedImage>,
+    #[serde(default)]
+    pub sample_reference_indices: Vec<Option<usize>>,
+    #[serde(default)]
+    pub sample_references: Vec<ImageSampleReferences>,
+    pub retained_reference_image_bytes: Option<usize>,
     pub capture: Option<CaptureSummary>,
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Configuration {
     pub endpoints: Vec<Endpoint>,
     pub concurrency: usize,
+    // Historical reports predate open-loop dispatch.
+    #[serde(default)]
+    pub arrival: Arrival,
+    pub maximum_in_flight: Option<usize>,
     pub repetitions: usize,
     pub warmup_repetitions: usize,
     pub timeout_seconds: u64,
@@ -165,8 +182,57 @@ pub struct Configuration {
     pub limits: ImageResponseLimits,
     pub capture: Option<CapturePresence>,
 }
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Arrival {
+    #[default]
+    ClosedLoop,
+    Burst,
+    FixedInterval {
+        interval_ms: f64,
+    },
+}
+
+/// The comparison plan permits different concurrency per arm. For a given
+/// declared concurrency the actual dispatch bound must be stable across all
+/// arms and runs, and the workload must use one arrival clock throughout.
+#[derive(Default)]
+pub struct WorkloadDispatch {
+    arrival: Option<Arrival>,
+    bounds: BTreeMap<usize, usize>,
+}
+
+impl WorkloadDispatch {
+    pub fn check(&mut self, arm: &Arm, run: &Observation) -> Result<(), String> {
+        if *self.arrival.get_or_insert(run.arrival) != run.arrival {
+            return Err("arrival mode or interval differs within the workload".into());
+        }
+        if *self
+            .bounds
+            .entry(arm.concurrency)
+            .or_insert(run.effective_maximum_in_flight)
+            != run.effective_maximum_in_flight
+        {
+            return Err(
+                "effective in-flight limit differs for the same declared concurrency".into(),
+            );
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureDurability {
+    #[default]
+    SyncAll,
+    Buffered,
+}
 #[derive(Debug, Deserialize, Serialize)]
-pub struct CapturePresence {}
+pub struct CapturePresence {
+    #[serde(default)]
+    pub durability: CaptureDurability,
+}
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CaptureSummary {
     pub complete: bool,
@@ -203,6 +269,8 @@ pub struct RunOutcome {
 pub struct Observation {
     pub client_version: String,
     pub started_unix_ms: u128,
+    pub arrival: Arrival,
+    pub effective_maximum_in_flight: usize,
     pub measured: ImageMetrics,
     pub warmup_errors: usize,
     pub eligible: bool,
@@ -268,6 +336,78 @@ fn metrics_equal(a: &ImageMetrics, b: &ImageMetrics) -> bool {
         && optional_close(a.latency_slo_p99_ms, b.latency_slo_p99_ms)
         && a.latency_slo_status == b.latency_slo_status
 }
+
+/// Cross-check the upload table against the fingerprinted requests. A matching
+/// file set alone cannot establish that every ordered part was accounted for.
+fn validate_references(report: &BenchInput) -> Result<(), String> {
+    if report.schema_version < 3 {
+        if let ImageRequestMode::Edit { image } = &report.dataset.mode {
+            if image.encoded_sha256.is_none()
+                || report.reference_image.as_ref().map(|r| &r.png_sha256)
+                    != image.encoded_sha256.as_ref()
+            {
+                return Err("edit reference identity missing or inconsistent".into());
+            }
+        }
+        return Ok(());
+    }
+    let legacy = report.schema_version == 3;
+    let samples = &report.dataset.samples;
+    let mappings = if legacy {
+        report.sample_reference_indices.len()
+    } else {
+        report.sample_references.len()
+    };
+    if mappings != samples.len() {
+        return Err("expected one upload mapping per sample".into());
+    }
+    let mut paths = std::collections::BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut retained = 0usize;
+    for (i, sample) in samples.iter().enumerate() {
+        let images = sample.effective_mode(&report.dataset.mode).references();
+        let indices = if legacy {
+            report.sample_reference_indices[i].as_slice()
+        } else {
+            report.sample_references[i].indices.as_slice()
+        };
+        if images.len() != indices.len() {
+            return Err("upload part count differs from dataset".into());
+        }
+        let mut encoded = 0usize;
+        for (image, &index) in images.iter().zip(indices) {
+            let entry = report
+                .reference_images
+                .get(index)
+                .ok_or("missing reference image")?;
+            if image.encoded_sha256.as_ref() != Some(&entry.png_sha256) || entry.png_bytes == 0 {
+                return Err("ordered reference identity missing or inconsistent".into());
+            }
+            if *paths.entry(&image.path).or_insert(index) != index {
+                return Err("one reference path maps to different images".into());
+            }
+            if seen.insert(index) {
+                retained = retained
+                    .checked_add(entry.png_bytes)
+                    .ok_or("retained reference bytes overflow")?;
+            }
+            encoded = encoded
+                .checked_add(entry.png_bytes)
+                .ok_or("upload bytes overflow")?;
+        }
+        if !legacy && encoded != report.sample_references[i].encoded_bytes {
+            return Err("incorrect per-request reference bytes".into());
+        }
+    }
+    if seen.len() != report.reference_images.len()
+        || paths.len() != seen.len()
+        || (!legacy && report.retained_reference_image_bytes != Some(retained))
+    {
+        return Err("inconsistent retained references".into());
+    }
+    Ok(())
+}
+
 pub fn validate_report(
     report: BenchInput,
     index: usize,
@@ -276,16 +416,25 @@ pub fn validate_report(
 ) -> Result<Observation, String> {
     let fail = |s: &str| Err(s.to_string());
     let c = &report.configuration;
+    let effective_maximum_in_flight = c.maximum_in_flight.unwrap_or(c.concurrency);
+    if !(1..=1024).contains(&c.concurrency)
+        || !(1..=1024).contains(&effective_maximum_in_flight)
+        || (c.arrival == Arrival::ClosedLoop && c.maximum_in_flight.is_some())
+    {
+        return fail("invalid in-flight limit for arrival mode");
+    }
+    if let Arrival::FixedInterval { interval_ms } = c.arrival {
+        if !std::time::Duration::try_from_secs_f64(interval_ms / 1000.0)
+            .is_ok_and(|interval| !interval.is_zero())
+        {
+            return fail("invalid fixed arrival interval");
+        }
+    }
     report
         .dataset
         .validate(&c.limits)
         .map_err(|e| e.to_string())?;
-    let expected_schema = if report.dataset.mode.is_generate() {
-        1
-    } else {
-        2
-    };
-    if report.schema_version != expected_schema
+    if report.schema_version != report.dataset.report_schema_version()
         || report.client_version.is_empty()
         || report.started_unix_ms == 0
         || report.dataset.fingerprint().map_err(|e| e.to_string())? != report.dataset_sha256
@@ -301,14 +450,13 @@ pub fn validate_report(
     {
         return fail("report differs from predeclared workload/measurement policy");
     }
-    if let ImageRequestMode::Edit { image } = &report.dataset.mode {
-        if image.encoded_sha256.is_none()
-            || report.reference_image.as_ref().map(|r| &r.png_sha256)
-                != image.encoded_sha256.as_ref()
-        {
-            return fail("edit reference identity missing or inconsistent");
-        }
+    if c.capture
+        .as_ref()
+        .is_some_and(|capture| capture.durability != w.capture_durability.unwrap_or_default())
+    {
+        return fail("PNG capture durability differs from predeclared workload");
     }
+    validate_references(&report)?;
     let endpoint = c
         .endpoints
         .get(index)
@@ -442,6 +590,8 @@ pub fn validate_report(
     Ok(Observation {
         client_version: report.client_version,
         started_unix_ms: report.started_unix_ms,
+        arrival: c.arrival,
+        effective_maximum_in_flight,
         measured: metrics,
         warmup_errors,
         eligible,

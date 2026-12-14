@@ -277,14 +277,15 @@ impl PH3ImageAssets {
     pub fn receipt(&self) -> &ImageAssetReceipt {
         &self.receipt
     }
-    /// Reuse only image-only main-TE outputs within one initialization cohort.
+    /// Reuse image-only main-TE outputs within the selected request or cohort.
     /// Each request still owns its text, reference latent and solver state.
     pub fn with_main_vision_reuse(
         mut self,
         policy: super::PH3ImageMainVisionReuse,
     ) -> Result<Self> {
         ensure!(
-            policy == super::PH3ImageMainVisionReuse::Off || self.has_prompt_expansion(),
+            policy != super::PH3ImageMainVisionReuse::ExactImageWithinCohort
+                || self.has_prompt_expansion(),
             "main vision cohort reuse requires enabled cohort prompt expansion"
         );
         self.main_vision_reuse = policy;

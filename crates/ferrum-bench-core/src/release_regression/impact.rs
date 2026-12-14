@@ -765,6 +765,7 @@ fn classify_bench_core(relative: &str) -> Option<(Vec<ChangeArea>, &'static str)
             | "examples/image_run_comparison/fieller.rs"
             | "examples/image_run_comparison/input.rs"
             | "examples/image_run_comparison/tests.rs"
+            | "examples/product_scenes.rs"
             | "examples/video_job_bench.rs"
             | "examples/video_job_bench/client.rs"
             | "examples/video_job_bench/client_tests.rs"
@@ -1559,6 +1560,7 @@ mod tests {
             "crates/ferrum-bench-core/src/images/continuous_trace/tests/timing.rs",
             "crates/ferrum-bench-core/examples/compare_png_pixels.rs",
             "crates/ferrum-bench-core/examples/image_run_comparison/fieller.rs",
+            "crates/ferrum-bench-core/examples/product_scenes.rs",
             "crates/ferrum-bench-core/tests/release_staging_workflows/installer.rs",
             "crates/ferrum-bench-core/tests/release_staging_workflows/windows_build.rs",
         ] {

@@ -1136,6 +1136,12 @@ jobs:
 
   install-homebrew:
     needs: [prepare, publish]
+    # Each matrix leg emits only its own key. Let the hosted collector upload
+    # the small receipts so a codeload outage for upload-artifact cannot stop
+    # both local probes before the first installation command runs.
+    outputs:
+      metal: ${{ steps.receipt.outputs.metal }}
+      cuda: ${{ steps.receipt.outputs.cuda }}
     if: >-
       always() && !cancelled() && needs.prepare.result == 'success' &&
       ((needs.prepare.outputs.active == 'true' && needs.prepare.outputs.verify_only == 'false' && needs.publish.result == 'success') ||
@@ -1192,14 +1198,17 @@ jobs:
           binary="$("$BREW" --prefix "$FORMULA")/bin/ferrum"
           "$helper_target/debug/release_delivery" installed --channel homebrew --version "$VERSION" \
             --binary "$binary" --output "$RUNNER_TEMP/public-homebrew.json"
-      - uses: actions/upload-artifact@v4
+      - name: Return the original Homebrew probe receipt
+        id: receipt
         if: always()
-        with:
-          name: public-homebrew-${{ matrix.backend }}-installation
-          overwrite: true
-          path: ${{ runner.temp }}/public-homebrew.json
-          if-no-files-found: error
-          retention-days: 30
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          receipt="$RUNNER_TEMP/public-homebrew.json"
+          test -s "$receipt"
+          # A single line avoids interpreting probe stdout as workflow commands.
+          encoded=$(base64 < "$receipt" | tr -d '\r\n')
+          printf '%s=%s\n' "$BACKEND" "$encoded" >> "$GITHUB_OUTPUT"
 
   install-bootstrap-unix:
     needs: [prepare, publish]
@@ -1469,3 +1478,40 @@ jobs:
             *) echo 'Missing or unsupported candidate SM120 validation scope' >&2; exit 1 ;;
           esac
           printf 'Ferrum %s: required Cargo, Homebrew and public Windows/Linux/macOS installation/startup checks passed (verification-only=%s); SM120 runtime scope is recorded separately above.\n' "$VERSION" "$VERIFY_ONLY" >> "$GITHUB_STEP_SUMMARY"
+      - name: Recover the original Homebrew probe receipts
+        id: homebrew-receipts
+        if: always() && !cancelled() && needs.install-homebrew.result != 'skipped'
+        env:
+          METAL: ${{ needs.install-homebrew.outputs.metal }}
+          CUDA: ${{ needs.install-homebrew.outputs.cuda }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BREW_INSTALL: ${{ needs.install-homebrew.result }}
+        run: |
+          recover_homebrew_receipt() {
+            local output="$RUNNER_TEMP/$1/public-homebrew.json"
+            mkdir -p "$(dirname "$output")"
+            if [ -n "$2" ]; then
+              printf '%s' "$2" | base64 --decode > "$output"
+            fi
+            if [ "$BREW_INSTALL" = success ]; then
+              jq -e --arg version "$VERSION" '.version == $version and .channel == "homebrew" and .status == "passed"' "$output" >/dev/null
+            fi
+          }
+          recover_homebrew_receipt metal "$METAL"
+          recover_homebrew_receipt cuda "$CUDA"
+      - uses: actions/upload-artifact@v4
+        if: always() && !cancelled() && needs.install-homebrew.outputs.metal != ''
+        with:
+          name: public-homebrew-metal-installation
+          overwrite: true
+          path: ${{ runner.temp }}/metal/public-homebrew.json
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: always() && !cancelled() && needs.install-homebrew.outputs.cuda != ''
+        with:
+          name: public-homebrew-cuda-installation
+          overwrite: true
+          path: ${{ runner.temp }}/cuda/public-homebrew.json
+          if-no-files-found: error
+          retention-days: 30

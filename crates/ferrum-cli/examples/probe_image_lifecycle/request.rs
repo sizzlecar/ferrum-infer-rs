@@ -26,6 +26,9 @@ pub(super) fn prepare(args: &Arguments, mut dataset: ImageDataset) -> anyhow::Re
         let mode = sample.mode.as_mut().unwrap_or(&mut dataset.mode);
         let reference = match mode {
             ImageRequestMode::Generate => None,
+            ImageRequestMode::EditMany { .. } => {
+                anyhow::bail!("probe_image_lifecycle supports one reference per edit. Use bench-images for edit_many")
+            }
             ImageRequestMode::Edit { image } => {
                 let path = if image.path.is_absolute() {
                     image.path.clone()

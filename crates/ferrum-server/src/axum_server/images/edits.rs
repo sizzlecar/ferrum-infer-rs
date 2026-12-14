@@ -71,7 +71,8 @@ pub(in crate::axum_server) async fn edits_handler(
         .service
         .try_submit_edit_with_output_and_client_attempt(request, response, client_attempt)
         .map_err(|error| correlation::service_failure(images, error))?;
-    let correlation = correlation::Context::for_job(images, job.correlation());
+    let identity = job.correlation();
+    let correlation = correlation::Context::for_job(images, identity);
     let (result, grant) = job
         .wait_with_output()
         .await
@@ -82,10 +83,16 @@ pub(in crate::axum_server) async fn edits_handler(
             "image edit response grant belongs to another output gate".into(),
         ))
     })?;
-    encode_result(admission, result, elapsed, storage.as_ref())
-        .await
-        .map(|response| correlation.response(response))
-        .map_err(|error| correlation.error(error))
+    encode_result(
+        identity.request_id,
+        admission,
+        result,
+        elapsed,
+        storage.as_ref(),
+    )
+    .await
+    .map(|response| correlation.response(response))
+    .map_err(|error| correlation.error(error))
 }
 
 async fn parse_images(

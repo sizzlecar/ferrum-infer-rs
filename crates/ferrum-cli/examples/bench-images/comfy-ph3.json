@@ -1,0 +1,74 @@
+{
+  "kind": "comfy",
+  "edit": {
+    "path": "comfy-ph3-edit.json",
+    "expected_sha256": "987c4562c85df3e9ebc8dc57e96d7acb95bebe928519cb26a2b8939a8b7fccef",
+    "output_node": "13",
+    "steps": {
+      "kind": "fixed",
+      "count": 8
+    },
+    "bindings": [
+      {
+        "node": "17",
+        "input": "value",
+        "value": "prompt",
+        "expected_class": "PrimitiveStringMultiline"
+      },
+      {
+        "node": "10",
+        "input": "noise_seed",
+        "value": "seed",
+        "expected_class": "RandomNoise"
+      },
+      {
+        "node": "30",
+        "input": "width",
+        "value": "width",
+        "expected_class": "PH3ImageConditioning"
+      },
+      {
+        "node": "30",
+        "input": "height",
+        "value": "height",
+        "expected_class": "PH3ImageConditioning"
+      },
+      {
+        "node": "13",
+        "input": "filename_prefix",
+        "value": "output_prefix",
+        "expected_class": "SaveImage"
+      },
+      {
+        "node": "4",
+        "input": "image",
+        "value": "uploaded_image",
+        "expected_class": "LoadImage"
+      }
+    ],
+    "required_execution_nodes": [
+      "23",
+      "30",
+      "11",
+      "12",
+      "13"
+    ]
+  },
+  "limits": {
+    "maximum_workflow_bytes": 1048576,
+    "maximum_metadata_response_bytes": 2097152,
+    "maximum_metadata_bytes_per_request": 67108864,
+    "maximum_uploaded_bytes": 536870912,
+    "maximum_polls": 100000,
+    "poll_interval_ms": 100,
+    "cleanup_timeout_ms": 5000
+  },
+  "graph_cache_disabled_declared": false,
+  "execution_audit": {
+    "limits": {
+      "maximum_message_bytes": 2097152,
+      "maximum_total_bytes": 33554432,
+      "maximum_messages": 100000
+    }
+  }
+}

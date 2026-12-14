@@ -28,6 +28,27 @@ fn dataset() -> ImageDataset {
         }],
     }
 }
+#[test]
+fn single_image_lifecycle_probe_rejects_ordered_edits() {
+    let mut data = dataset();
+    let args = arguments("http://127.0.0.1/v1/images/edits".into(), Mode::Cancel);
+    data.schema_version = 4;
+    data.mode = ImageRequestMode::EditMany {
+        images: vec![
+            ferrum_bench_core::images::ImageReference {
+                path: "ref.png".into(),
+                encoded_sha256: None,
+            };
+            2
+        ],
+    };
+    data.validate(&args.limits()).unwrap();
+    let Err(error) = request::prepare(&args, data) else {
+        panic!("multi-image input was accepted");
+    };
+    assert!(error.to_string().contains("edit_many"));
+}
+
 fn arguments(endpoint: String, mode: Mode) -> Arguments {
     Arguments {
         health_endpoint: endpoint.replace("/v1/images/generations", "/health"),

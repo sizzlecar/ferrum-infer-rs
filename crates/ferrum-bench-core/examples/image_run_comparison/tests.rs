@@ -33,6 +33,7 @@ fn fixture(repetitions: usize) -> (Workload, BenchInput) {
         timeout_seconds: 60,
         latency_slo_p99_ms: 100.0,
         capture_enabled: false,
+        capture_durability: None,
         planned_pairs: 3,
         baseline: arm(),
         candidate: arm(),
@@ -99,6 +100,8 @@ fn fixture(repetitions: usize) -> (Workload, BenchInput) {
                 server_config_declaration: "frozen".into(),
             }],
             concurrency: 1,
+            arrival: Arrival::ClosedLoop,
+            maximum_in_flight: None,
             repetitions,
             warmup_repetitions: 1,
             timeout_seconds: 60,
@@ -113,6 +116,10 @@ fn fixture(repetitions: usize) -> (Workload, BenchInput) {
             requests,
         }],
         reference_image: None,
+        reference_images: Vec::new(),
+        sample_reference_indices: Vec::new(),
+        sample_references: Vec::new(),
+        retained_reference_image_bytes: None,
         capture: None,
     };
     (workload, report)
@@ -123,6 +130,48 @@ fn source(path: PathBuf) -> RunSource {
         endpoint_index: 0,
         fresh_instance_evidence: vec!["external-run.log".into()],
     }
+}
+
+#[test]
+fn capture_durability_is_frozen_across_arms_and_legacy_reports_default_to_sync() {
+    let (mut workload, mut report) = fixture(1);
+    workload.capture_enabled = true;
+    report.capture = Some(CaptureSummary {
+        complete: true,
+        failed: 0,
+        not_produced: 0,
+    });
+    let mut legacy = serde_json::to_value(report).unwrap();
+    legacy["configuration"]["capture"] = serde_json::json!({
+        "directory": "images", "maximum_capture_bytes": 1024
+    });
+    let mut buffered = legacy.clone();
+    buffered["configuration"]["capture"]["durability"] = serde_json::json!("buffered");
+    let check = |w: &Workload, value: &serde_json::Value, arm: &Arm| {
+        validate_report(serde_json::from_value(value.clone()).unwrap(), 0, w, arm)
+    };
+    assert!(
+        check(&workload, &legacy, &workload.baseline)
+            .unwrap()
+            .eligible
+    );
+    assert!(check(&workload, &buffered, &workload.candidate).is_err());
+    workload.capture_durability = Some(CaptureDurability::Buffered);
+    assert!(
+        check(&workload, &buffered, &workload.candidate)
+            .unwrap()
+            .eligible
+    );
+    assert!(check(&workload, &legacy, &workload.baseline).is_err());
+    buffered["configuration"]["capture"]["durability"] = serde_json::json!("unknown");
+    assert!(serde_json::from_value::<BenchInput>(buffered).is_err());
+    let mut plan = Plan {
+        schema_version: 1,
+        workloads: vec![workload],
+    };
+    plan.validate().unwrap();
+    plan.workloads[0].capture_enabled = false;
+    assert!(plan.validate().is_err());
 }
 
 #[test]
@@ -183,6 +232,39 @@ fn unbounded_invalid_small_samples_and_below_target_are_distinct() {
 }
 
 #[test]
+fn workload_dispatch_checks_actual_bounds_and_arrival_including_legacy_reports() {
+    let (workload, report) = fixture(1);
+    let arm = &workload.baseline;
+    let mut legacy = serde_json::to_value(report).unwrap();
+    let config = legacy["configuration"].as_object_mut().unwrap();
+    config.remove("arrival");
+    config.remove("maximum_in_flight");
+    let observe = |arrival: Option<Arrival>, bound| {
+        let mut r: BenchInput = serde_json::from_value(legacy.clone()).unwrap();
+        if let Some(arrival) = arrival {
+            r.configuration.arrival = arrival;
+        }
+        r.configuration.maximum_in_flight = bound;
+        validate_report(r, 0, &workload, arm).unwrap()
+    };
+    let mut dispatch = WorkloadDispatch::default();
+    dispatch.check(arm, &observe(None, None)).unwrap();
+    dispatch
+        .check(arm, &observe(Some(Arrival::ClosedLoop), None))
+        .unwrap();
+    assert!(dispatch
+        .check(arm, &observe(Some(Arrival::Burst), Some(8)))
+        .is_err());
+
+    let mut dispatch = WorkloadDispatch::default();
+    let fixed = |interval_ms, bound| observe(Some(Arrival::FixedInterval { interval_ms }), bound);
+    dispatch.check(arm, &fixed(2.0, None)).unwrap();
+    dispatch.check(arm, &fixed(2.0, Some(1))).unwrap();
+    assert!(dispatch.check(arm, &fixed(2.0, Some(8))).is_err());
+    assert!(dispatch.check(arm, &fixed(3.0, None)).is_err());
+}
+
+#[test]
 fn typed_reader_excludes_warmup_and_checks_complete_records_and_summary() {
     let (w, mut r) = fixture(2);
     r.endpoints[0].requests[0].e2e_ms = 999.0;
@@ -237,6 +319,61 @@ fn edit_identity_is_bound_to_the_actual_reference_hash() {
         }
         assert_eq!(validate_report(r, 0, &w, &w.baseline).is_err(), tampered);
     }
+}
+
+#[test]
+fn v3_report_matches_per_sample_reference_identity() {
+    let (mut w, mut r) = fixture(1);
+    let reference = r.endpoints[0].requests[0].image.clone().unwrap();
+    r.schema_version = 3;
+    r.dataset.schema_version = 3;
+    r.dataset.samples[0].mode = Some(ImageRequestMode::Edit {
+        image: ferrum_bench_core::images::ImageReference {
+            path: "reference.png".into(),
+            encoded_sha256: Some(reference.png_sha256.clone()),
+        },
+    });
+    r.dataset_sha256 = r.dataset.fingerprint().unwrap();
+    w.dataset_sha256 = r.dataset_sha256.clone();
+    r.sample_reference_indices.push(Some(0));
+    r.reference_images.push(reference);
+    validate_report(r, 0, &w, &w.baseline).unwrap();
+}
+
+#[test]
+fn ordered_references_bind_every_position_and_account_for_repeated_bytes() {
+    let (mut w, mut r) = fixture(1);
+    let a = r.endpoints[0].requests[0].image.clone().unwrap();
+    let mut b = a.clone();
+    b.png_sha256 = sha256(b"other");
+    b.png_bytes += 1;
+    let image = |path: &str, png: &ValidatedImage| ferrum_bench_core::images::ImageReference {
+        path: path.into(),
+        encoded_sha256: Some(png.png_sha256.clone()),
+    };
+    r.schema_version = 4;
+    r.dataset.schema_version = 4;
+    r.dataset.mode = ImageRequestMode::EditMany {
+        images: vec![image("a.png", &a), image("b.png", &b), image("a.png", &a)],
+    };
+    r.dataset_sha256 = r.dataset.fingerprint().unwrap();
+    w.dataset_sha256 = r.dataset_sha256.clone();
+    r.sample_references
+        .push(ferrum_bench_core::images::ImageSampleReferences {
+            indices: vec![0, 1, 0],
+            encoded_bytes: a.png_bytes * 2 + b.png_bytes,
+        });
+    r.retained_reference_image_bytes = Some(a.png_bytes + b.png_bytes);
+    r.reference_images = vec![a, b];
+    let valid = serde_json::to_vec(&r).unwrap();
+    let check = |report| validate_report(report, 0, &w, &w.baseline);
+    check(r).unwrap();
+    let mut swapped: BenchInput = serde_json::from_slice(&valid).unwrap();
+    swapped.sample_references[0].indices.swap(1, 2);
+    assert!(check(swapped).is_err());
+    let mut short: BenchInput = serde_json::from_slice(&valid).unwrap();
+    short.sample_references[0].encoded_bytes = short.retained_reference_image_bytes.unwrap();
+    assert!(check(short).is_err());
 }
 
 #[test]

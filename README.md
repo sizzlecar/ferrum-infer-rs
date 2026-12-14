@@ -185,6 +185,10 @@ RTX 5090 (W4A8 DiT/text encoder, INT8 VAE, F16 prompt expansion, 8 steps, capaci
 | C1 (1 reference) | 26.94 / 23.65 s | — | 26.94 / 23.65 s |
 | C8 (8 distinct references) | 119.13 / 118.40 s | **4.03 / 4.05 images/min** | 87.24 / 118.76 s; 86.38 / 118.08 s |
 
+At 1024×1024, try [one product photo in 100 settings](docs/p-h3-product-edits.md).
+To measure several references **in one edit**, use the
+[ordered image benchmark](docs/bench-images.md#two-references-in-one-request).
+
 <details>
 <summary><strong>Full RTX 5090 model matrix, GPT-OSS details, SLO formulation & caveats</strong></summary>
 

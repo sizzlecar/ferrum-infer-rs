@@ -75,6 +75,10 @@ fn main_vision_reuse_is_explicit_and_uses_the_shared_asset_configuration() {
     for (wire_policy, expected) in [
         ("off", PH3ImageMainVisionReuse::Off),
         (
+            "exact_image_within_request",
+            PH3ImageMainVisionReuse::ExactImageWithinRequest,
+        ),
+        (
             "exact_image_within_cohort",
             PH3ImageMainVisionReuse::ExactImageWithinCohort,
         ),
@@ -97,6 +101,11 @@ fn main_vision_reuse_is_explicit_and_uses_the_shared_asset_configuration() {
         assert!(load(root.path(), &wire).is_err());
     }
     let mut disabled = document();
+    disabled["main_vision_reuse"] = json!("exact_image_within_request");
+    assert_eq!(
+        load(root.path(), &disabled).unwrap().main_vision_reuse,
+        PH3ImageMainVisionReuse::ExactImageWithinRequest,
+    );
     disabled["main_vision_reuse"] = json!("exact_image_within_cohort");
     assert!(load(root.path(), &disabled).is_err());
 }

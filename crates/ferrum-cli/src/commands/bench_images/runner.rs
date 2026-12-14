@@ -1,5 +1,5 @@
 use super::capture::{capture_validated_png, CaptureSink};
-use super::edit::{PreparedReference, PreparedReferences};
+use super::edit::{PreparedReferences, SampleReferences};
 use super::protocol::{PreparedProtocol, ReceivedPayload, RunControl};
 use super::*;
 use ferrum_bench_core::images::{ImageFailureKind, ImageHttpRequest, ImageSample};
@@ -175,16 +175,21 @@ pub(super) async fn run_benchmark_with_control(
     }
     let reference_image = (dataset.schema_version < 3 && !dataset.mode.is_generate())
         .then(|| references.entries[0].identity.clone());
+    let (sample_reference_indices, sample_references, retained_reference_image_bytes) =
+        if dataset.schema_version >= 4 {
+            (Vec::new(), references.samples, Some(references.retained))
+        } else {
+            let legacy = references
+                .samples
+                .into_iter()
+                .map(|sample| sample.indices.first().copied())
+                .collect();
+            (legacy, Vec::new(), None)
+        };
     Ok(ImageBenchmarkReport {
         complete: control.reason().is_none(),
         stop_reason: control.reason(),
-        schema_version: if dataset.schema_version == 3 {
-            3
-        } else if dataset.mode.is_generate() {
-            1
-        } else {
-            2
-        },
+        schema_version: dataset.report_schema_version(),
         client_version: env!("CARGO_PKG_VERSION").into(),
         started_unix_ms,
         dataset_sha256: dataset.fingerprint()?,
@@ -197,7 +202,9 @@ pub(super) async fn run_benchmark_with_control(
             .iter()
             .map(|reference| reference.identity.clone())
             .collect(),
-        sample_reference_indices: references.sample_indices,
+        sample_reference_indices,
+        sample_references,
+        retained_reference_image_bytes,
         endpoints: endpoint_reports,
         evidence,
         capture: capture_summary,
@@ -386,7 +393,7 @@ async fn run_request(
     round_start: Instant,
     scheduled_offset: Option<Duration>,
     capture: Option<Arc<CaptureSink>>,
-    reference: Option<&PreparedReference>,
+    reference: Option<SampleReferences<'_>>,
     protocol: &PreparedProtocol,
     control: &RunControl,
 ) -> (
@@ -440,7 +447,14 @@ async fn run_request(
     record.client_attempt_id = Some(uuid::Uuid::new_v4());
     let (received, mut protocol_record) = if matches!(protocol, PreparedProtocol::Comfy(_)) {
         let (received, evidence) = protocol
-            .receive_comfy(client, sample, config, reference, &mut record, control)
+            .receive_comfy(
+                client,
+                sample,
+                config,
+                reference.map(|r| r.single()),
+                &mut record,
+                control,
+            )
             .await;
         (received, Some(evidence))
     } else {
@@ -448,12 +462,12 @@ async fn run_request(
             biased;
             _ = control.stopped() => Err((ImageFailureKind::ClientTask, "benchmark cancelled")),
             received = receive(
-        client,
-        endpoint,
-        sample,
-        config.limits.maximum_response_bytes,
-        &mut record,
-        reference,
+                client,
+                endpoint,
+                sample,
+                config.limits.maximum_response_bytes,
+                &mut record,
+                reference,
             ) => received.map(ReceivedPayload::OpenAiJson),
         };
         (received, None)
@@ -574,7 +588,7 @@ async fn receive(
     sample: &ImageSample,
     maximum_bytes: usize,
     record: &mut ImageRequestRecord,
-    reference: Option<&PreparedReference>,
+    reference: Option<SampleReferences<'_>>,
 ) -> Result<Vec<u8>, (ImageFailureKind, &'static str)> {
     let url = if reference.is_some() {
         endpoint.edit_url.as_deref().unwrap_or(&endpoint.url)

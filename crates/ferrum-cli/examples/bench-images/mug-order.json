@@ -1,0 +1,38 @@
+{
+  "schema_version": 4,
+  "samples": [
+    {
+      "id": "left-yellow",
+      "prompt": "Arrange the two mugs side by side on a white shelf. Put the mug from picture 1 on the left and the mug from picture 2 on the right. Keep each mug's original color.",
+      "width": 1024,
+      "height": 1024,
+      "seed": 42,
+      "mode": {
+        "kind": "edit_many",
+        "images": [{"path": "mug.png"}, {"path": "blue.png"}]
+      }
+    },
+    {
+      "id": "left-blue",
+      "prompt": "Arrange the two mugs side by side on a white shelf. Put the mug from picture 1 on the left and the mug from picture 2 on the right. Keep each mug's original color.",
+      "width": 1024,
+      "height": 1024,
+      "seed": 42,
+      "mode": {
+        "kind": "edit_many",
+        "images": [{"path": "blue.png"}, {"path": "mug.png"}]
+      }
+    },
+    {
+      "id": "repeat-first",
+      "prompt": "Arrange three mugs on a white shelf in the order of pictures 1, 2 and 3, from left to right. Keep each mug's original color.",
+      "width": 1024,
+      "height": 1024,
+      "seed": 42,
+      "mode": {
+        "kind": "edit_many",
+        "images": [{"path": "mug.png"}, {"path": "blue.png"}, {"path": "mug.png"}]
+      }
+    }
+  ]
+}

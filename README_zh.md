@@ -171,6 +171,9 @@ RTX 5090（W4A8 DiT/文本编码器、INT8 VAE、F16 提示词扩写、8 步、�
 | C1（单参考图） | 26.94 / 23.65 秒 | — | 26.94 / 23.65 秒 |
 | C8（8 个不同参考图任务） | 119.13 / 118.40 秒 | **4.03 / 4.05 张/分钟** | 87.24 / 118.76 秒；86.38 / 118.08 秒 |
 
+另有 1024×1024 的[一张商品实拍图换 100 个场景](docs/p-h3-product-edits.zh.md)实验。
+要测试**单次请求上传多张参考图**，请看[多图顺序与重复输入压测](docs/bench-images.md#two-references-in-one-request)。
+
 <details>
 <summary><strong>完整 RTX 5090 热门模型对照表、GPT-OSS 细项与 SLO 评测口径</strong></summary>
 

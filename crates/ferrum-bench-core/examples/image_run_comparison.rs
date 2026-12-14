@@ -55,6 +55,7 @@ fn analyze(plan: input::Plan, plan_sha256: String, root: &std::path::Path, limit
     let mut consumed = BTreeSet::new();
     for workload in &plan.workloads {
         let mut pairs = Vec::new();
+        let mut dispatch = input::WorkloadDispatch::default();
         let mut samples = Vec::new();
         let mut eligible = true;
         for pair in &workload.pairs {
@@ -62,11 +63,19 @@ fn analyze(plan: input::Plan, plan_sha256: String, root: &std::path::Path, limit
                 input::load_run(root, &pair.baseline, workload, &workload.baseline, limit);
             let mut candidate =
                 input::load_run(root, &pair.candidate, workload, &workload.candidate, limit);
-            for outcome in [&mut baseline, &mut candidate] {
+            for (arm, outcome) in [
+                (&workload.baseline, &mut baseline),
+                (&workload.candidate, &mut candidate),
+            ] {
                 if let Some(hash) = &outcome.report_sha256 {
                     if !consumed.insert((hash.clone(), outcome.source.endpoint_index)) {
                         outcome.problem =
                             Some("original endpoint report reused as another run".into());
+                    }
+                }
+                if let Some(run) = outcome.valid_observation() {
+                    if let Err(error) = dispatch.check(arm, run) {
+                        outcome.problem = Some(error);
                     }
                 }
             }

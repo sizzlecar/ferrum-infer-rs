@@ -1,6 +1,9 @@
 # Source bytes are embedded by include_str! contracts and provider fingerprints.
 *.rs text eol=lf
 
+# The benchmark protocol pins the exact workflow bytes.
+/crates/ferrum-cli/examples/bench-images/comfy-ph3-edit.json text eol=lf
+
 # Preserve upstream chat-template bytes and exact rendered-prompt goldens.
 /crates/ferrum-server/tests/fixtures/chat_template/**/template.jinja text eol=lf
 /crates/ferrum-server/tests/fixtures/chat_template/**/golden_*.txt text eol=lf

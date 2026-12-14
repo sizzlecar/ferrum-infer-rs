@@ -36,7 +36,9 @@ pub use ferrum_native_ops::{
 pub const NATIVE_OPERATOR_SOURCE_DEFINITION_SCHEMA_VERSION: u32 = 3;
 pub const NATIVE_OPERATOR_SOURCE_BUILD_PLAN_SCHEMA_VERSION: u32 = 3;
 pub const NATIVE_OPERATOR_SOURCE_BUILD_RECEIPT_SCHEMA_VERSION: u32 = 7;
-pub const NATIVE_OPERATOR_SOURCE_OBJECT_BUILD_CONTRACT_VERSION: u32 = 7;
+// Older entries could be published before final toolchain validation. Even
+// a matching dependency proof cannot show that their build passed that check.
+pub const NATIVE_OPERATOR_SOURCE_OBJECT_BUILD_CONTRACT_VERSION: u32 = 8;
 pub const NATIVE_OPERATOR_CUDA_TOOLKIT_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const NATIVE_OPERATOR_HOST_TOOLCHAIN_MANIFEST_SCHEMA_VERSION: u32 = 2;
 pub const NATIVE_OPERATOR_OBJECT_DEPENDENCY_PROOF_SCHEMA_VERSION: u32 = 3;
@@ -1054,7 +1056,7 @@ pub fn run_native_operator_source_build(
     }
 
     let compile_started = (!miss_indices.is_empty()).then(Instant::now);
-    for index in miss_indices {
+    for &index in &miss_indices {
         let translation_unit = &plan.translation_units[index];
         let object_path = PathBuf::from(
             commands[index]
@@ -1144,13 +1146,13 @@ pub fn run_native_operator_source_build(
                 );
             }
         };
-        commands[index].compiler_depfile_sha256 = Some(validated_depfile.compiler_sha256.clone());
-        commands[index].depfile_sha256 = Some(validated_depfile.portable_sha256.clone());
+        commands[index].compiler_depfile_sha256 = Some(validated_depfile.compiler_sha256);
+        commands[index].depfile_sha256 = Some(validated_depfile.portable_sha256);
         commands[index].depfile_producer_working_directory =
             Some(commands[index].working_directory.clone());
         commands[index].depfile_producer_object_file = commands[index].object_file.clone();
-        commands[index].depfile_bindings = validated_depfile.bindings.clone();
-        commands[index].observed_dependencies = validated_depfile.observed_dependencies.clone();
+        commands[index].depfile_bindings = validated_depfile.bindings;
+        commands[index].observed_dependencies = validated_depfile.observed_dependencies;
         commands[index].dependency_validation = Some(NativeOperatorDependencyValidation::Depfile);
         let object_identity = match native_object_identity_for_host(
             &object_path,
@@ -1203,56 +1205,9 @@ pub fn run_native_operator_source_build(
             }
         };
         commands[index].object_size_bytes = Some(object_size_bytes);
-        let cache_receipt = match object_cache.publish(&object_specs[index], &object_path) {
-            Ok(cache_receipt) => cache_receipt,
-            Err(error) => {
-                commands[index].object_cache_status =
-                    Some(NativeOperatorSourceObjectCacheStatus::Rejected);
-                receipt.commands = commands.clone();
-                receipt.elapsed_ms = millis(started.elapsed());
-                return reject_source_build(
-                    &receipt_path,
-                    &mut receipt,
-                    format!("object_cache_publish_failed:{index}:{error}"),
-                );
-            }
-        };
-        if let Err(error) = publish_object_dependency_proof(
-            &cache_receipt.cache_entry,
-            object_specs[index].input_signature_sha256(),
-            &cache_receipt.artifact_sha256,
-            translation_unit,
-            &plan.dependency_closures[index],
-            &validated_depfile.compiler_raw,
-            &validated_depfile.compiler_sha256,
-            &validated_depfile.portable_raw,
-            &validated_depfile.portable_sha256,
-            commands[index]
-                .depfile_producer_working_directory
-                .as_deref()
-                .expect("compiled depfile records its producer working directory"),
-            commands[index]
-                .depfile_producer_object_file
-                .as_deref()
-                .expect("compiled depfile records its producer object"),
-            &commands[index].depfile_bindings,
-            &commands[index].observed_dependencies,
-            &toolchain_dependency_scope,
-        ) {
-            commands[index].object_cache_status =
-                Some(NativeOperatorSourceObjectCacheStatus::Rejected);
-            receipt.commands = commands.clone();
-            receipt.elapsed_ms = millis(started.elapsed());
-            return reject_source_build(
-                &receipt_path,
-                &mut receipt,
-                format!("object_dependency_proof_publish_failed:{index}:{error}"),
-            );
-        }
-        commands[index].object_cache_status =
-            Some(NativeOperatorSourceObjectCacheStatus::Published);
-        commands[index].object_cache_entry = Some(cache_receipt.cache_entry.display().to_string());
-        commands[index].object_sha256 = Some(cache_receipt.artifact_sha256);
+        // The archiver needs the exact object identity, but the shared cache
+        // must not see any new objects until the final toolchain probe passes.
+        commands[index].object_sha256 = Some(sha256_file(&object_path)?);
         receipt.commands = commands.clone();
         write_json(&receipt_path, &receipt)?;
     }
@@ -1372,6 +1327,9 @@ pub fn run_native_operator_source_build(
         })
         .and_then(|()| validate_cuda_toolkit_unchanged(&static_identity.cuda_toolkit))
         {
+            receipt.phase_timings.as_mut().unwrap().final_validation_ms =
+                Some(millis(final_validation_started.elapsed()));
+            receipt.elapsed_ms = millis(started.elapsed());
             return reject_source_build(
                 &receipt_path,
                 &mut receipt,
@@ -1379,12 +1337,44 @@ pub fn run_native_operator_source_build(
             );
         }
     }
+    receipt.phase_timings.as_mut().unwrap().final_validation_ms =
+        Some(millis(final_validation_started.elapsed()));
+
+    // Do not delete entries on failure: another build may have published
+    // a valid object for the same input signature in the meantime.
+    let publish_started = Instant::now();
+    for index in miss_indices {
+        if let Err(error) = publish_validated_object(
+            &object_cache,
+            &object_specs[index],
+            &request.output_dir,
+            &mut receipt.commands[index],
+            &plan.translation_units[index],
+            &plan.dependency_closures[index],
+            &toolchain_dependency_scope,
+        ) {
+            receipt.commands[index].object_cache_status =
+                Some(NativeOperatorSourceObjectCacheStatus::Rejected);
+            receipt.elapsed_ms = millis(started.elapsed());
+            return reject_source_build(
+                &receipt_path,
+                &mut receipt,
+                format!("object_cache_publish_failed:{index}:{error}"),
+            );
+        }
+    }
+    if let Some(elapsed) = &mut receipt
+        .phase_timings
+        .as_mut()
+        .unwrap()
+        .compile_and_cache_publish_ms
+    {
+        *elapsed += millis(publish_started.elapsed());
+    }
     receipt.archive_sha256 = Some(archive_sha256);
     receipt.archive_file = Some(archive_file);
     receipt.status = NativeOperatorSourceBuildStatus::Pass;
     receipt.failure_class = None;
-    receipt.phase_timings.as_mut().unwrap().final_validation_ms =
-        Some(millis(final_validation_started.elapsed()));
     receipt.elapsed_ms = millis(started.elapsed());
     write_json(&receipt_path, &receipt)?;
     Ok(receipt)
@@ -2771,21 +2761,83 @@ fn validate_translation_unit_depfile(
     atomic_write_bytes(portable_depfile_path, &portable_raw)?;
     Ok(ValidatedTranslationUnitDepfile {
         compiler_sha256: sha256_bytes(&raw),
-        compiler_raw: raw,
         portable_sha256: sha256_bytes(&portable_raw),
-        portable_raw,
         bindings,
         observed_dependencies,
     })
 }
 
 struct ValidatedTranslationUnitDepfile {
-    compiler_raw: Vec<u8>,
     compiler_sha256: String,
-    portable_raw: Vec<u8>,
     portable_sha256: String,
     bindings: Vec<NativeOperatorDepfileDependencyBinding>,
     observed_dependencies: Vec<NativeOperatorObservedDependency>,
+}
+
+fn publish_validated_object(
+    cache: &NativeBuildArtifactCache,
+    spec: &NativeBuildArtifactSpec,
+    output_dir: &Path,
+    command: &mut NativeOperatorSourceBuildCommand,
+    translation_unit: &NativeOperatorSourceFileLock,
+    closure: &NativeOperatorTranslationUnitDependencyLock,
+    scope: &NativeOperatorToolchainDependencyScope,
+) -> Result<()> {
+    // Reopen one bounded pair at a time instead of retaining every compiler
+    // depfile across a potentially long build. The proof checks both digests.
+    let compiler_raw = read_bounded_regular_file(
+        &output_dir.join(command.compiler_depfile.as_ref().expect("compiled depfile")),
+        MAX_DEPFILE_BYTES,
+        "compiler depfile",
+    )?;
+    let portable_raw = read_bounded_regular_file(
+        &output_dir.join(command.depfile.as_ref().expect("portable depfile")),
+        MAX_DEPFILE_BYTES,
+        "portable depfile",
+    )?;
+    let object = command.object_file.as_deref().expect("compiled object");
+    let expected = command
+        .object_sha256
+        .as_deref()
+        .expect("compiled object hash");
+    if sha256_file(Path::new(object))? != expected {
+        return Err(NativeOperatorBuilderError::Invalid(format!(
+            "compiled object changed before publication: {object}"
+        )));
+    }
+    let published = cache
+        .publish(spec, object)
+        .map_err(|error| NativeOperatorBuilderError::Invalid(error.to_string()))?;
+    if published.artifact_sha256 != expected {
+        return Err(NativeOperatorBuilderError::Invalid(format!(
+            "compiled object changed during publication: {object}"
+        )));
+    }
+    publish_object_dependency_proof(
+        &published.cache_entry,
+        spec.input_signature_sha256(),
+        expected,
+        translation_unit,
+        closure,
+        &compiler_raw,
+        command
+            .compiler_depfile_sha256
+            .as_deref()
+            .expect("compiler depfile hash"),
+        &portable_raw,
+        command
+            .depfile_sha256
+            .as_deref()
+            .expect("portable depfile hash"),
+        &command.working_directory,
+        object,
+        &command.depfile_bindings,
+        &command.observed_dependencies,
+        scope,
+    )?;
+    command.object_cache_status = Some(NativeOperatorSourceObjectCacheStatus::Published);
+    command.object_cache_entry = Some(published.cache_entry.display().to_string());
+    Ok(())
 }
 
 fn serialize_portable_depfile(target: &str, dependencies: &[String]) -> Result<Vec<u8>> {
@@ -4014,14 +4066,7 @@ fn probe_host_toolchain_manifest(
         .collect::<Vec<_>>();
     discovery_roots.sort();
     discovery_roots.dedup();
-    let scope_roots = discovery_probe
-        .include_roots
-        .iter()
-        .chain(discovery_roots.iter())
-        .cloned()
-        .collect::<Vec<_>>();
-    let files = collect_host_toolchain_scope_files(&scope_roots)?;
-    let manifest = NativeOperatorHostToolchainManifest {
+    let mut manifest = NativeOperatorHostToolchainManifest {
         schema_version: NATIVE_OPERATOR_HOST_TOOLCHAIN_MANIFEST_SCHEMA_VERSION,
         compiler: compiler.clone(),
         compiler_version,
@@ -4033,8 +4078,9 @@ fn probe_host_toolchain_manifest(
         include_probe_sha256: discovery_probe.include_probe_sha256,
         driver_probe_sha256: discovery_probe.driver_probe_sha256,
         discovery_roots,
-        files,
+        files: Vec::new(),
     };
+    manifest.files = collect_host_toolchain_scope_files(&manifest)?;
     validate_host_toolchain_manifest("<host-toolchain-probe>", &manifest)?;
     Ok(manifest)
 }
@@ -4049,14 +4095,7 @@ fn rebuild_host_toolchain_manifest(
         .iter()
         .map(|identity| tool_file_identity(Path::new(&identity.path)))
         .collect::<Result<Vec<_>>>()?;
-    let scope_roots = recorded
-        .include_roots
-        .iter()
-        .chain(recorded.discovery_roots.iter())
-        .cloned()
-        .collect::<Vec<_>>();
-    let files = collect_host_toolchain_scope_files(&scope_roots)?;
-    let current = NativeOperatorHostToolchainManifest {
+    let mut current = NativeOperatorHostToolchainManifest {
         schema_version: NATIVE_OPERATOR_HOST_TOOLCHAIN_MANIFEST_SCHEMA_VERSION,
         compiler,
         compiler_version: recorded.compiler_version.clone(),
@@ -4068,8 +4107,9 @@ fn rebuild_host_toolchain_manifest(
         include_probe_sha256: recorded.include_probe_sha256.clone(),
         driver_probe_sha256: recorded.driver_probe_sha256.clone(),
         discovery_roots: recorded.discovery_roots.clone(),
-        files,
+        files: Vec::new(),
     };
+    current.files = collect_host_toolchain_scope_files(&current)?;
     validate_host_toolchain_manifest("<host-toolchain-current>", &current)?;
     Ok(current)
 }
@@ -4290,11 +4330,25 @@ fn resolve_host_program(
 }
 
 fn collect_host_toolchain_scope_files(
-    roots: &[String],
+    manifest: &NativeOperatorHostToolchainManifest,
 ) -> Result<Vec<NativeOperatorHostToolchainFileIdentity>> {
     let mut files = BTreeMap::new();
-    for root in roots {
-        collect_host_toolchain_files(Path::new(root), &mut BTreeSet::new(), &mut files)?;
+    for root in manifest
+        .include_roots
+        .iter()
+        .chain(&manifest.discovery_roots)
+    {
+        let generated_outputs = if platform::is_msvc(manifest.host_abi.as_ref()) {
+            platform::msvc::generated_root_outputs(root, manifest)
+        } else {
+            &[]
+        };
+        collect_host_toolchain_files(
+            Path::new(root),
+            generated_outputs,
+            &mut BTreeSet::new(),
+            &mut files,
+        )?;
     }
     if files.len() > MAX_HOST_TOOLCHAIN_FILES {
         return Err(NativeOperatorBuilderError::Invalid(format!(
@@ -4306,6 +4360,7 @@ fn collect_host_toolchain_scope_files(
 
 fn collect_host_toolchain_files(
     directory: &Path,
+    generated_outputs: &[&str],
     active_directories: &mut BTreeSet<PathBuf>,
     files: &mut BTreeMap<String, NativeOperatorHostToolchainFileIdentity>,
 ) -> Result<()> {
@@ -4337,6 +4392,15 @@ fn collect_host_toolchain_files(
         })?;
     children.sort_by_key(|entry| entry.file_name());
     for child in children {
+        // Skip only regular outputs before opening them: a log may rotate
+        // between read_dir and canonicalize. Never hide a directory or link.
+        if generated_outputs
+            .iter()
+            .any(|name| child.file_name().eq_ignore_ascii_case(name))
+            && child.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            continue;
+        }
         let logical = child.path();
         let resolved = logical
             .canonicalize()
@@ -4345,7 +4409,7 @@ fn collect_host_toolchain_files(
                 source,
             })?;
         if resolved.is_dir() {
-            collect_host_toolchain_files(&logical, active_directories, files)?;
+            collect_host_toolchain_files(&logical, &[], active_directories, files)?;
         } else if resolved.is_file() {
             let logical_path = logical.display().to_string();
             if !files.contains_key(&logical_path) && files.len() >= MAX_HOST_TOOLCHAIN_FILES {
@@ -6848,6 +6912,58 @@ mod tests {
             1,
             "tampered typed dependency identity must reject before another compiler starts"
         );
+    }
+
+    #[test]
+    fn rejected_toolchain_drift_cannot_seed_a_cache_hit_after_rollback() {
+        let root = tempfile::tempdir().unwrap();
+        let (source_root, definition_path) = write_fixture(root.path());
+        let plan_path = root.path().join("source-build.plan.json");
+        lock_native_operator_source_definition(&definition_path, &source_root, &plan_path).unwrap();
+        let tools = write_fake_nvcc(root.path());
+        let build = |name: &str| {
+            run_native_operator_source_build(&NativeOperatorSourceBuildRequest {
+                plan_path: plan_path.clone(),
+                source_root: source_root.clone(),
+                output_dir: root.path().join(name),
+                compute_capability: "sm_89".to_string(),
+                builder_sha: "7".repeat(40),
+                nvcc_path: tools.nvcc.clone(),
+                cuda_toolkit_root: tools.root.clone(),
+                ccbin_path: tools.ccbin.clone(),
+                ar_path: PathBuf::from("/usr/bin/ar"),
+                nvcc_threads: 2,
+                object_cache_dir: root.path().join("object-cache"),
+                plan_only: false,
+            })
+        };
+        // Make the fake compiler's ordinary compile-counter write change an
+        // input after preflight, deterministically, without a racing thread.
+        let config = fs::read(&tools.host_driver_config).unwrap();
+        fs::hard_link(&tools.host_driver_config, &tools.compile_counter).unwrap();
+        let rejected = build("drift").unwrap_err();
+        assert!(rejected
+            .to_string()
+            .contains("compiler_toolchain_changed_during_build"));
+        let drift: NativeOperatorSourceBuildReceipt =
+            read_json(&root.path().join("drift/source-build.receipt.json")).unwrap();
+
+        fs::remove_file(&tools.compile_counter).unwrap();
+        fs::write(&tools.host_driver_config, config).unwrap();
+        let retry = build("retry").unwrap();
+        assert_eq!(
+            drift.commands[0].object_cache_key,
+            retry.commands[0].object_cache_key
+        );
+        assert_eq!(retry.compiled_translation_units, ["kernels/marlin.cu"]);
+        assert!(retry.cache_hit_translation_units.is_empty());
+        assert!(drift.commands[0].object_cache_entry.is_none());
+        let hit = build("hit").unwrap();
+        assert_eq!(
+            hit.cache_hit_translation_units,
+            retry.compiled_translation_units
+        );
+        assert!(hit.compiled_translation_units.is_empty());
     }
 
     #[test]

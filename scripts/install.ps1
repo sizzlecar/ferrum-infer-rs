@@ -90,6 +90,7 @@ function Invoke-FerrumDownload {
         $created = $true
         $buffer = New-Object byte[] 65536
         [long]$received = 0; [long]$lastProgress = -250; [long]$lastLog = 0
+        $reportedPositive = $false
         while (($count = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
             if ($count -gt ($ExpectedSize - $received)) { throw 'Downloaded release asset exceeds GitHub metadata byte size.' }
             $outputStream.Write($buffer, 0, $count)
@@ -97,8 +98,12 @@ function Invoke-FerrumDownload {
             $now = $timer.ElapsedMilliseconds
             $percent = [int][Math]::Floor(100.0 * $received / $ExpectedSize)
             $status = '{0:N1} / {1:N1} MiB ({2}%)' -f ($received / 1MB), ($ExpectedSize / 1MB), $percent
-            if (($now - $lastProgress) -ge 250 -or $received -eq $ExpectedSize) {
+            # A short first read can still round down to 0%. Show the first
+            # positive percentage even if the transfer finishes within 250 ms.
+            if ((-not $reportedPositive -and $percent -gt 0) -or
+                ($now - $lastProgress) -ge 250 -or $received -eq $ExpectedSize) {
                 Write-Progress -Id 1 -Activity $activity -Status $status -PercentComplete $percent
+                if ($percent -gt 0) { $reportedPositive = $true }
                 $lastProgress = $now
             }
             # Also leave useful progress in redirected output and CI logs.

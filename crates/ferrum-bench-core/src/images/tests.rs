@@ -296,6 +296,47 @@ fn generation_v1_wire_is_unchanged_and_edit_requires_explicit_v2() {
 }
 
 #[test]
+fn ordered_edits_require_v4_and_distinguish_every_position() {
+    let wire = serde_json::json!({
+        "schema_version":4,
+        "mode":{"kind":"edit_many","images":[{"path":"a.png"},{"path":"b.png"},{"path":"a.png"}]},
+        "samples":[{"id":"pair","prompt":"pair","seed":1,"width":1,"height":1}]
+    });
+    let limits = ImageResponseLimits::default();
+    let mut data: ImageDataset = serde_json::from_value(wire.clone()).unwrap();
+    data.validate(&limits).unwrap();
+    assert_eq!(serde_json::to_value(&data).unwrap(), wire);
+    let original = data.fingerprint().unwrap();
+    data.mode.references_mut().swap(0, 1);
+    assert_ne!(original, data.fingerprint().unwrap());
+    data.schema_version = 3;
+    assert!(data.validate(&limits).is_err());
+    data.samples[0].mode = Some(std::mem::take(&mut data.mode));
+    assert!(data.validate(&limits).is_err());
+    data.schema_version = 4;
+    let reference = data.samples[0].mode.as_ref().unwrap().references()[0].clone();
+    for count in [
+        0,
+        1,
+        2,
+        MAX_REFERENCE_IMAGES_PER_REQUEST,
+        MAX_REFERENCE_IMAGES_PER_REQUEST + 1,
+    ] {
+        data.samples[0].mode = Some(ImageRequestMode::EditMany {
+            images: vec![reference.clone(); count],
+        });
+        assert_eq!(
+            data.validate(&limits).is_ok(),
+            (2..=MAX_REFERENCE_IMAGES_PER_REQUEST).contains(&count)
+        );
+    }
+    let mut images = vec![reference; 2];
+    images[1].encoded_sha256 = Some("not-a-digest".into());
+    data.samples[0].mode = Some(ImageRequestMode::EditMany { images });
+    assert!(data.validate(&limits).is_err());
+}
+
+#[test]
 fn mixed_workloads_require_v3_and_partition_failures_by_request_kind_and_size() {
     let wire = serde_json::json!({"schema_version":3,"samples":[
         {"id":"generation","prompt":"red kite","seed":1,"width":512,"height":512},

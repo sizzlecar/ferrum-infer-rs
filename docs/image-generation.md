@@ -261,8 +261,20 @@ from the concurrent edit request capacity; use the running server's declaration
 when choosing how many images to send. Each file must be a static RGB/RGBA8 PNG within the encoded image
 limit; all input backings, decoded pixels and visual outputs must also fit the
 configured Host and device budgets. Multiple images increase those requirements.
-The optional H3 main-vision cohort cache currently applies to single-image edits;
-multi-image edits execute each Picture's visual encoder. Masks remain unsupported.
+Masks remain unsupported.
+
+For P-H3 edits with repeated PNGs, set the top-level JSON option
+`"main_vision_reuse": "exact_image_within_request"` for either `run` or `serve`.
+For example, `--image a.png --image b.png --image a.png` runs the main visual
+encoder twice and preserves all three Picture positions. A match requires
+identical original PNG bytes, preprocessed pixels and visual configuration.
+Each Picture still gets its own VAE and noise processing. The readbacks expire
+after conditioning the request. Prompt expansion can be enabled or disabled.
+Use `RUST_LOG=ferrum.h3.main_vision=debug` to inspect `pictures`,
+`vision_executions` and `reused_pictures` for multi-picture edits.
+The default `"off"` runs every Picture independently. The separate
+`"exact_image_within_cohort"` policy applies to single-image edits in a
+prompt-expansion cohort.
 
 With P-H3 prompt expansion enabled, both `run` and `serve` accept complete edit
 descriptions as well as structured briefs. Conditioning preserves briefs and
