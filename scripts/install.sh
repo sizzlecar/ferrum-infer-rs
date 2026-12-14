@@ -26,21 +26,55 @@ detect_cuda_arch() {
          cap=$0; n++}
         END {if (bad || n == 0) exit 1; print (cap == "8.9" ? "sm89" : "sm120")}'
 }
-download_failed() {
-    if [ "${backend:-}" = cuda ]; then
-        die "Download failed: $1; Ferrum $version requires the matching $cuda_arch asset ($asset). Select a release providing it or explicitly use --backend cpu."
+source_host() {
+    # Report the requested source, never mirror credentials or signed redirect URLs.
+    authority=${1#*://}
+    authority=${authority%%/*}
+    printf '%s' "${authority##*@}"
+}
+transfer_error() {
+    # A transfer can still time out after receiving HTTP 200. Only curl's
+    # --fail exit code identifies an HTTP failure.
+    case "$2:$3" in
+        5:*|6:*) reason='DNS lookup failed. Check the host and proxy DNS settings.';;
+        7:*) reason='Connection failed. Check the network and proxy settings.';;
+        18:*) reason='Incomplete download. The server closed the transfer early.';;
+        23:*) reason='Cannot write the download. Check free space and permissions.';;
+        28:*) reason='Download timed out. Check the connection and proxy settings.';;
+        35:*|60:*) reason='TLS verification or handshake failed. Check the certificate and local trust store.';;
+        22:404) reason='HTTP 404. Check the version and filename at this source.';;
+        22:5??) reason="HTTP $3 server error. Retry later.";;
+        22:*) reason="HTTP $3. Check access to this source.";;
+        *) reason="Transfer failed (curl exit $2). Check the curl error above.";;
+    esac
+    note "Ferrum installer: ${1##*/} from $(source_host "$1") failed. $reason"
+}
+transfer() {
+    # Leave curl's write-out available for release transfer receipts. Response
+    # headers stay in the private download directory until installer cleanup.
+    if curl --fail --show-error --progress-bar --location --retry 2 --connect-timeout 20 \
+        --max-time 600 --retry-max-time 600 --proto "$protocols" --proto-redir '=https' \
+        --dump-header "$2.headers" "$1" -o "$2"; then
+        downloaded_from=$(source_host "$1")
+    else
+        curl_exit=$?
+        http_code=
+        if [ "$curl_exit" = 22 ] && [ -f "$2.headers" ]; then
+            http_code=$(awk '/^HTTP\// {code=$2; sub(/\r$/, "", code)} END {print code}' "$2.headers")
+        fi
+        transfer_error "$1" "$curl_exit" "$http_code"
+        return 1
     fi
-    die "Download failed: $1"
+}
+download_failed() {
+    die "Retry the installer or use a trusted mirror with --version ${version:-VERSION} --release-base-url URL."
 }
 download() {
     note "Downloading ${1##*/}..."
-    if ! curl --fail --show-error --progress-bar --location --retry 2 --connect-timeout 20 \
-        --max-time 600 --proto "$protocols" --proto-redir '=https' "$1" -o "$2"; then
-        [ -n "${3:-}" ] || download_failed "$1"
+    if ! transfer "$1" "$2"; then
+        [ -n "${3:-}" ] || download_failed
         note 'CDN download unavailable; retrying the official GitHub release download...'
-        curl --fail --show-error --progress-bar --location --retry 2 --connect-timeout 20 \
-            --max-time 600 --proto "$protocols" --proto-redir '=https' "$3" -o "$2" \
-            || download_failed "$3"
+        transfer "$3" "$2" || download_failed
     fi
     note "Downloaded ${1##*/}."
 }
@@ -62,9 +96,11 @@ prepare() {
     asset="$asset.tar.gz"
     note "Checking Ferrum $version ($backend, $platform)..."
     download_release "$asset.sha256" "$work/asset.sha256"
+    archive_checksum_from=$downloaded_from
+    asset_hash=$(read_checksum "$work/asset.sha256" "$asset") || die "Invalid archive checksum file $asset.sha256 from $archive_checksum_from. Verify the source and retry."
     download_release "$asset.binary.sha256" "$work/binary.sha256"
-    asset_hash=$(read_checksum "$work/asset.sha256" "$asset") || die 'Invalid archive checksum file'
-    binary_hash=$(read_checksum "$work/binary.sha256" ferrum) || die 'Invalid binary checksum file'
+    binary_checksum_from=$downloaded_from
+    binary_hash=$(read_checksum "$work/binary.sha256" ferrum) || die "Invalid binary checksum file $asset.binary.sha256 from $binary_checksum_from. Verify the source and retry."
     printf '%s\n' LICENSE README.md ferrum > "$work/expected"
     [ "$backend" != cuda ] || printf '%s\n' CUDA-BUILD.txt >> "$work/expected"
     destination="$root/releases/$version-$backend-$binary_hash"
@@ -88,7 +124,7 @@ prepare() {
     note "Downloading Ferrum $version ($backend, $platform)..."
     download_release "$asset" "$work/$asset"
     note 'Verifying the downloaded release...'
-    [ "$(checksum "$work/$asset")" = "$asset_hash" ] || die 'Archive SHA-256 mismatch'
+    [ "$(checksum "$work/$asset")" = "$asset_hash" ] || die "Archive SHA-256 mismatch for $asset from $downloaded_from (checksum from $archive_checksum_from). Verify the release source before retrying."
     tar -tzf "$work/$asset" > "$work/members" || die 'Cannot list release archive'
     sort "$work/members" > "$work/members.sorted"
     sort "$work/expected" > "$work/expected.sorted"
@@ -101,7 +137,7 @@ prepare() {
     while IFS= read -r member; do
         tar -xOzf "$work/$asset" "$member" > "$unpack/$member" || die "Cannot extract $member"
     done < "$work/expected"
-    [ "$(checksum "$unpack/ferrum")" = "$binary_hash" ] || die 'Binary SHA-256 mismatch'
+    [ "$(checksum "$unpack/ferrum")" = "$binary_hash" ] || die "Binary SHA-256 mismatch for ferrum in $asset from $downloaded_from (checksum from $binary_checksum_from). Verify the release source before retrying."
     chmod 755 "$unpack/ferrum"
     check_runtime
 }
@@ -112,6 +148,10 @@ check_runtime() {
         runtime_ok=yes
     else
         cat "$work/runtime-error" >&2
+        note "The verified $asset binary could not start on this host."
+        if [ "$backend" = cuda ]; then
+            note "Check the NVIDIA driver and the CUDA runtime libraries required by Ferrum $version ($cuda_arch), then retry with --backend cuda."
+        fi
     fi
 }
 profile_check() {
@@ -142,7 +182,7 @@ main() {
             --help|-h)
                 printf '%s\n' 'Usage: sh install.sh [--backend auto|cpu|metal|cuda] [--version VERSION]' \
                     '  --no-modify-path       Leave shell profiles untouched' \
-                    '  --release-base-url URL  Explicit release mirror (vVERSION/asset layout)' \
+                    '  --release-base-url URL  Trusted release mirror (vVERSION/asset layout, requires --version)' \
                     'Installs to ~/.local/bin; preserves unmanaged Ferrum installations.' \
                     'Repeat to update; intact versions skip package downloads. Running processes keep their version.' \
                     'Linux CUDA selects sm89 (compute capability 8.9) or sm120 (12.0).' \
@@ -169,9 +209,14 @@ main() {
     if [ "$version" = latest ]; then
         [ "$release_base" = https://github.com/sizzlecar/ferrum-infer-rs/releases/download ] || die 'An explicit mirror requires --version'
         note 'Looking up the latest Ferrum release...'
-        latest=$(curl --fail --silent --show-error --location --head --connect-timeout 20 --max-time 60 \
-            --proto '=https' --proto-redir '=https' --output /dev/null --write-out '%{url_effective}' \
-            https://github.com/sizzlecar/ferrum-infer-rs/releases/latest) || die 'Cannot resolve latest release'
+        latest_url=https://github.com/sizzlecar/ferrum-infer-rs/releases/latest
+        if latest=$(curl --fail --silent --show-error --location --head --connect-timeout 20 --max-time 60 \
+            --proto '=https' --proto-redir '=https' --output /dev/null --write-out '%{http_code} %{url_effective}' "$latest_url"); then
+            latest=${latest#* }
+        else
+            transfer_error "$latest_url" "$?" "${latest%% *}"
+            die 'Cannot resolve latest release. Retry or specify --version VERSION with an optional trusted --release-base-url URL.'
+        fi
         case "$latest" in https://github.com/sizzlecar/ferrum-infer-rs/releases/tag/v*) version=${latest##*/v};; *) die 'Unexpected latest release redirect';; esac
     fi
     printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || die 'Version must be a formal MAJOR.MINOR.PATCH release'
@@ -197,7 +242,7 @@ main() {
                 cuda_arch=$(detect_cuda_arch /usr/lib/wsl/lib/nvidia-smi) || cuda_arch=
             fi
             case "$backend" in
-                auto) if [ -n "$cuda_arch" ]; then backend=cuda; else backend=cpu; fi;;
+                auto) if [ -n "$cuda_arch" ]; then backend=cuda; else backend=cpu; note 'No uniform supported CUDA capability detected. Selecting the CPU package.'; fi;;
                 cuda) [ -n "$cuda_arch" ] || die 'CUDA releases require all visible GPUs to report the same supported compute capability: 8.9 (sm89) or 12.0 (sm120)';;
                 cpu) ;; *) die 'Metal is available only on Apple Silicon macOS';;
             esac;;
