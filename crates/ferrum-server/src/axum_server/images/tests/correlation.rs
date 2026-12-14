@@ -77,7 +77,7 @@ async fn image_correlation_routes_reject_forged_or_malformed_ids_before_submissi
     assert!(!images.take_shutdown().await.unwrap().has_failure());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn image_correlation_real_reference_success_returns_service_id_and_legacy_omission() {
     // Reuse the original Stored Reference decoder, not a forged successful
     // tensor/receipt. The fixture has no continuous collector, hence no trace ID.
@@ -118,6 +118,10 @@ async fn image_correlation_real_reference_success_returns_service_id_and_legacy_
     let attempt = Uuid::new_v4();
     let mut ids = Vec::new();
     let timings = Arc::new(ResponseTimings::default());
+    // A parallel router test may register the same timing callsites first.
+    // Keep a second dispatch alive so tracing-core combines their interests
+    // instead of caching only that thread's unsubscribed default.
+    let _registration_guard = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _subscriber = tracing::subscriber::set_default(timings.clone());
     for client_attempt in [Some(attempt), Some(attempt), None] {
         let response = router
