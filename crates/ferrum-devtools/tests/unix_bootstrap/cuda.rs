@@ -126,12 +126,16 @@ fn cuda_wrong_sha_preserves_installation_without_architecture_or_cpu_fallback() 
                 false,
             );
             assert!(!result.status.success());
+            let log = String::from_utf8_lossy(&result.stderr);
+            assert!(log.contains(if corrupt_binary_checksum {
+                "Binary SHA-256 mismatch"
+            } else {
+                "Archive SHA-256 mismatch"
+            }));
             assert!(
-                String::from_utf8_lossy(&result.stderr).contains(if corrupt_binary_checksum {
-                    "Binary SHA-256 mismatch"
-                } else {
-                    "Archive SHA-256 mismatch"
-                })
+                log.contains(bad.url.trim_start_matches("http://"))
+                    && log.contains("Verify the release source"),
+                "{log}"
             );
             assert_eq!(fs::read_link(&binary).unwrap(), previous);
             assert_eq!(fs::read(&binary).unwrap(), previous_bytes);
@@ -172,11 +176,20 @@ fn cuda_release_missing_matching_asset_does_not_use_another_architecture() {
             );
             assert!(!result.status.success());
             let stderr = String::from_utf8_lossy(&result.stderr);
+            let file = asset.rsplit('/').next().unwrap();
             assert!(
-                stderr.contains("matching") && stderr.contains(asset.rsplit('/').next().unwrap()),
+                stderr.contains("HTTP 404") && stderr.contains(&format!("{file}.sha256")),
                 "{stderr}"
             );
-            assert!(stderr.contains("--backend cpu"), "{stderr}");
+            assert!(
+                stderr.contains(old_release.url.trim_start_matches("http://")),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains("--version 1.2.3 --release-base-url"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("--backend cpu"), "{stderr}");
             assert_eq!(fs::read_link(&binary).unwrap(), previous);
             assert_eq!(
                 &old_release.requests()[before..],
@@ -184,6 +197,72 @@ fn cuda_release_missing_matching_asset_does_not_use_another_architecture() {
             );
         }
     }
+}
+
+#[test]
+fn partial_cuda_upgrade_keeps_the_running_installation_and_allows_retry() {
+    let first = cuda_fixture();
+    let mut next = Fixture::new("1.2.4");
+    next.asset_with_arch("1.2.4", "linux-x86_64", Some(CudaArch::Sm120), false);
+    let host = first.host();
+    let caps = Some("12.0");
+    let old_server = Server::new(first.assets.clone());
+    success(&first.run(
+        host.path(),
+        &old_server,
+        "1.2.3",
+        "Linux",
+        "auto",
+        caps,
+        false,
+    ));
+    let program = host.path().join(".local/bin/ferrum");
+    let previous = fs::read_link(&program).unwrap();
+    let mut session = VersionSession::start(&program);
+    let archive = "/v1.2.4/ferrum-linux-x86_64-cuda-sm120.tar.gz";
+    let mut responses: BTreeMap<_, http_fixture::Response> = next
+        .assets
+        .iter()
+        .map(|(path, bytes)| (path.clone(), bytes.clone().into()))
+        .collect();
+    responses.get_mut(archive).unwrap().body.truncate(64);
+    let broken = Server::responses(responses);
+    let failed = first.run(host.path(), &broken, "1.2.4", "Linux", "auto", caps, false);
+    assert!(!failed.status.success());
+    let log = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        log.contains("Incomplete download") && log.contains("--version 1.2.4"),
+        "{log}"
+    );
+    assert!(
+        log.contains("--release-base-url") && !log.contains("--backend cpu"),
+        "{log}"
+    );
+    assert!(broken
+        .requests()
+        .iter()
+        .all(|path| path.starts_with(archive)));
+    assert_eq!(fs::read_link(&program).unwrap(), previous);
+    assert_eq!(session.version(), "ferrum 1.2.3");
+    let recovered = Server::new(next.assets);
+    success(&first.run(
+        host.path(),
+        &recovered,
+        "1.2.4",
+        "Linux",
+        "auto",
+        caps,
+        false,
+    ));
+    assert_ne!(fs::read_link(&program).unwrap(), previous);
+    assert_eq!(session.version(), "ferrum 1.2.3");
+    let startup = Command::new(program).arg("--version").output().unwrap();
+    success(&startup);
+    assert_eq!(
+        String::from_utf8_lossy(&startup.stdout).trim(),
+        "ferrum 1.2.4"
+    );
+    session.finish();
 }
 
 #[test]
@@ -198,10 +277,7 @@ fn cuda_probe_uses_executable_wsl_fallback_when_path_has_no_smi() {
     let fallback = wsl.join("nvidia-smi");
     fs::copy(&fixture.executable, &fallback).unwrap();
     fs::set_permissions(&fallback, fs::Permissions::from_mode(0o755)).unwrap();
-    let source =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.sh"))
-            .unwrap();
-    let functions = source.strip_suffix("main \"$@\"\n").unwrap();
+    let functions = installer_functions();
     let query = |caps: Option<&str>| {
         let mut command = Command::new("/bin/sh");
         command

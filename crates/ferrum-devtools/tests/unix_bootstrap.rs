@@ -27,6 +27,47 @@ mod reuse;
 #[path = "unix_bootstrap/cuda.rs"]
 mod cuda;
 
+fn installer_functions() -> String {
+    let source =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.sh"))
+            .unwrap();
+    // Load actual product functions, omitting only the top-level installation call.
+    source.strip_suffix("main \"$@\"\n").unwrap().to_owned()
+}
+
+#[test]
+fn transfer_diagnostics_distinguish_network_failures_from_http_responses() {
+    let functions = installer_functions();
+    // Inject curl's final exit code and HTTP status instead of depending on
+    // external DNS, proxy behavior or a 600-second timeout.
+    for (code, status, reason) in [
+        ("5", "000", "DNS"),
+        ("6", "000", "DNS"),
+        ("7", "000", "Connection failed"),
+        ("28", "200", "timed out"),
+        ("22", "404", "HTTP 404"),
+        ("22", "503", "HTTP 503 server error"),
+        ("23", "200", "free space"),
+    ] {
+        let output = Command::new("sh")
+            .args([
+                "-c",
+                &format!("{functions}\ntransfer_error \"$1\" \"$2\" \"$3\""),
+                "transfer-test",
+                "https://user:secret@mirror.invalid:8443/private/ferrum.tar.gz",
+                code,
+                status,
+            ])
+            .output()
+            .unwrap();
+        success(&output);
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(log.contains(reason), "{code} {status}: {log}");
+        assert!(log.contains("mirror.invalid:8443") && log.contains("ferrum.tar.gz"));
+        assert!(!log.contains("secret") && !log.contains("/private/"));
+    }
+}
+
 #[test]
 fn cdn_transfer_fallback_replaces_partial_bytes_and_propagates_failure() {
     let payload = b"official release payload";
@@ -40,12 +81,15 @@ fn cdn_transfer_fallback_replaces_partial_bytes_and_propagates_failure() {
             },
         ),
     ]));
-    let source =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.sh"))
-            .unwrap();
-    // Load actual product functions; only the top-level installation call is omitted.
-    let functions = source.strip_suffix("main \"$@\"\n").unwrap();
+    let functions = installer_functions();
     let root = tempfile::tempdir().unwrap();
+    // Public SM120 installation verification records the successful download
+    // using curl write-out. Diagnostics must leave that channel intact.
+    fs::write(
+        root.path().join(".curlrc"),
+        "write-out = \"receipt %{http_code} %{size_download}\\n\"\n",
+    )
+    .unwrap();
     let destination = root.path().join("asset");
     for (first, second, success) in [
         ("/missing", "/official", true),
@@ -62,6 +106,7 @@ fn cdn_transfer_fallback_replaces_partial_bytes_and_propagates_failure() {
             .arg(format!("{}{first}", server.url))
             .arg(&destination)
             .arg(format!("{}{second}", server.url))
+            .env("CURL_HOME", root.path())
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("no_proxy", "127.0.0.1,localhost")
             .output()
@@ -69,12 +114,21 @@ fn cdn_transfer_fallback_replaces_partial_bytes_and_propagates_failure() {
         assert_eq!(output.status.success(), success, "{output:?}");
         if success {
             assert_eq!(fs::read(&destination).unwrap(), payload);
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains(&format!("receipt 200 {}", payload.len())),
+                "{output:?}"
+            );
             fs::remove_file(&destination).unwrap();
         }
+        let log = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
-            String::from_utf8_lossy(&output.stderr).contains("retrying the official GitHub"),
+            log.contains("retrying the official GitHub"),
             first != "/official"
         );
+        assert_eq!(log.contains("HTTP 404"), first == "/missing");
+        assert_eq!(log.contains("Incomplete download"), first == "/partial");
+        assert_eq!(log.contains("--release-base-url"), !success);
     }
 }
 
@@ -537,6 +591,15 @@ fn cuda_auto_uses_actual_capability_and_loader_failure_falls_back_explicit_cuda_
         );
         assert!(!result.status.success());
         assert!(!host.path().join(".local/bin/ferrum").exists());
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            log.contains("libcudart.so.12") && log.contains("CUDA runtime"),
+            "{log}"
+        );
+        assert!(
+            log.contains("--backend cuda") && !log.contains("--release-base-url"),
+            "{log}"
+        );
         assert!(server.requests()[before..]
             .iter()
             .all(|path| path.contains(if caps == "8.9" {
