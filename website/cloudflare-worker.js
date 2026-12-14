@@ -3,7 +3,7 @@ import powerShellInstaller from "../scripts/install.ps1";
 
 const SITE_ORIGIN = "https://ferrum.pandaailabs.com";
 const REPOSITORY = "https://github.com/sizzlecar/ferrum-infer-rs";
-const RELEASE_VERSION = "0.22.0";
+const RELEASE_VERSION = "0.23.0";
 const RELEASE_URL = `${REPOSITORY}/releases/tag/v${RELEASE_VERSION}`;
 const IMAGE_GUIDE_URL = `${REPOSITORY}/blob/v${RELEASE_VERSION}/docs/image-generation.md`;
 const VIDEO_GUIDE_URL = `${REPOSITORY}/blob/v${RELEASE_VERSION}/docs/video-generation.md`;
@@ -245,6 +245,7 @@ const pages = {
     apiNote: 'Base URL: <code>http://127.0.0.1:8000/v1</code>, model <code>ferrum</code>. Supports Chat Completions, stateless Responses, SSE streaming, tool calling, and strict JSON Schema. Optional bearer auth via <code>--api-key</code>, <code>FERRUM_API_KEY</code>, or <code>[server] api_key</code>. <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/openai-api-compatibility.md">API compatibility</a> · <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/agent-serving.md">Agent serving</a>.',
     defaultsNote: 'Execution and capacity defaults adapt to available hardware memory; explicit flags take precedence. Compatible Qwen3.5 GGUF CUDA paths automatically use Q6 prefill acceleration. <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/numerical-execution.zh.md">Numerical profiles</a> · <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/cache-product.md">Caching</a>.',
     imageTitle: "Image generation and editing",
+    productEdits: `<a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/docs/p-h3-product-edits.md">Try one product photo in 100 settings</a> with <code>ferrum bench-images</code>. Compare response times, check whether the product stays recognizable, and test how changing the order of two pictures affects an edit.`,
     imageLead: 'Native <a href="https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo">Qwen-Image-2.1-Turbo</a> (up to 10 ordered PNG references on Linux CUDA and Apple Silicon Metal) and <strong>P-H3-Image</strong> (up to 8 ordered references with continuous batching on Linux CUDA SM89/SM120). Open <code>/playground</code> on any running image server for browser generation and editing.',
     ph3Setup: `On RTX 5090, install CUDA 12.8 and cuDNN 9.20 for CUDA 12. Keep <code>modular_model_index.json</code> and the prompt upsampler in <code>/models/P-H3-Image</code>. Put the Comfy package (W4A8 text encoder and DiT, INT8 VAE) in the sibling directory <code>/models/P-H3-Image-Comfy</code>. With this <a href="${IMAGE_GUIDE_URL}#p-h3-setup">P-H3 layout</a>, pass the model directory directly. Use <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/p-h3-image-cuda.json">--image-config</a> for custom paths or SM89 budgets.`,
     ph3DoctorLabel: "P-H3 · Check the model and GPU",
@@ -374,6 +375,7 @@ const pages = {
     apiNote: 'API 地址：<code>http://127.0.0.1:8000/v1</code>，模型名 <code>ferrum</code>。支持 Chat Completions、无状态 Responses、SSE 流式输出、工具调用和严格 JSON Schema；可选通过 <code>--api-key</code>、<code>FERRUM_API_KEY</code> 或 <code>[server] api_key</code> 开启 Bearer 鉴权。<a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/openai-api-compatibility.md">API 兼容说明</a> · <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/agent-serving.md">Agent 服务</a>。',
     defaultsNote: '执行策略与容量默认按硬件内存自动适配，显式参数优先。兼容的 Qwen3.5 GGUF CUDA 路径自动启用 Q6 prefill 加速。<a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/numerical-execution.zh.md">数值执行策略</a> · <a href="https://github.com/sizzlecar/ferrum-infer-rs/blob/main/docs/cache-product.md">缓存说明</a>。',
     imageTitle: "图像生成与多图编辑",
+    productEdits: `用 <code>ferrum bench-images</code> <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/docs/p-h3-product-edits.zh.md">给一张商品照换 100 个场景</a>。对比响应时间，检查商品细节是否保留，再交换两张参考图的顺序，观察编辑结果的变化。`,
     imageLead: '原生支持 <a href="https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo">Qwen-Image-2.1-Turbo</a>（Linux CUDA 与 Apple Silicon Metal，最多 10 张有序 PNG 参考图）及 <strong>P-H3-Image</strong>（Linux CUDA SM89/SM120，最多 8 张参考图与连续批处理）。启动图像服务后可直接访问内置 <code>/playground</code> 页面。',
     ph3Setup: `在 RTX 5090 上安装 CUDA 12.8 和 CUDA 12 版 cuDNN 9.20。将 <code>modular_model_index.json</code> 和提示词扩写模型保留在 <code>/models/P-H3-Image</code> 中，将 Comfy 的 W4A8 文本编码器、DiT 和 INT8 VAE 放在同级目录 <code>/models/P-H3-Image-Comfy</code>。按<a href="${IMAGE_GUIDE_URL}#p-h3-setup">标准布局</a>放好后，直接传入模型目录即可。要自定义权重路径或 SM89 显存预算，可用 <a href="${REPOSITORY}/blob/v${RELEASE_VERSION}/crates/ferrum-cli/examples/config/p-h3-image-cuda.json">--image-config</a> 指定配置。`,
     ph3DoctorLabel: "P-H3 · 检查模型和 GPU",
@@ -626,6 +628,7 @@ function render(page) {
       <div class="section-head"><h2>${page.imageTitle}</h2><p>${page.imageLead}</p></div>
       <p>${page.ph3Setup}</p>
       <div class="install-commands">${ph3Commands}</div>
+      <p class="note">${page.productEdits}</p>
       <p class="note">${page.imageMetalNote}</p>
       <div class="install-commands">${imageCommands}</div>
       <p class="copy-status" role="status" aria-live="polite"></p>
