@@ -364,6 +364,46 @@ fn comfy_config(origin: String, directory: &std::path::Path) -> ImageBenchmarkCo
 mod audit_tests;
 
 #[test]
+fn product_examples_bind_uploaded_images_and_preserve_edit_order() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/bench-images");
+    let ImageEndpointProtocol::Comfy(config) =
+        ImageEndpointProtocol::from_path(&examples.join("comfy-ph3.json"), 1 << 20).unwrap()
+    else {
+        panic!("expected a Comfy API workflow");
+    };
+    let graph =
+        workflow::PreparedWorkflow::load(config.edit.as_ref().unwrap(), true, &config.limits)
+            .unwrap();
+    graph.validate_execution_audit().unwrap();
+    let sample = &dataset(1).samples[0];
+    let bound = graph.bind(sample, Some("uploaded.png"), "product").unwrap();
+    assert_eq!(bound["4"]["inputs"]["image"], "uploaded.png");
+    assert_eq!(bound["17"]["inputs"]["value"], sample.prompt);
+    assert_eq!(bound["30"]["inputs"]["width"], sample.width);
+    assert_eq!(bound["30"]["inputs"]["height"], sample.height);
+    assert_eq!(bound["10"]["inputs"]["noise_seed"], sample.seed);
+
+    let data: ferrum_bench_core::images::ImageDataset =
+        serde_json::from_slice(&std::fs::read(examples.join("mug-order.json")).unwrap()).unwrap();
+    data.validate(&Default::default()).unwrap();
+    let paths = |i: usize| {
+        data.samples[i]
+            .effective_mode(&data.mode)
+            .references()
+            .iter()
+            .map(|image| image.path.clone())
+            .collect::<Vec<_>>()
+    };
+    let pair = paths(0);
+    assert_ne!(pair[0], pair[1]);
+    assert_eq!(paths(1), [pair[1].clone(), pair[0].clone()]);
+    assert_eq!(
+        paths(2),
+        [pair[0].clone(), pair[1].clone(), pair[0].clone()]
+    );
+}
+
+#[test]
 fn comfy_rejects_ordered_edits_before_opening_references_or_dispatching_any_endpoint() {
     let directory = tempfile::tempdir().unwrap();
     let mut cfg = comfy_config("http://127.0.0.1/".into(), directory.path());

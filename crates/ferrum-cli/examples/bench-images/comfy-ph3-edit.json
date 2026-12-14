@@ -1,0 +1,199 @@
+{
+  "prompt": {
+    "4": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "input.png"
+      }
+    },
+    "7": {
+      "class_type": "ManualSigmas",
+      "inputs": {
+        "sigmas": "1.0, 0.984753, 0.967905, 0.951688, 0.925372, 0.881923, 0.810083, 0.528718, 0.0"
+      }
+    },
+    "8": {
+      "class_type": "BasicGuider",
+      "inputs": {
+        "model": [
+          "27",
+          0
+        ],
+        "conditioning": [
+          "30",
+          0
+        ]
+      }
+    },
+    "9": {
+      "class_type": "KSamplerSelect",
+      "inputs": {
+        "sampler_name": "euler"
+      }
+    },
+    "10": {
+      "class_type": "RandomNoise",
+      "inputs": {
+        "noise_seed": 42
+      }
+    },
+    "11": {
+      "class_type": "SamplerCustomAdvanced",
+      "inputs": {
+        "noise": [
+          "10",
+          0
+        ],
+        "guider": [
+          "8",
+          0
+        ],
+        "sampler": [
+          "9",
+          0
+        ],
+        "sigmas": [
+          "7",
+          0
+        ],
+        "latent_image": [
+          "30",
+          1
+        ]
+      }
+    },
+    "12": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "11",
+          0
+        ],
+        "vae": [
+          "29",
+          0
+        ]
+      }
+    },
+    "13": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": [
+          "12",
+          0
+        ],
+        "filename_prefix": "product"
+      }
+    },
+    "14": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "p-h3-image_prompt_upsampler_bf16.safetensors",
+        "type": "minimax",
+        "device": "default"
+      }
+    },
+    "16": {
+      "class_type": "PreviewAny",
+      "inputs": {
+        "source": [
+          "23",
+          0
+        ]
+      }
+    },
+    "17": {
+      "class_type": "PrimitiveStringMultiline",
+      "inputs": {
+        "value": "Place the mug on the counter."
+      }
+    },
+    "18": {
+      "class_type": "StringFormat",
+      "inputs": {
+        "values.a": [
+          "17",
+          0
+        ],
+        "f_string": "<|im_start|>user\n<Picture 1>: <|vision_start|><|image_pad|><|vision_end|>Edit <Picture 1>. {a}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+      }
+    },
+    "23": {
+      "class_type": "TextGenerate",
+      "inputs": {
+        "clip": [
+          "14",
+          0
+        ],
+        "image": [
+          "4",
+          0
+        ],
+        "prompt": [
+          "18",
+          0
+        ],
+        "max_length": 2048,
+        "sampling_mode": "off",
+        "thinking": false,
+        "use_default_template": true,
+        "mtp": "off"
+      }
+    },
+    "26": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "p-h3-image_w4a8.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "27": {
+      "class_type": "MiniMaxH3SigmaShift",
+      "inputs": {
+        "model": [
+          "26",
+          0
+        ],
+        "shift_video": 1.0,
+        "shift_audio": 1.0
+      }
+    },
+    "28": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "p-h3-image_text_encoder_w4a8.safetensors",
+        "type": "minimax",
+        "device": "default"
+      }
+    },
+    "29": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "p-h3-image_vae_int8_convrot.safetensors"
+      }
+    },
+    "30": {
+      "class_type": "PH3ImageConditioning",
+      "inputs": {
+        "clip": [
+          "28",
+          0
+        ],
+        "vae": [
+          "29",
+          0
+        ],
+        "images.image_1": [
+          "4",
+          0
+        ],
+        "prompt": [
+          "23",
+          0
+        ],
+        "width": 1024,
+        "height": 1024
+      }
+    }
+  }
+}
