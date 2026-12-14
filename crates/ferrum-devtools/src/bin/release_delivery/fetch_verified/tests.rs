@@ -117,7 +117,7 @@ async fn inaccessible_cache_namespace_reports_operation_and_path_before_network_
 fn cache_read_and_publication_errors_identify_paths_without_clobbering_other_bytes() {
     let root = tempfile::tempdir().unwrap();
     let options = args(root.path(), "http://127.0.0.1:9/asset", b"verified input");
-    let paths = prepare_paths(&options).unwrap();
+    let paths = prepare_paths(&options, true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let error = verified_copy(&paths, &options.sha256, deadline).unwrap_err();
     assert!(
@@ -428,7 +428,7 @@ async fn cache_lock_wait_uses_overall_deadline_then_reuses_released_cache_offlin
     let server = Server::new(vec![Reply::Complete(bytes.to_vec())]).await;
     let mut options = args(root.path(), &server.url, bytes);
     options.timeout_secs = 1;
-    let paths = prepare_paths(&options).unwrap();
+    let paths = prepare_paths(&options, true).unwrap();
     fs::write(&paths.cache_file, bytes).unwrap();
     let held = acquire_cache_lock(&paths, Instant::now() + Duration::from_secs(3))
         .await

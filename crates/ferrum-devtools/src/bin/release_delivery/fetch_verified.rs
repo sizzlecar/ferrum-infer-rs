@@ -86,7 +86,7 @@ async fn fetch_from(
     let deadline = started
         .checked_add(Duration::from_secs(args.timeout_secs))
         .ok_or("fetch deadline overflow")?;
-    let paths = prepare_paths(&args)?;
+    let paths = prepare_paths(&args, artifact.is_none())?;
     let mut receipt = tokio::time::timeout_at(
         deadline,
         fetch_inner(&args, url, &paths, deadline, artifact),
@@ -132,7 +132,7 @@ fn validate(args: &FetchArgs) -> Result<Url, String> {
     Ok(url)
 }
 
-fn prepare_paths(args: &FetchArgs) -> Result<Paths, String> {
+fn prepare_paths(args: &FetchArgs, replace_output: bool) -> Result<Paths, String> {
     fs::create_dir_all(&args.cache_dir)
         .map_err(|error| path_error("create cache directory", &args.cache_dir, error))?;
     let cache_root = args
@@ -171,6 +171,12 @@ fn prepare_paths(args: &FetchArgs) -> Result<Paths, String> {
     }
     let output = parent.join(name);
     if regular_file_exists(&output)? {
+        if !replace_output {
+            return Err(format!(
+                "artifact destination already exists: {}",
+                output.display()
+            ));
+        }
         // A stale output is not evidence of a successful download. Never publish
         // partial bytes here, and never remove an unrelated directory/symlink.
         fs::remove_file(&output)

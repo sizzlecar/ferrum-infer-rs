@@ -20,7 +20,7 @@ pub struct ArtifactArgs {
     name: String,
     #[arg(long)]
     cache_dir: PathBuf,
-    /// Destination ZIP, outside the digest cache.
+    /// New ZIP location outside the digest cache. Never overwrites existing files.
     #[arg(long)]
     output: PathBuf,
     /// Single download deadline, including cache verification and publication.
@@ -189,6 +189,24 @@ pub async fn execute(args: ArtifactArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_never_replaces_a_previous_artifact() {
+        let root = tempfile::tempdir().unwrap();
+        let args = FetchArgs {
+            url: "https://api.github.com/".into(),
+            sha256: "c".repeat(64),
+            cache_dir: root.path().join("cache"),
+            output: root.path().join("plan.zip"),
+            connect_timeout_secs: 1,
+            read_timeout_secs: 1,
+            timeout_secs: 1,
+            max_attempts: 1,
+        };
+        std::fs::write(&args.output, b"previous").unwrap();
+        assert!(super::super::prepare_paths(&args, false).is_err());
+        assert_eq!(std::fs::read(&args.output).unwrap(), b"previous");
+    }
 
     #[test]
     fn artifact_must_match_the_requested_origin_and_digest_before_cache_lookup() {

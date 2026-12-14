@@ -269,8 +269,8 @@ GITHUB_TOKEN="$(gh auth token)" cargo run --locked -p ferrum-devtools --bin rele
   --cache-dir "$HOME/.cache/ferrum/release-artifacts" --output "$OUT/plan.zip"
 ```
 
-Use a dedicated output path. The command replaces the destination on a
-verified fetch. It checks live metadata, including the source repository,
+Use a new output path and check the exit status and receipt before using it.
+The command checks live metadata, including the source repository,
 expiration, run, commit, name and ID, before looking up the ZIP by SHA-256.
 The receipt records cache use and a fresh digest of the copied bytes. A miss
 performs one download. Only the GitHub API receives the Actions read token.
