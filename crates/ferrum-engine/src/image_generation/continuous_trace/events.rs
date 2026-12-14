@@ -42,7 +42,12 @@ pub enum ImageTracePhase {
     Decoder,
     Noise,
     Vision,
+    /// P-H3 connector installation, execution, Host conditioning conversion
+    /// and retirement. Nested in Conditioning, after TextEncoder retires.
     Projection,
+    /// P-H3 main text encoder installation, execution, tap readback,
+    /// standardization and retirement. Nested in Conditioning, excluding
+    /// visual preprocessing and the subsequent connector projection.
     TextEncoder,
 }
 

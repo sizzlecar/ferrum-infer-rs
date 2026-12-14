@@ -316,6 +316,38 @@ pub(super) fn assert_complete_trace(
         assert_eq!(initialized["editing"], *editing);
         assert_eq!(initialized["width"], receipt.width);
         assert_eq!(initialized["height"], receipt.height);
+        // Both direct execution and serving must expose the two actual
+        // conditioning components, nested in their own request's interval.
+        let completed_phase = |phase: &str| {
+            let start = records[..initialized_at]
+                .iter()
+                .position(|record| {
+                    let event = &record["event"];
+                    event["kind"] == "phase_started"
+                        && event["phase"] == phase
+                        && &event["request"] == request
+                })
+                .unwrap_or_else(|| panic!("missing {phase} for {request}"));
+            let end = records[..initialized_at]
+                .iter()
+                .position(|record| {
+                    let event = &record["event"];
+                    event["kind"] == "phase_finished"
+                        && event["start_sequence"] == records[start]["sequence"]
+                        && event["outcome"] == "completed"
+                })
+                .unwrap_or_else(|| panic!("unfinished {phase} for {request}"));
+            assert!(start < end);
+            (start, end)
+        };
+        let (start, end) = completed_phase("conditioning");
+        let (encoder, encoded) = completed_phase("text_encoder");
+        let (connector, projected) = completed_phase("projection");
+        assert!(start < encoder && encoded < connector && projected < end);
+        if *editing {
+            let (vision, bound) = completed_phase("conditioning_vision");
+            assert!(start < vision && bound < encoder);
+        }
         let committed = events
             .iter()
             .enumerate()

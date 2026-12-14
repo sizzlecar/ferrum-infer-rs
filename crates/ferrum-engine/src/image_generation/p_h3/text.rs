@@ -2,6 +2,7 @@
 //! arithmetic remains in the model adapters; each real component submission
 //! goes through ActiveImageStage, retaining its own timing/profile receipt.
 use super::{conditioning::PreparedPrompts, stages::CompiledConditioning, PH3ImagePipeline};
+use crate::image_generation::continuous_trace::{ImageTracePhase, ImageTracePhaseOutcome};
 use crate::image_generation::{
     ActiveImageStage, ImageGenerationFailure, ImagePipelineExecution, ImagePipelineSourceAdapter,
     ImageStage, ImageStageReceipt,
@@ -68,19 +69,32 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         receipts: &mut Vec<ImageStageReceipt>,
         reuse: Option<&super::vision::reuse::MainVisionReuseBinding>,
     ) -> std::result::Result<ManagedHostTensor, ImageGenerationFailure<R>> {
-        let span = self.trace_phase_started(
-            None,
-            Some(&prepared.recipe.geometry.identity),
-            crate::image_generation::continuous_trace::ImageTracePhase::Conditioning,
-        );
-        let result =
-            self.execute_conditioning_with_image_inner(prepared, image, job, receipts, reuse);
+        self.trace_conditioning_phase(
+            &prepared.recipe.geometry.identity,
+            ImageTracePhase::Conditioning,
+            |pipeline| {
+                pipeline
+                    .execute_conditioning_with_image_inner(prepared, image, job, receipts, reuse)
+            },
+        )
+    }
+
+    // Each nested interval includes installation, the Host bridge and stage
+    // retirement. Keep the original error and its session owners on failure.
+    fn trace_conditioning_phase<T>(
+        &mut self,
+        request: &RequestIdentity,
+        phase: ImageTracePhase,
+        execute: impl FnOnce(&mut Self) -> std::result::Result<T, ImageGenerationFailure<R>>,
+    ) -> std::result::Result<T, ImageGenerationFailure<R>> {
+        let span = self.trace_phase_started(None, Some(request), phase);
+        let result = execute(self);
         self.trace_phase_finished(
             span,
             if result.is_ok() {
-                crate::image_generation::continuous_trace::ImageTracePhaseOutcome::Completed
+                ImageTracePhaseOutcome::Completed
             } else {
-                crate::image_generation::continuous_trace::ImageTracePhaseOutcome::Failed
+                ImageTracePhaseOutcome::Failed
             },
         );
         result
@@ -142,7 +156,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 let span = self.trace_phase_started(
                     None,
                     Some(&recipe.geometry.identity),
-                    crate::image_generation::continuous_trace::ImageTracePhase::ConditioningVision,
+                    ImageTracePhase::ConditioningVision,
                 );
                 let stages = std::iter::once(stage)
                     .chain(&prepared.additional_visuals)
@@ -175,12 +189,12 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                     });
                 } else {
                     self.trace_phase_finished(
-                    span,
-                    if result.is_ok() {
-                        crate::image_generation::continuous_trace::ImageTracePhaseOutcome::Completed
-                    } else {
-                        crate::image_generation::continuous_trace::ImageTracePhaseOutcome::Failed
-                    },
+                        span,
+                        if result.is_ok() {
+                            ImageTracePhaseOutcome::Completed
+                        } else {
+                            ImageTracePhaseOutcome::Failed
+                        },
                     );
                 }
                 result.map(|(inputs, _)| inputs)
@@ -188,73 +202,89 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             _ => unreachable!("presentation/stage presence checked before execution"),
         }
         .map_err(pipeline_failure)?;
-        let encoder = self
-            .execution
-            .start_stage(prepared.encoder.clone(), job, receipts)
-            .map_err(pipeline_failure)?;
-        let (encoder, taps) = execute_component(&mut self.execution, encoder, job, inputs)
-            .map_err(pipeline_failure)?;
-        let normalized = match standardized_input(
-            &host,
-            &recipe.config,
-            &encoder,
-            &taps,
-            &adapter,
-            &checkpoint,
-        ) {
-            Ok(input) => input,
-            Err(source) => return Err(pipeline_failure(encoder.processing(source))),
-        };
-        if let Err(source) = super::conditioning_diagnostics::observe_validated_main_text(
-            &mut self.main_text_diagnostics,
+        let normalized = self.trace_conditioning_phase(
             &recipe.geometry.identity,
-            job,
-            recipe.config.encoder().text().hidden_state_indices(),
-            u64::from(recipe.config.encoder().text().layout().sequence_length()),
-            &taps,
-        ) {
-            return Err(pipeline_failure(encoder.processing(source)));
-        }
-        // N owns its own Input bytes. Five readbacks retire before TE session
-        // retirement and before the projection's installation or activation.
-        drop(taps);
-        self.execution
-            .finish_stage(encoder, receipts)
-            .map_err(pipeline_failure)?;
+            ImageTracePhase::TextEncoder,
+            |pipeline| {
+                let encoder = pipeline
+                    .execution
+                    .start_stage(prepared.encoder.clone(), job, receipts)
+                    .map_err(pipeline_failure)?;
+                let (encoder, taps) =
+                    execute_component(&mut pipeline.execution, encoder, job, inputs)
+                        .map_err(pipeline_failure)?;
+                let normalized = match standardized_input(
+                    &host,
+                    &recipe.config,
+                    &encoder,
+                    &taps,
+                    &adapter,
+                    &checkpoint,
+                ) {
+                    Ok(input) => input,
+                    Err(source) => return Err(pipeline_failure(encoder.processing(source))),
+                };
+                if let Err(source) = super::conditioning_diagnostics::observe_validated_main_text(
+                    &mut pipeline.main_text_diagnostics,
+                    &recipe.geometry.identity,
+                    job,
+                    recipe.config.encoder().text().hidden_state_indices(),
+                    u64::from(recipe.config.encoder().text().layout().sequence_length()),
+                    &taps,
+                ) {
+                    return Err(pipeline_failure(encoder.processing(source)));
+                }
+                // N owns its own Input bytes. Five readbacks retire before TE session
+                // retirement and before the projection's installation or activation.
+                drop(taps);
+                pipeline
+                    .execution
+                    .finish_stage(encoder, receipts)
+                    .map_err(pipeline_failure)?;
+                Ok(normalized)
+            },
+        )?;
 
-        let projection = self
-            .execution
-            .start_stage(prepared.connector.clone(), job, receipts)
-            .map_err(pipeline_failure)?;
-        let (projection, outputs) =
-            execute_component(&mut self.execution, projection, job, vec![normalized])
-                .map_err(pipeline_failure)?;
-        let finish = || -> Result<_> {
-            ensure!(
-                outputs.len() == 1,
-                "connector projection must return one declared output"
-            );
-            ensure!(
-                host.owns(outputs[0].bytes())
-                    && outputs[0].bytes().class() == HostMemoryClass::Output,
-                "connector projection readback belongs to a foreign Host owner"
-            );
-            adapter.managed_conditioning(
-                &host,
-                &outputs[0],
-                &checkpoint,
-                PH3ImageConditioningPrecision::F32,
-            )
-        };
-        let conditioning = match finish() {
-            Ok(conditioning) => conditioning,
-            Err(source) => return Err(pipeline_failure(projection.processing(source))),
-        };
-        drop(outputs);
-        self.execution
-            .finish_stage(projection, receipts)
-            .map_err(pipeline_failure)?;
-        Ok(conditioning)
+        self.trace_conditioning_phase(
+            &recipe.geometry.identity,
+            ImageTracePhase::Projection,
+            |pipeline| {
+                let projection = pipeline
+                    .execution
+                    .start_stage(prepared.connector.clone(), job, receipts)
+                    .map_err(pipeline_failure)?;
+                let (projection, outputs) =
+                    execute_component(&mut pipeline.execution, projection, job, vec![normalized])
+                        .map_err(pipeline_failure)?;
+                let finish = || -> Result<_> {
+                    ensure!(
+                        outputs.len() == 1,
+                        "connector projection must return one declared output"
+                    );
+                    ensure!(
+                        host.owns(outputs[0].bytes())
+                            && outputs[0].bytes().class() == HostMemoryClass::Output,
+                        "connector projection readback belongs to a foreign Host owner"
+                    );
+                    adapter.managed_conditioning(
+                        &host,
+                        &outputs[0],
+                        &checkpoint,
+                        PH3ImageConditioningPrecision::F32,
+                    )
+                };
+                let conditioning = match finish() {
+                    Ok(conditioning) => conditioning,
+                    Err(source) => return Err(pipeline_failure(projection.processing(source))),
+                };
+                drop(outputs);
+                pipeline
+                    .execution
+                    .finish_stage(projection, receipts)
+                    .map_err(pipeline_failure)?;
+                Ok(conditioning)
+            },
+        )
     }
 }
 

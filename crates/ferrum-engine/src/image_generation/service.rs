@@ -79,7 +79,12 @@ impl crate::iterative_service::ServiceRequest for QueuedRequest {
     fn record_admission(&self, timing: crate::iterative_service::AdmissionTiming) {
         let request = self.generation();
         tracing::debug!(target: "ferrum_engine::image_generation::timing",
+            request_id = %timing.correlation.request_id,
             batch_index = timing.batch_index, batch_size = timing.batch_size,
+            reference_count = match self {
+                Self::Generate(_) => 0,
+                Self::Edit(edit, _) => edit.image_count(),
+            },
             seed = request.seed, width = request.width, height = request.height,
             request_kind = self.kind(), queue_wait_us = timing.queue_wait_us,
             queue_and_prepare_us = timing.queue_and_prepare_us,

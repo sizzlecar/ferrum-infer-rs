@@ -5,6 +5,35 @@ use ferrum_types::image_trace::{
 };
 use uuid::Uuid;
 
+#[derive(Default)]
+struct ResponseTimings(std::sync::Mutex<Vec<(String, bool)>>);
+
+impl tracing::Subscriber for ResponseTimings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "ferrum_server::image_generation::timing"
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let fields = event.metadata().fields();
+        let ready = fields.field("response_ready_us").is_some();
+        if ready || fields.field("response_encode_us").is_some() {
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    if field.name() == "request_id" {
+                        self.0.lock().unwrap().push((format!("{value:?}"), ready));
+                    }
+                },
+            );
+        }
+    }
+}
+
 fn request(attempt: Option<Uuid>) -> Request<Body> {
     let mut builder = Request::builder()
         .method("POST")
@@ -88,6 +117,8 @@ async fn image_correlation_real_reference_success_returns_service_id_and_legacy_
     .unwrap();
     let attempt = Uuid::new_v4();
     let mut ids = Vec::new();
+    let timings = Arc::new(ResponseTimings::default());
+    let _subscriber = tracing::subscriber::set_default(timings.clone());
     for client_attempt in [Some(attempt), Some(attempt), None] {
         let response = router
             .clone()
@@ -114,6 +145,15 @@ async fn image_correlation_real_reference_success_returns_service_id_and_legacy_
         assert_ne!(server_id, attempt);
         assert!(!ids.contains(&server_id));
         ids.push(server_id);
+        // Same seed and repeated client ID must still identify the actual
+        // request on both sides of the pixel release.
+        assert_eq!(
+            std::mem::take(&mut *timings.0.lock().unwrap()),
+            [
+                (server_id.to_string(), false),
+                (server_id.to_string(), true)
+            ]
+        );
         assert_eq!(
             response
                 .headers()

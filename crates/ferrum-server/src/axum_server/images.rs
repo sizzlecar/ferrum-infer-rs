@@ -354,7 +354,8 @@ pub(super) async fn generations_handler(
         .service
         .try_submit_with_output_and_client_attempt(request, response, client_attempt)
         .map_err(|error| correlation::service_failure(images, error))?;
-    let correlation = correlation::Context::for_job(images, job.correlation());
+    let identity = job.correlation();
+    let correlation = correlation::Context::for_job(images, identity);
     let (result, grant) = job
         .wait_with_output()
         .await
@@ -367,6 +368,7 @@ pub(super) async fn generations_handler(
         ))
     })?;
     encode_result(
+        identity.request_id,
         admission,
         result,
         queue_and_generation_wait_us,
@@ -397,6 +399,7 @@ fn admit_response(
 }
 
 async fn encode_result(
+    request_id: uuid::Uuid,
     response: response::Admission,
     result: ferrum_engine::image_generation::ImageGenerationOutput,
     queue_and_generation_wait_us: u64,
@@ -412,6 +415,7 @@ async fn encode_result(
     // HTTP body is delivered to the client; output admission preceded execution.
     tracing::debug!(
         target: "ferrum_server::image_generation::timing",
+        %request_id,
         job = result.receipt.job,
         batch_index = result.receipt.batch_index,
         batch_size = result.receipt.batch_size,
@@ -426,27 +430,27 @@ async fn encode_result(
     drop(result);
     let response_release_us =
         u64::try_from(release_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    if let Some(storage) = storage {
+    let response = if let Some(storage) = storage {
         let key = format!("images/{}.png", uuid::Uuid::new_v4());
         let object = storage
             .upload_bytes(&key, "image/png", bytes)
             .await
             .map_err(|error| ServerError::ServiceUnavailable(error.to_string()))?;
-        return Ok(
-            Json(serde_json::json!({"created":created,"data":[{"url":object.url}]}))
-                .into_response(),
-        );
-    }
-    let response = (
-        [(header::CONTENT_TYPE, "application/json")],
-        super::output::retained_body(session, axum::body::Body::from(bytes)),
-    )
-        .into_response();
+        Json(serde_json::json!({"created":created,"data":[{"url":object.url}]})).into_response()
+    } else {
+        (
+            [(header::CONTENT_TYPE, "application/json")],
+            super::output::retained_body(session, axum::body::Body::from(bytes)),
+        )
+            .into_response()
+    };
     // Encoding completion alone does not prove the response reached Axum:
     // releasing the original pixels runs before the body can be returned.
     tracing::debug!(
         target: "ferrum_server::image_generation::timing",
+        %request_id,
         job,
+        uploaded = storage.is_some(),
         response_release_us,
         response_ready_us = u64::try_from(encode_started.elapsed().as_micros()).unwrap_or(u64::MAX),
         "image HTTP response ready"
