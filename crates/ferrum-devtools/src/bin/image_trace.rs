@@ -14,14 +14,21 @@ use std::{
     path::PathBuf,
 };
 
+#[path = "image_trace/summary.rs"]
+mod summary;
+
 #[derive(Parser)]
 #[command(about = "Analyze bounded image step JSONL; does not qualify quality or performance")]
 struct Args {
     #[arg(long)]
     input: PathBuf,
-    /// Create a new JSON report. Omit to write the report to stdout.
+    /// Create a new report. Omit to write the report to stdout.
     #[arg(long)]
     output: Option<PathBuf>,
+    /// Print aggregate host timings and vision reuse without request content.
+    /// The default is the full JSON report, including any opt-in diagnostics.
+    #[arg(long)]
+    summary: bool,
     #[arg(long, default_value = "67108864")]
     maximum_bytes: NonZeroUsize,
     /// Optional bench-images JSON report. Join opaque identities only; never
@@ -106,7 +113,10 @@ fn bench_attempts(
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
+    run(Args::parse())
+}
+
+fn run(args: Args) -> Result<()> {
     let file = File::open(&args.input)
         .with_context(|| format!("open image trace {}", args.input.display()))?;
     let mut limits = ImageContinuousTraceReadLimits::default();
@@ -121,7 +131,15 @@ fn main() -> Result<()> {
                 File::open(path).context("open image benchmark report")?,
                 args.maximum_bytes.get(),
                 limits.maximum_requests,
-            )?;
+            )
+            .map_err(|error| {
+                // A serde type error can quote an arbitrary input string.
+                if args.summary && error.is::<serde_json::Error>() {
+                    anyhow::anyhow!("invalid benchmark report correlation")
+                } else {
+                    error
+                }
+            })?;
             Ok(join_image_trace_attempts(
                 &analysis,
                 &attempts,
@@ -139,7 +157,9 @@ fn main() -> Result<()> {
         ),
         None => Box::new(std::io::stdout().lock()),
     };
-    if let Some(joined) = joined {
+    if args.summary {
+        summary::write(&mut output, &analysis, joined.as_deref())?;
+    } else if let Some(joined) = joined {
         #[derive(Serialize)]
         struct Joined<'a> {
             analysis: &'a ferrum_bench_core::images::continuous_trace::ImageContinuousTraceAnalysis,

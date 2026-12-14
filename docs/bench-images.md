@@ -97,3 +97,30 @@ comparing runs. Each v4 `measured_workloads` group separates request kind,
 `reference_count` and output dimensions. Group throughput uses the shared
 measurement window. Check `complete`, error counts and resource sampling
 before comparing throughput or latency.
+
+## Inspect P-H3 server timings
+
+In an explicit [P-H3 image configuration](image-generation.md#p-h3-setup),
+set `"continuous_trace":{"path":"steps.jsonl","maximum_bytes":67108864}`
+at the top level. Use a fresh path relative to that configuration. With
+native prompt expansion enabled, `"prompt_expansion_diagnostics":{"mode":"summary"}`
+also records expansion vision bindings. After a graceful shutdown, run the
+following from the repository root with the original, unfiltered JSONL file.
+
+```sh
+cargo run --locked -q -p ferrum-devtools --bin image_trace -- \
+  --input /path/to/steps.jsonl --summary --bench-report edits-report.json
+```
+
+The optional benchmark join counts matched attempts. Timing rows cover the
+entire server trace, including warmup. They show host milliseconds and
+nearest-rank percentiles. Queue samples sum each request's visits. Packed
+steps count once per wave. Within one row, `covered` merges overlapping
+intervals and `span` includes gaps from the first start to the last end.
+Shared expansions and nested phases overlap, so adding rows or request
+durations overcounts work. These measurements cannot establish GPU time.
+
+The summary omits prompt and image content. An absent reuse receipt is
+inconclusive. Missing intervals show `n/a` and incomplete traces report why
+timing is unavailable. Omit `--summary` for the full JSON analysis, which may
+include explicitly captured prompts.
