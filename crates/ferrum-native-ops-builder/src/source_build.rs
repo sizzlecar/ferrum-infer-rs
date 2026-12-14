@@ -4014,14 +4014,7 @@ fn probe_host_toolchain_manifest(
         .collect::<Vec<_>>();
     discovery_roots.sort();
     discovery_roots.dedup();
-    let scope_roots = discovery_probe
-        .include_roots
-        .iter()
-        .chain(discovery_roots.iter())
-        .cloned()
-        .collect::<Vec<_>>();
-    let files = collect_host_toolchain_scope_files(&scope_roots)?;
-    let manifest = NativeOperatorHostToolchainManifest {
+    let mut manifest = NativeOperatorHostToolchainManifest {
         schema_version: NATIVE_OPERATOR_HOST_TOOLCHAIN_MANIFEST_SCHEMA_VERSION,
         compiler: compiler.clone(),
         compiler_version,
@@ -4033,8 +4026,9 @@ fn probe_host_toolchain_manifest(
         include_probe_sha256: discovery_probe.include_probe_sha256,
         driver_probe_sha256: discovery_probe.driver_probe_sha256,
         discovery_roots,
-        files,
+        files: Vec::new(),
     };
+    manifest.files = collect_host_toolchain_scope_files(&manifest)?;
     validate_host_toolchain_manifest("<host-toolchain-probe>", &manifest)?;
     Ok(manifest)
 }
@@ -4049,14 +4043,7 @@ fn rebuild_host_toolchain_manifest(
         .iter()
         .map(|identity| tool_file_identity(Path::new(&identity.path)))
         .collect::<Result<Vec<_>>>()?;
-    let scope_roots = recorded
-        .include_roots
-        .iter()
-        .chain(recorded.discovery_roots.iter())
-        .cloned()
-        .collect::<Vec<_>>();
-    let files = collect_host_toolchain_scope_files(&scope_roots)?;
-    let current = NativeOperatorHostToolchainManifest {
+    let mut current = NativeOperatorHostToolchainManifest {
         schema_version: NATIVE_OPERATOR_HOST_TOOLCHAIN_MANIFEST_SCHEMA_VERSION,
         compiler,
         compiler_version: recorded.compiler_version.clone(),
@@ -4068,8 +4055,9 @@ fn rebuild_host_toolchain_manifest(
         include_probe_sha256: recorded.include_probe_sha256.clone(),
         driver_probe_sha256: recorded.driver_probe_sha256.clone(),
         discovery_roots: recorded.discovery_roots.clone(),
-        files,
+        files: Vec::new(),
     };
+    current.files = collect_host_toolchain_scope_files(&current)?;
     validate_host_toolchain_manifest("<host-toolchain-current>", &current)?;
     Ok(current)
 }
@@ -4290,11 +4278,25 @@ fn resolve_host_program(
 }
 
 fn collect_host_toolchain_scope_files(
-    roots: &[String],
+    manifest: &NativeOperatorHostToolchainManifest,
 ) -> Result<Vec<NativeOperatorHostToolchainFileIdentity>> {
     let mut files = BTreeMap::new();
-    for root in roots {
-        collect_host_toolchain_files(Path::new(root), &mut BTreeSet::new(), &mut files)?;
+    for root in manifest
+        .include_roots
+        .iter()
+        .chain(&manifest.discovery_roots)
+    {
+        let generated_outputs = if platform::is_msvc(manifest.host_abi.as_ref()) {
+            platform::msvc::generated_root_outputs(root, manifest)
+        } else {
+            &[]
+        };
+        collect_host_toolchain_files(
+            Path::new(root),
+            generated_outputs,
+            &mut BTreeSet::new(),
+            &mut files,
+        )?;
     }
     if files.len() > MAX_HOST_TOOLCHAIN_FILES {
         return Err(NativeOperatorBuilderError::Invalid(format!(
@@ -4306,6 +4308,7 @@ fn collect_host_toolchain_scope_files(
 
 fn collect_host_toolchain_files(
     directory: &Path,
+    generated_outputs: &[&str],
     active_directories: &mut BTreeSet<PathBuf>,
     files: &mut BTreeMap<String, NativeOperatorHostToolchainFileIdentity>,
 ) -> Result<()> {
@@ -4337,6 +4340,15 @@ fn collect_host_toolchain_files(
         })?;
     children.sort_by_key(|entry| entry.file_name());
     for child in children {
+        // Skip only regular outputs before opening them: a log may rotate
+        // between read_dir and canonicalize. Never hide a directory or link.
+        if generated_outputs
+            .iter()
+            .any(|name| child.file_name().eq_ignore_ascii_case(name))
+            && child.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            continue;
+        }
         let logical = child.path();
         let resolved = logical
             .canonicalize()
@@ -4345,7 +4357,7 @@ fn collect_host_toolchain_files(
                 source,
             })?;
         if resolved.is_dir() {
-            collect_host_toolchain_files(&logical, active_directories, files)?;
+            collect_host_toolchain_files(&logical, &[], active_directories, files)?;
         } else if resolved.is_file() {
             let logical_path = logical.display().to_string();
             if !files.contains_key(&logical_path) && files.len() >= MAX_HOST_TOOLCHAIN_FILES {

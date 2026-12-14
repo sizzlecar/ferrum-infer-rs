@@ -119,12 +119,7 @@ pub(crate) fn probe_manifest(
     );
     discovery_roots.sort();
     discovery_roots.dedup();
-    let scopes = include_roots
-        .iter()
-        .chain(&discovery_roots)
-        .cloned()
-        .collect::<Vec<_>>();
-    let manifest = NativeOperatorHostToolchainManifest {
+    let mut manifest = NativeOperatorHostToolchainManifest {
         schema_version: NATIVE_OPERATOR_HOST_TOOLCHAIN_MANIFEST_SCHEMA_VERSION,
         compiler: compiler.clone(),
         compiler_version: format!("MSVC {version} full {full_version}"),
@@ -139,10 +134,38 @@ pub(crate) fn probe_manifest(
         include_probe_sha256: compiler_probe_sha256(&include),
         driver_probe_sha256: compiler_probe_sha256(&driver),
         discovery_roots,
-        files: collect_host_toolchain_scope_files(&scopes)?,
+        files: Vec::new(),
     };
+    manifest.files = collect_host_toolchain_scope_files(&manifest)?;
     validate_host_toolchain_manifest("<msvc-probe>", &manifest)?;
     Ok(manifest)
+}
+
+// VsDevCmd adds the .NET Framework directory to LIBPATH. NGen writes and
+// rotates its diagnostics independently of compilation. Keep the directory
+// and all its other files, including ngen.exe and configuration, in scope.
+pub(crate) fn generated_root_outputs(
+    root: &str,
+    manifest: &NativeOperatorHostToolchainManifest,
+) -> &'static [&'static str] {
+    let searched = |key: &str| {
+        manifest.environment[key]
+            .split(';')
+            .any(|path| same_path(root, path))
+    };
+    if searched("LIBPATH")
+        && !searched("LIB")
+        && !searched("INCLUDE")
+        && !manifest
+            .executable_inputs
+            .iter()
+            .any(|tool| parent(&tool.path).is_some_and(|path| same_path(root, path)))
+        && Path::new(root).join("ngen.exe").is_file()
+    {
+        &["ngen.log", "ngen.old.log"]
+    } else {
+        &[]
+    }
 }
 
 fn environment_roots(environment: &BTreeMap<String, String>, keys: &[&str]) -> Result<Vec<String>> {
@@ -471,6 +494,44 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore = "requires configured MSVC tools and SDK"]
+    fn msvc_ngen_live_probe() {
+        let compiler = tool_file_identity(Path::new(
+            &std::env::var_os("NVCC_CCBIN").expect("NVCC_CCBIN must select cl.exe"),
+        ))
+        .unwrap();
+        let archiver = tool_file_identity(Path::new(
+            &std::env::var_os("FERRUM_MSVC_LIB").expect("FERRUM_MSVC_LIB must select lib.exe"),
+        ))
+        .unwrap();
+        // Add a private runtime directory without writing into the installed framework.
+        let runtime = tempfile::tempdir().unwrap();
+        let log = runtime.path().join("ngen.log");
+        fs::write(runtime.path().join("ngen.exe"), b"fixture, never executed").unwrap();
+        fs::write(&log, b"existing diagnostics").unwrap();
+        let mut recorded = capture_msvc_environment().unwrap();
+        recorded
+            .get_mut("LIBPATH")
+            .unwrap()
+            .push_str(&format!(";{}", runtime.path().display()));
+        let environment =
+            msvc_environment_for_package_tools([&compiler.path, &archiver.path], &recorded)
+                .unwrap();
+        let initial = probe_manifest(&compiler, &environment).unwrap();
+        let unchanged =
+            || host_toolchain_manifest_matches_current(&initial, &compiler, &environment).unwrap();
+        fs::rename(&log, runtime.path().join("ngen.old.log")).unwrap();
+        fs::write(&log, b"rotated diagnostics").unwrap();
+        assert!(unchanged(), "log rotation invalidated the MSVC toolchain");
+        fs::write(runtime.path().join("ngen.exe.config"), b"new configuration").unwrap();
+        assert!(
+            !unchanged(),
+            "configuration drift must invalidate the toolchain"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     #[ignore = "requires configured MSVC tools"]
     fn configured_msvc_tool_version_probes() {
         let compiler =
@@ -681,15 +742,91 @@ mod tests {
     }
 
     #[test]
+    fn msvc_inventory_survives_ngen_log_creation_writes_and_rotation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manifest = manifest_fixture();
+        let path = root.path().display().to_string();
+        manifest.include_roots.clear();
+        manifest.discovery_roots = vec![path.clone()];
+        manifest.environment.insert("LIBPATH".into(), path);
+        let inventory = || collect_host_toolchain_scope_files(&manifest).unwrap();
+        fs::create_dir(root.path().join("metadata")).unwrap();
+        let inputs = [
+            "ngen.exe",
+            "ngen.exe.config",
+            "runtime.dll",
+            "reference.winmd",
+            "runtime.lib",
+            "other.log",
+            "metadata/ngen.log",
+        ];
+        for name in inputs {
+            fs::write(root.path().join(name), b"input").unwrap();
+        }
+        let original = inventory();
+        let log = root.path().join("NGen.LOG");
+        let old = root.path().join("ngen.old.log");
+        fs::write(&log, b"initial diagnostics").unwrap();
+        assert_eq!(inventory(), original);
+        fs::write(&log, b"updated diagnostics").unwrap();
+        assert_eq!(inventory(), original);
+        fs::rename(&log, &old).unwrap();
+        fs::write(&log, b"new diagnostics").unwrap();
+        assert_eq!(inventory(), original);
+        fs::remove_file(&old).unwrap();
+        assert_eq!(inventory(), original);
+
+        for name in inputs {
+            fs::write(root.path().join(name), b"drift").unwrap();
+            assert_ne!(inventory(), original, "missed changes to {name}");
+            fs::write(root.path().join(name), b"input").unwrap();
+        }
+    }
+
+    #[test]
+    fn ngen_log_names_are_inputs_outside_an_exclusive_msvc_runtime_root() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().display().to_string();
+        let mut manifest = manifest_fixture();
+        manifest.include_roots.clear();
+        manifest.discovery_roots = vec![path.clone()];
+        manifest.environment.insert("LIBPATH".into(), path.clone());
+        let log = root.path().join("ngen.log");
+        let check_tracked = |manifest: &NativeOperatorHostToolchainManifest| {
+            fs::write(&log, b"first").unwrap();
+            let before = collect_host_toolchain_scope_files(manifest).unwrap();
+            fs::write(&log, b"other").unwrap();
+            assert_ne!(
+                collect_host_toolchain_scope_files(manifest).unwrap(),
+                before
+            );
+        };
+        check_tracked(&manifest);
+        fs::write(root.path().join("ngen.exe"), b"runtime").unwrap();
+        for key in ["LIB", "INCLUDE"] {
+            let mut shared = manifest.clone();
+            shared.environment.insert(key.into(), path.clone());
+            check_tracked(&shared);
+        }
+        let mut tools = manifest.clone();
+        tools.executable_inputs[0].path = root.path().join("cl.exe").display().to_string();
+        check_tracked(&tools);
+        manifest.host_abi = None;
+        check_tracked(&manifest);
+    }
+
+    #[test]
     fn msvc_inventory_rehashes_same_size_same_mtime_header_library_and_tool_changes() {
         let root = tempfile::tempdir().unwrap();
         for name in ["fixture.h", "fixture.lib", "cl.exe"] {
             fs::write(root.path().join(name), b"old contents").unwrap();
         }
-        let scopes = [root.path().display().to_string()];
-        let original = collect_host_toolchain_scope_files(&scopes).unwrap();
+        let mut manifest = manifest_fixture();
+        manifest.include_roots = vec![root.path().display().to_string()];
+        manifest.discovery_roots.clear();
+        let original = collect_host_toolchain_scope_files(&manifest).unwrap();
         assert_eq!(
-            collect_host_toolchain_scope_files(&scopes).unwrap(),
+            collect_host_toolchain_scope_files(&manifest).unwrap(),
             original
         );
         for name in ["fixture.h", "fixture.lib", "cl.exe"] {
@@ -702,7 +839,7 @@ mod tests {
                 .unwrap()
                 .set_times(fs::FileTimes::new().set_modified(modified))
                 .unwrap();
-            let current = collect_host_toolchain_scope_files(&scopes).unwrap();
+            let current = collect_host_toolchain_scope_files(&manifest).unwrap();
             let before = original
                 .iter()
                 .find(|file| basename(&file.logical_path) == name)
@@ -831,13 +968,7 @@ mod tests {
             .push(parent(&manifest.compiler.path).unwrap().to_string());
         manifest.discovery_roots.sort();
         manifest.discovery_roots.dedup();
-        let scopes = manifest
-            .include_roots
-            .iter()
-            .chain(&manifest.discovery_roots)
-            .cloned()
-            .collect::<Vec<_>>();
-        manifest.files = collect_host_toolchain_scope_files(&scopes).unwrap();
+        manifest.files = collect_host_toolchain_scope_files(&manifest).unwrap();
 
         validate_host_toolchain_manifest("actual-windows-search-roots", &manifest).unwrap();
         let recorded_header = manifest
