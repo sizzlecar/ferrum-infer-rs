@@ -113,6 +113,10 @@ fn fixture(repetitions: usize) -> (Workload, BenchInput) {
             requests,
         }],
         reference_image: None,
+        reference_images: Vec::new(),
+        sample_reference_indices: Vec::new(),
+        sample_references: Vec::new(),
+        retained_reference_image_bytes: None,
         capture: None,
     };
     (workload, report)
@@ -237,6 +241,61 @@ fn edit_identity_is_bound_to_the_actual_reference_hash() {
         }
         assert_eq!(validate_report(r, 0, &w, &w.baseline).is_err(), tampered);
     }
+}
+
+#[test]
+fn v3_report_matches_per_sample_reference_identity() {
+    let (mut w, mut r) = fixture(1);
+    let reference = r.endpoints[0].requests[0].image.clone().unwrap();
+    r.schema_version = 3;
+    r.dataset.schema_version = 3;
+    r.dataset.samples[0].mode = Some(ImageRequestMode::Edit {
+        image: ferrum_bench_core::images::ImageReference {
+            path: "reference.png".into(),
+            encoded_sha256: Some(reference.png_sha256.clone()),
+        },
+    });
+    r.dataset_sha256 = r.dataset.fingerprint().unwrap();
+    w.dataset_sha256 = r.dataset_sha256.clone();
+    r.sample_reference_indices.push(Some(0));
+    r.reference_images.push(reference);
+    validate_report(r, 0, &w, &w.baseline).unwrap();
+}
+
+#[test]
+fn ordered_references_bind_every_position_and_account_for_repeated_bytes() {
+    let (mut w, mut r) = fixture(1);
+    let a = r.endpoints[0].requests[0].image.clone().unwrap();
+    let mut b = a.clone();
+    b.png_sha256 = sha256(b"other");
+    b.png_bytes += 1;
+    let image = |path: &str, png: &ValidatedImage| ferrum_bench_core::images::ImageReference {
+        path: path.into(),
+        encoded_sha256: Some(png.png_sha256.clone()),
+    };
+    r.schema_version = 4;
+    r.dataset.schema_version = 4;
+    r.dataset.mode = ImageRequestMode::EditMany {
+        images: vec![image("a.png", &a), image("b.png", &b), image("a.png", &a)],
+    };
+    r.dataset_sha256 = r.dataset.fingerprint().unwrap();
+    w.dataset_sha256 = r.dataset_sha256.clone();
+    r.sample_references
+        .push(ferrum_bench_core::images::ImageSampleReferences {
+            indices: vec![0, 1, 0],
+            encoded_bytes: a.png_bytes * 2 + b.png_bytes,
+        });
+    r.retained_reference_image_bytes = Some(a.png_bytes + b.png_bytes);
+    r.reference_images = vec![a, b];
+    let valid = serde_json::to_vec(&r).unwrap();
+    let check = |report| validate_report(report, 0, &w, &w.baseline);
+    check(r).unwrap();
+    let mut swapped: BenchInput = serde_json::from_slice(&valid).unwrap();
+    swapped.sample_references[0].indices.swap(1, 2);
+    assert!(check(swapped).is_err());
+    let mut short: BenchInput = serde_json::from_slice(&valid).unwrap();
+    short.sample_references[0].encoded_bytes = short.retained_reference_image_bytes.unwrap();
+    assert!(check(short).is_err());
 }
 
 #[test]

@@ -363,6 +363,31 @@ fn comfy_config(origin: String, directory: &std::path::Path) -> ImageBenchmarkCo
 
 mod audit_tests;
 
+#[test]
+fn comfy_rejects_ordered_edits_before_opening_references_or_dispatching_any_endpoint() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut cfg = comfy_config("http://127.0.0.1/".into(), directory.path());
+    let mut data = dataset(2);
+    data.schema_version = 4;
+    let image = ImageReference {
+        path: "missing.png".into(),
+        encoded_sha256: None,
+    };
+    data.samples[1].mode = Some(ImageRequestMode::Edit {
+        image: image.clone(),
+    });
+    cfg.validate(&data).unwrap();
+    data.samples[1].mode = Some(ImageRequestMode::EditMany {
+        images: vec![image; 2],
+    });
+    assert!(cfg.validate(&data).is_err());
+    cfg.endpoints[0] = config("http://127.0.0.1/v1/images/generations".into())
+        .endpoints
+        .remove(0);
+    cfg.endpoints[0].edit_url = Some("http://127.0.0.1/v1/images/edits".into());
+    cfg.validate(&data).unwrap();
+}
+
 async fn server(state: &Fixture) -> (String, super::super::tests::Server) {
     let (url, server) = serve(state.router()).await;
     let mut origin = reqwest::Url::parse(&url).unwrap();

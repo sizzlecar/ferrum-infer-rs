@@ -8,7 +8,7 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use ferrum_bench_core::images::{ImageFailureKind, ImageSample};
+use ferrum_bench_core::images::{ImageFailureKind, ImageRequestMode, ImageSample};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
@@ -75,6 +75,8 @@ pub(super) fn config(url: String) -> ImageBenchmarkConfig {
         limits: ImageResponseLimits::default(),
         maximum_total_requests: 100,
         maximum_reference_image_bytes: ferrum_models::qwen_image21::image_input::ImageInputLimits::DEFAULT_MAXIMUM_ENCODED_BYTES,
+        maximum_reference_images_per_request: MAX_REFERENCE_IMAGES_PER_REQUEST,
+        maximum_request_reference_image_bytes: MAX_REFERENCE_IMAGES_PER_REQUEST * ImageInputLimits::DEFAULT_MAXIMUM_ENCODED_BYTES,
         maximum_total_reference_image_bytes: 128 * 1024 * 1024,
         capture: None,
         resource_sampling: None,

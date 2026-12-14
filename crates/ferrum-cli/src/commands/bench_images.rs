@@ -4,9 +4,10 @@
 use anyhow::{ensure, Context};
 use clap::{Args, ValueEnum};
 use ferrum_bench_core::images::{
-    sha256, ImageDataset, ImageMetrics, ImageRequestMode, ImageRequestPhase, ImageRequestRecord,
-    ImageResponseLimits, ImageSloStatus, ValidatedImage,
+    sha256, ImageDataset, ImageMetrics, ImageRequestPhase, ImageRequestRecord, ImageResponseLimits,
+    ImageSampleReferences, ImageSloStatus, ValidatedImage, MAX_REFERENCE_IMAGES_PER_REQUEST,
 };
+use ferrum_models::qwen_image21::image_input::ImageInputLimits;
 use serde::Serialize;
 use std::{
     fs::OpenOptions,
@@ -51,7 +52,7 @@ pub struct BenchImagesCommand {
     /// config. Endpoints run sequentially with the identical ordered dataset.
     #[arg(long, required = true)]
     pub endpoint: Vec<String>,
-    /// Explicit /v1/images/edits companion, one per endpoint, for v3 mixed
+    /// Explicit /v1/images/edits companion, one per endpoint, for v3/v4 mixed
     /// generation/edit datasets. URLs are never inferred by rewriting paths.
     #[arg(long)]
     pub edit_endpoint: Vec<String>,
@@ -69,7 +70,9 @@ pub struct BenchImagesCommand {
     /// JSON {"schema_version":1,"samples":[{"id":"...","prompt":"...",
     /// "seed":1,"width":512,"height":512}]} in fixed request order.
     /// For edits use schema_version 2 and mode={"kind":"edit","image":
-    /// {"path":"reference.png"}}. Image paths are relative to this JSON file.
+    /// {"path":"reference.png"}}. For ordered edits use schema_version 4
+    /// and mode={"kind":"edit_many","images":[{"path":"a.png"},{"path":"b.png"}]}.
+    /// Image paths are relative to this JSON file.
     #[arg(long)]
     pub dataset: PathBuf,
     /// New JSON report path; an existing file is never overwritten.
@@ -138,10 +141,16 @@ pub struct BenchImagesCommand {
     pub decoder_workspace_bytes: usize,
     #[arg(long, default_value_t = 16 * 1024 * 1024)]
     pub maximum_dataset_bytes: usize,
-    /// One shared reference PNG allocation, loaded/validated before timing.
+    /// Per-file encoded PNG limit, loaded/validated before timing.
     /// Decoder dimensions/workspace use the same explicit limits as responses.
-    #[arg(long, default_value_t = ferrum_models::qwen_image21::image_input::ImageInputLimits::DEFAULT_MAXIMUM_ENCODED_BYTES)]
+    #[arg(long, default_value_t = ImageInputLimits::DEFAULT_MAXIMUM_ENCODED_BYTES)]
     pub maximum_reference_image_bytes: usize,
+    /// Per-request image count limit. Set this to the server's supported count.
+    #[arg(long, default_value_t = MAX_REFERENCE_IMAGES_PER_REQUEST)]
+    pub maximum_reference_images_per_request: usize,
+    /// Sum of encoded PNG bytes in one request, counting every repeated input.
+    #[arg(long, default_value_t = MAX_REFERENCE_IMAGES_PER_REQUEST * ImageInputLimits::DEFAULT_MAXIMUM_ENCODED_BYTES)]
+    pub maximum_request_reference_image_bytes: usize,
     /// Total encoded backing retained by all distinct reference files.
     #[arg(long, default_value_t = 128 * 1024 * 1024)]
     pub maximum_total_reference_image_bytes: usize,
@@ -173,6 +182,8 @@ pub struct ImageBenchmarkConfig {
     pub limits: ImageResponseLimits,
     pub maximum_total_requests: usize,
     pub maximum_reference_image_bytes: usize,
+    pub maximum_reference_images_per_request: usize,
+    pub maximum_request_reference_image_bytes: usize,
     pub maximum_total_reference_image_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capture: Option<PngCaptureConfig>,
@@ -183,6 +194,15 @@ pub struct ImageBenchmarkConfig {
 impl ImageBenchmarkConfig {
     pub fn validate(&self, dataset: &ImageDataset) -> anyhow::Result<()> {
         dataset.validate(&self.limits)?;
+        ensure!(
+            (1..=MAX_REFERENCE_IMAGES_PER_REQUEST).contains(&self.maximum_reference_images_per_request),
+            "maximum reference images per request must be within 1..={MAX_REFERENCE_IMAGES_PER_REQUEST}"
+        );
+        ensure!(
+            self.maximum_request_reference_image_bytes > 0
+                && self.maximum_request_reference_image_bytes < isize::MAX as usize,
+            "per-request reference image byte limit must fit the host address space"
+        );
         ensure!(
             self.maximum_reference_image_bytes > 0
                 && self.maximum_reference_image_bytes < isize::MAX as usize,
@@ -246,11 +266,23 @@ impl ImageBenchmarkConfig {
             .samples
             .iter()
             .any(|sample| sample.effective_mode(&dataset.mode).is_generate());
-        let has_edit = dataset
+        let most_references = dataset
             .samples
             .iter()
-            .any(|sample| !sample.effective_mode(&dataset.mode).is_generate());
+            .map(|sample| sample.effective_mode(&dataset.mode).references().len())
+            .max()
+            .unwrap_or_default();
+        ensure!(
+            most_references <= self.maximum_reference_images_per_request,
+            "dataset includes {most_references} references in one request, exceeding the configured limit of {}",
+            self.maximum_reference_images_per_request
+        );
+        let has_edit = most_references > 0;
         for endpoint in &self.endpoints {
+            ensure!(
+                !endpoint.protocol.is_comfy() || most_references <= 1,
+                "Comfy supports only one reference per edit. Use an OpenAI images endpoint for edit_many"
+            );
             let url = validate_endpoint_url(&endpoint.url)?;
             let edit_url = endpoint
                 .edit_url
@@ -349,10 +381,17 @@ pub struct ImageBenchmarkReport {
     /// an assumed equality of noise/model behavior between implementations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference_image: Option<ValidatedImage>,
-    /// Distinct retained references. Per-sample indices identify actual uploads.
+    /// Distinct retained references. Per-sample indices identify planned uploads.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reference_images: Vec<ValidatedImage>,
+    /// Legacy v1-v3 mapping. Each entry is a single reference or null.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sample_reference_indices: Vec<Option<usize>>,
+    /// v4 ordered mapping for all planned samples, including generation.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sample_references: Vec<ImageSampleReferences>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retained_reference_image_bytes: Option<usize>,
     pub endpoints: Vec<ImageEndpointReport>,
     pub evidence: ImageEvidenceScope,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -422,7 +461,7 @@ async fn execute_inner(command: BenchImagesCommand) -> anyhow::Result<()> {
             .iter_mut()
             .filter_map(|sample| sample.mode.as_mut()),
     ) {
-        if let ImageRequestMode::Edit { image } = mode {
+        for image in mode.references_mut() {
             if image.path.is_relative() {
                 image.path = command
                     .dataset
@@ -490,6 +529,8 @@ async fn execute_inner(command: BenchImagesCommand) -> anyhow::Result<()> {
         latency_slo_p99_ms: command.latency_slo_p99_ms,
         maximum_total_requests: command.maximum_total_requests,
         maximum_reference_image_bytes: command.maximum_reference_image_bytes,
+        maximum_reference_images_per_request: command.maximum_reference_images_per_request,
+        maximum_request_reference_image_bytes: command.maximum_request_reference_image_bytes,
         maximum_total_reference_image_bytes: command.maximum_total_reference_image_bytes,
         capture,
         resource_sampling: (!command.resource_server_pid.is_empty()

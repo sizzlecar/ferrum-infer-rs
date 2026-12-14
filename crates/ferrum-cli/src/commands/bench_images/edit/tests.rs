@@ -8,7 +8,8 @@ use axum::{
 };
 use clap::Parser;
 use ferrum_bench_core::images::{
-    sha256, validate_image_response_with_png, ImageFailureKind, ImageReference, ImageResponseLimits,
+    sha256, validate_image_response_with_png, ImageFailureKind, ImageReference, ImageRequestMode,
+    ImageResponseLimits,
 };
 use std::{
     collections::BTreeMap,
@@ -51,18 +52,26 @@ fn reference_preparation_checks_actual_bytes_limits_hash_and_dimensions() {
     let mode = edit_mode(path.clone(), Some(sha256(&png)));
     let mut cfg = tests::config("http://127.0.0.1/v1/images/edits".into());
     cfg.maximum_reference_image_bytes = png.len();
-    let prepared = PreparedReference::load(&mode, &cfg).unwrap().unwrap();
+    let load = |mode: &ImageRequestMode, config: &ImageBenchmarkConfig| {
+        let mut data = tests::dataset(1);
+        data.schema_version = 2;
+        data.mode = mode.clone();
+        PreparedReferences::load(&mut data, config)
+    };
+    let references = load(&mode, &cfg).unwrap();
+    let prepared = references.for_sample(0).unwrap().single();
     assert_eq!(prepared.png.as_ref(), png);
     assert_eq!(prepared.identity.png_sha256, sha256(&png));
     cfg.maximum_reference_image_bytes -= 1;
-    assert!(PreparedReference::load(&mode, &cfg).is_err());
+    assert!(load(&mode, &cfg).is_err());
     cfg.maximum_reference_image_bytes += 1;
-    assert!(PreparedReference::load(&edit_mode(path.clone(), Some("0".repeat(64))), &cfg).is_err());
-    assert!(PreparedReference::load(&edit_mode(dir.path().to_owned(), None), &cfg).is_err());
+    assert!(load(&edit_mode(path.clone(), Some("0".repeat(64))), &cfg).is_err());
+    assert!(load(&edit_mode(dir.path().to_owned(), None), &cfg).is_err());
     std::fs::write(&path, b"not PNG").unwrap();
-    assert!(PreparedReference::load(&edit_mode(path, None), &cfg).is_err());
-    assert!(PreparedReference::load(&ImageRequestMode::Generate, &cfg)
+    assert!(load(&edit_mode(path, None), &cfg).is_err());
+    assert!(load(&ImageRequestMode::Generate, &cfg)
         .unwrap()
+        .for_sample(0)
         .is_none());
 }
 
@@ -272,7 +281,9 @@ async fn edit_cli_resolves_dataset_relative_image_and_records_real_identity() {
     assert!(cfg.validate(&data).is_err());
 }
 
-type MixedCalls = Arc<Mutex<Vec<(bool, u64, String, Option<String>)>>>;
+mod multi;
+
+type MixedCalls = Arc<Mutex<Vec<(bool, u64, String, Vec<String>)>>>;
 
 fn sized_body(size: &str) -> String {
     use base64::Engine;
@@ -293,29 +304,35 @@ async fn mixed_generate(
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> String {
     let size = body["size"].as_str().unwrap();
-    calls
-        .lock()
-        .unwrap()
-        .push((true, body["seed"].as_u64().unwrap(), size.into(), None));
+    calls.lock().unwrap().push((
+        true,
+        body["seed"].as_u64().unwrap(),
+        size.into(),
+        Vec::new(),
+    ));
     sized_body(size)
 }
 
 async fn mixed_edit(State(calls): State<MixedCalls>, mut multipart: Multipart) -> String {
     let mut fields = BTreeMap::new();
-    let mut hash = None;
+    let mut parts = Vec::new();
     while let Some(field) = multipart.next_field().await.unwrap() {
         let name = field.name().unwrap().to_owned();
-        if name == "image" {
-            hash = Some(sha256(&field.bytes().await.unwrap()));
+        if matches!(name.as_str(), "image" | "image[]") {
+            assert_eq!(field.content_type(), Some("image/png"));
+            assert!(field.file_name().is_some());
+            parts.push((name, sha256(&field.bytes().await.unwrap())));
         } else {
             fields.insert(name, field.text().await.unwrap());
         }
     }
+    let key = if parts.len() > 1 { "image[]" } else { "image" };
+    assert!(parts.iter().all(|(name, _)| name == key));
     calls.lock().unwrap().push((
         false,
         fields["seed"].parse().unwrap(),
         fields["size"].clone(),
-        hash,
+        parts.into_iter().map(|(_, hash)| hash).collect(),
     ));
     sized_body(&fields["size"])
 }
@@ -400,7 +417,7 @@ async fn mixed_requests_preserve_modes_geometry_references_and_class_metrics() {
         calls.iter().map(|call| call.0).collect::<Vec<_>>(),
         vec![true, false, true, false, false]
     );
-    assert_eq!(calls[1].3, Some(sha256(&first)));
-    assert_eq!(calls[3].3, Some(sha256(&second)));
-    assert_eq!(calls[4].3, Some(sha256(&first)));
+    assert_eq!(calls[1].3, [sha256(&first)]);
+    assert_eq!(calls[3].3, [sha256(&second)]);
+    assert_eq!(calls[4].3, [sha256(&first)]);
 }

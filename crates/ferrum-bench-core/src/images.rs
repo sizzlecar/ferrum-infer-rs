@@ -15,7 +15,7 @@ pub use png_response::{
 };
 mod request_mode;
 pub mod resource_usage;
-pub use request_mode::{ImageReference, ImageRequestMode};
+pub use request_mode::{ImageReference, ImageRequestMode, MAX_REFERENCE_IMAGES_PER_REQUEST};
 mod workload;
 pub use workload::{image_workload_metrics, ImageWorkloadMetrics};
 
@@ -42,7 +42,7 @@ pub(crate) fn invalid(message: &str) -> ImageBenchError {
 pub struct ImageDataset {
     pub schema_version: u32,
     /// Version 1 retains its original generation JSON. Version 2 may select a
-    /// single shared reference image for every ordered edit request.
+    /// single shared reference image. Version 4 also accepts ordered edit_many.
     #[serde(default, skip_serializing_if = "ImageRequestMode::is_generate")]
     pub mode: ImageRequestMode,
     pub samples: Vec<ImageSample>,
@@ -75,22 +75,26 @@ impl ImageSample {
 impl ImageDataset {
     pub fn validate(&self, limits: &ImageResponseLimits) -> Result<(), ImageBenchError> {
         limits.validate()?;
-        if !matches!(self.schema_version, 1 | 2 | 3)
+        if !matches!(self.schema_version, 1..=4)
             || (self.schema_version == 1 && !self.mode.is_generate())
             || self.samples.is_empty()
             || self.samples.len() > 100_000
         {
             return Err(invalid(
-                "dataset requires version 1 (generate), 2 (one mode), or 3 (per-request mode) and 1..=100000 samples",
+                "dataset requires version 1 (generate), 2 (one mode), 3 (per-request mode) or 4 (ordered multi-image edits) and 1..=100000 samples",
             ));
         }
-        self.mode.validate()?;
+        self.mode.validate_for_version(self.schema_version)?;
         let mut ids = BTreeSet::new();
         for sample in &self.samples {
-            if self.schema_version < 3 && sample.mode.is_some() {
-                return Err(invalid("per-request mode requires dataset version 3"));
+            if let Some(mode) = &sample.mode {
+                if self.schema_version < 3 {
+                    return Err(invalid(
+                        "per-request mode requires dataset version 3 or later",
+                    ));
+                }
+                mode.validate_for_version(self.schema_version)?;
             }
-            sample.effective_mode(&self.mode).validate()?;
             if sample.id.is_empty() || sample.id.len() > 256 || !ids.insert(&sample.id) {
                 return Err(invalid(
                     "sample IDs must be nonempty, unique and at most 256 bytes",
@@ -111,6 +115,24 @@ impl ImageDataset {
         let bytes = serde_json::to_vec(self).map_err(|_| invalid("cannot serialize dataset"))?;
         Ok(sha256(&bytes))
     }
+
+    /// Legacy single-mode generation reports used v1 even with a v2 dataset.
+    pub fn report_schema_version(&self) -> u32 {
+        if self.schema_version < 3 && self.mode.is_generate() {
+            1
+        } else {
+            self.schema_version
+        }
+    }
+}
+
+/// Planned reference uploads for one sample, shared by all endpoints and rounds.
+/// Indices into the report's reference_images retain order and multiplicity,
+/// including when an arrival is never dispatched.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageSampleReferences {
+    pub indices: Vec<usize>,
+    pub encoded_bytes: usize,
 }
 
 /// Explicit per-response bounds, separate from socket/parser/allocator overhead.

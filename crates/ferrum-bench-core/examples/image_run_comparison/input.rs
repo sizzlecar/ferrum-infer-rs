@@ -2,7 +2,7 @@
 //! diagnostic fields are intentionally accepted; required evidence is checked.
 use ferrum_bench_core::images::{
     sha256, ImageDataset, ImageMetrics, ImageRequestMode, ImageRequestPhase, ImageRequestRecord,
-    ImageResponseLimits, ImageSloStatus, ValidatedImage,
+    ImageResponseLimits, ImageSampleReferences, ImageSloStatus, ValidatedImage,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -152,6 +152,13 @@ pub struct BenchInput {
     pub configuration: Configuration,
     pub endpoints: Vec<EndpointReport>,
     pub reference_image: Option<ValidatedImage>,
+    #[serde(default)]
+    pub reference_images: Vec<ValidatedImage>,
+    #[serde(default)]
+    pub sample_reference_indices: Vec<Option<usize>>,
+    #[serde(default)]
+    pub sample_references: Vec<ImageSampleReferences>,
+    pub retained_reference_image_bytes: Option<usize>,
     pub capture: Option<CaptureSummary>,
 }
 #[derive(Debug, Deserialize, Serialize)]
@@ -268,6 +275,78 @@ fn metrics_equal(a: &ImageMetrics, b: &ImageMetrics) -> bool {
         && optional_close(a.latency_slo_p99_ms, b.latency_slo_p99_ms)
         && a.latency_slo_status == b.latency_slo_status
 }
+
+/// Cross-check the upload table against the fingerprinted requests. A matching
+/// file set alone cannot establish that every ordered part was accounted for.
+fn validate_references(report: &BenchInput) -> Result<(), String> {
+    if report.schema_version < 3 {
+        if let ImageRequestMode::Edit { image } = &report.dataset.mode {
+            if image.encoded_sha256.is_none()
+                || report.reference_image.as_ref().map(|r| &r.png_sha256)
+                    != image.encoded_sha256.as_ref()
+            {
+                return Err("edit reference identity missing or inconsistent".into());
+            }
+        }
+        return Ok(());
+    }
+    let legacy = report.schema_version == 3;
+    let samples = &report.dataset.samples;
+    let mappings = if legacy {
+        report.sample_reference_indices.len()
+    } else {
+        report.sample_references.len()
+    };
+    if mappings != samples.len() {
+        return Err("expected one upload mapping per sample".into());
+    }
+    let mut paths = std::collections::BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut retained = 0usize;
+    for (i, sample) in samples.iter().enumerate() {
+        let images = sample.effective_mode(&report.dataset.mode).references();
+        let indices = if legacy {
+            report.sample_reference_indices[i].as_slice()
+        } else {
+            report.sample_references[i].indices.as_slice()
+        };
+        if images.len() != indices.len() {
+            return Err("upload part count differs from dataset".into());
+        }
+        let mut encoded = 0usize;
+        for (image, &index) in images.iter().zip(indices) {
+            let entry = report
+                .reference_images
+                .get(index)
+                .ok_or("missing reference image")?;
+            if image.encoded_sha256.as_ref() != Some(&entry.png_sha256) || entry.png_bytes == 0 {
+                return Err("ordered reference identity missing or inconsistent".into());
+            }
+            if *paths.entry(&image.path).or_insert(index) != index {
+                return Err("one reference path maps to different images".into());
+            }
+            if seen.insert(index) {
+                retained = retained
+                    .checked_add(entry.png_bytes)
+                    .ok_or("retained reference bytes overflow")?;
+            }
+            encoded = encoded
+                .checked_add(entry.png_bytes)
+                .ok_or("upload bytes overflow")?;
+        }
+        if !legacy && encoded != report.sample_references[i].encoded_bytes {
+            return Err("incorrect per-request reference bytes".into());
+        }
+    }
+    if seen.len() != report.reference_images.len()
+        || paths.len() != seen.len()
+        || (!legacy && report.retained_reference_image_bytes != Some(retained))
+    {
+        return Err("inconsistent retained references".into());
+    }
+    Ok(())
+}
+
 pub fn validate_report(
     report: BenchInput,
     index: usize,
@@ -280,12 +359,7 @@ pub fn validate_report(
         .dataset
         .validate(&c.limits)
         .map_err(|e| e.to_string())?;
-    let expected_schema = if report.dataset.mode.is_generate() {
-        1
-    } else {
-        2
-    };
-    if report.schema_version != expected_schema
+    if report.schema_version != report.dataset.report_schema_version()
         || report.client_version.is_empty()
         || report.started_unix_ms == 0
         || report.dataset.fingerprint().map_err(|e| e.to_string())? != report.dataset_sha256
@@ -301,14 +375,7 @@ pub fn validate_report(
     {
         return fail("report differs from predeclared workload/measurement policy");
     }
-    if let ImageRequestMode::Edit { image } = &report.dataset.mode {
-        if image.encoded_sha256.is_none()
-            || report.reference_image.as_ref().map(|r| &r.png_sha256)
-                != image.encoded_sha256.as_ref()
-        {
-            return fail("edit reference identity missing or inconsistent");
-        }
-    }
+    validate_references(&report)?;
     let endpoint = c
         .endpoints
         .get(index)
