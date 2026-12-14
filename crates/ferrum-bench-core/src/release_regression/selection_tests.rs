@@ -2724,6 +2724,7 @@ fn image_tooling_and_cuda_distribution_do_not_hide_shared_diffusion_obligations(
         "crates/ferrum-bench-core/src/images/png_response.rs",
         "crates/ferrum-bench-core/examples/compare_png_pixels.rs",
         "crates/ferrum-bench-core/examples/image_run_comparison/fieller.rs",
+        "crates/ferrum-bench-core/examples/product_scenes.rs",
         "native-operators/cuda/cutlass-fp8/CUTLASS-BSD-3-Clause.txt",
     ];
     request.impact = super::super::analyze_paths(tools);
