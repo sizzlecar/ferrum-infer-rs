@@ -44,6 +44,8 @@ irm https://ferrum.pandaailabs.com/install.ps1 | iex
 
 安装脚本会校验发布包哈希。安装后打开新终端，再次执行即可升级。
 
+Unix 安装器在 CDN 下载失败后会自动尝试 GitHub。两次都失败时，按提示检查各自的文件名、来源和错误。下载超时或单个镜像返回 404 都不足以判断正式版本缺包。可以重试原命令，也可以将管道后的命令换成 `sh -s -- --version VERSION --release-base-url https://mirror.example/releases`，填入实际版本号和可信镜像地址。镜像需按 `vVERSION/<文件名>` 提供安装包和两份校验文件。
+
 | 平台 | 后端 |
 |---|---|
 | macOS Apple Silicon | Metal |
@@ -91,34 +93,52 @@ ferrum serve /path/to/Qwen-Image-2.1-Turbo --backend cuda \
   --image-precision fp8_linear_experimental_v1 \
   --served-model-name qwen-image --port 8000
 
-# P-H3-Image（Comfy W4A8 + INT8 VAE + 原生提示词扩写）
-ferrum serve --image-config p-h3-image-cuda.json --served-model-name P-H3-Image --port 8000
+# RTX 5090 上的 P-H3。把 P-H3-Image-Comfy 放在 P-H3-Image 的同级目录。
+ferrum doctor /models/P-H3-Image
+ferrum run /models/P-H3-Image --prompt "A yellow mug on a wooden table" \
+  --width 1024 --height 1024 --output mug.png
+ferrum serve /models/P-H3-Image --port 8000
 ```
+
+把含有 `modular_model_index.json` 和提示词扩写资源的主目录传给 Ferrum。它会从同级目录读取 Comfy W4A8 文本编码器和 DiT，以及 INT8 VAE。服务启动后，在 Playground 中上传 `mug.png`，试试把杯子改成蓝色。
+
+`doctor` 只读检查模型文件、运行库和可用内存。实际显存预算和并发上限在启动时显示，每批能接收的请求数还取决于分辨率和参考图。权重分散存放或需要自定义 SM89 预算时，按[示例](crates/ferrum-cli/examples/config/p-h3-image-cuda.json)修改路径和容量，再用 `ferrum serve --image-config p-h3-image-cuda.json` 启动。
 
 | 接口 | 输入 |
 |---|---|
 | `POST /v1/images/generations` | JSON 文本提示词（返回 `b64_json` PNG） |
 | `POST /v1/images/edits` | Multipart 提示词 + 按顺序重复传入的 `image[]` PNG 参考图（如人物图、姿势图） |
 
-[P-H3 运行库安装](docs/image-generation.md#p-h3-setup)、[CUDA 配置示例](crates/ferrum-cli/examples/config/p-h3-image-cuda.json)、16 GiB M4 Mac Metal GGUF 配置及 Qwen CUDA LoRA 见[图像使用指南](docs/image-generation.md)。
+[P-H3 运行库安装及目录结构](docs/image-generation.md#p-h3-setup)、16 GiB M4 Mac Metal GGUF 配置及 Qwen CUDA LoRA 见[图像使用指南](docs/image-generation.md)。
 
-### 视频生成（FastH3-Omni）
+### 在 RTX 5090 上生成视频
 
-在 Linux CUDA（RTX 5090）上原生运行 `FastVideo/FastH3-Omni-NVFP4-QAD` 音视频联合生成，支持图片/视频/音频有序参考、异步 `/v1/videos` 作业与去噪步边界连续批处理：
+使用 Linux SM120 构建，准备 CUDA 12、对应的 cuDNN 9，以及支持 libx264 和 AAC 的 FFmpeg。输入视频还需要 ffprobe。单卡上每次只启动一个服务。FastH3 按本地模型元数据识别，至少需要一张参考图或一段视频。
 
 ```sh
-# CLI 生成（5 秒 / 480p / 24 fps 含同步音频）
-ferrum run --video-config fast-h3-rtx5090-ref2va.json \
-  --reference image=reference.png \
-  --prompt 'The person in <Picture 1> turns toward the lake.' \
+ferrum doctor /models/FastH3-Omni-NVFP4-QAD
+ferrum run /models/FastH3-Omni-NVFP4-QAD \
+  --reference image=mug.png \
+  --prompt 'The camera slowly approaches the mug in <Picture 1>.' \
   --width 832 --height 480 --num-frames 124 --fps 24 --seed 1101 \
   --output clip.mp4
 
 # 异步 HTTP 服务（/v1/videos）
-ferrum serve --video-config fast-h3-rtx5090-ref2va.json --port 8000
+ferrum serve /models/FastH3-Omni-NVFP4-QAD --port 8000
 ```
 
-[系统依赖](docs/video-generation.md#setup)、[RTX 5090 预设配置](crates/ferrum-cli/examples/config/fast-h3-rtx5090-ref2va.json)与实测边界见[视频使用指南](docs/video-generation.md)。直接传模型目录启动 P-H3 / FastH3 的支持由 [#528](https://github.com/sizzlecar/ferrum-infer-rs/issues/528) 跟踪。
+Wan-Animate-2 从共享模型根目录读取[四个组件](docs/wan-animate-2.md#set-up-the-model)。显式选择预设，再传入角色图和驱动视频。
+
+```sh
+ferrum doctor /models --video-preset wan-animate-2-rtx5090
+ferrum run /models --video-preset wan-animate-2-rtx5090 \
+  --reference image=character.png --reference video=driving.mp4 \
+  --prompt 'A dancer raises both hands.' --width 480 --height 832 \
+  --num-frames 81 --fps 24 --output dance.mp4
+ferrum serve /models --video-preset wan-animate-2-rtx5090 --port 8000
+```
+
+通过 `POST /v1/videos` 提交异步任务。使用同一账户、模型路径、预设和存储位置重启后，可用原任务 ID 从 `GET /v1/videos/{id}/content` 下载保留期内的 MP4。启动时会打印[结果目录](docs/video-generation.md#results-directory)。可用 `--video-output-dir /srv/ferrum/videos` 修改存储根目录，或用 `--video-config FILE` 自定义 [FastH3](docs/video-generation.md#setup) 和 [Wan](docs/wan-animate-2.md) 部署。
 
 ## 性能
 
@@ -210,7 +230,7 @@ $W$ 为固定请求集与到达时序，$T$ 为固定窗口，$N_{\mathrm{out}}$
 | 多模态对话输入 | Qwen4-35B-A3B（DGX Spark CUDA），已验证图片顺序和视频颜色时序问答 |
 | PQ2_0 | Metal 已验证完整模型；CUDA 仅有算子覆盖 |
 | 图像 | Qwen-Image-2.1-Turbo（CUDA 与 Metal，最多 10 参考图）；P-H3-Image（Linux CUDA SM89/SM120，最多 8 参考图） |
-| 视频 | FastH3-Omni-NVFP4-QAD（Linux CUDA RTX 5090；支持图/视/音参考，H.264/AAC MP4） |
+| 视频 | FastH3-Omni-NVFP4-QAD、Wan-Animate-2（Linux CUDA RTX 5090，MP4） |
 
 支持范围取决于架构、格式与后端组合；文本支持不代表视觉支持，CPU 为兼容后端。已验证组合见[回归目录](docs/release-regression-catalog.md)。Embedding、ASR、TTS 与旧执行 API 已退役（[迁移说明](https://github.com/sizzlecar/ferrum-infer-rs/pull/441)）。
 
