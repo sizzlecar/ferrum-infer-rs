@@ -256,6 +256,28 @@ and staged packages. Run the SM89 model tasks and FP8 numerical and retirement
 test on the required GPU, and the CPU compatibility tasks on Linux x86_64.
 Use the install inspection and model commands from the [delivery workflow](../.github/workflows/release-delivery.yml).
 
+On a host with a working GitHub connection, list the original run's artifacts
+and select the exact ID and name from the producer. Use the full candidate SHA
+from the original release run. The following example retrieves the plan.
+
+```sh
+gh api --paginate "repos/sizzlecar/ferrum-infer-rs/actions/runs/$RUN_ID/artifacts?per_page=100" \
+  --jq '.artifacts[] | [.id, .name, .digest, .expired] | @tsv'
+GITHUB_TOKEN="$(gh auth token)" cargo run --locked -p ferrum-devtools --bin release_delivery -- \
+  fetch-artifact --run-id "$RUN_ID" --candidate-sha "$CANDIDATE_SHA" \
+  --artifact-id "$PLAN_ID" --name release-plan \
+  --cache-dir "$HOME/.cache/ferrum/release-artifacts" --output "$OUT/plan.zip"
+```
+
+Use a dedicated output path. The command replaces the destination on a
+verified fetch. It checks live metadata, including the source repository,
+expiration, run, commit, name and ID, before looking up the ZIP by SHA-256.
+The receipt records cache use and a fresh digest of the copied bytes. A miss
+performs one download. Only the GitHub API receives the Actions read token.
+Transfer just the ZIP and receipt to the test host, verify the ZIP digest
+again there and extract into a fresh directory. These checks establish file
+identity. The actual model checks and release gate below are still required.
+
 Keep both installation receipts, the full `model-cuda/` and `model-cpu/`
 directories, and `sm89-fp8-runtime.log` at the root of a tar.gz. Alongside them,
 write `manifest.json` with `schema_version` set to 1, the original
@@ -277,6 +299,12 @@ evidence inputs separately if the candidate requires them. The controller
 checks the original jobs, staged bytes, hardware observation, frozen task
 results, and the actual Windows producer before publication. Public installer
 verification follows publication.
+
+Homebrew installation and startup probes run on the two self-hosted runners.
+Each sends its own base64-encoded JSON receipt as a job output. The hosted
+`complete` job restores the original bytes and uploads the Metal and CUDA
+artifacts. A successful installation requires both receipts for the requested
+version. An upload failure leaves the installation results visible separately.
 
 Release delivery always runs the local CUDA lane on the existing RTX 4050
 (`ferrum-cuda`, `cuda-sm89`). Windows native staging, device CI and WSL model

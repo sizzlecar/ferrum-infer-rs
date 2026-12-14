@@ -12,6 +12,9 @@ use std::{
 use tempfile::NamedTempFile;
 use tokio::time::Instant;
 
+#[path = "fetch_verified/artifact.rs"]
+pub(super) mod artifact;
+
 #[derive(Args, Debug)]
 pub struct FetchArgs {
     #[arg(long)]
@@ -69,7 +72,14 @@ pub async fn execute(args: FetchArgs) -> Result<(), String> {
     Ok(())
 }
 
-async fn fetch(mut args: FetchArgs) -> Result<Receipt, String> {
+async fn fetch(args: FetchArgs) -> Result<Receipt, String> {
+    fetch_from(args, None).await
+}
+
+async fn fetch_from(
+    mut args: FetchArgs,
+    artifact: Option<&artifact::ArtifactSource>,
+) -> Result<Receipt, String> {
     let started = Instant::now();
     let url = validate(&args)?;
     args.sha256.make_ascii_lowercase();
@@ -77,9 +87,12 @@ async fn fetch(mut args: FetchArgs) -> Result<Receipt, String> {
         .checked_add(Duration::from_secs(args.timeout_secs))
         .ok_or("fetch deadline overflow")?;
     let paths = prepare_paths(&args)?;
-    let mut receipt = tokio::time::timeout_at(deadline, fetch_inner(&args, url, &paths, deadline))
-        .await
-        .map_err(|_| "verified fetch overall deadline exceeded".to_string())??;
+    let mut receipt = tokio::time::timeout_at(
+        deadline,
+        fetch_inner(&args, url, &paths, deadline, artifact),
+    )
+    .await
+    .map_err(|_| "verified fetch overall deadline exceeded".to_string())??;
     receipt.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(receipt)
 }
@@ -191,6 +204,7 @@ async fn fetch_inner(
     url: Url,
     paths: &Paths,
     deadline: Instant,
+    artifact: Option<&artifact::ArtifactSource>,
 ) -> Result<Receipt, String> {
     // Serialize inspection/removal/publication for this digest. Otherwise a
     // stale corrupt observation could unlink another fetch's verified winner.
@@ -208,7 +222,11 @@ async fn fetch_inner(
     }
 
     // Construct the client only after the verified cache miss. Cache hits do not
-    // perform DNS, proxy discovery, HEAD requests or any other network access.
+    // need a download URL. Actions metadata is always verified before lookup.
+    let url = match artifact {
+        Some(source) => source.signed_url().await?,
+        None => url,
+    };
     let require_https = url.scheme() == "https";
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(args.connect_timeout_secs))

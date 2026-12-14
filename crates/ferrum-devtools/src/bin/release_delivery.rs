@@ -89,6 +89,8 @@ struct Args {
 enum Action {
     /// Fetch immutable bytes through a fully SHA-256-verified persistent cache.
     FetchVerified(fetch_verified::FetchArgs),
+    /// Retrieve a candidate's original Actions ZIP on a recovery host.
+    FetchArtifact(fetch_verified::artifact::ArtifactArgs),
     /// Package or inspect a Windows CPU/CUDA portable ZIP; no publication gate.
     Portable(portable::PortableArgs),
     Inspect(installation::InspectArgs),
@@ -118,6 +120,7 @@ enum Action {
 async fn run(action: Action) -> Result<(), String> {
     match action {
         Action::FetchVerified(args) => fetch_verified::execute(args).await,
+        Action::FetchArtifact(args) => fetch_verified::artifact::execute(args).await,
         Action::Portable(args) => portable::execute(args).await,
         Action::Installed(args) => public_install::verify(args).await,
         Action::Entry(args) => public_entry::verify(args).await,
