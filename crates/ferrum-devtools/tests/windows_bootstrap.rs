@@ -186,7 +186,9 @@ fn downloaded_bootstrap_pipeline_reports_http_failure() {
 
 #[test]
 fn download_stream_preserves_bytes_and_reports_progress_before_completion() {
-    let payload: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    // Even a full 64 KiB first read represents less than 1%. A fast loopback
+    // transfer can finish before the next time-based progress update.
+    let payload: Vec<u8> = (0..8 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
     let server = Server::new(BTreeMap::from([("/setup.exe".into(), payload.clone())]));
     let temp = tempfile::tempdir().unwrap();
     let destination = temp.path().join("download 中文.exe");
@@ -211,15 +213,24 @@ fn download_stream_preserves_bytes_and_reports_progress_before_completion() {
     assert_eq!(fs::read(destination).unwrap(), payload);
     let events: Vec<Value> = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
     assert_eq!(events.first().unwrap()["percent"], 0);
-    assert!(events.iter().any(|event| event["percent"]
-        .as_u64()
-        .is_some_and(|percent| percent > 0 && percent < 100)));
-    assert!(events.iter().any(|event| event["percent"] == 100));
+    let before_completion = events
+        .iter()
+        .take_while(|event| event["completed"] == false)
+        .filter_map(|event| event["percent"].as_u64())
+        .collect::<Vec<_>>();
+    assert_eq!(before_completion.last(), Some(&100), "{events:?}");
+    assert!(
+        before_completion.iter().any(|p| (1..100).contains(p)),
+        "{events:?}"
+    );
     assert_eq!(events.last().unwrap()["completed"], true);
     let log = String::from_utf8_lossy(&output.stdout);
     assert!(log.contains("Downloading download 中文.exe"), "{log}");
     assert!(
-        log.contains("Downloaded download 中文.exe (2097152 bytes)"),
+        log.contains(&format!(
+            "Downloaded download 中文.exe ({} bytes)",
+            payload.len()
+        )),
         "{log}"
     );
 }
