@@ -2,6 +2,9 @@
 
 [中文](p-h3-product-edits.zh.md) · [Benchmark CLI](bench-images.md) · [P-H3 setup](image-generation.md#p-h3-setup)
 
+See the [RTX 5090 results](performance-rtx5090-p-h3-20261215.md) for paired
+measurements, the ComfyUI control and examples of edits that missed details.
+
 ## Reproduce the input
 
 Use the [photograph of a plain mug](https://commons.wikimedia.org/wiki/File:PlainMug.jpg)
@@ -87,8 +90,15 @@ ferrum bench-images --endpoint http://127.0.0.1:28739/v1/images/edits \
   --capture-dir "$RUN/hot-out" --maximum-capture-bytes 1610612736 \
   --resource-server-pid "$PID" --resource-sample-interval-ms 1000
 
-jq '.complete, .endpoints[0].measured' "$RUN/hot.json"
+bench_status=$?
+printf 'bench-images exit code %s\n' "$bench_status"
+jq '{complete, capture_complete:.capture.complete,
+     resource_sampling_complete:.evidence.resource_sampling_complete,
+     measured:.endpoints[0].measured}' "$RUN/hot.json"
 ```
+
+Check the exit code even if the JSON file exists. A run can finish all
+requests and captures yet still fail because resource sampling was incomplete.
 
 For a short control, use `photo2.json` at C1 or `photo8.json` at C8, with a
 separate report and capture directory. To isolate input differences, use the

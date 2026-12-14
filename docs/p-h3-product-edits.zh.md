@@ -2,6 +2,8 @@
 
 [English](p-h3-product-edits.md) · [压测工具](bench-images.md) · [P-H3 模型准备](image-generation.md#p-h3-setup)
 
+[RTX 5090 实测报告](performance-rtx5090-p-h3-20261215.zh.md)记录了两版对照、ComfyUI 测量结果和未保留商品细节的样例。
+
 ## 准备输入
 
 [杯子实拍照片](https://commons.wikimedia.org/wiki/File:PlainMug.jpg)来自 Henning Makholm，作者已将其置于公有领域。
@@ -78,8 +80,14 @@ ferrum bench-images --endpoint http://127.0.0.1:28739/v1/images/edits \
   --capture-dir "$RUN/hot-out" --maximum-capture-bytes 1610612736 \
   --resource-server-pid "$PID" --resource-sample-interval-ms 1000
 
-jq '.complete, .endpoints[0].measured' "$RUN/hot.json"
+bench_status=$?
+printf 'bench-images exit code %s\n' "$bench_status"
+jq '{complete, capture_complete:.capture.complete,
+     resource_sampling_complete:.evidence.resource_sampling_complete,
+     measured:.endpoints[0].measured}' "$RUN/hot.json"
 ```
+
+即使有 JSON 文件也要核对退出码。所有请求和保存都完成后，命令仍可能因资源采样不全而返回失败。
 
 低并发对照用 `photo2.json` 和 C1，短批次对照用 `photo8.json` 和 C8。每轮更换报告文件和图片目录。
 对比八张不同参考图时，从**同一轮**的结果中取前八张，两组都使用这些文件。
