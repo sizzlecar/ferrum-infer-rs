@@ -502,7 +502,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                     },
                 );
                 let (reference, vision) = initialized?;
-                (reference, Some(vision))
+                (reference, Some((request, vision)))
             }
             (None, ImageRequestRef::Generate(_), None) => (Vec::new(), None),
             _ => {
@@ -512,9 +512,12 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             }
         };
         let conditioning = match vision.as_ref() {
-            Some(vision) => self.execute_conditioning_with_images_reuse(
+            Some((request, vision)) => self.execute_conditioning_with_images_reuse(
                 &prepared.conditioning,
-                Some(vision.as_slice()),
+                Some(super::super::vision::AdmittedVisionImages {
+                    decoded: vision,
+                    request: Some(request),
+                }),
                 job,
                 stages,
                 main_vision_reuse,

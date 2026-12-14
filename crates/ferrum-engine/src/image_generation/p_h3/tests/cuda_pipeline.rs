@@ -15,7 +15,10 @@ use super::fixture::CompleteFixture;
 use crate::image_generation::{
     continuous_trace::{ImageContinuousTraceHandle, ImageContinuousTraceLimits},
     cuda::ImageCudaMemoryPolicy,
-    p_h3::{cuda::PH3ImageCudaConfig, PH3ImageInitialNoisePolicy, PH3ImagePipelineOptions},
+    p_h3::{
+        cuda::PH3ImageCudaConfig, PH3ImageInitialNoisePolicy, PH3ImageMainVisionReuse,
+        PH3ImagePipelineOptions,
+    },
     service::{ImageGenerator, ImageService, ImageServiceConfig},
     ImageCudaAttentionPolicy, ImageCudaConvolutionWorkspacePolicy, ImageDecoderBatchPolicy,
     ImageDynamicResidencyPolicy, ImageEditPrefixPolicy, ImageEditRequest, ImageGenerationOutput,
@@ -429,7 +432,11 @@ pub(super) fn assert_complete_trace(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires CUDA, the pinned native operator set and explicit cuDNN9 paths; expansion Disabled only"]
 async fn cuda_complete_h3_expansion_disabled_generate_edit_and_service_match() -> Result<()> {
-    complete_disabled_run_service(ImageCudaAttentionPolicy::Sequential).await?;
+    complete_disabled_run_service(
+        ImageCudaAttentionPolicy::Sequential,
+        PH3ImageMainVisionReuse::ExactImageWithinRequest,
+    )
+    .await?;
     Ok(())
 }
 
@@ -508,9 +515,16 @@ async fn cuda_complete_h3_explicit_segmented_sdpa_profiles_match_declared_fixtur
 ) -> Result<()> {
     // Complete original retirement between the two real Runtime constructions.
     // No baseline pixels or provider implementation are substituted for CUDA.
-    let sequential = complete_disabled_run_service(ImageCudaAttentionPolicy::Sequential).await?;
-    let vendor =
-        complete_disabled_run_service(ImageCudaAttentionPolicy::CudnnSdpaExperimentalV1).await?;
+    let sequential = complete_disabled_run_service(
+        ImageCudaAttentionPolicy::Sequential,
+        PH3ImageMainVisionReuse::Off,
+    )
+    .await?;
+    let vendor = complete_disabled_run_service(
+        ImageCudaAttentionPolicy::CudnnSdpaExperimentalV1,
+        PH3ImageMainVisionReuse::Off,
+    )
+    .await?;
     assert_fixture_attention_close(
         &vendor.generation,
         &sequential.generation,
@@ -524,9 +538,12 @@ async fn cuda_complete_h3_explicit_segmented_sdpa_profiles_match_declared_fixtur
     Ok(())
 }
 
-async fn complete_disabled_run_service(policy: ImageCudaAttentionPolicy) -> Result<ComparedPixels> {
+async fn complete_disabled_run_service(
+    policy: ImageCudaAttentionPolicy,
+    reuse: PH3ImageMainVisionReuse,
+) -> Result<ComparedPixels> {
     let fixture = CompleteFixture::new()?;
-    let assets = fixture.assets()?;
+    let assets = fixture.assets()?.with_main_vision_reuse(reuse)?;
     assert!(!assets.has_prompt_expansion());
     let mut configured = config()?;
     configured.attention_policy = policy;
@@ -569,12 +586,15 @@ async fn complete_disabled_run_service(policy: ImageCudaAttentionPolicy) -> Resu
     )?;
     let reference = edit(&host, 29)?;
     let mut multiple_references = reference.clone();
+    // This tiny checkpoint fits two Pictures. Use separate PNG owners even
+    // for [A, A], and retain [A, B] coverage on both attention paths.
+    let repeated = reuse == PH3ImageMainVisionReuse::ExactImageWithinRequest;
     multiple_references
         .references
-        .push(edit_with_pattern(&host, 29, true)?.image);
-    assert_ne!(
-        multiple_references.image.bytes(),
-        multiple_references.references[0].bytes()
+        .push(edit_with_pattern(&host, 29, !repeated)?.image);
+    assert_eq!(
+        multiple_references.image.bytes() == multiple_references.references[0].bytes(),
+        repeated,
     );
 
     // These are the same public single-request entrypoints consumed by run.
@@ -592,16 +612,6 @@ async fn complete_disabled_run_service(policy: ImageCudaAttentionPolicy) -> Resu
     let generated_rgba = assert_output(&generated, &host, 17, &fingerprint, false)?;
     let edited_rgba = assert_output(&edited, &host, 29, &fingerprint, true)?;
     let multiple_edited_rgba = assert_output(&multiple_edited, &host, 29, &fingerprint, true)?;
-    assert!(
-        multiple_edited
-            .receipt
-            .stages
-            .iter()
-            .filter(|stage| stage.execution.plan.stage == ImageStage::VaeEncoder)
-            .map(|stage| stage.execution.completed_executions)
-            .sum::<usize>()
-            >= multiple_references.image_count()
-    );
     assert_attention_profiles(&generated, policy);
     assert_attention_profiles(&edited, policy);
     assert_attention_profiles(&multiple_edited, policy);
@@ -649,6 +659,22 @@ async fn complete_disabled_run_service(policy: ImageCudaAttentionPolicy) -> Resu
         .try_submit_edit(multiple_references.clone())?
         .wait()
         .await?;
+    for output in [&multiple_edited, &served_multiple_edit] {
+        let executions = |stage| {
+            output
+                .receipt
+                .stages
+                .iter()
+                .filter(|item| item.execution.plan.stage == stage)
+                .map(|item| item.execution.completed_executions)
+                .sum::<usize>()
+        };
+        assert_eq!(
+            executions(ImageStage::VisionEncoder),
+            if repeated { 1 } else { 2 }
+        );
+        assert!(executions(ImageStage::VaeEncoder) >= multiple_references.image_count());
+    }
     assert_attention_profiles(&served, policy);
     assert_attention_profiles(&served_edit, policy);
     assert_attention_profiles(&served_multiple_edit, policy);

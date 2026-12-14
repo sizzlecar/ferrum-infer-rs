@@ -1,7 +1,10 @@
 //! Stage-by-stage H3 conditioning over the shared execution owner. Core Host
 //! arithmetic remains in the model adapters; each real component submission
 //! goes through ActiveImageStage, retaining its own timing/profile receipt.
-use super::{conditioning::PreparedPrompts, stages::CompiledConditioning, PH3ImagePipeline};
+use super::{
+    conditioning::PreparedPrompts, stages::CompiledConditioning, vision::AdmittedVisionImages,
+    PH3ImagePipeline,
+};
 use crate::image_generation::continuous_trace::{ImageTracePhase, ImageTracePhaseOutcome};
 use crate::image_generation::{
     ActiveImageStage, ImageGenerationFailure, ImagePipelineExecution, ImagePipelineSourceAdapter,
@@ -54,7 +57,10 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
     ) -> std::result::Result<ManagedHostTensor, ImageGenerationFailure<R>> {
         self.execute_conditioning_with_images_reuse(
             prepared,
-            image.map(std::slice::from_ref),
+            image.map(|image| AdmittedVisionImages {
+                decoded: std::slice::from_ref(image),
+                request: None,
+            }),
             job,
             receipts,
             reuse,
@@ -64,7 +70,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
     pub(super) fn execute_conditioning_with_images_reuse(
         &mut self,
         prepared: &CompiledConditioning<R>,
-        image: Option<&[ManagedRgba8Image]>,
+        image: Option<AdmittedVisionImages<'_>>,
         job: u64,
         receipts: &mut Vec<ImageStageReceipt>,
         reuse: Option<&super::vision::reuse::MainVisionReuseBinding>,
@@ -103,7 +109,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
     fn execute_conditioning_with_image_inner(
         &mut self,
         prepared: &CompiledConditioning<R>,
-        image: Option<&[ManagedRgba8Image]>,
+        image: Option<AdmittedVisionImages<'_>>,
         job: u64,
         receipts: &mut Vec<ImageStageReceipt>,
         reuse: Option<&super::vision::reuse::MainVisionReuseBinding>,

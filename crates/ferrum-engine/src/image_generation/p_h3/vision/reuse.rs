@@ -1,5 +1,5 @@
-//! One cohort-owned, immutable main-vision readback. No device owner or
-//! conditioning tensor is cached; each consumer builds its own text inputs.
+//! Reuse immutable main-vision readbacks only in the selected scope.
+//! Each consumer builds its own text inputs.
 use super::*;
 use ferrum_execution::TensorExecutionOutput;
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex};
 pub enum PH3ImageMainVisionReuse {
     #[default]
     Off,
+    /// Repeated PNGs within a single ordered, multi-picture edit.
+    ExactImageWithinRequest,
+    /// Single-picture edits within one prompt-expansion cohort.
     ExactImageWithinCohort,
 }
 

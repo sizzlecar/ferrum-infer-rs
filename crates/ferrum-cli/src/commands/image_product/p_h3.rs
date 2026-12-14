@@ -49,7 +49,7 @@ pub struct PH3ImageProductConfig {
     /// their separately declared native CUDA policy.
     #[serde(default)]
     pub initial_noise: PH3ImageInitialNoisePolicy,
-    /// Reuse only identical reference-image visual outputs inside one cohort.
+    /// Reuse identical main-vision outputs within one request or one cohort.
     #[serde(default)]
     pub main_vision_reuse: PH3ImageMainVisionReuse,
     pub metadata_directory: PathBuf,
@@ -216,7 +216,7 @@ impl PH3ImageProductConfig {
         let PH3ImageBackendConfig::Cuda(backend) = &self.backend;
         self.prompt_expansion.validate()?;
         ensure!(
-            self.main_vision_reuse == PH3ImageMainVisionReuse::Off
+            self.main_vision_reuse != PH3ImageMainVisionReuse::ExactImageWithinCohort
                 || self.prompt_expansion.is_enabled(),
             "main vision cohort reuse requires enabled cohort prompt expansion"
         );

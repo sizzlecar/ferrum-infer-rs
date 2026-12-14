@@ -2,7 +2,7 @@
 //! recipe owns metadata only; the RGBA input is borrowed after admission.
 use super::{PH3ImageAssets, PH3ImagePipeline};
 use crate::image_generation::{
-    ImageGenerationFailure, ImageStage, ImageStageReceipt, PreparedImageStage,
+    ImageEditRequest, ImageGenerationFailure, ImageStage, ImageStageReceipt, PreparedImageStage,
 };
 use anyhow::{ensure, Context, Result};
 use ferrum_models::{
@@ -17,7 +17,49 @@ use ferrum_models::{
 };
 use ferrum_runtime::*;
 pub(super) mod reuse;
-use reuse::{MainVisionBindingReceipt, MainVisionReuseBinding};
+use reuse::{MainVisionBindingReceipt, MainVisionReuseBinding, PH3ImageMainVisionReuse};
+
+const MAX_PICTURES: usize = 8;
+
+/// Borrow the original ingress only while running this request. Standalone
+/// single-image conditioning can supply an already decoded image instead.
+pub(super) struct AdmittedVisionImages<'a> {
+    pub decoded: &'a [ManagedRgba8Image],
+    pub request: Option<&'a ImageEditRequest>,
+}
+
+impl AdmittedVisionImages<'_> {
+    /// At most eight Pictures. Compare exact bytes only after admission,
+    /// including the pixels presented to the encoder after an outer resize.
+    fn earlier_match(
+        &self,
+        recipe: &PreparedVision,
+        index: usize,
+        policy: PH3ImageMainVisionReuse,
+    ) -> Option<usize> {
+        if index == 0 || policy != PH3ImageMainVisionReuse::ExactImageWithinRequest {
+            return None;
+        }
+        let request = self.request?;
+        let encoded = request.images().nth(index)?;
+        let image = self.decoded.get(index)?;
+        let picture = recipe.images().nth(index)?;
+        request
+            .images()
+            .zip(self.decoded)
+            .zip(recipe.images())
+            .take(index)
+            .position(|((png, prior), previous)| {
+                png.bytes() == encoded.bytes()
+                    && prior.width() == image.width()
+                    && prior.height() == image.height()
+                    && prior.source_has_alpha() == image.source_has_alpha()
+                    && prior.bytes().bytes() == image.bytes().bytes()
+                    && previous.pixels.config() == picture.pixels.config()
+                    && previous.family == picture.family
+            })
+    }
+}
 
 pub(super) struct PreparedVision {
     pub additional: Vec<PreparedVision>,
@@ -75,7 +117,7 @@ impl PreparedVision {
         policy: Qwen3VLVisionComfyPixelPolicy,
     ) -> Result<Self> {
         ensure!(
-            (1..=8).contains(&dimensions.len()),
+            (1..=MAX_PICTURES).contains(&dimensions.len()),
             "H3 requires 1..=8 ordered Pictures"
         );
         let mut images = dimensions
@@ -101,7 +143,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         &mut self,
         recipe: &PreparedVision,
         stages: &[&PreparedImageStage<R>],
-        images: &[ManagedRgba8Image],
+        admitted: AdmittedVisionImages<'_>,
         text: &PH3ImageTextConditioningConfig,
         identity: &RequestIdentity,
         job: u64,
@@ -112,7 +154,14 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         ImageGenerationFailure<R>,
     > {
         let count = recipe.images().count();
-        if count != images.len() || count != stages.len() {
+        let images = admitted.decoded;
+        if count > MAX_PICTURES
+            || count != images.len()
+            || count != stages.len()
+            || admitted
+                .request
+                .is_some_and(|request| request.image_count() != count)
+        {
             return Err(ImageGenerationFailure::Preflight(anyhow::anyhow!(
                 "ordered visual images and stages differ"
             )));
@@ -123,29 +172,44 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             );
         }
         let host = self.execution.execution_host().clone();
+        let policy = self.execution.sources.assets.main_vision_reuse;
         let mut readbacks = Vec::with_capacity(count);
-        for ((recipe, prepared), image) in recipe.images().zip(stages).zip(images) {
-            let inputs = (|| -> Result<_> {
+        let mut order = [0usize; MAX_PICTURES];
+        for (index, ((picture, prepared), image)) in
+            recipe.images().zip(stages).zip(images).enumerate()
+        {
+            (|| -> Result<()> {
                 ensure!(
                     prepared.declaration().stage == ImageStage::VisionEncoder
-                        && prepared.family().fingerprint()? == recipe.family.fingerprint()?,
+                        && prepared.family().fingerprint()? == picture.family.fingerprint()?,
                     "visual stage differs from its original component"
                 );
                 image.validate_parent(&host)?;
                 ensure!(
-                    (image.width(), image.height()) == (recipe.source_width, recipe.source_height),
+                    (image.width(), image.height())
+                        == (picture.source_width, picture.source_height),
                     "visual Picture dimensions changed after preparation"
                 );
+                Ok(())
+            })()
+            .map_err(ImageGenerationFailure::Preflight)?;
+            // Only alias a fully validated, retired four-port result. The
+            // ordered adapter still emits every Picture's rows independently.
+            if let Some(source) = admitted.earlier_match(recipe, index, policy) {
+                order[index] = order[source];
+                continue;
+            }
+            let inputs = (|| -> Result<_> {
                 let source = &self.execution.sources.assets.sources.text_encoder;
                 let table = ferrum_quantization::TensorArchive::tensor(
                     source.archive(),
                     Qwen3VLVisionFamily::POSITION_EXTERNAL_NAME,
                 )?;
-                let positions = recipe
+                let positions = picture
                     .pixels
                     .config()
                     .managed_position_inputs(&host, &table)?;
-                let patches = recipe.pixels.managed_patches(&host, image)?;
+                let patches = picture.pixels.managed_patches(&host, image)?;
                 Ok(std::iter::once(patches).chain(positions).collect())
             })()
             .map_err(ImageGenerationFailure::Preflight)?;
@@ -196,13 +260,24 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 return Err(active.processing(error));
             }
             self.execution.finish_stage(active, receipts)?;
+            order[index] = readbacks.len();
             readbacks.push(outputs);
         }
-        let ordered = readbacks.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let ordered = order[..count]
+            .iter()
+            .map(|&i| readbacks[i].as_slice())
+            .collect::<Vec<_>>();
         let inputs = recipe
             .prompt
             .managed_image_inputs(text, &host, &ordered)
             .map_err(ImageGenerationFailure::Preflight)?;
+        tracing::debug!(
+            target: "ferrum.h3.main_vision",
+            request = %identity.as_str(), job,
+            pictures = count, vision_executions = readbacks.len(),
+            reused_pictures = count - readbacks.len(),
+            "H3 ordered main vision completed"
+        );
         Ok((inputs, None))
     }
 

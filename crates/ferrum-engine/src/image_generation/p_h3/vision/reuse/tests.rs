@@ -3,7 +3,8 @@
 use super::*;
 use crate::image_generation::p_h3::{tests::fixture::CompleteFixture, PH3ImagePipelineOptions};
 use crate::image_generation::{
-    ImageDynamicResidencyPolicy, ImagePipelineConfig, ImageResidencyPolicy, ImageStageAttachment,
+    ImageDynamicResidencyPolicy, ImageGenerationRequest, ImagePipelineConfig, ImageResidencyPolicy,
+    ImageStageAttachment,
 };
 use ferrum_kernels::backend::reference::{
     reference_vnext_operation_registry, ReferenceDeviceRuntime, ReferenceVNextComposition,
@@ -13,6 +14,10 @@ use ferrum_models::qwen_image21::image_input::ImageInputLimits;
 use ferrum_output::png::{write_rgba8_png, PngDimensions, PngLimits};
 
 fn pipeline() -> PH3ImagePipeline<ReferenceDeviceRuntime> {
+    pipeline_with_reuse(PH3ImageMainVisionReuse::Off)
+}
+
+fn pipeline_with_reuse(reuse: PH3ImageMainVisionReuse) -> PH3ImagePipeline<ReferenceDeviceRuntime> {
     let composition = ReferenceVNextComposition::create_with_capacity(
         DeviceId::new("device.reference.main_vision_reuse").unwrap(),
         32 << 20,
@@ -39,7 +44,12 @@ fn pipeline() -> PH3ImagePipeline<ReferenceDeviceRuntime> {
         reference_vnext_operation_registry(&runtime).unwrap(),
         composition.catalog().clone(),
         WeightMaterializerRegistry::identity_only().unwrap(),
-        CompleteFixture::new().unwrap().assets().unwrap(),
+        CompleteFixture::new()
+            .unwrap()
+            .assets()
+            .unwrap()
+            .with_main_vision_reuse(reuse)
+            .unwrap(),
         ImagePipelineConfig {
             device_capacity_bytes: 32 << 20,
             maximum_user_tokens: 512,
@@ -161,13 +171,28 @@ fn request_work(host: &HostMemoryAccount) -> HostMemoryScope {
 
 #[test]
 fn multiple_picture_visual_execution_matches_independent_single_image_features() {
-    let mut pipeline = pipeline();
+    use PH3ImageMainVisionReuse::{ExactImageWithinRequest, Off};
+    let a = [31, 91, 203, 255];
+    let b = [217, 42, 13, 255];
+    let c = [31, 91, 202, 255];
+    check_pictures(Off, &[a, b], 2);
+    check_pictures(Off, &[a, b, a], 3);
+    check_pictures(ExactImageWithinRequest, &[a, b, a], 2);
+    check_pictures(ExactImageWithinRequest, &[a, b, c], 3);
+    check_pictures(ExactImageWithinRequest, &[a, b, b, a], 2);
+    // The third unique readback first appears in Picture 5. Later uses of C
+    // must refer to that readback even after several preceding duplicates.
+    check_pictures(ExactImageWithinRequest, &[a, b, a, a, c, b, c, a], 3);
+}
+
+fn check_pictures(policy: PH3ImageMainVisionReuse, pixels: &[[u8; 4]], executions: usize) {
+    let mut pipeline = pipeline_with_reuse(policy);
     let host = pipeline.host_account().clone();
     let runtime = pipeline.runtime().clone();
     let mut multi = PreparedVision::new_images(
         &pipeline.execution.sources.assets,
         "cat",
-        &[(4, 4), (4, 4)],
+        &vec![(4, 4); pixels.len()],
         Qwen3VLVisionComfyPixelPolicy::new(16, 16).unwrap(),
     )
     .unwrap();
@@ -228,9 +253,22 @@ fn multiple_picture_visual_execution_matches_independent_single_image_features()
         .unwrap();
     pipeline.execution.execution_host = Some(work.account());
     let account = work.account();
-    let encoded = [[31, 91, 203, 255], [217, 42, 13, 255]].map(|pixel| png(&account, pixel));
-    let images = encoded
-        .iter()
+    let request = ImageEditRequest {
+        generation: ImageGenerationRequest {
+            prompt: "cat".into(),
+            width: 32,
+            height: 32,
+            seed: 29,
+            n: 1,
+        },
+        image: png(&account, pixels[0]),
+        references: pixels[1..]
+            .iter()
+            .map(|&pixel| png(&account, pixel))
+            .collect(),
+    };
+    let images = request
+        .images()
         .map(|encoded| image(&account, encoded))
         .collect::<Vec<_>>();
     let mut receipts = Vec::new();
@@ -256,11 +294,15 @@ fn multiple_picture_visual_execution_matches_independent_single_image_features()
         .chain(Qwen3VLTextComfyFamily::DEEPSTACK_IDS)
         .collect::<Vec<_>>();
     let before = runtime.snapshot().commands;
+    let prior = receipts.len();
     let (actual, binding) = pipeline
         .execute_vision_image_inputs(
             &multi,
             &stages.iter().collect::<Vec<_>>(),
-            &images,
+            AdmittedVisionImages {
+                decoded: &images,
+                request: Some(&request),
+            },
             &text,
             &RequestIdentity::new("request.multiple").unwrap(),
             3,
@@ -270,6 +312,14 @@ fn multiple_picture_visual_execution_matches_independent_single_image_features()
         .unwrap_or_else(|e| panic!("multiple visuals: {e}"));
     assert!(binding.is_none());
     assert!(runtime.snapshot().commands > before);
+    assert_eq!(
+        receipts[prior..]
+            .iter()
+            .filter(|stage| stage.execution.plan.stage == ImageStage::VisionEncoder)
+            .map(|stage| stage.execution.completed_executions)
+            .sum::<usize>(),
+        executions,
+    );
     for id in feature_ids {
         let parts = expected
             .iter()
@@ -297,7 +347,7 @@ fn multiple_picture_visual_execution_matches_independent_single_image_features()
             joined
         );
     }
-    drop((actual, expected, images, encoded, account));
+    drop((actual, expected, images, request, account));
     pipeline.execution.execution_host = None;
     work.close().unwrap();
     pipeline
