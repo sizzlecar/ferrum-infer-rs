@@ -14,6 +14,13 @@ pub struct CudaDeviceAttributes {
 
 #[cfg(any(feature = "cuda", test))]
 impl CudaDeviceAttributes {
+    /// Build target of Ferrum's CUDA kernels. This is independent of the
+    /// device visible to the driver at startup.
+    #[cfg(feature = "cuda")]
+    pub fn compiled_compute_capability() -> Option<u32> {
+        option_env!("CUDA_COMPUTE_CAP").and_then(|value| value.parse().ok())
+    }
+
     fn from_raw(major: i32, minor: i32, multiprocessors: i32) -> Result<Self> {
         if major <= 0 || minor < 0 || multiprocessors <= 0 {
             return Err(FerrumError::device(format!(
