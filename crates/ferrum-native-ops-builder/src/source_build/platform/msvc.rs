@@ -495,7 +495,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     #[ignore = "requires configured MSVC tools and SDK"]
-    fn msvc_ngen_live_probe() {
+    fn configured_msvc_ngen_live_probe() {
         let compiler = tool_file_identity(Path::new(
             &std::env::var_os("NVCC_CCBIN").expect("NVCC_CCBIN must select cl.exe"),
         ))

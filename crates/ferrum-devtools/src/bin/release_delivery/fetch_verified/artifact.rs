@@ -23,7 +23,8 @@ pub struct ArtifactArgs {
     /// New ZIP location outside the digest cache. Never overwrites existing files.
     #[arg(long)]
     output: PathBuf,
-    /// Single download deadline, including cache verification and publication.
+    /// Transfer deadline after metadata lookup (separate 30s timeout).
+    /// Includes cache verification and publication.
     #[arg(long, default_value_t = 600)]
     timeout_secs: u64,
 }

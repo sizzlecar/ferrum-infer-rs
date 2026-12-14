@@ -175,6 +175,10 @@ safety and installation contracts remain required. After publication, all three
 public installer jobs also execute real basic `run`/`serve` before delivery is complete.
 
 Windows native object caching is separate from Rust dependency/build caching.
+Source builds publish new objects only after checking the archive and the
+toolchain again. The object cache key changed because an older build could
+write an entry before failing those checks. Expect one cold build per input
+on each platform. Existing cache files can stay in place.
 Successful native builds save their cache before application compilation, and
 the job summary records actual object hits, compiled units and build time per
 operator. Compiler and dependency validation still decide whether an object can
@@ -272,6 +276,8 @@ GITHUB_TOKEN="$(gh auth token)" cargo run --locked -p ferrum-devtools --bin rele
 Use a new output path and check the exit status and receipt before using it.
 The command checks live metadata, including the source repository,
 expiration, run, commit, name and ID, before looking up the ZIP by SHA-256.
+The metadata request has its own 30-second timeout. The receipt's elapsed
+time and `--timeout-secs` cover the subsequent cache lookup and transfer.
 The receipt records cache use and a fresh digest of the copied bytes. A miss
 performs one download. Only the GitHub API receives the Actions read token.
 Transfer just the ZIP and receipt to the test host, verify the ZIP digest
