@@ -14,11 +14,30 @@ use std::{
     time::Instant,
 };
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum PngCaptureDurability {
+    /// Default. Wait for sync_all after writing each PNG.
+    #[default]
+    SyncAll,
+    /// Wait for write and flush only. A crash may lose PNGs and late disk errors can go undetected.
+    Buffered,
+}
+
+impl PngCaptureDurability {
+    fn is_sync_all(&self) -> bool {
+        *self == Self::SyncAll
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PngCaptureConfig {
     pub directory: PathBuf,
     /// Encoded PNG payload bytes, not filesystem allocation or total RSS.
     pub maximum_capture_bytes: NonZeroU64,
+    /// Reports without this field always synced each PNG.
+    #[serde(skip_serializing_if = "PngCaptureDurability::is_sync_all")]
+    pub durability: PngCaptureDurability,
 }
 
 impl PngCaptureConfig {
@@ -46,7 +65,7 @@ pub enum PngCaptureResult {
         relative_path: String,
         png_bytes: usize,
         png_sha256: String,
-        /// Byte reservation, create-new, write and sync; excludes PNG validation.
+        /// Byte reservation, create-new, write and configured sync or flush.
         capture_ms: f64,
     },
     Failed {
@@ -88,6 +107,7 @@ pub(super) struct CaptureSink {
     root: PathBuf,
     maximum_bytes: u64,
     reserved: AtomicU64,
+    durability: PngCaptureDurability,
 }
 
 /// Only the save operation is inside this unwind boundary. Validation already
@@ -121,6 +141,7 @@ impl CaptureSink {
             root,
             maximum_bytes: config.maximum_capture_bytes.get(),
             reserved: AtomicU64::new(0),
+            durability: config.durability,
         }))
     }
 
@@ -162,7 +183,10 @@ impl CaptureSink {
                 .create_new(true)
                 .open(self.root.join(&name))?;
             file.write_all(png)?;
-            file.sync_all()
+            match self.durability {
+                PngCaptureDurability::SyncAll => file.sync_all(),
+                PngCaptureDurability::Buffered => file.flush(),
+            }
         })();
         let capture_ms = start.elapsed().as_secs_f64() * 1000.0;
         match saved {
@@ -176,7 +200,14 @@ impl CaptureSink {
                 kind: PngCaptureFailureKind::Io,
                 relative_path: Some(name),
                 // ErrorKind avoids leaking any response body or prompt.
-                error: format!("PNG create/write/sync failed: {:?}", error.kind()),
+                error: match self.durability {
+                    PngCaptureDurability::SyncAll => {
+                        format!("PNG create/write/sync failed: {:?}", error.kind())
+                    }
+                    PngCaptureDurability::Buffered => {
+                        format!("PNG create/write/flush failed: {:?}", error.kind())
+                    }
+                },
                 capture_ms: Some(capture_ms),
             },
         }
@@ -190,7 +221,10 @@ impl CaptureSink {
             not_produced: 0,
             complete: false,
             reserved_png_bytes: self.reserved.load(Ordering::Relaxed),
-            timing_scope: "per-request E2E ends at full HTTP body receipt, before validation/capture; with capture enabled validation_ms includes blocking-worker queue time and validation through decode completion, excluding save; a failed validation worker uses elapsed time through join instead; capture_ms includes local create/write/sync (or elapsed save time until a caught panic); request slots remain occupied through capture, so round wall time, later dispatch and even HTTP completion span can be affected by capture IO; capture-on throughput is not capture-off throughput",
+            timing_scope: match self.durability {
+                PngCaptureDurability::SyncAll => "per-request E2E ends at full HTTP body receipt, before validation/capture; with capture enabled validation_ms includes blocking-worker queue time and validation through decode completion, excluding save; a failed validation worker uses elapsed time through join instead; capture_ms includes local create/write/sync (or elapsed save time until a caught panic); request slots remain occupied through capture, so round wall time, later dispatch and even HTTP completion span can be affected by capture IO; capture-on throughput is not capture-off throughput",
+                PngCaptureDurability::Buffered => "E2E ends at body receipt. Validation and capture retain the request slot and affect throughput. capture_ms includes local create, write and flush without sync_all. Saved PNGs may be lost after a crash and delayed write errors may go undetected.",
+            },
         };
         for record in endpoints
             .iter()

@@ -21,7 +21,8 @@ mod arrival;
 mod capture;
 pub use arrival::{ImageArrivalMode, ImageArrivalPolicy, ImageArrivalRecord};
 pub use capture::{
-    PngCaptureConfig, PngCaptureFailureKind, PngCaptureRecord, PngCaptureResult, PngCaptureSummary,
+    PngCaptureConfig, PngCaptureDurability, PngCaptureFailureKind, PngCaptureRecord,
+    PngCaptureResult, PngCaptureSummary,
 };
 mod edit;
 mod protocol;
@@ -86,6 +87,9 @@ pub struct BenchImagesCommand {
     /// failures are reported independently and make the final command fail.
     #[arg(long, requires = "capture_dir")]
     pub maximum_capture_bytes: Option<NonZeroU64>,
+    /// PNG writes only. The JSON report always uses sync_all.
+    #[arg(long, value_enum, requires = "capture_dir")]
+    pub capture_durability: Option<PngCaptureDurability>,
     #[arg(long, default_value_t = 8)]
     pub concurrency: usize,
     /// Closed-loop waits for completion; burst and fixed-interval arrivals use
@@ -509,11 +513,16 @@ async fn execute_inner(command: BenchImagesCommand) -> anyhow::Result<()> {
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let capture = match (command.capture_dir, command.maximum_capture_bytes) {
-        (None, None) => None,
-        (Some(directory), Some(maximum_capture_bytes)) => Some(PngCaptureConfig {
+    let capture = match (
+        command.capture_dir,
+        command.maximum_capture_bytes,
+        command.capture_durability,
+    ) {
+        (None, None, None) => None,
+        (Some(directory), Some(maximum_capture_bytes), durability) => Some(PngCaptureConfig {
             directory,
             maximum_capture_bytes,
+            durability: durability.unwrap_or_default(),
         }),
         _ => anyhow::bail!("--capture-dir and --maximum-capture-bytes must be supplied together"),
     };

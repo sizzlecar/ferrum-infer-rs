@@ -201,6 +201,7 @@ async fn protocol_and_streaming_size_errors_are_recorded_without_body_leak_or_su
     cfg.capture = Some(PngCaptureConfig {
         directory: capture.clone(),
         maximum_capture_bytes: NonZeroU64::new(1024).unwrap(),
+        durability: Default::default(),
     });
     let report = run_benchmark(cfg, dataset(4)).await.unwrap();
     let endpoint = &report.endpoints[0];
@@ -512,6 +513,7 @@ async fn captures_original_pngs_for_every_endpoint_phase_and_repetition_with_num
     cfg.capture = Some(PngCaptureConfig {
         directory: capture_path.clone(),
         maximum_capture_bytes: NonZeroU64::new((original.len() * 12) as u64).unwrap(),
+        durability: Default::default(),
     });
     let mut data = dataset(2);
     data.samples[0].id = "../../escape.png".into();
@@ -585,6 +587,8 @@ fn capture_cli_requires_both_options_and_a_nonzero_budget() {
     for extra in [
         vec!["--capture-dir", "new"],
         vec!["--maximum-capture-bytes", "1"],
+        vec!["--capture-durability", "buffered"],
+        vec!["--capture-durability", "sync-all"],
         vec!["--capture-dir", "new", "--maximum-capture-bytes", "0"],
     ] {
         assert!(TestCli::try_parse_from(base.into_iter().chain(extra)).is_err());
@@ -600,6 +604,71 @@ fn capture_cli_requires_both_options_and_a_nonzero_budget() {
     .unwrap()
     .command;
     assert_eq!(capture.maximum_capture_bytes.unwrap().get(), 1);
+    assert_eq!(capture.capture_durability, None);
+}
+
+#[tokio::test]
+async fn capture_durability_preserves_pngs_and_marks_only_buffered_reports() {
+    use clap::Parser;
+    let body = valid_body();
+    let (_, original) = ferrum_bench_core::images::validate_image_response_with_png(
+        body.as_bytes(),
+        1,
+        1,
+        &ImageResponseLimits::default(),
+    )
+    .unwrap()
+    .into_parts();
+    let (url, _server) = serve(Router::new().route(
+        "/v1/images/generations",
+        post(move || std::future::ready(body.clone())),
+    ))
+    .await;
+    for mode in ["sync-all", "buffered"] {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("dataset.json");
+        let output = directory.path().join("report.json");
+        let capture = directory.path().join("capture");
+        std::fs::write(&data, serde_json::to_vec(&dataset(1)).unwrap()).unwrap();
+        let cmd = TestCli::try_parse_from([
+            "bench-images",
+            "--endpoint",
+            &url,
+            "--model",
+            "fixture",
+            "--server-config",
+            "CPU fixture",
+            "--dataset",
+            data.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--repetitions",
+            "1",
+            "--capture-dir",
+            capture.to_str().unwrap(),
+            "--maximum-capture-bytes",
+            &original.len().to_string(),
+            "--capture-durability",
+            mode,
+        ])
+        .unwrap()
+        .command;
+        execute_inner(cmd).await.unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+        let config = &report["configuration"]["capture"];
+        if mode == "buffered" {
+            assert_eq!(config["durability"], "buffered");
+        } else {
+            assert!(config.get("durability").is_none());
+        }
+        assert_eq!(report["capture"]["complete"], true);
+        let saved = &report["endpoints"][0]["captures"][0]["result"];
+        assert_eq!(
+            std::fs::read(capture.join(saved["relative_path"].as_str().unwrap())).unwrap(),
+            original
+        );
+    }
 }
 
 #[tokio::test]
@@ -650,6 +719,9 @@ async fn capture_capacity_failure_saves_report_without_turning_http_success_into
     assert_eq!(report["endpoints"][0]["measured"]["errors"], 0);
     assert!(report["endpoints"][0]["requests"][0]["failure"].is_null());
     assert_eq!(report["capture"]["complete"], false);
+    assert!(report["configuration"]["capture"]
+        .get("durability")
+        .is_none());
     assert_eq!(report["capture"]["failed"], 1);
     assert_eq!(
         report["endpoints"][0]["captures"][0]["result"]["kind"],

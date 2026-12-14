@@ -29,6 +29,9 @@ pub struct Workload {
     pub timeout_seconds: u64,
     pub latency_slo_p99_ms: f64,
     pub capture_enabled: bool,
+    /// Omitted by legacy plans, which always synced each captured PNG.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_durability: Option<CaptureDurability>,
     pub planned_pairs: usize,
     pub baseline: Arm,
     pub candidate: Arm,
@@ -70,6 +73,9 @@ impl Plan {
         }
         let mut ids = BTreeSet::new();
         for w in &self.workloads {
+            if !w.capture_enabled && w.capture_durability.is_some() {
+                return Err("capture_durability requires capture_enabled".into());
+            }
             if w.id.is_empty()
                 || !ids.insert(&w.id)
                 || !digest(&w.dataset_sha256)
@@ -215,8 +221,18 @@ impl WorkloadDispatch {
         Ok(())
     }
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureDurability {
+    #[default]
+    SyncAll,
+    Buffered,
+}
 #[derive(Debug, Deserialize, Serialize)]
-pub struct CapturePresence {}
+pub struct CapturePresence {
+    #[serde(default)]
+    pub durability: CaptureDurability,
+}
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CaptureSummary {
     pub complete: bool,
@@ -433,6 +449,12 @@ pub fn validate_report(
         || report.capture.is_some() != w.capture_enabled
     {
         return fail("report differs from predeclared workload/measurement policy");
+    }
+    if c.capture
+        .as_ref()
+        .is_some_and(|capture| capture.durability != w.capture_durability.unwrap_or_default())
+    {
+        return fail("PNG capture durability differs from predeclared workload");
     }
     validate_references(&report)?;
     let endpoint = c

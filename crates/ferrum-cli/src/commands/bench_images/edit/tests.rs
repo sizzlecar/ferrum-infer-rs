@@ -154,6 +154,7 @@ async fn edits_share_one_actual_png_across_bounded_concurrency_endpoints_and_cap
     cfg.capture = Some(PngCaptureConfig {
         directory: dir.path().join("capture"),
         maximum_capture_bytes: NonZeroU64::new((png.len() * 32) as u64).unwrap(),
+        durability: Default::default(),
     });
     let mut data = tests::dataset(8);
     data.schema_version = 2;

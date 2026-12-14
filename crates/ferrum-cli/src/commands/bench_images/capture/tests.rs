@@ -14,9 +14,19 @@ fn payload() -> (ValidatedImage, Vec<u8>) {
 
 #[test]
 fn create_new_rejects_existing_directory_and_existing_png_without_overwriting() {
+    for durability in [
+        PngCaptureDurability::SyncAll,
+        PngCaptureDurability::Buffered,
+    ] {
+        check_capture_conflicts(durability);
+    }
+}
+
+fn check_capture_conflicts(durability: PngCaptureDurability) {
     let parent = tempfile::tempdir().unwrap();
     let (image, png) = payload();
     let config = PngCaptureConfig {
+        durability,
         directory: parent.path().join("capture"),
         maximum_capture_bytes: NonZeroU64::new(png.len() as u64 * 2).unwrap(),
     };
@@ -45,6 +55,7 @@ fn concurrent_capture_cannot_exceed_the_shared_byte_allowance() {
     let parent = tempfile::tempdir().unwrap();
     let (image, png) = payload();
     let config = PngCaptureConfig {
+        durability: PngCaptureDurability::Buffered,
         directory: parent.path().join("capture"),
         maximum_capture_bytes: NonZeroU64::new(png.len() as u64 * 2).unwrap(),
     };

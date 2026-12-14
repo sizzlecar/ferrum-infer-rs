@@ -33,6 +33,7 @@ fn fixture(repetitions: usize) -> (Workload, BenchInput) {
         timeout_seconds: 60,
         latency_slo_p99_ms: 100.0,
         capture_enabled: false,
+        capture_durability: None,
         planned_pairs: 3,
         baseline: arm(),
         candidate: arm(),
@@ -129,6 +130,48 @@ fn source(path: PathBuf) -> RunSource {
         endpoint_index: 0,
         fresh_instance_evidence: vec!["external-run.log".into()],
     }
+}
+
+#[test]
+fn capture_durability_is_frozen_across_arms_and_legacy_reports_default_to_sync() {
+    let (mut workload, mut report) = fixture(1);
+    workload.capture_enabled = true;
+    report.capture = Some(CaptureSummary {
+        complete: true,
+        failed: 0,
+        not_produced: 0,
+    });
+    let mut legacy = serde_json::to_value(report).unwrap();
+    legacy["configuration"]["capture"] = serde_json::json!({
+        "directory": "images", "maximum_capture_bytes": 1024
+    });
+    let mut buffered = legacy.clone();
+    buffered["configuration"]["capture"]["durability"] = serde_json::json!("buffered");
+    let check = |w: &Workload, value: &serde_json::Value, arm: &Arm| {
+        validate_report(serde_json::from_value(value.clone()).unwrap(), 0, w, arm)
+    };
+    assert!(
+        check(&workload, &legacy, &workload.baseline)
+            .unwrap()
+            .eligible
+    );
+    assert!(check(&workload, &buffered, &workload.candidate).is_err());
+    workload.capture_durability = Some(CaptureDurability::Buffered);
+    assert!(
+        check(&workload, &buffered, &workload.candidate)
+            .unwrap()
+            .eligible
+    );
+    assert!(check(&workload, &legacy, &workload.baseline).is_err());
+    buffered["configuration"]["capture"]["durability"] = serde_json::json!("unknown");
+    assert!(serde_json::from_value::<BenchInput>(buffered).is_err());
+    let mut plan = Plan {
+        schema_version: 1,
+        workloads: vec![workload],
+    };
+    plan.validate().unwrap();
+    plan.workloads[0].capture_enabled = false;
+    assert!(plan.validate().is_err());
 }
 
 #[test]
