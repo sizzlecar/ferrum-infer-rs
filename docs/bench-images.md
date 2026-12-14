@@ -4,6 +4,9 @@
 image server. It validates the returned PNGs and records errors, latency and
 throughput. It does not assess whether an edit followed the prompt.
 
+For a fixed workload, see the [P-H3 product photo experiment](p-h3-product-edits.md)
+or its [Chinese guide](p-h3-product-edits.zh.md).
+
 ## Two references in one request
 
 Start a [P-H3 image server](image-generation.md#p-h3-setup) with the model
@@ -46,6 +49,18 @@ This sends one warmup and three measured requests. Each contains two
 outputs for visual inspection add `--capture-dir captures --maximum-capture-bytes
 268435456` with a new directory. Capture includes warmup and can affect pacing.
 
+The [ordered mug dataset](../crates/ferrum-cli/examples/bench-images/mug-order.json)
+tests two input orders and a repeated first picture. Copy it beside a yellow
+`mug.png` and a blue `blue.png`. The [P-H3 setup](image-generation.md#p-h3-setup)
+shows how to generate both. Name the second output `blue.png`.
+
+Compare `"main_vision_reuse":"off"` with
+[`"exact_image_within_request"`](image-generation.md#http-api) using the
+same dataset. For `[A,B,A]`, expect three main encoder calls with reuse off
+and two with reuse on. Leave `prompt_expansion.vision_reuse` unchanged.
+Fewer encoder calls may have little effect on total time. Inspect the
+captured pictures for subject and order.
+
 ## Dataset and endpoint rules
 
 - Version 1 generates images. Version 2 adds a shared top-level
@@ -75,7 +90,8 @@ outputs for visual inspection add `--capture-dir captures --maximum-capture-byte
 | `--maximum-request-reference-image-bytes` | 330 MiB | Sum of PNG bytes in a request, counting repeats |
 | `--maximum-total-reference-image-bytes` | 128 MiB | Encoded PNG bytes retained across all samples, counted once per resolved path |
 
-Pass byte limits as integers. The client reads and validates each distinct path
+Pass byte limits as integers. Ferrum accepts static 8-bit RGB or RGBA PNGs
+without EXIF or tRNS. The client reads and validates each distinct path
 once before timing. Concurrent uploads share the encoded bytes. PNG decoding,
 dataset metadata, HTTP framing, server limits and response buffers have separate
 costs. The client does not change or discover server capacity.
