@@ -3,7 +3,14 @@ use super::{
     VideoProductError,
 };
 use anyhow::{ensure, Context, Result};
-use ferrum_engine::video_generation::{VideoGeometryDefaults, VideoPipeline, VideoServiceConfig};
+#[cfg(feature = "cuda-fast-h3")]
+use ferrum_engine::video_generation::fast_h3::{
+    assets::FastH3Assets,
+    composition::{FastH3Pipeline, FastH3PipelineLimits},
+};
+use ferrum_engine::video_generation::{
+    wan_animate2::assets::WanAssets, VideoGeometryDefaults, VideoPipeline, VideoServiceConfig,
+};
 use ferrum_models::video_input::VideoInputCodec;
 use serde::Deserialize;
 use std::{fs::File, io::Read, path::Path};
@@ -36,7 +43,7 @@ pub(super) struct WanAnimate2Configuration {
     #[serde(rename = "architecture")]
     _architecture: WanArchitecture,
     model: String,
-    source: ferrum_engine::video_generation::wan_animate2::assets::WanAssetPaths,
+    pub(super) source: ferrum_engine::video_generation::wan_animate2::assets::WanAssetPaths,
     #[serde(default)]
     inference: ferrum_engine::video_generation::wan_animate2::assets::WanPipelineOptions,
     #[serde(default)]
@@ -57,6 +64,14 @@ pub(super) struct WanAnimate2Configuration {
 }
 
 impl WanAnimate2Configuration {
+    fn assets(&self) -> Result<WanAssets> {
+        WanAssets::open(&self.source).map_err(|error| anyhow::anyhow!(
+            "incompatible Wan Animate-2 checkpoint: {error:#}. Check DiT ({}), UMT5 ({}), CLIP Vision ({}) and VAE ({}), or specify --video-config FILE",
+            self.source.diffusion_model.display(), self.source.text_encoder.display(),
+            self.source.clip_vision.display(), self.source.vae.display(),
+        ))
+    }
+
     fn parse(data: &[u8]) -> Result<Self> {
         let config: Self =
             serde_json::from_slice(data).context("invalid Wan Animate-2 product document")?;
@@ -87,6 +102,47 @@ pub(super) struct VideoProductSettings<'a> {
 }
 
 impl VideoProductDocument {
+    /// Reuse the shipped typed templates, substituting only installation paths.
+    /// This keeps the selected precision, geometry, admission and retention
+    /// policies identical to an explicit configuration.
+    pub(super) fn fast_h3_directory(root: &Path, output: &Path) -> Result<Self> {
+        let mut config = FastH3Configuration::parse(super::preset::FAST_H3_5090)?;
+        config.source = super::configuration::Source::ModelDirectory {
+            path: root.to_owned(),
+        };
+        config.output.directory = output.to_owned();
+        config.output.validate()?;
+        Ok(Self::FastH3(config))
+    }
+
+    pub(super) fn wan_directory(root: &Path, output: &Path) -> Result<Self> {
+        let mut config = WanAnimate2Configuration::parse(super::preset::WAN_5090)?;
+        // The example's component paths describe the standard Comfy layout.
+        // Do not glob or select other precisions from a shared checkpoint tree.
+        let paths = &mut config.source;
+        for path in [
+            &mut paths.diffusion_model,
+            &mut paths.text_encoder,
+            &mut paths.clip_vision,
+            &mut paths.vae,
+        ] {
+            let component = path
+                .strip_prefix("/opt/ferrum/models")
+                .context("invalid Wan preset component layout")?;
+            *path = root.join(component);
+        }
+        config.output.directory = output.to_owned();
+        config.output.validate()?;
+        Ok(Self::WanAnimate2(config))
+    }
+
+    pub(super) fn cuda(&self) -> &ferrum_engine::video_generation::VideoCudaRuntimeConfig {
+        match self {
+            Self::FastH3(config) => &config.cuda,
+            Self::WanAnimate2(config) => &config.cuda,
+        }
+    }
+
     pub(super) fn load(path: &Path) -> Result<Self> {
         #[derive(Deserialize)]
         struct Declaration {
@@ -163,12 +219,24 @@ impl VideoProductDocument {
             }),
         }
     }
+    /// Use the same read-only archive/shape and tokenizer validators as the
+    /// worker. Do not construct a GPU pipeline or materialize the model.
+    pub(super) fn check_assets(&self) -> Result<()> {
+        match self {
+            Self::WanAnimate2(config) => config.assets().map(drop),
+            #[cfg(feature = "cuda-fast-h3")]
+            Self::FastH3(config) => fast_h3_assets(config).map(drop),
+            #[cfg(not(feature = "cuda-fast-h3"))]
+            Self::FastH3(_) => anyhow::bail!("FastH3 video requires the cuda-fast-h3 feature"),
+        }
+    }
+
     pub(super) fn open(&self, input: VideoInputCodec) -> Result<VideoPipeline, VideoProductError> {
         match self {
             #[cfg(feature = "cuda")]
             Self::WanAnimate2(c) => {
-                use ferrum_engine::video_generation::wan_animate2::{assets::WanAssets, pipeline};
-                let assets = std::sync::Arc::new(WanAssets::open(&c.source)?);
+                use ferrum_engine::video_generation::wan_animate2::pipeline;
+                let assets = std::sync::Arc::new(c.assets()?);
                 pipeline::open_with_profiles(
                     assets,
                     &c.cuda,
@@ -183,7 +251,12 @@ impl VideoProductDocument {
                 Err(anyhow::anyhow!("Wan Animate-2 requires the cuda feature").into())
             }
             #[cfg(feature = "cuda-fast-h3")]
-            Self::FastH3(c) => open_fast_h3(c, input),
+            Self::FastH3(c) => {
+                let (assets, limits) = fast_h3_assets(c)?;
+                FastH3Pipeline::new(std::sync::Arc::new(assets), c.cuda.clone(), limits, input)
+                    .map(FastH3Pipeline::into_video_pipeline)
+                    .map_err(|error| VideoProductError::retain_error("FastH3 startup", error))
+            }
             #[cfg(not(feature = "cuda-fast-h3"))]
             Self::FastH3(_) => {
                 let _ = input;
@@ -194,15 +267,7 @@ impl VideoProductDocument {
 }
 
 #[cfg(feature = "cuda-fast-h3")]
-fn open_fast_h3(
-    config: &FastH3Configuration,
-    input: ferrum_models::video_input::VideoInputCodec,
-) -> Result<VideoPipeline, VideoProductError> {
-    use ferrum_engine::video_generation::fast_h3::{
-        assets::FastH3Assets,
-        composition::{FastH3Pipeline, FastH3PipelineLimits},
-    };
-    use std::sync::Arc;
+fn fast_h3_assets(config: &FastH3Configuration) -> Result<(FastH3Assets, FastH3PipelineLimits)> {
     let mut limits = FastH3PipelineLimits::rtx5090();
     limits.conditioning.reuse = config.conditioning_reuse;
     limits.video_decoder_tile_batch = config.video_decoder_tile_batch;
@@ -212,13 +277,10 @@ fn open_fast_h3(
     limits.feed_forward_chunk_rows = config.feed_forward_chunk_rows;
     limits.feed_forward_partition = config.feed_forward_partition;
     limits.maximum_plan_nodes = config.maximum_plan_nodes.get();
-    let assets = Arc::new(FastH3Assets::load(
-        &config.source.paths(),
-        limits.asset_limits(),
-    )?);
-    FastH3Pipeline::new(assets, config.cuda.clone(), limits, input)
-        .map(FastH3Pipeline::into_video_pipeline)
-        .map_err(|error| VideoProductError::retain_error("FastH3 startup", error))
+    let assets = FastH3Assets::load(&config.source.paths(), limits.asset_limits()).map_err(
+        |error| anyhow::anyhow!("incompatible FastH3 Ref2VA/NVFP4 checkpoint: {error:#}. Restore the expected components or specify --video-config FILE"),
+    )?;
+    Ok((assets, limits))
 }
 
 #[cfg(test)]

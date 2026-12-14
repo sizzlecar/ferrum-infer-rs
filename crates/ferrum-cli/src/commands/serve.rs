@@ -46,7 +46,7 @@ pub struct ServeCommand {
         value_name = "KEY"
     )]
     pub api_key: Option<String>,
-    /// Model alias, owner/repository[:QUANT], or local text/image pipeline path (default: from config)
+    /// Model alias, owner/repository[:QUANT], or local text/image/video directory (default: from config)
     #[arg(value_name = "MODEL")]
     pub model: Option<String>,
 
@@ -406,6 +406,9 @@ pub struct ServeCliCommand {
     image: super::image_product::ImageProductArgs,
     #[command(flatten)]
     video: super::video_product::VideoProductArgs,
+    /// Absolute base directory for video results. Each model and preset has its own subdirectory.
+    #[arg(long, value_name = "PATH", conflicts_with = "video_config")]
+    video_output_dir: Option<std::path::PathBuf>,
     /// Wait at most this long for another request's exact in-flight prefix.
     #[arg(long, value_name = "MS")]
     prefix_rendezvous_max_wait_ms: Option<std::num::NonZeroU64>,
@@ -461,10 +464,22 @@ pub async fn execute_cli(
     config: CliConfig,
     configured_interleaved_system_coalescing: bool,
 ) -> std::result::Result<(), super::image_product::CommandError> {
-    if let Some(path) = cmd.video.video_config {
+    let model = cmd
+        .command
+        .model
+        .as_deref()
+        .or(cmd.command.model_option.as_deref());
+    let video = super::video_product::VideoSource::resolve(
+        model,
+        cmd.video.video_config.as_deref(),
+        cmd.video.video_preset,
+        cmd.video_output_dir.as_deref(),
+    )
+    .map_err(super::video_product::VideoProductError::from)?;
+    if let Some(source) = video {
         let api_key = resolve_api_key(cmd.command.api_key, config.server.api_key.clone())?;
         return super::video_product::execute_serve_with_storage(
-            path,
+            source,
             cmd.command.host.unwrap_or(config.server.host),
             cmd.command.port.unwrap_or(config.server.port),
             cmd.command.served_model_name,
@@ -477,10 +492,7 @@ pub async fn execute_cli(
     let source = cmd
         .image
         .source(
-            cmd.command
-                .model
-                .as_deref()
-                .or(cmd.command.model_option.as_deref()),
+            model,
             cmd.command.gpu_memory_utilization,
             cmd.command.runtime_memory_budget_bytes,
             cmd.command.max_num_seqs,

@@ -765,7 +765,14 @@ pub async fn execute_cli(
     mut cmd: RunCliCommand,
     config: CliConfig,
 ) -> std::result::Result<(), super::image_product::CommandError> {
-    if let Some(path) = cmd.video.product.video_config {
+    let video = super::video_product::VideoSource::resolve(
+        cmd.command.model.as_deref(),
+        cmd.video.product.video_config.as_deref(),
+        cmd.video.product.video_preset,
+        None,
+    )
+    .map_err(super::video_product::VideoProductError::from)?;
+    if let Some(source) = video {
         use super::video_product::{VideoProductError, VideoReferencePath, VideoRunRequest};
         use ferrum_engine::video_generation::VideoGeometryOverrides;
         let prompt = cmd.command.prompt.ok_or_else(|| {
@@ -774,8 +781,8 @@ pub async fn execute_cli(
         let destination = cmd.image.output.ok_or_else(|| {
             VideoProductError::from(anyhow::anyhow!("video run requires --output"))
         })?;
-        return super::video_product::execute_run(VideoRunRequest {
-            config: path,
+        return super::video_product::execute_run_source(VideoRunRequest {
+            config: source,
             prompt,
             seed: cmd.command.seed.unwrap_or(0),
             motion_control: cmd.video.motion_control,
@@ -851,7 +858,7 @@ pub struct RunCommand {
     /// Image inputs of the first user turn, shared by subsequent history entries.
     #[arg(skip)]
     pub prompt_media: Vec<ferrum_types::PromptMedia>,
-    /// Model name (alias, owner/repository[:QUANT], local text/image pipeline directory, or `.gguf` file).
+    /// Model name (alias, owner/repository[:QUANT], local text/image/video directory, or `.gguf` file).
     #[arg(value_name = "MODEL")]
     pub model: Option<String>,
 

@@ -4,7 +4,54 @@ Animate a character from a JPEG, PNG or WebP reference image, a driving video an
 
 ## Set up the model
 
-Build the CLI with `--features cuda` and the pinned native operator set for SM120. Install cuDNN 9, FFmpeg with an H.264 encoder and ffprobe. Copy the [5090 configuration](../crates/ferrum-cli/examples/config/wan-animate-2-rtx5090.json) and set its four `source` paths to the original safetensors files. Set `output.directory` to an absolute writable directory. Use a separate output directory for each service instance.
+Use the SM120 Linux build on an RTX 5090, or build the CLI with
+`--features cuda` and the pinned SM120 native operator set. Install the
+[CUDA 12 runtime and matching cuDNN 9](image-generation.md#p-h3-setup),
+FFmpeg with libx264 and AAC encoding, and ffprobe. Every Wan request needs
+a driving video, so both input programs must report their version within
+five seconds at startup.
+
+For a shared Comfy model directory, select the pipeline with
+`--video-preset wan-animate-2-rtx5090`. With `/models` as the root, use the
+following four files.
+
+```text
+/models/
+  diffusion_models/wan_animate_2_distill_int8_convrot.safetensors
+  text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors
+  clip_vision/clip_vision_h.safetensors
+  vae/Wan2_1_VAE_bf16.safetensors
+```
+
+```sh
+ferrum doctor /models --video-preset wan-animate-2-rtx5090
+ferrum serve /models --video-preset wan-animate-2-rtx5090 --host 127.0.0.1 --port 8092
+```
+
+Run `doctor` first to check component compatibility, CUDA and memory,
+H.264/AAC encoding, input tools and the result path. The probe leaves job
+records untouched. Stop the service before running the CLI example on the
+same GPU. The preset uses BF16 SDPA and needs no additional Sage package.
+
+By default, the service uses the current user's local data directory under
+`ferrum/videos/wan-animate-2-rtx5090-<id>`. The canonical model root determines
+the ID. To choose another base directory, add
+`--video-output-dir /srv/ferrum/wan-results` to both `doctor` and `serve`.
+The job store then lives under
+`/srv/ferrum/wan-results/wan-animate-2-rtx5090-<id>/jobs-v1`. Keep the same
+model root and base directory across restarts. Both video families share the
+[directory rules](video-generation.md#results-directory) and
+[retention limits](video-generation.md#stored-jobs) of up to 128 terminal
+jobs, 8 GiB of MP4s and 24 hours by default. A single `run` writes directly to
+its `--output` path.
+
+For a different layout, copy the
+[5090 configuration](../crates/ferrum-cli/examples/config/wan-animate-2-rtx5090.json)
+and edit its four `source` paths and absolute `output.directory`. You can
+also set absolute paths for `output.ffmpeg`, `input.ffmpeg` and
+`input.ffprobe`. For either CLI generation or serving, replace
+`/models --video-preset wan-animate-2-rtx5090` with
+`--video-config wan-animate-2-rtx5090.json` and omit `--video-output-dir`.
 
 The example selects 10 LCM steps, shift 5, BF16 attention and a 7 GiB GPU cache of INT8 pose inputs for the default geometry. It admits one active denoising request. The example sets a 29 GiB managed device budget and a 28 GiB managed host budget. Whole-device VRAM and process RSS require separate measurements. The [qualification log](goal-wan-animate-2-5090.zh.md) records the measured component accuracy and the status of end-to-end qualification.
 
@@ -91,7 +138,7 @@ Set `inference.retain_projected_context` to `true` to upload the projected image
 With the `cuda-layer-norm-f32-affine-bf16-io` feature and its SM120 package, wide DiT blocks read and write BF16 activations in one F32 affine LayerNorm kernel. Set `inference.fuse_modulation_layer_norm` to `false` to use separate casts with the same executable. Builds without this feature default to separate casts.
 
 ```sh
-ferrum run --video-config wan-animate-2-rtx5090.json \
+ferrum run /models --video-preset wan-animate-2-rtx5090 \
   --reference image=character.png --reference video=driving.mp4 \
   --prompt 'A dancer raises both hands.' --width 480 --height 832 \
   --num-frames 81 --fps 24 --seed 1101 --output clip.mp4
@@ -126,7 +173,7 @@ The CLI accepts the same [motion controls](#wan-motion-controls) through `--moti
 ## Submit the same request over HTTP
 
 ```sh
-ferrum serve --video-config wan-animate-2-rtx5090.json --host 127.0.0.1 --port 8092
+ferrum serve /models --video-preset wan-animate-2-rtx5090 --host 127.0.0.1 --port 8092
 ```
 
 The JSON form of `POST /v1/videos` accepts ordered media references. Supply the complete base64-encoded files in `data_url`, or supply HTTP(S) addresses in `url`. The continuation image in `motion_control.continue_motion` accepts the same JPEG, PNG and WebP formats by data URL or HTTP(S) URL.

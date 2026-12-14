@@ -23,11 +23,36 @@ Keep the complete model directory, including the reference transformer,
 packed NVFP4 weights, text/vision encoder, video/audio VAEs, schedulers,
 processor files and tokenizer.
 
-Copy the [RTX 5090 Ref2VA preset](../crates/ferrum-cli/examples/config/fast-h3-rtx5090-ref2va.json)
+For a standard installation, pass the directory containing
+`fastvideo_inference.json` directly. Its Ref2VA declaration selects
+`rtx5090_ref2va_v1` even if you rename the directory. Ferrum expects the
+reference branch at `transformer_ref/config.json`, the packed transformer at
+`transformer_ref/nvfp4_weights.safetensors` and the rest of the original
+checkpoint layout. Keep the companion `modular_model_index.json` if present.
+
+```sh
+ferrum doctor /models/FastH3-Omni-NVFP4-QAD
+ferrum serve /models/FastH3-Omni-NVFP4-QAD --host 127.0.0.1 --port 8000
+```
+
+Run `doctor` before starting the server. It checks the local files and
+checkpoint metadata, CUDA build and runtime, available memory, media tools
+and [results directory](#results-directory). The test encode uses temporary
+storage. Doctor leaves the results directory and job records untouched.
+Starting the worker and generating a clip still test GPU execution and the
+resources needed for your request. Stop the service before a separate CLI
+generation on the same GPU.
+
+### Custom configurations
+
+You can still use `ferrum serve --video-config fast-h3-rtx5090-ref2va.json`
+or replace the model directory in either `run` command below with
+`--video-config fast-h3-rtx5090-ref2va.json`. Copy the
+[RTX 5090 Ref2VA preset](../crates/ferrum-cli/examples/config/fast-h3-rtx5090-ref2va.json)
 and set `model_directory` to the installed checkpoint and `output_directory`
 to an absolute spool and results directory. Relative model paths resolve from
-the process working directory. Both commands accept this file through
-`--video-config`.
+the process working directory. The JSON supplies the model and output paths,
+so omit the positional model, `--video-preset` and `--video-output-dir`.
 
 The [expanded configuration](../crates/ferrum-cli/examples/config/fast-h3-video-cuda.json)
 is the source of this preset's compute, memory, serving and encoding settings.
@@ -42,6 +67,14 @@ selects a different encoder. Reference video decoding uses the same FFmpeg by
 default; set `input.ffmpeg` to select a separate build. Ferrum looks for
 ffprobe beside the input FFmpeg first, then on PATH. Set `input.ffprobe` to
 override that choice. Still-image and WAVE references work without ffprobe.
+For video inputs, Ferrum runs `-version` on both input tools and checks their
+version banners with a five-second timeout. Doctor and the service do this
+at startup. A single `run` probes them only for video references. If either
+probe fails, FastH3 warns and keeps still-image generation available. HTTP
+uses the startup result and checks that both executables remain available
+before accepting a video job. Restart the service after fixing a failed
+startup probe. [Wan Animate-2](wan-animate-2.md#set-up-the-model) requires a
+driving video, so a failed probe prevents startup.
 
 For frame-indexed driving video, `input.maximum_source_duration_seconds`
 bounds the latest segment endpoint on the source clock (default 300 seconds).
@@ -64,19 +97,17 @@ GPU byte budget.
 ## CLI
 
 ```sh
-ferrum run --video-config fast-h3-rtx5090-ref2va.json \
+ferrum run /models/FastH3-Omni-NVFP4-QAD \
   --reference image=reference.png \
   --prompt 'The person in <Picture 1> turns toward the lake. The camera moves slowly closer.' \
   --width 832 --height 480 --num-frames 124 --fps 24 --seed 1101 \
   --output clip.mp4
 
-ferrum run --video-config fast-h3-rtx5090-ref2va.json \
+ferrum run /models/FastH3-Omni-NVFP4-QAD \
   --reference video=reference.mp4 \
   --prompt 'Use <Video 1> for the scene and camera movement. Continue the movement smoothly.' \
   --width 832 --height 480 --num-frames 362 --fps 24 --seed 1301 \
   --output continuation.mp4
-
-ferrum serve --video-config fast-h3-rtx5090-ref2va.json --host 127.0.0.1 --port 8000
 ```
 
 Repeat `--reference image=...`, `video=...` or `audio=...` in the intended order.
@@ -189,6 +220,36 @@ while work is pending and 100 after successful completion. Poll with
 reclaim an artifact with `delete`. Active deletion requests cancel the job
 at its next safe boundary. The SDK's built-in Sora size literals describe
 OpenAI's hosted models. Ferrum returns the dimensions from the loaded model.
+
+### Results directory
+
+On Linux and WSL, directory-based FastH3 and Wan services use
+`$XDG_DATA_HOME/ferrum/videos/<preset>-<id>`, falling back to
+`$HOME/.local/share/ferrum/videos/<preset>-<id>`. The ID is the first 32
+hex digits of the SHA-256 digest of the canonical model directory path.
+Changing the port or using a symlink to the same model leaves the ID intact.
+Moving the model to a new path selects a new ID even with a custom base.
+
+Startup prints the selected preset, output path and retention limits. To keep
+jobs on another volume, pass an absolute base directory to `--video-output-dir`.
+Ferrum still appends `<preset>-<id>` so that services for different model roots
+or presets keep separate histories. The commands below select
+`/srv/ferrum/fasth3-results/rtx5090_ref2va_v1-<id>/jobs-v1`.
+
+```sh
+ferrum doctor /models/FastH3-Omni-NVFP4-QAD \
+  --video-output-dir /srv/ferrum/fasth3-results
+ferrum serve /models/FastH3-Omni-NVFP4-QAD \
+  --video-output-dir /srv/ferrum/fasth3-results --host 127.0.0.1 --port 8000
+```
+
+Ferrum creates the directory at startup and holds an exclusive lock on its
+job store. Restart with the same account, model root, preset and base directory,
+then use the original job ID to download the retained MP4. To run another
+instance of the same model, choose a separate writable base directory.
+JSON deployments continue to use the exact `output.directory` in a full
+configuration or `output_directory` in the short FastH3 preset. Dedicate
+each JSON output directory to one service.
 
 ### Stored jobs
 
