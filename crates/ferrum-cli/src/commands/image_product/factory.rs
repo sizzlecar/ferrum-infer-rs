@@ -55,20 +55,33 @@ pub(super) enum PreparedPipeline {
     ),
 }
 impl PreparedBackend {
-    pub(super) fn from_p_h3_config(config: &super::p_h3::PH3ImageProductConfig) -> Result<Self> {
+    pub(super) fn from_p_h3_config(
+        config: &super::p_h3::PH3ImageProductConfig,
+        utilization: Option<f64>,
+    ) -> Result<Self> {
         Self::ensure_supported(ImageBackendKind::Cuda)?;
         #[cfg(feature = "cuda")]
         {
             let super::p_h3::PH3ImageBackendConfig::Cuda(backend) = &config.backend;
             let mut resolved =
                 backend.resolved(config.vae_spatial_policy, config.vae_decoder_tile_batch)?;
+            if let Some(ratio) = utilization {
+                resolved.memory =
+                    ferrum_engine::image_generation::cuda::ImageCudaMemoryPolicy::AutoAvailable {
+                        utilization: ferrum_kernels::backend::cuda::CudaMemoryUtilization::new(
+                            ratio,
+                        )
+                        .map_err(anyhow::Error::msg)?,
+                        maximum_bytes: std::num::NonZeroU64::new(backend.usable_memory_bytes),
+                    };
+            }
             resolved.options.initial_noise = config.initial_noise;
             resolved.validate()?;
             Ok(Self::PH3Cuda(resolved))
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = config;
+            let _ = (config, utilization);
             anyhow::bail!("H3 Comfy preset requires a binary built with the cuda feature")
         }
     }
@@ -192,7 +205,19 @@ impl PreparedBackend {
             }
             #[cfg(feature = "cuda")]
             (Self::PH3Cuda(config), PreparedAssets::PH3Image(assets)) => {
+                let automatic = matches!(
+                    config.memory,
+                    ferrum_engine::image_generation::cuda::ImageCudaMemoryPolicy::AutoAvailable { .. }
+                );
+                let batch = config.pipeline.maximum_batch_size;
+                let host = config.host;
                 let (pipeline, receipt) = config.create_pipeline_with_receipt(assets)?;
+                if automatic {
+                    eprintln!(
+                        "P-H3 Comfy W4A8 text encoder/DiT, INT8 VAE, BF16→F16 prompt expansion; CUDA budget {} bytes, host {} bytes, batch limit {} (admission depends on request shape)",
+                        receipt.device_capacity_bytes, host.total_bytes(), batch
+                    );
+                }
                 Ok((
                     PreparedPipeline::PH3Cuda(Box::new(pipeline)),
                     serde_json::to_value(receipt)?,

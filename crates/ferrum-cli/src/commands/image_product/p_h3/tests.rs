@@ -138,7 +138,8 @@ fn cpu_initial_noise_default_and_explicit_policies_keep_reference_policy_and_cap
         let library = backend.cudnn.library_path.as_ref().unwrap();
         std::fs::create_dir_all(library.parent().unwrap()).unwrap();
         std::fs::write(library, b"configuration-only fixture").unwrap();
-        let resolved = super::super::factory::PreparedBackend::from_p_h3_config(config).unwrap();
+        let resolved =
+            super::super::factory::PreparedBackend::from_p_h3_config(config, None).unwrap();
         let super::super::factory::PreparedBackend::PH3Cuda(resolved) = resolved else {
             panic!("declared H3 backend")
         };

@@ -41,6 +41,7 @@ pub use final_latent_capture::ImageFinalLatentCaptureOptions;
 pub use main_text_capture::ImageMainTextCaptureOptions;
 #[cfg(feature = "cuda")]
 pub use main_vision_capture::ImageMainVisionCaptureOptions;
+pub(crate) use p_h3::{inspect_ph3, PH3Preflight};
 pub use p_h3::{
     PH3ImageContinuousTraceConfig, PH3ImageProductArchitecture, PH3ImageProductConfig,
     PH3ImageProductPreset,
@@ -70,13 +71,13 @@ pub struct ImageProductArgs {
     /// Otherwise use LD_LIBRARY_PATH, the system cache and standard library directories.
     #[arg(long, value_name = "LIBRARY")]
     pub image_cudnn_library: Option<PathBuf>,
-    /// Image Linear precision: bf16 (default), fp8_linear_experimental_v1, or
+    /// Qwen image Linear precision: bf16 (default), fp8_linear_experimental_v1, or
     /// {"components":{"text_encoder":"bf16","denoiser":"fp8_linear_experimental_v1"}}.
     /// FP8 Linear is available on CUDA and Metal. An explicit GGUF image
     /// config can select denoiser native_source.
     #[arg(long, value_name = "PRESET|JSON")]
     pub image_precision: Option<ferrum_engine::image_generation::ImagePrecisionPolicy>,
-    /// One fixed image adapter: a PEFT directory, or a Diffusers A/B safetensors
+    /// One fixed Qwen image adapter: a PEFT directory, or a Diffusers A/B safetensors
     /// file with explicit --image-lora-base-model. Single files use unit export
     /// scaling unless --image-lora-alpha declares alpha/r scaling.
     #[arg(long, value_name = "DIRECTORY|SAFETENSORS")]
@@ -152,31 +153,50 @@ impl ImageProductArgs {
             anyhow::ensure!(
                 model.is_none() && self.image_cudnn_library.is_none() && self.image_precision.is_none()
                     && self.image_lora.is_none(),
-                "--image-config cannot be combined with MODEL, --image-cudnn-library, or --image-precision; set precision_policy in the JSON backend"
+                "--image-config supplies the model, cuDNN path, precision and adapters. Omit MODEL, --image-cudnn-library, --image-precision and --image-lora"
             );
             return Ok(Some(ImageProductSource::ExplicitConfig(path.clone())));
         }
-        let Some(path) = directory::discover(model)? else {
+        let Some(directory) = directory::discover(model)? else {
             anyhow::ensure!(
                 self.image_cudnn_library.is_none() && self.image_precision.is_none() && self.image_lora.is_none(),
                 "--image-cudnn-library and --image-precision require a registered image pipeline directory"
             );
             return Ok(None);
         };
-        Ok(Some(ImageProductSource::LocalDirectory {
-            path,
-            options: DirectoryOptions::from_cli(
-                utilization,
-                maximum,
-                batch,
-                backend,
-                gpu_devices,
-                self.image_cudnn_library.clone(),
-            )?
-            .with_precision(self.image_precision.unwrap_or_default())?
-            .with_lora(self.lora_config()?)?,
+        let options = DirectoryOptions::from_cli(
+            utilization,
+            maximum,
+            batch,
+            backend,
+            gpu_devices,
+            self.image_cudnn_library.clone(),
+        )?;
+        Ok(Some(match directory {
+            directory::ImageDirectory::QwenImage21(path) => ImageProductSource::LocalDirectory {
+                path,
+                options: options
+                    .with_precision(self.image_precision.unwrap_or_default())?
+                    .with_lora(self.lora_config()?)?,
+            },
+            directory::ImageDirectory::PH3Image(path) => {
+                validate_ph3_controls(self.image_precision.is_some(), self.image_lora.is_some())?;
+                // A CPU-only binary has no image factory. Give it the same
+                // package and backend diagnostics as a CUDA-enabled startup.
+                #[cfg(not(any(feature = "cuda", all(feature = "metal", target_os = "macos"))))]
+                PH3ImageProductConfig::for_directory(&path, &options)?.check_startup(&options)?;
+                ImageProductSource::PH3Directory { path, options }
+            }
         }))
     }
+}
+
+fn validate_ph3_controls(precision: bool, lora: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !precision && !lora,
+        "P-H3 uses original Comfy W4A8 and INT8 assets; remove --image-precision and --image-lora"
+    );
+    Ok(())
 }
 
 #[derive(Debug, Args)]
@@ -222,7 +242,16 @@ pub fn validate_cli_matches(
         .ok()
         .flatten()
         .or_else(|| args.try_get_one::<String>("model_option").ok().flatten());
-    let automatic = !explicit && directory::discover(model.map(String::as_str))?.is_some();
+    anyhow::ensure!(
+        !explicit || model.is_none(),
+        "choose one image source. Supply a local MODEL directory or use --image-config without MODEL"
+    );
+    let directory = if explicit {
+        None
+    } else {
+        directory::discover(model.map(String::as_str))?
+    };
+    let automatic = directory.is_some();
     if !explicit && !automatic {
         // --image is also the causal chat input. Its selected model validates vision support.
         for id in [
@@ -297,7 +326,7 @@ pub fn validate_cli_matches(
             );
         }
     }
-    let maximum_dimension = if automatic {
+    let (maximum_width, maximum_height) = if let Some(directory) = directory {
         let options = DirectoryOptions::from_cli(
             *args
                 .get_one::<f32>("gpu_memory_utilization")
@@ -310,17 +339,31 @@ pub fn validate_cli_matches(
                 .unwrap_or("auto"),
             args.get_one::<String>("gpu_devices").map(String::as_str),
             args.get_one::<PathBuf>("image_cudnn_library").cloned(),
-        )?
-        .with_precision(
-            args.get_one::<ferrum_engine::image_generation::ImagePrecisionPolicy>(
-                "image_precision",
-            )
-            .copied()
-            .unwrap_or_default(),
         )?;
-        options.pipeline().maximum_width
+        let precision = args
+            .get_one::<ferrum_engine::image_generation::ImagePrecisionPolicy>("image_precision");
+        match directory {
+            directory::ImageDirectory::QwenImage21(_) => {
+                let pipeline = options
+                    .with_precision(precision.copied().unwrap_or_default())?
+                    .pipeline();
+                (pipeline.maximum_width, pipeline.maximum_height)
+            }
+            directory::ImageDirectory::PH3Image(path) => {
+                validate_ph3_controls(
+                    precision.is_some(),
+                    args.get_one::<PathBuf>("image_lora").is_some(),
+                )?;
+                let config = PH3ImageProductConfig::for_directory(&path, &options)?;
+                let p_h3::PH3ImageBackendConfig::Cuda(backend) = config.backend;
+                (
+                    backend.pipeline.maximum_width,
+                    backend.pipeline.maximum_height,
+                )
+            }
+        }
     } else {
-        u32::MAX
+        (u32::MAX, u32::MAX)
     };
     if command == "run" {
         anyhow::ensure!(
@@ -331,7 +374,8 @@ pub fn validate_cli_matches(
             args.get_one::<PathBuf>("output").is_some(),
             "image run requires --output"
         );
-        for dimension in ["width", "height"] {
+        for (dimension, maximum_dimension) in [("width", maximum_width), ("height", maximum_height)]
+        {
             if let Some(value) = args.get_one::<u32>(dimension) {
                 anyhow::ensure!(
                     *value > 0 && *value <= maximum_dimension,

@@ -23,15 +23,81 @@ body retains the status and diagnostic details.
 
 ## P-H3 setup
 
-Copy the [P-H3 CUDA configuration](../crates/ferrum-cli/examples/config/p-h3-image-cuda.json)
-beside your `models/` directory. It expects P-H3 metadata and prompt-upsample
-sources in `models/P-H3-Image/`, and the Comfy W4A8 text encoder/DiT and INT8 VAE
-archives in `models/P-H3-Image-Comfy/`. On RTX 5090, use the CUDA 12.8 runtime
+### Start from a local directory on RTX 5090
+
+Keep the original P-H3 metadata and prompt upsampler together. Place the
+published Comfy package next to that directory. The relevant files are shown
+below, relative to `/models/`.
+
+```text
+P-H3-Image/
+  modular_model_index.json
+  text_encoder/config.json
+  text_connector/config.json
+  transformer/config.json
+  vae/config.json
+  scheduler/scheduler_config.json
+  audio_scheduler/scheduler_config.json
+  tokenizer/{tokenizer.json,tokenizer_config.json}
+  prompt_upsampler/{config.json,p-h3-image_prompt_upsampler_bf16.safetensors}
+  prompt_upsampler_processor/{processor_config.json,tokenizer.json,tokenizer_config.json,chat_template.jinja}
+P-H3-Image-Comfy/
+  text_encoders/p-h3-image_text_encoder_w4a8.safetensors
+  diffusion_models/p-h3-image_w4a8.safetensors
+  vae/p-h3-image_vae_int8_convrot.safetensors
+```
+
+Use the directory with `modular_model_index.json` as the argument. Ferrum
+identifies the pipeline by its component declarations. You can rename this
+directory. Its name becomes the default API model name. Keep the sibling
+name `P-H3-Image-Comfy` and archive paths as shown. Ferrum resolves directory
+symlinks before looking for this sibling. Keep pipeline metadata inside the
+resolved main directory, including any symlink targets. For a Hugging Face
+snapshot with links to an external blob cache, materialize those metadata
+files locally. Weight archives may link to the cache.
+If the directory contains declarations for multiple pipelines,
+give each pipeline a separate directory or use the explicit configuration below.
+
+```sh
+ferrum doctor /models/P-H3-Image
+ferrum run /models/P-H3-Image --prompt "A yellow mug on a wooden table" \
+  --width 1024 --height 1024 --output mug.png
+ferrum run /models/P-H3-Image --image mug.png --prompt "Change the mug to blue" \
+  --width 1024 --height 1024 --output blue-mug.png
+ferrum serve /models/P-H3-Image --port 8000
+```
+
+Use fresh output filenames. After `serve` starts, try the same edit in
+[the Playground](#browser-playground). The preset uses the original Comfy
+W4A8 text encoder and DiT, INT8 VAE and BF16 prompt upsampler with F16
+execution. Leave out the Qwen-specific `--image-precision` and `--image-lora`.
+
+`doctor` checks the declarations, required files, archive headers, quantization
+metadata, CUDA and cuDNN compatibility, and memory availability. It reads the
+package without generating an image. The device minimum covers native
+reservations and packed DiT projections. Full tensor validation, runtime
+admission and the cost of a particular output size or edit are checked later.
+
+The directory preset uses a 12 GiB host budget. The CUDA runtime caps its
+budget at the smallest of free device memory, total device memory times
+`--gpu-memory-utilization` (default 0.9), 29 GiB and any lower
+`--runtime-memory-budget-bytes`. Startup reports the selected budget and
+batch limit. `run` handles one request. `serve` considers up to eight
+compatible requests and reduces each batch to fit the actual shapes and
+available capacity. Use `--max-num-seqs` to lower the ceiling. If a single
+request cannot fit, free GPU memory, reduce the requested dimensions or
+use a configuration tailored to the device.
+
+### CUDA libraries
+
+On RTX 5090, use the CUDA 12.8 runtime
 and cuDNN 9.20.0.48 **for CUDA 12**. Ferrum finds the installed cuDNN through
 the system library search path and checks that its CUDA major version matches
-the build. For a custom installation, set `backend.cudnn.library_path` to the
-absolute `libcudnn.so.9` path. Explicit dependency paths retain their declared
-load order.
+the build. For a custom installation, pass
+`--image-cudnn-library /absolute/path/to/libcudnn.so.9` to a directory-based
+`doctor`, `run` or `serve`. With an explicit configuration set
+`backend.cudnn.library_path` instead. Explicit dependency paths retain
+their declared load order.
 
 On Ubuntu 24.04 x86_64 with a working NVIDIA driver and the NVIDIA APT
 repository enabled, install the runtime packages for the 5090:
@@ -51,11 +117,15 @@ use `apt-get --assume-no install` with the same package arguments. These figures
 exclude Ferrum, model weights, GPU drivers and repository metadata.
 See the [cuDNN Linux installation guide](https://docs.nvidia.com/cudnn/installation/backend/linux/) for repository setup.
 
-The example targets a 32 GB GPU with a 29 GiB managed device ceiling and 48 GB
-system-memory limit. Its opaque module allowances are explicit reservations,
-not certified measurements for every driver/library version. Smaller GPUs need
-their own capacity configuration. P-H3 currently requires this typed JSON;
-passing only a model-directory name does not select the P-H3 pipeline.
+### Separate archives and custom capacity
+
+Existing SM89 deployments can keep their JSON settings. To configure other
+paths or resource limits, copy the [P-H3 CUDA configuration](../crates/ferrum-cli/examples/config/p-h3-image-cuda.json)
+beside your `models/` directory. Adjust `metadata_directory`, `archives` and
+`prompt_expansion` as needed. Relative paths resolve from the JSON file's
+directory. This example declares a fixed 29 GiB managed CUDA budget for
+a 32 GB GPU. Review the host and native module allowances for your system.
+Use `--image-config` without a positional model.
 
 ```sh
 ferrum serve --image-config p-h3-image-cuda.json --served-model-name P-H3-Image --port 8000
@@ -180,7 +250,7 @@ curl http://127.0.0.1:8000/v1/images/edits \
   -F 'prompt=Keep the face, hair and clothing of the person in Picture 1. Change their body pose to match Picture 2.' \
   -F size=1536x1024
 
-ferrum run --image-config ph3.json \
+ferrum run /models/P-H3-Image \
   --image person.png --image pose.png \
   --prompt 'Keep the person from Picture 1 and adopt the pose from Picture 2.' \
   --width 1536 --height 1024 --output edited.png

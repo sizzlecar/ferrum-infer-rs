@@ -439,7 +439,7 @@ impl PH3ImagePromptExpansionEnabledConfig {
             template_fuel: limits.template_fuel,
         }
     }
-    fn validate_metadata_extents(&self) -> Result<()> {
+    pub(super) fn validate_metadata_extents(&self) -> Result<()> {
         let check = |path: PathBuf, maximum: usize, required: bool| -> Result<()> {
             match std::fs::metadata(&path) {
                 Ok(metadata) => ensure!(metadata.is_file() && metadata.len() > 0 && metadata.len() <= u64::try_from(maximum)?,
@@ -450,6 +450,11 @@ impl PH3ImagePromptExpansionEnabledConfig {
             Ok(())
         };
         let limits = self.metadata_limits;
+        check(
+            self.processor_config.clone(),
+            limits.max_processor_bytes,
+            true,
+        )?;
         check(
             self.semantic_directory.join("config.json"),
             limits.max_config_bytes,

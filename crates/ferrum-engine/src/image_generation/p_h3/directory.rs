@@ -6,7 +6,10 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use ferrum_models::pipeline_source::PipelineSourceLimits;
-use ferrum_quantization::{comfy_convrot::ComfyCanonicalWeightSource, SafetensorsArchive};
+use ferrum_quantization::{
+    comfy_convrot::{ComfyCanonicalWeightSource, ComfyQuantizationMetadata},
+    SafetensorsArchive,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -58,6 +61,52 @@ impl PH3ImageArchivePaths {
 }
 
 impl PH3ImageAssets {
+    /// Identify the declared pipeline without reading any other component.
+    pub fn validate_directory_declaration(root: &Path) -> Result<()> {
+        let limits = PipelineSourceLimits::default();
+        let mut reader = MetadataReader::new(root, limits.total_bytes())?;
+        reader.read_index(
+            limits.configuration_bytes(),
+            PH3ImageAssetLimits::default().metadata_bytes_per_file,
+        )?;
+        Ok(())
+    }
+
+    /// Read bounded metadata, safetensors headers and the tiny per-module
+    /// Comfy format declarations. Full scale and codebook validation belongs
+    /// to the canonical source at load time.
+    ///
+    /// Returns a lower bound on the full DiT installation, counting only
+    /// packed block matrices. The execution-family and request-specific
+    /// admission checks at startup remain authoritative.
+    pub fn preflight_comfy_directory(
+        metadata_root: &Path,
+        archives: &PH3ImageArchivePaths,
+        read_limits: PipelineSourceLimits,
+        asset_limits: PH3ImageAssetLimits,
+    ) -> Result<u64> {
+        LocalMetadata::open(metadata_root, read_limits, asset_limits)?;
+        let check = |slot: &str, path: &Path, prefix: &str, w4: bool| {
+            let archive = map_archive(slot, path)?;
+            inspect_projections(&archive, prefix, w4).with_context(|| {
+                format!(
+                    "check P-H3 {slot} {} archive {}",
+                    if w4 { "W4A8" } else { "INT8" },
+                    path.display()
+                )
+            })
+        };
+        check(
+            "text_encoder",
+            &archives.text_encoder,
+            "model.language_model.layers.",
+            true,
+        )?;
+        let dit = check("transformer", &archives.transformer, "blocks.", true)?;
+        check("vae", &archives.vae, "decoder.transformer_blocks.", false)?;
+        Ok(dit)
+    }
+
     /// Read the original modular Diffusers metadata layout, then map exactly
     /// the three caller-selected Comfy archives and validate the existing
     /// native component composition. A successful load is source validation,
@@ -81,7 +130,71 @@ impl PH3ImageAssets {
     }
 }
 
+fn inspect_projections(archive: &SafetensorsArchive, prefix: &str, w4: bool) -> Result<u64> {
+    use safetensors::Dtype;
+    let mut packed_bytes = 0u64;
+    let mut has_w4 = false;
+    // The W4A8 packages intentionally mix W4 and INT8 projections.
+    for name in archive.tensor_names().filter(|n| n.starts_with(prefix)) {
+        let Some(module) = name.strip_suffix(".comfy_quant") else {
+            continue;
+        };
+        let descriptor = archive.tensor(name)?;
+        ensure!(
+            descriptor.dtype() == Dtype::U8
+                && descriptor.shape().len() == 1
+                && descriptor.bytes().len() <= 4096,
+            "{name} must be a bounded Comfy U8 JSON declaration"
+        );
+        let metadata = ComfyQuantizationMetadata::parse(descriptor.bytes())?;
+        let (dtype, shape) = archive.tensor_layout(&format!("{module}.weight"))?;
+        let [rows, columns] = shape else {
+            anyhow::bail!("expected a matrix at {module}.weight")
+        };
+        ensure!(
+            dtype == Dtype::I8
+                && *rows > 0
+                && *columns > 0
+                && metadata.rotation_group_size() == Some(256),
+            "expected a non-empty I8 ConvRot projection at {module}"
+        );
+        match metadata {
+            ComfyQuantizationMetadata::CodebookW4A8 { group_size, .. } => {
+                ensure!(
+                    w4 && group_size == 16
+                        && archive.contains(&format!("{module}.weight_codebook"))
+                        && archive.contains(&format!("{module}.weight_s_rel"))
+                        && archive.contains(&format!("{module}.weight_s_channel")),
+                    "incompatible W4A8 codebook or scale layout at {module}"
+                );
+                has_w4 = true;
+            }
+            ComfyQuantizationMetadata::Int8Tensorwise { .. } => {
+                ensure!(
+                    archive.contains(&format!("{module}.weight_scale")),
+                    "missing INT8 scale at {module}"
+                );
+            }
+        }
+        packed_bytes = rows
+            .checked_mul(*columns)
+            .and_then(|n| packed_bytes.checked_add(n))
+            .context("P-H3 packed projection size overflows")?;
+    }
+    ensure!(
+        packed_bytes > 0 && has_w4 == w4,
+        "missing expected Comfy projections under {prefix}"
+    );
+    Ok(packed_bytes)
+}
+
 fn open_archive(slot: &str, path: &Path) -> Result<Arc<ComfyCanonicalWeightSource>> {
+    ComfyCanonicalWeightSource::new(map_archive(slot, path)?)
+        .map(Arc::new)
+        .with_context(|| format!("validate H3 {slot} archive {}", path.display()))
+}
+
+fn map_archive(slot: &str, path: &Path) -> Result<SafetensorsArchive> {
     let open = || -> Result<_> {
         let basename = path
             .file_name()
@@ -100,9 +213,7 @@ fn open_archive(slot: &str, path: &Path) -> Result<Arc<ComfyCanonicalWeightSourc
         // explicitly authorized HF-cache symlinks may target extensionless
         // blobs. The existing archive API validates the selected filename and
         // mmaps that exact file without discovering another archive.
-        Ok(Arc::new(ComfyCanonicalWeightSource::new(
-            SafetensorsArchive::open_single_file(directory, basename)?,
-        )?))
+        Ok(SafetensorsArchive::open_single_file(directory, basename)?)
     };
     open().with_context(|| format!("open H3 {slot} archive {}", path.display()))
 }
@@ -132,9 +243,7 @@ impl LocalMetadata {
             .configuration_bytes()
             .min(u64::try_from(assets.metadata_bytes_per_file)?);
         let mut reader = MetadataReader::new(root, limits.total_bytes())?;
-        let model_index = reader.read("modular_model_index.json", config_limit)?;
-        ComponentDeclarations::parse(&model_index, assets.metadata_bytes_per_file)
-            .context("invalid H3 modular_model_index.json")?;
+        let model_index = reader.read_index(config_limit, assets.metadata_bytes_per_file)?;
         let text_encoder = reader.read("text_encoder/config.json", config_limit)?;
         let text_connector = reader.read("text_connector/config.json", config_limit)?;
         let transformer = reader.read("transformer/config.json", config_limit)?;
@@ -218,6 +327,16 @@ struct MetadataReader {
     remaining: u64,
 }
 impl MetadataReader {
+    fn read_index(&mut self, config_limit: u64, metadata_limit: usize) -> Result<Vec<u8>> {
+        let index = self.read(
+            "modular_model_index.json",
+            config_limit.min(u64::try_from(metadata_limit)?),
+        )?;
+        ComponentDeclarations::parse(&index, metadata_limit)
+            .context("invalid H3 modular_model_index.json")?;
+        Ok(index)
+    }
+
     fn new(root: &Path, total_bytes: u64) -> Result<Self> {
         let root = fs::canonicalize(root)
             .with_context(|| format!("resolve H3 metadata root {}", root.display()))?;
