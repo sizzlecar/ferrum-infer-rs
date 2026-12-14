@@ -213,7 +213,12 @@ fn service_detects_busy_store_without_creating_or_recovering_jobs() {
     fs::create_dir_all(&store).unwrap();
     let lock = File::create(store.join(".lock")).unwrap();
     lock.try_lock().unwrap();
+    // Model a parallel test's fork retaining the same open file description
+    // until exec. The duplicate stays alive across the second probe.
+    #[cfg(unix)]
+    let _inherited = lock.try_clone().unwrap();
     assert!(results::inspect(&output).is_err());
+    lock.unlock().unwrap();
     drop(lock);
     results::inspect(&output).unwrap();
     assert!(!store.join(".owner").exists());
