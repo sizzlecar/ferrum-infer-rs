@@ -97,6 +97,33 @@ fn truncated_timings_cannot_become_zero_or_complete_measurements() {
 }
 
 #[test]
+fn request_local_reuse_and_unjoined_timings_show_their_scope() {
+    let mut analysis =
+        analyze_image_continuous_trace_bytes(&trace(false), &Default::default()).unwrap();
+    analysis.identity.as_mut().unwrap().pipeline["main_vision_reuse"] =
+        json!("exact_image_within_request");
+    let text = summarize(&analysis);
+    let main = text
+        .lines()
+        .find(|line| line.starts_with("Main vision reuse"))
+        .unwrap();
+    assert!(main.contains("within request") && main.contains("n/a"));
+    assert!(main.contains("ferrum.h3.main_vision") && !main.contains("hits="));
+    assert!(text.contains("entire trace") && text.contains("warmup"));
+    // This request was requeued, completed expansion and then failed in the encoder.
+    for name in ["queue_per_request", "prompt_expansion"] {
+        let row = text
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(name))
+            .unwrap();
+        assert_eq!(row.split_whitespace().nth(1), Some("1"));
+    }
+    assert!(text.contains("all queued requests") && text.contains("request later failed"));
+    assert!(text.contains("each participant"));
+    assert!(!text.contains("private"));
+}
+
+#[test]
 fn shared_steps_are_sampled_per_wave_even_with_multiple_members() {
     let mut analysis =
         analyze_image_continuous_trace_bytes(&trace(false), &Default::default()).unwrap();
@@ -164,6 +191,7 @@ fn cli_preserves_default_join_and_omits_private_fields_in_summary() {
     };
     run(args()).unwrap();
     let text = fs::read_to_string(&summary).unwrap();
+    assert!(text.contains("entire trace") && text.contains("unmatched requests"));
     assert!(!text.contains("private") && !text.contains(REQUEST) && !text.contains(SESSION));
     assert!(text.contains("1/1 attempts") && text.contains("hits=1"));
     let row = |name: &str| {

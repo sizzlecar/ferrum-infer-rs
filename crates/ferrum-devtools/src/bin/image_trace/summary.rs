@@ -22,7 +22,11 @@ pub(super) fn write(
             .iter()
             .filter(|j| j.status == ImageTraceJoinStatus::Matched)
             .count();
-        writeln!(out, "Bench join matched {matched}/{} attempts. Timings cover the entire trace, including warmup.", joined.len())?;
+        writeln!(
+            out,
+            "Bench join matched {matched}/{} attempts.",
+            joined.len()
+        )?;
     }
     if timing.status != ImageStepEvidenceStatus::Observed {
         writeln!(out, "Timing unavailable  {:?}", timing.unavailable_reasons)?;
@@ -32,6 +36,10 @@ pub(super) fn write(
         return Ok(());
     }
 
+    writeln!(
+        out,
+        "Timings cover the entire trace, including any warmup and unmatched requests."
+    )?;
     if !timing.requests.is_empty() {
         let completed = timing
             .requests
@@ -53,6 +61,10 @@ pub(super) fn write(
     writeln!(
         out,
         "Host wall time in ms. Excluded {excluded} failed or cancelled phase intervals."
+    )?;
+    writeln!(
+        out,
+        "Completed phases count even if the request later failed or was cancelled."
     )?;
     writeln!(
         out,
@@ -101,7 +113,7 @@ pub(super) fn write(
             .count();
         writeln!(
             out,
-            "Denoising  {shared}/{} packed steps shared. Each step counts once.",
+            "Denoising  {shared}/{} packed steps shared.",
             timing.steps.len()
         )?;
     }
@@ -119,18 +131,34 @@ pub(super) fn write(
             .iter()
             .filter_map(|o| o.vision_binding.as_ref().map(|v| v.reused)),
     )?;
-    vision(
+    let main_policy = identity.and_then(|i| i.pipeline["main_vision_reuse"].as_str());
+    if main_policy == Some("exact_image_within_request") {
+        writeln!(
+            out,
+            "Main vision reuse  exact image within request, per-picture counts n/a in trace. See ferrum.h3.main_vision debug logs."
+        )?;
+    } else {
+        vision(
+            out,
+            "Main",
+            main_policy,
+            timing
+                .phases
+                .iter()
+                .filter_map(|p| p.main_vision_binding.as_ref().map(|v| v.reused)),
+        )?;
+    }
+    writeln!(
         out,
-        "Main",
-        identity.and_then(|i| i.pipeline["main_vision_reuse"].as_str()),
-        timing
-            .phases
-            .iter()
-            .filter_map(|p| p.main_vision_binding.as_ref().map(|v| v.reused)),
+        "Queue totals include requeues for all queued requests, even failed or cancelled ones."
     )?;
     writeln!(
         out,
-        "Queue samples include requeues. Covered merges overlaps. Span includes gaps."
+        "Prompt expansion percentiles count each participant with a completed phase. Each packed step counts once."
+    )?;
+    writeln!(
+        out,
+        "Covered merges overlaps within each row. Span includes gaps."
     )?;
     writeln!(
         out,
