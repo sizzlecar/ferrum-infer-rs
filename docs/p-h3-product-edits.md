@@ -40,7 +40,8 @@ reference, 1024 × 1024 output and the model's fixed eight steps.
 
 ## Run Ferrum
 
-Use an absolute path to the [two model directories](image-generation.md#p-h3-setup).
+Set `MODELS` to the absolute path of the parent of the
+[two model directories](image-generation.md#p-h3-setup).
 The checked-in configuration uses W4A8 weights for the text encoder and DiT,
 INT8 ConvRot VAE, and a BF16 expansion archive with F16 execution. MTP and both
 vision reuse policies start off. The 29 GiB budget is a configuration limit.
@@ -51,7 +52,7 @@ update the server declaration in each command to describe the actual build.
 MODELS=/absolute/path/to/models
 EXAMPLES=crates/ferrum-cli/examples
 jq --arg models "$MODELS/" --arg trace "$RUN/trace.jsonl" '
-  walk(if type=="string" and startswith("models/") then $models+. else . end)
+  walk(if type=="string" and startswith("models/") then $models + ltrimstr("models/") else . end)
   | .continuous_trace={path:$trace,maximum_bytes:134217728}
   | .prompt_expansion_diagnostics={mode:"summary"}
 ' "$EXAMPLES/config/p-h3-image-cuda.json" > "$RUN/config.json"
@@ -153,6 +154,12 @@ and multiply by 100 to estimate **reserved GPU minutes per 100 valid images**.
 This includes waiting, CPU work and idle time. A device memory sample covers
 the whole card and can miss short peaks. The trace measures overlapping
 host intervals. Neither figure measures CUDA kernel time.
+
+`--resource-server-pid` enables host process sampling only. To sample device
+memory with the client, add `--resource-gpu-index 0` if the physical GPU index
+is 0 and the NVIDIA query responds reliably. Use identical sampling in both
+arms. If the query stalls, separate that diagnostic from timed runs and
+report incomplete samples instead of treating missing data as zero.
 
 Review saved images in sample order. Score the subject and scene separately.
 

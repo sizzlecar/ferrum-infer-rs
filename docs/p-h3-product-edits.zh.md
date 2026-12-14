@@ -44,7 +44,7 @@ GEN="${CARGO_TARGET_DIR:-target}/debug/examples/product_scenes"
 MODELS=/absolute/path/to/models
 EXAMPLES=crates/ferrum-cli/examples
 jq --arg models "$MODELS/" --arg trace "$RUN/trace.jsonl" '
-  walk(if type=="string" and startswith("models/") then $models+. else . end)
+  walk(if type=="string" and startswith("models/") then $models + ltrimstr("models/") else . end)
   | .continuous_trace={path:$trace,maximum_bytes:134217728}
   | .prompt_expansion_diagnostics={mode:"summary"}
 ' "$EXAMPLES/config/p-h3-image-cuda.json" > "$RUN/config.json"
@@ -132,6 +132,10 @@ ferrum bench-images --endpoint http://127.0.0.1:18189 \
 单卡独占时，用整轮分钟数除以有效图数，再乘 100，得到**每百张有效图占用的单卡分钟数**。
 它包含等待、CPU 处理和 GPU 空闲。显存采样覆盖整张卡，可能漏掉瞬时峰值。跟踪文件记录的是互有重叠的主机时间段。
 这些数据都无法给出 CUDA 内核的实际执行时长。
+
+`--resource-server-pid` 只开启主机进程采样。如果物理显卡编号为 0 且 NVIDIA 查询能稳定响应，
+可以加上 `--resource-gpu-index 0` 让客户端采样显存。两组对照需要使用相同的采样方式。
+如果查询阻塞，请把这个诊断与计时测试分开，并标注缺失数据，不能将缺测当成零。
 
 按样本顺序查看保存的图片，分两项判断。
 
