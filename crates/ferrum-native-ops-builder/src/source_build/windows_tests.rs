@@ -191,8 +191,10 @@ fn dependency_proof_publication_reopens_and_rejects_damaged_members() {
                 &toolchain_scope,
             )
         };
-    let original_raw = std::str::from_utf8(&validated.compiler_raw).unwrap();
-    let original_portable = std::str::from_utf8(&validated.portable_raw).unwrap();
+    let compiler_raw = fs::read(&compiler_depfile).unwrap();
+    let portable_raw = fs::read(&portable_depfile).unwrap();
+    let original_raw = std::str::from_utf8(&compiler_raw).unwrap();
+    let original_portable = std::str::from_utf8(&portable_raw).unwrap();
     for mutation in 0..3 {
         let mut bindings = validated.bindings.clone();
         match mutation {
@@ -259,7 +261,7 @@ fn dependency_proof_publication_reopens_and_rejects_damaged_members() {
     .err()
     .expect("conflicting physical aliases must be rejected");
     assert!(error.to_string().contains("conflicting portable paths"));
-    fs::write(&compiler_depfile, &validated.compiler_raw).unwrap();
+    fs::write(&compiler_depfile, &compiler_raw).unwrap();
 
     publish_object_dependency_proof(
         &cache_entry,
@@ -267,9 +269,9 @@ fn dependency_proof_publication_reopens_and_rejects_damaged_members() {
         &object_sha256,
         translation_unit,
         closure,
-        &validated.compiler_raw,
+        &compiler_raw,
         &validated.compiler_sha256,
-        &validated.portable_raw,
+        &portable_raw,
         &validated.portable_sha256,
         &source.display().to_string(),
         &object.display().to_string(),
@@ -298,14 +300,8 @@ fn dependency_proof_publication_reopens_and_rejects_damaged_members() {
     let proof = restore().unwrap().expect("published proof is reusable");
     assert_eq!(proof.observed_dependencies, validated.observed_dependencies);
     assert_eq!(proof.depfile_bindings, validated.bindings);
-    assert_eq!(
-        fs::read(&restored_compiler).unwrap(),
-        validated.compiler_raw
-    );
-    assert_eq!(
-        fs::read(&restored_portable).unwrap(),
-        validated.portable_raw
-    );
+    assert_eq!(fs::read(&restored_compiler).unwrap(), compiler_raw);
+    assert_eq!(fs::read(&restored_portable).unwrap(), portable_raw);
 
     let proof_path = cache_entry.join("dependency-proof/proof.json");
     let raw_path = cache_entry.join("dependency-proof/compiler-dependency.raw.d");
@@ -327,7 +323,7 @@ fn dependency_proof_publication_reopens_and_rejects_damaged_members() {
         write_json(&proof_path, &forged_proof).unwrap();
         let error = restore().unwrap_err();
         assert!(error.to_string().contains("ordered typed bindings"));
-        fs::write(&raw_path, &validated.compiler_raw).unwrap();
+        fs::write(&raw_path, &compiler_raw).unwrap();
         fs::write(&proof_path, &original_proof).unwrap();
         assert!(restore().unwrap().is_some());
     }
