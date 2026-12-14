@@ -6,7 +6,7 @@ use ferrum_bench_core::images::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -165,12 +165,55 @@ pub struct BenchInput {
 pub struct Configuration {
     pub endpoints: Vec<Endpoint>,
     pub concurrency: usize,
+    // Historical reports predate open-loop dispatch.
+    #[serde(default)]
+    pub arrival: Arrival,
+    pub maximum_in_flight: Option<usize>,
     pub repetitions: usize,
     pub warmup_repetitions: usize,
     pub timeout_seconds: u64,
     pub latency_slo_p99_ms: Option<f64>,
     pub limits: ImageResponseLimits,
     pub capture: Option<CapturePresence>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Arrival {
+    #[default]
+    ClosedLoop,
+    Burst,
+    FixedInterval {
+        interval_ms: f64,
+    },
+}
+
+/// The comparison plan permits different concurrency per arm. For a given
+/// declared concurrency the actual dispatch bound must be stable across all
+/// arms and runs, and the workload must use one arrival clock throughout.
+#[derive(Default)]
+pub struct WorkloadDispatch {
+    arrival: Option<Arrival>,
+    bounds: BTreeMap<usize, usize>,
+}
+
+impl WorkloadDispatch {
+    pub fn check(&mut self, arm: &Arm, run: &Observation) -> Result<(), String> {
+        if *self.arrival.get_or_insert(run.arrival) != run.arrival {
+            return Err("arrival mode or interval differs within the workload".into());
+        }
+        if *self
+            .bounds
+            .entry(arm.concurrency)
+            .or_insert(run.effective_maximum_in_flight)
+            != run.effective_maximum_in_flight
+        {
+            return Err(
+                "effective in-flight limit differs for the same declared concurrency".into(),
+            );
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CapturePresence {}
@@ -210,6 +253,8 @@ pub struct RunOutcome {
 pub struct Observation {
     pub client_version: String,
     pub started_unix_ms: u128,
+    pub arrival: Arrival,
+    pub effective_maximum_in_flight: usize,
     pub measured: ImageMetrics,
     pub warmup_errors: usize,
     pub eligible: bool,
@@ -355,6 +400,20 @@ pub fn validate_report(
 ) -> Result<Observation, String> {
     let fail = |s: &str| Err(s.to_string());
     let c = &report.configuration;
+    let effective_maximum_in_flight = c.maximum_in_flight.unwrap_or(c.concurrency);
+    if !(1..=1024).contains(&c.concurrency)
+        || !(1..=1024).contains(&effective_maximum_in_flight)
+        || (c.arrival == Arrival::ClosedLoop && c.maximum_in_flight.is_some())
+    {
+        return fail("invalid in-flight limit for arrival mode");
+    }
+    if let Arrival::FixedInterval { interval_ms } = c.arrival {
+        if !std::time::Duration::try_from_secs_f64(interval_ms / 1000.0)
+            .is_ok_and(|interval| !interval.is_zero())
+        {
+            return fail("invalid fixed arrival interval");
+        }
+    }
     report
         .dataset
         .validate(&c.limits)
@@ -509,6 +568,8 @@ pub fn validate_report(
     Ok(Observation {
         client_version: report.client_version,
         started_unix_ms: report.started_unix_ms,
+        arrival: c.arrival,
+        effective_maximum_in_flight,
         measured: metrics,
         warmup_errors,
         eligible,

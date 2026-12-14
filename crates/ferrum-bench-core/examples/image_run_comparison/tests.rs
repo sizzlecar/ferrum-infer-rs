@@ -99,6 +99,8 @@ fn fixture(repetitions: usize) -> (Workload, BenchInput) {
                 server_config_declaration: "frozen".into(),
             }],
             concurrency: 1,
+            arrival: Arrival::ClosedLoop,
+            maximum_in_flight: None,
             repetitions,
             warmup_repetitions: 1,
             timeout_seconds: 60,
@@ -184,6 +186,39 @@ fn unbounded_invalid_small_samples_and_below_target_are_distinct() {
         fieller::analyze(&[(10.0, 9.0), (10.0, 10.0), (10.0, 11.0)]).status,
         fieller::Status::Insufficient
     );
+}
+
+#[test]
+fn workload_dispatch_checks_actual_bounds_and_arrival_including_legacy_reports() {
+    let (workload, report) = fixture(1);
+    let arm = &workload.baseline;
+    let mut legacy = serde_json::to_value(report).unwrap();
+    let config = legacy["configuration"].as_object_mut().unwrap();
+    config.remove("arrival");
+    config.remove("maximum_in_flight");
+    let observe = |arrival: Option<Arrival>, bound| {
+        let mut r: BenchInput = serde_json::from_value(legacy.clone()).unwrap();
+        if let Some(arrival) = arrival {
+            r.configuration.arrival = arrival;
+        }
+        r.configuration.maximum_in_flight = bound;
+        validate_report(r, 0, &workload, arm).unwrap()
+    };
+    let mut dispatch = WorkloadDispatch::default();
+    dispatch.check(arm, &observe(None, None)).unwrap();
+    dispatch
+        .check(arm, &observe(Some(Arrival::ClosedLoop), None))
+        .unwrap();
+    assert!(dispatch
+        .check(arm, &observe(Some(Arrival::Burst), Some(8)))
+        .is_err());
+
+    let mut dispatch = WorkloadDispatch::default();
+    let fixed = |interval_ms, bound| observe(Some(Arrival::FixedInterval { interval_ms }), bound);
+    dispatch.check(arm, &fixed(2.0, None)).unwrap();
+    dispatch.check(arm, &fixed(2.0, Some(1))).unwrap();
+    assert!(dispatch.check(arm, &fixed(2.0, Some(8))).is_err());
+    assert!(dispatch.check(arm, &fixed(3.0, None)).is_err());
 }
 
 #[test]

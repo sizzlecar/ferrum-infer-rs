@@ -10,8 +10,8 @@ use std::{collections::BTreeSet, fmt};
 pub mod continuous_trace;
 mod png_response;
 pub use png_response::{
-    validate_image_response, validate_image_response_with_png, validate_png_response,
-    validate_reference_png, ValidatedImage, ValidatedPngResponse,
+    validate_ferrum_reference_png, validate_image_response, validate_image_response_with_png,
+    validate_png_response, validate_reference_png, ValidatedImage, ValidatedPngResponse,
 };
 mod request_mode;
 pub mod resource_usage;
