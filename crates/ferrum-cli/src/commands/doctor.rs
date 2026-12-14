@@ -4,7 +4,8 @@ use super::video_product::{VideoPreset, VideoSource};
 use crate::config::CliConfig;
 use clap::Args;
 use ferrum_types::Result;
-use std::{path::PathBuf, process::Command};
+use std::{path::PathBuf, time::Duration};
+use tokio::process::Command;
 
 #[derive(Args)]
 pub struct DoctorCommand {
@@ -56,15 +57,6 @@ pub async fn execute_cli(cmd: DoctorCliCommand, config: CliConfig) -> Result<()>
         println!("Compiled acceleration: {}", accelerators.join(", "));
     }
 
-    if cfg!(feature = "cuda") {
-        match cuda_devices() {
-            Some(devices) => println!("CUDA devices: {devices}"),
-            None => println!(
-                "CUDA devices: not visible; check the NVIDIA driver and `nvidia-smi` before loading a model"
-            ),
-        }
-    }
-
     let cache = crate::source_resolver::hf_cache_dir(&config);
     println!("Model cache: {}", cache.display());
     println!(
@@ -82,6 +74,16 @@ pub async fn execute_cli(cmd: DoctorCliCommand, config: CliConfig) -> Result<()>
         .map_err(|error| ferrum_types::FerrumError::config(format!("{error:#}")))?
     {
         return Ok(());
+    }
+    // Media presets inspect the actual driver-visible device above. The
+    // optional, host-wide inventory can stall on WSL while a GPU is busy.
+    if cfg!(feature = "cuda") {
+        match cuda_devices().await {
+            Some(devices) => println!("CUDA devices: {devices}"),
+            None => println!(
+                "CUDA device inventory unavailable. Check the NVIDIA driver and nvidia-smi."
+            ),
+        }
     }
     if let Some(model) = cmd.command.model.as_deref() {
         let (source, format) = describe_model(model);
@@ -193,13 +195,15 @@ fn compiled_accelerators() -> Vec<&'static str> {
     accelerators
 }
 
-fn cuda_devices() -> Option<String> {
-    let output = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
+async fn cuda_devices() -> Option<String> {
+    let mut command = Command::new("nvidia-smi");
+    command.kill_on_drop(true).args([
+        "--query-gpu=name,memory.total",
+        "--format=csv,noheader,nounits",
+    ]);
+    let output = tokio::time::timeout(Duration::from_secs(5), command.output())
+        .await
+        .ok()?
         .ok()?;
     if !output.status.success() {
         return None;
