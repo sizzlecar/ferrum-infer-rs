@@ -154,6 +154,13 @@ alongside all failures and timeouts. The client clock ends at body reception.
 Validation and capture can slow the next dispatch. Small samples give weak
 estimates of tail latency.
 
+If the benchmark stalls, inspect
+`endpoints[].captures[].result.capture_ms` before attributing the delay
+to the server. The default syncs each PNG to storage. For disposable
+images, [buffered capture](bench-images.md#separate-png-capture-time-from-server-latency)
+skips that sync. It can lose files on a crash or miss delayed write errors.
+Keep the storage medium and capture mode fixed across server comparisons.
+
 For a single dedicated card, divide elapsed wall minutes by valid images
 and multiply by 100 to estimate **reserved GPU minutes per 100 valid images**.
 This includes waiting, CPU work and idle time. A device memory sample covers

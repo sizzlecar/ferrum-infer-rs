@@ -61,6 +61,29 @@ and two with reuse on. Leave `prompt_expansion.vision_reuse` unchanged.
 Fewer encoder calls may have little effect on total time. Inspect the
 captured pictures for subject and order.
 
+## Separate PNG capture time from server latency
+
+Each client slot stays occupied through PNG validation and capture. A slow
+filesystem can delay later requests even when the HTTP server has finished
+responding. Check `endpoints[].captures[].result.capture_ms` alongside
+`requests[].e2e_ms`. Captures overlap at concurrency above one, so adding
+their durations overstates elapsed time.
+
+With `--capture-dir` and `--maximum-capture-bytes`, the default
+`--capture-durability sync-all` calls `sync_all` on each new PNG. For
+disposable review images, `--capture-durability buffered` waits for the
+write and flush, leaving storage synchronization to the OS. A crash may
+lose images, and delayed write errors can go undetected. Both modes reserve
+the same byte budget, refuse to overwrite files, report observed write
+errors and sync the final JSON report.
+
+Use the same filesystem and policy on both sides of a server comparison.
+Buffered reports set `configuration.capture.durability` to `"buffered"`.
+For `image_run_comparison`, declare `"capture_enabled": true` and
+`"capture_durability": "buffered"` on the workload. Omitting durability
+with capture enabled means `"sync_all"` in plans and reports. Use a
+comparator that recognizes the field when reading buffered runs.
+
 ## Dataset and endpoint rules
 
 - Version 1 generates images. Version 2 adds a shared top-level

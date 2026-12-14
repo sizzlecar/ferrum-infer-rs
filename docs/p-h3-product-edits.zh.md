@@ -132,6 +132,12 @@ ferrum bench-images --endpoint http://127.0.0.1:18189 \
 成功请求的延迟分布应与失败、超时数一起看。客户端收到响应体时停止计算该次延迟，之后的解码校验和写盘仍可能拖慢下一次发出请求。
 样本少时，P95 和 P99 不能稳定代表长尾。
 
+遇到停顿，先看报告中 `endpoints[].captures[].result.capture_ms` 记录的保存时间。
+默认的 `--capture-durability sync-all` 会在每张图片写完后等待存储同步。
+只需要临时看图时可以加 [`--capture-durability buffered`](bench-images.md#separate-png-capture-time-from-server-latency)。
+它仍会等待图片写入，但省略逐图同步。系统崩溃时可能丢图，延迟写盘错误也可能无法发现。两种模式都会同步最终的 JSON 报告。
+对比服务时，两边要用相同的存储介质和保存模式。
+
 单卡独占时，用整轮分钟数除以有效图数，再乘 100，得到**每百张有效图占用的单卡分钟数**。
 它包含等待、CPU 处理和 GPU 空闲。显存采样覆盖整张卡，可能漏掉瞬时峰值。跟踪文件记录的是互有重叠的主机时间段。
 这些数据都无法给出 CUDA 内核的实际执行时长。
