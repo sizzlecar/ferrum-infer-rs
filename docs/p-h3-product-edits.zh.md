@@ -110,6 +110,29 @@ cargo run --locked -q -p ferrum-devtools --bin image_trace -- \
   --summary --bench-report "$RUN/hot.json"
 ```
 
+## 用两张图检查 CUDA 分配等待
+
+如果服务在申请显存时卡住，可以给 P-H3 的 `run` 或 `serve` 显式配置 `backend.initial_allocation_cache_bytes`。默认关闭。它要求启用原生流复用，示例里的 `native_lane_reuse_maximum_idle_lanes` 已设为 1。启动时先建立计算所需的 cuBLAS 句柄，再在私有 CUDA 池内临时申请、写入并释放指定字节数。反过来操作，首次创建句柄时会回收刚预热的空闲显存。
+
+必须填正整数，且不能超过扣除原生资源预留后的张量预算。每次请求仍独立申请额度和初始化张量。池里的空闲显存可能留在卡上，也可能被回收。显存紧张或与其他进程共用显卡时，请先保留默认值。以下数字只用于复现这台 5090 上的对照。
+
+```bash
+jq 'del(.continuous_trace, .prompt_expansion_diagnostics)
+    | .backend.usable_memory_bytes = 26843545600
+    | del(.backend.native_allocation_reuse)' "$RUN/config.json" > "$RUN/base25.json"
+jq '.backend.initial_allocation_cache_bytes = 23085449216' \
+  "$RUN/base25.json" > "$RUN/warm25.json"
+jq '.samples = .samples[57:59]' "$RUN/photo100.json" > "$RUN/pair.json"
+jq '.samples = .samples[98:100]' "$RUN/photo100.json" > "$RUN/tail.json"
+jq '.samples = .samples[57:65]' "$RUN/photo100.json" > "$RUN/eight.json"
+```
+
+先用 `warm25.json`，再用 `base25.json`，分别启动新进程，沿用上面的端口和命令。两次都将 `RUST_LOG` 设为 `warn,ferrum_engine::image_generation::p_h3::cuda=info,ferrum_engine::image_generation::timing=debug,ferrum_kernels::backend::cuda::vnext_runtime=debug`。确认预热组记录了 `outcome="prepared"`。如果没有足够容量、物理显存或可用私有池，服务会警告并跳过预热。计算流初始化或安全回收失败会终止启动。
+
+每组先跑 `photo-warm.json`，再依次跑 `pair.json`、`tail.json`，后两次均用并发 2、热服务和 `--resource-process-scope process`。冷请求也使用同一采样范围。每次换新的 tmpfs 报告和图片目录。更新 `--server-config` 以反映实际设置。对照日志里的请求 ID、执行顺序、`allocation_bytes` 和 `driver_allocation_us`。这个时间只覆盖主机调用 CUDA 分配接口的等待。另记进程启动、退出耗时和解码后的像素摘要。
+
+复现 29 GiB 的八图短测时，在原 `config.json` 里仅删除两项跟踪配置，保留原生分配复用，再给预热组添加相同的预热字节数。冷请求后只跑一次 `eight.json`，并发 8。关闭分配调试日志，保留启动结果和阶段计时。
+
 ## 在同一台机器运行 ComfyUI 单图对照
 
 先停止 Ferrum 测试服务。在独立环境里启动 ComfyUI，监听本机 18189 端口，启用 `--cache-ram`。

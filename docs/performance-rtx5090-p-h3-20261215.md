@@ -2,15 +2,17 @@
 
 [中文](performance-rtx5090-p-h3-20261215.zh.md) · [Reproduce the workload](p-h3-product-edits.md)
 
-Both Ferrum builds returned **100 valid PNGs** from the same mug and 100
-scene prompts. The candidate was slower in this trial. Two long stalls
-affected the tail and the measured throughput. This single paired run
-cannot establish a general speedup or isolate a software regression.
+In two paired tests with the same mug and 100 scene prompts, every run
+returned **100 valid PNGs**. The candidate took **53.7% longer** than
+v0.22.0 in the first pair and **27.3% longer** when run first in the
+second pair. HTTP P95 also rose in both pairs. The traces show long
+stalls on both versions. Their cause remains unresolved.
+
 The measured gain came from avoiding per-image storage sync on this WSL
 disk. Request-local reuse saved one encoder call on a repeated input.
 Both options remain off by default.
 
-## Same 100 requests, one server at a time
+## First pair of 100 edits, baseline first
 
 | Server | Valid / errors / timeouts | Valid images/min | Card minutes per 100 valid | P50 / P95 / P99 seconds |
 | --- | --- | ---: | ---: | --- |
@@ -185,6 +187,65 @@ The surface still showed wood grain instead of the requested white shelf.
 The ordering check therefore passed while the full scene instruction did
 not. A successful HTTP response alone does not measure either property.
 
+## Second pair of 100 edits, candidate first
+
+Start each server in a fresh process on the same machine. Keep the
+v0.22.0 baseline above. Use the later `ad71ca4b1` build described below
+for the candidate server and both client runs. Send just one cold edit
+with `photo-warm.json` at C1 before the timed C8 round. Use the
+`ram100.json` command above with fresh output paths and add
+`--resource-process-scope process` to both commands. Sample only the
+server's RSS every second, with GPU polling off. The candidate build,
+client, warmup and sampling scope changed between pairs, so compare
+within each pair.
+
+| Server | Round minutes | Valid images/min | HTTP P50 / P95 / P99 seconds | Peak sampled RSS (GiB) | RSS samples |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Candidate source | 42.40 | 2.36 | 101.12 / 755.25 / 781.75 | 39.53 | 2,546/2,546 |
+| v0.22.0 source | 33.30 | 3.00 | 100.14 / 642.50 / 668.10 | 39.56 | 2,574/2,574 |
+
+Both 100-image runs exited successfully with zero errors or timeouts.
+Only sample 098 differed after RGBA8 decoding. The table uses
+`endpoints[0].measured.elapsed_seconds`. The baseline sampler ran for
+2,572.07 s, extending 573.82 s beyond the 1,998.25 s request round.
+We excluded this unexplained wait from the round time.
+
+Each trace matched all 100 measured requests. For sample 059, the host
+interval for text refinement lasted 675.77 s on the candidate and
+410.72 s on the baseline. We observed a WSL execution thread waiting in
+`dxgvmb_send_sync_msg` on both builds. These runs lack per-call driver
+timings, so the traces cannot attribute those intervals to a particular
+allocation or GPU operation.
+
+## Warming the private CUDA pool
+
+The [short control](p-h3-product-edits.md#check-for-cuda-allocation-stalls-with-two-edits) used the same 5090, models, inputs and client (`263d336a…`). Both runs used one diagnostic binary with SHA-256 `b6f27e3f26f8ae433be4a8c5e9307448acfe289bdb9d88fe0fb61462f988fd82`. Both used a 25 GiB budget, native allocation reuse off and one idle native lane. We started a fresh process per arm, first with 21.5 GiB startup preparation on, then off. This was the only configuration difference. Each process handled one separate cold edit followed by two concurrent pairs, once each.
+
+| Wall seconds | Off | On |
+| --- | ---: | ---: |
+| Process start to cold benchmark launch | 26.02 | 27.61 |
+| Cold edit | 43.85 | 26.51 |
+| 058 and 059 | 53.29 | 31.97 |
+| 099 and 100 | 32.46 | 32.34 |
+| Process start to final benchmark return | 155.88 | 118.72 |
+| Final benchmark return to process exit | 38.16 | 64.21 |
+
+Both servers admitted 059 before 058. All 178 private pool requests for this pair matched in size and order. Total host time inside the CUDA allocation calls fell from 20.007 seconds to 639 microseconds. One request for 1,060,536,832 bytes took 13.877 seconds with preparation off and 24 microseconds with it on. The final pair took about the same time in both arms with opposite admission orders. All five requests per arm succeeded with matching decoded pixels. Server RSS sampling completed. GPU peaks were unmeasured.
+
+Shutdown offset part of the gain. Including exit, the two runs took 194.04 and 182.93 seconds respectively. Preparing compute lanes first prevents the first cuBLAS handle creation from trimming the newly warmed pages. An earlier pool-only experiment still saw a roughly 19-second allocation stall. The diagnostic binary also measured host enqueue times. The later implementation removed this instrumentation and tightened capacity and retirement checks. The 100-edit experiments lacked per-allocation timings, so this result cannot establish that the multi-minute stalls are resolved.
+
+### Keeping the 29 GiB budget and 4 GiB native allocation reuse
+
+Each run used the same client, one cold edit and eight concurrent requests for 058–065. We disabled continuous tracing and sampled the server process RSS. We ran the second-pair candidate, v0.22.0 and the warmup build in that order. The first two had additional host monitoring. The last run omitted GPU polling. The warmup build used source tree `81bf03b3451e87ecc1a86acb3de620e616098f2e` and binary SHA-256 `58b643d266a94bca6494dc4ac5b9917514f0e87deca686580c766f536d143e82`.
+
+| Server | Cold edit (s) | Eight edits (s) | HTTP P50 / P95 (s) | Final return to exit (s) | Process lifetime (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v0.22.0 | 49.05 | 176.86 | 110.34 / 176.12 | 49.39 | 301.55 |
+| Second-pair candidate | 45.08 | 144.77 | 126.53 / 144.08 | 76.78 | 298.02 |
+| Warmup build | 44.10 | 130.19 | 112.35 / 129.34 | 97.87 | 300.79 |
+
+All nine decoded images matched by sample across all three runs, with zero errors or timeouts. Process lifetime includes startup, the cold request, eight warm edits and shutdown. The warmup build still showed a roughly 20-second decoder log gap. During shutdown we observed a CUDA thread waiting in `dxgvmb_send_sync_msg`. The warm batch finished sooner, but process lifetimes were similar and P50 remained above v0.22.0. One run per build cannot establish a sustained throughput or tail latency improvement. Startup preparation stays off by default.
+
 ## Save temporary review images without syncing each file
 
 A separate paired diagnostic held the warm candidate server, first eight
@@ -213,8 +274,8 @@ undetected. The final JSON report is synced in both modes.
 
 ## What the trace explains
 
-Both continuous traces sealed without drops. The analyzer joined all
-100 benchmark attempts in each run. Its timing summary includes the entire
+Both traces from the first pair sealed without drops. The analyzer joined
+all 100 benchmark attempts in each run. Its timing summary includes the entire
 service lifetime. The baseline served 230 requests and recorded 281,432
 events. The candidate served 146, including the two eight-image capture
 tests, and recorded 179,193 events. Because the populations differ, the
