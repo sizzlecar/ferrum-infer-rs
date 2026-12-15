@@ -105,6 +105,7 @@ impl Default for PH3ImageAssetLimits {
 /// capacity and does not advertise a successfully executed pipeline.
 pub struct PH3ImageAssets {
     pub(super) main_vision_reuse: super::PH3ImageMainVisionReuse,
+    pub(super) reference_latent_reuse: bool,
     pub(super) main_vision_profile: &'static str,
     pub(super) expansion: Option<super::expansion::ConfiguredTextExpansion>,
     pub(super) sources: PH3ImageSources,
@@ -263,6 +264,7 @@ impl PH3ImageAssets {
         );
         Ok(Self {
             main_vision_reuse: Default::default(),
+            reference_latent_reuse: false,
             main_vision_profile:
                 ferrum_models::qwen3_vl_vision::comfy::Qwen3VLVisionComfyFamily::CUDA_PROFILE_ID,
             expansion: None,
@@ -288,7 +290,23 @@ impl PH3ImageAssets {
                 || self.has_prompt_expansion(),
             "main vision cohort reuse requires enabled cohort prompt expansion"
         );
+        ensure!(
+            !self.reference_latent_reuse
+                || policy == super::PH3ImageMainVisionReuse::ExactImageWithinCohort,
+            "reference latent reuse requires main vision cohort reuse"
+        );
         self.main_vision_reuse = policy;
+        Ok(self)
+    }
+    /// Share only the fixed-posterior normalized latent. Augmentation noise
+    /// is drawn separately for each request, including exact-image hits.
+    pub fn with_reference_latent_reuse(mut self, enabled: bool) -> Result<Self> {
+        ensure!(
+            !enabled
+                || self.main_vision_reuse == super::PH3ImageMainVisionReuse::ExactImageWithinCohort,
+            "reference latent reuse requires main vision cohort reuse"
+        );
+        self.reference_latent_reuse = enabled;
         Ok(self)
     }
     /// Attach the immutable original causal source before constructing a
@@ -367,6 +385,21 @@ impl PH3ImageAssets {
             anyhow::anyhow!("configure vision reuse before sharing expansion assets")
         })?;
         assets.configure_vision_reuse(policy);
+        Ok(self)
+    }
+
+    /// Select the Auto service policy before sharing prompt expansion assets.
+    pub fn with_prompt_expansion_scheduling(
+        mut self,
+        policy: super::PH3ImagePromptExpansionScheduling,
+    ) -> Result<Self> {
+        let expansion = self.expansion.as_mut().ok_or_else(|| {
+            anyhow::anyhow!("expansion scheduling requires configured prompt expansion")
+        })?;
+        let assets = Arc::get_mut(&mut expansion.assets).ok_or_else(|| {
+            anyhow::anyhow!("configure scheduling before sharing expansion assets")
+        })?;
+        assets.scheduling = policy;
         Ok(self)
     }
 

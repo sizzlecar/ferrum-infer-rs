@@ -92,6 +92,10 @@ async fn expansion_kernel_timing_single_request_preserves_answer_and_refunds() {
             .unwrap();
         assert_eq!(final_event["outcome"], "expanded");
         let metrics = &final_event["executor_metrics"];
+        let replay = &metrics["counters"]["reusable_execution"];
+        assert!(replay["direct_waves"].is_u64());
+        assert!(replay["direct_binding_nodes"].is_u64());
+        assert!(replay.get("catalog").is_none());
         let samples = metrics["wave_timing_by_phase"]["decode"]["host_encode_submit_breakdown"]
             ["provider_encode_submit"]["samples"]
             .as_u64()

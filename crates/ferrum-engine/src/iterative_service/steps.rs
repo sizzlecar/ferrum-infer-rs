@@ -149,6 +149,16 @@ pub(crate) trait DenoisingGenerator: Send {
     fn initialization_blocks_denoising(&mut self, _initialization: &RequestInitialization) -> bool {
         false
     }
+    /// While the FIFO head waits, one later owner may advance pure metadata.
+    /// The next advance must not admit work or submit to a device. Successful
+    /// preparation stays Pending until the owner's regular FIFO turn.
+    fn can_prepare_behind_waiter(
+        &mut self,
+        _waiter: &RequestInitialization,
+        _candidate: &RequestInitialization,
+    ) -> bool {
+        false
+    }
     /// Restore at an actual auxiliary retirement boundary, without advancing
     /// any solver. Errors must preserve the suspended batch and request owners.
     fn restore_suspended_batch(

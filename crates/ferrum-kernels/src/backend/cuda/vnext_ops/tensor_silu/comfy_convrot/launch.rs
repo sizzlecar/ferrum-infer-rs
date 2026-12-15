@@ -71,12 +71,7 @@ fn enqueue_rows(
     let output_count = m * n;
     // An entire row fits in the portable 48 KiB shared-memory limit. Only
     // BF16 H256 input profiles use the fused arithmetic.
-    if storage.fused_activation(k) {
-        let function = if matches!(storage, Storage::GeluTanhBiasedRotatedI8) {
-            14
-        } else {
-            13
-        };
+    if let Some(function) = storage.fused_activation_function(k) {
         let threads = if k <= 6144 { 256 } else { 512 };
         let mut launch = stream.launch_builder(kernels.comfy_convrot_function(function));
         launch
@@ -135,7 +130,9 @@ fn enqueue_rows(
             .arg(&codebook)
             .arg(&weight)
             .arg(&weight_count);
-        unsafe { decode.launch(flat(weight_count)) }.map_err(|error| {
+        // Each aligned thread decodes eight weights. The scalar fallback
+        // traverses the full range with a grid-stride loop.
+        unsafe { decode.launch(flat(weight_count.div_ceil(8))) }.map_err(|error| {
             CudaDeviceRuntimeError::driver("ConvRot W4 codebook INT8 decode", error)
         })?;
     }
@@ -222,4 +219,76 @@ fn enqueue_rows(
     unsafe { epilogue.launch(flat(output_count)) }
         .map_err(|error| CudaDeviceRuntimeError::driver("ConvRot INT32 epilogue", error))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+    use cudarc::nvrtc::Ptx;
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn w4_decode_preserves_nibble_order_scale_boundaries_and_guards() {
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.new_stream().unwrap();
+        let module = ctx
+            .load_module(Ptx::from_src(crate::ptx::VNEXT_BF16_SILU.to_owned()))
+            .unwrap();
+        let decode = module
+            .load_function("ferrum_comfy_decode_codebook_w4_i8")
+            .unwrap();
+        let codes = [
+            -200.0_f32, -126.5, -35.0, -9.5, -7.0, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 7.0, 9.5, 35.0,
+            126.5, 200.0,
+        ];
+        let table = stream.clone_htod(&codes).unwrap();
+        // One block forces a second iteration of the eight-code loop. Offset
+        // each view independently to exercise both reasons for scalar fallback.
+        for (elements, input_offset, output_offset) in [
+            (2048_usize, 0, 8),
+            (2071, 0, 8),
+            (2071, 1, 8),
+            (2071, 0, 9),
+            (7, 0, 8),
+        ] {
+            let scales: Vec<u8> = [0x30, 0x38, 0x40]
+                .into_iter()
+                .cycle()
+                .take(elements.div_ceil(16))
+                .collect();
+            let relative = stream.clone_htod(&scales).unwrap();
+            let mut packed = vec![0_u8; input_offset + elements.div_ceil(2)];
+            let mut expected = vec![-128_i8; output_offset + elements + 8];
+            let mut output = stream.clone_htod(&expected).unwrap();
+            for i in 0..elements {
+                let code = (i * 5 + i / 16) % codes.len();
+                packed[input_offset + i / 2] |= (code as u8) << (4 * (i % 2));
+                let scale = [0.5_f32, 1.0, 2.0][(i / 16) % 3];
+                expected[output_offset + i] =
+                    (codes[code] * scale).round_ties_even().clamp(-127.0, 127.0) as i8;
+            }
+            let input = stream.clone_htod(&packed).unwrap();
+            {
+                let src = input.slice(input_offset..);
+                let mut dst = output.slice_mut(output_offset..output_offset + elements);
+                let n = elements as u64;
+                let mut launch = stream.launch_builder(&decode);
+                launch
+                    .arg(&src)
+                    .arg(&relative)
+                    .arg(&table)
+                    .arg(&mut dst)
+                    .arg(&n);
+                unsafe {
+                    launch.launch(LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+            }
+            assert_eq!(stream.clone_dtoh(&output).unwrap(), expected);
+        }
+    }
 }

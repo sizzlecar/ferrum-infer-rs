@@ -1,5 +1,44 @@
 //! Batch independent explicit-position decode CTAs without changing their math.
 use super::*;
+use std::ops::Range;
+
+/// Packed inputs are rewritten at the same row on every wave. An unbound
+/// table would instead capture a slice at a moving source position.
+pub(super) fn can_capture<E>(
+    rows: &[ferrum_runtime::BatchParticipantTokenRange],
+    packed: impl FnMut(ResolvedValueRole, u32) -> Result<bool, E>,
+) -> Result<bool, E> {
+    if !(2..=usize::from(u16::MAX)).contains(&rows.len())
+        || !rows.iter().enumerate().all(|(index, row)| {
+            continuation(
+                index as u64,
+                row.immediate_token_range(),
+                row.source_token_range(),
+                row.full_input_tokens(),
+            )
+        })
+    {
+        return Ok(false);
+    }
+    packed_operands(packed)
+}
+
+fn continuation(row: u64, packed: Range<u64>, source: Range<u64>, full: u64) -> bool {
+    source.start > 0
+        && source.end == full
+        && source.end.checked_sub(source.start) == Some(1)
+        && packed.start == row
+        && packed.end.checked_sub(packed.start) == Some(1)
+}
+
+fn packed_operands<E>(
+    mut packed: impl FnMut(ResolvedValueRole, u32) -> Result<bool, E>,
+) -> Result<bool, E> {
+    Ok(packed(ResolvedValueRole::Input, 0)?
+        && packed(ResolvedValueRole::Input, 9)?
+        && packed(ResolvedValueRole::Input, 10)?
+        && packed(ResolvedValueRole::Output, 0)?)
+}
 
 pub(super) struct PreparedExplicitDecode(PackedFallbackLaunch);
 
@@ -71,9 +110,8 @@ impl PreparedExplicitDecode {
                 Some(rotary.pointers(regions)),
             )?;
         }
-        // The original kernel's z dimension selects a request's control/table
-        // slot and packed row. Its per-head CTA and F32 reduction stay intact;
-        // explicit rotary launches do not select the grouped-query algorithm.
+        // Each z slice reads its row's control slot and page table while
+        // keeping the same per-head reduction as independent decoding.
         launch_fallback_attention(
             stream,
             functions,
@@ -106,6 +144,26 @@ impl PreparedExplicitDecode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_decode_capture_requires_stable_rows_at_the_current_frontier() {
+        assert!(continuation(0, 0..1, 15..16, 16));
+        assert!(continuation(1, 1..2, 1024..1025, 1025));
+        assert!(!continuation(0, 0..1, 0..1, 1));
+        assert!(!continuation(1, 0..1, 1024..1025, 1025));
+        assert!(!continuation(0, 0..2, 15..17, 17));
+        assert!(!continuation(0, 0..1, 15..16, 17));
+    }
+
+    #[test]
+    fn explicit_decode_capture_rejects_either_local_table_or_local_hidden_rows() {
+        use ResolvedValueRole::{Input, Output};
+        assert!(packed_operands::<()>(|_, _| Ok(true)).unwrap());
+        for local in [(Input, 0), (Input, 9), (Input, 10), (Output, 0)] {
+            assert!(!packed_operands::<()>(|role, port| Ok((role, port) != local)).unwrap());
+        }
+        assert!(packed_operands::<()>(|_, _| Err(())).is_err());
+    }
 
     fn launch(index: u64) -> CausalAttentionLaunch {
         CausalAttentionLaunch {

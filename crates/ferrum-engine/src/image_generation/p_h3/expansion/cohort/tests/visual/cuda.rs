@@ -219,6 +219,12 @@ async fn check(replay: bool) -> Vec<Vec<u32>> {
         assert_eq!(cancelled[index], repeated[index][..5]);
         assert_eq!(cancelled[1 - index], repeated[1 - index]);
     }
+    let probes = super::replay::probe_tables_and_history(
+        &fixture,
+        &composition,
+        ferrum_types::Device::CUDA(0),
+    )
+    .await;
     // Every run above certified its original executor Retired and refunded its
     // original Host account. Now release the one provider/context composition;
     // driver context caching is not misreported as a physical VRAM zero proof.
@@ -244,7 +250,7 @@ async fn check(replay: bool) -> Vec<Vec<u32>> {
             "scope": "tiny actual CUDA causal fixture; no vision encoder or performance claim"
         })
     );
-    repeated
+    repeated.into_iter().chain(probes).collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

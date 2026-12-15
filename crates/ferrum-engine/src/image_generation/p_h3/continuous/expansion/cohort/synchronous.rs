@@ -2,6 +2,7 @@
 //! `serve`. Singletons keep their existing path; homogeneous visual groups
 //! traverse the same sequential-producer/shared-causal state machine.
 use super::*;
+use crate::image_generation::p_h3::PH3ImageMainVisionReuse;
 use crate::image_generation::service::ImagePreparationResources;
 
 pub(in crate::image_generation::p_h3::continuous) enum PreparedRunInitialization {
@@ -151,7 +152,18 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                         ));
                     }
                     match completed.outcome {
-                        ImageInitializationCohortOutcome::Pending(initialization) => {
+                        ImageInitializationCohortOutcome::Pending(mut initialization) => {
+                            // A synchronous batch cannot reject a later recipe once a
+                            // peer has installed native state. Keep the reuse policy's
+                            // group preflight while serve advances members independently.
+                            if self.execution.sources.assets.main_vision_reuse
+                                == PH3ImageMainVisionReuse::ExactImageWithinCohort
+                            {
+                                self.prepare_downstream_on_owner(
+                                    initialization.get_mut::<Initialization<R>>()?,
+                                )
+                                .map_err(ImageBatchError::Rejected)?;
+                            }
                             Ok(PreparedRunInitialization::Expanded(initialization))
                         }
                         ImageInitializationCohortOutcome::Rejected { diagnostic } => {

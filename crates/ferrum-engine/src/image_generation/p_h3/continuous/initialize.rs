@@ -2,6 +2,7 @@
 //! separate before the first upload. Every model stage fences before return.
 use super::super::editing::{PreparedReferenceEdit, ReferenceState};
 use super::super::stages::InitialNoiseExecution;
+use super::super::vision::reuse::ReuseAdmission;
 use super::*;
 use crate::image_generation::service::ImageRequestRef;
 use crate::image_generation::{ImageGenerationError, ImageGenerationRequest, ImageStage};
@@ -70,7 +71,14 @@ impl<R: DeviceRuntime> PreparedContinuousRequest<R> {
             ports.outputs().len() == 4,
             "main vision requires four declared outputs"
         );
-        ports.outputs().iter().try_fold(0usize, |sum, port| {
+        // A retained latent always belongs to the same Picture as the four
+        // readbacks. One combined grant covers both until slot eviction.
+        let latent = self
+            .edit
+            .as_ref()
+            .and_then(|edit| edit.reference_key.as_ref())
+            .map_or(Ok(0), |key| key.backing_bytes(host))?;
+        ports.outputs().iter().try_fold(latent, |sum, port| {
             ensure!(
                 port.tensor().element_type() == ElementType::F32,
                 "main vision reuse requires F32 outputs"
@@ -269,34 +277,32 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             own_peak.push((HostMemoryClass::InputPreprocess, edit.ingress_backing_bytes));
         }
         own_peak.push((HostMemoryClass::Output, retained_output_bytes));
-        if let Some(binding) = &prepared.main_vision_reuse {
-            // Independent retained readbacks overlap the next request's TE
-            // Output peak. This is real additional credit under the same cap.
-            own_peak.push((HostMemoryClass::Output, binding.cohort.capacity()));
-        }
-        if let Some(binding) = &prepared.main_vision_reuse {
-            binding.check_request_capacity(
-                &self.execution.host,
-                &own_peak,
-                self.execution.retained_diagnostic_output_bytes(),
-            )?;
-        } else {
-            self.execution
-                .check_scope_capacity_with_retained_diagnostics(&own_peak)?;
-        }
-        let mut admission = claims.clone();
-        if let Some(binding) = &prepared.main_vision_reuse {
-            admission.push((
-                HostMemoryClass::Output,
-                binding.cohort.unreserved_capacity()?,
-            ));
-        }
         // Probe the entire first-use grant before reserving either request
         // scope; a temporary miss must not churn work credit/wakeups.
-        match self.execution.host.check_scope_admission(&admission) {
-            Ok(()) => (),
-            Err(source) if source.is_temporary_capacity() => return Ok(false),
-            Err(source) => return Err(source.into()),
+        let reuse = if let Some(binding) = &prepared.main_vision_reuse {
+            binding.probe_admission(
+                &self.execution.host,
+                &self.execution.service_preparation_identity,
+                &own_peak,
+                &claims,
+                self.execution.retained_diagnostic_output_bytes(),
+            )?
+        } else {
+            ReuseAdmission::Bypass
+        };
+        match reuse {
+            ReuseAdmission::Ready => (),
+            ReuseAdmission::Wait => return Ok(false),
+            ReuseAdmission::Bypass => {
+                prepared.main_vision_reuse = None;
+                self.execution
+                    .check_scope_capacity_with_retained_diagnostics(&own_peak)?;
+                match self.execution.host.check_scope_admission(&claims) {
+                    Ok(()) => (),
+                    Err(source) if source.is_temporary_capacity() => return Ok(false),
+                    Err(source) => return Err(source.into()),
+                }
+            }
         }
         let persistent = match self
             .execution
@@ -415,6 +421,11 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             reference,
             persistent,
             minimum_work: work,
+            main_vision_reuse: prepared
+                .main_vision_reuse
+                .as_ref()
+                .map(|binding| Arc::downgrade(&binding.cohort))
+                .unwrap_or_default(),
             weights: pins
                 .pop()
                 .expect("initialized streams retain their exact pin"),
@@ -492,6 +503,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                     job,
                     &prepared.conditioning.recipe.geometry.identity,
                     stages,
+                    main_vision_reuse,
                 );
                 self.trace_phase_finished(
                     span,
@@ -627,6 +639,23 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         drop(conditioning);
         ensure_single_cache(&caches, &prepared.conditioning.recipe.geometry.identity)
             .map_err(ImageGenerationFailure::Preflight)?;
+        // Publish only after the main vision slot and the request's streams
+        // have been validated. A failed encoder cannot retain a second PNG.
+        if let (Some(binding), Some(edit), [reference]) =
+            (main_vision_reuse, edit, reference.as_slice())
+        {
+            if let Some(key) = &edit.reference_key {
+                binding
+                    .retain_reference(
+                        &self.execution.service_preparation_identity,
+                        &edit.encoded,
+                        key,
+                        &reference.latent,
+                        job,
+                    )
+                    .map_err(ImageGenerationFailure::Preflight)?;
+            }
+        }
         Ok((
             image,
             audio,

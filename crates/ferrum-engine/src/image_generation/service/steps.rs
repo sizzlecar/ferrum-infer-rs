@@ -106,6 +106,16 @@ pub trait ImageDenoisingGenerator: Send {
     ) -> bool {
         false
     }
+    /// Permit one metadata-only advance while the FIFO head waits for capacity.
+    /// This advance may reject an invalid recipe and release its output credit.
+    /// Success must remain Pending without admission or device submission.
+    fn can_prepare_behind_waiter(
+        &self,
+        _waiter: &ImageRequestInitialization,
+        _candidate: &ImageRequestInitialization,
+    ) -> bool {
+        false
+    }
     /// Restore at an actual auxiliary retirement boundary, without advancing
     /// any solver. Errors must preserve the suspended batch and request owners.
     fn restore_suspended_batch(
@@ -396,6 +406,12 @@ pub trait ImageInitializationCohortGenerator: Send {
         &mut self,
         prepared: &mut ImageBatchPreparation,
     ) -> Result<usize, ImageBatchError>;
+    /// Auto may defer sealing a new auxiliary cohort while every resident
+    /// request has finite denoising work left. Inspect metadata only. The
+    /// worker keeps this preparation and retries at a completed step boundary.
+    fn defer_cohort_for_denoising(&mut self, _prepared: &mut ImageBatchPreparation) -> bool {
+        false
+    }
     /// Metadata only; false leaves the next exact FIFO preparation untouched.
     fn initialization_cohort_compatible(
         &mut self,

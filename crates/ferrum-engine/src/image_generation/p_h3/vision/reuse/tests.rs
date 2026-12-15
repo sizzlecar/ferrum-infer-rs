@@ -13,6 +13,8 @@ use ferrum_models::qwen3_vl_text::Qwen3VLTextComfyFamily;
 use ferrum_models::qwen_image21::image_input::ImageInputLimits;
 use ferrum_output::png::{write_rgba8_png, PngDimensions, PngLimits};
 
+mod reference;
+
 fn pipeline() -> PH3ImagePipeline<ReferenceDeviceRuntime> {
     pipeline_with_reuse(PH3ImageMainVisionReuse::Off)
 }
@@ -395,13 +397,14 @@ fn main_vision_reuse_real_outputs_survive_producer_release_and_keep_prompt_input
             .unwrap_or_else(|e| panic!("golden visual: {e}"));
         assert!(receipt.is_none());
         let cohort = CohortMainVisionReuse::new(&host, domain.clone(), capacity, 21).unwrap();
+        let owner = Arc::downgrade(&cohort);
         assert!(cohort.try_admit(&host, &domain).unwrap());
         let producer = MainVisionReuseBinding {
             cohort: cohort.clone(),
             encoded,
         };
         let survivor = MainVisionReuseBinding {
-            cohort: cohort.clone(),
+            cohort,
             encoded: other,
         };
         let producer_id = RequestIdentity::new("request.main_vision.cancelled_producer").unwrap();
@@ -421,6 +424,7 @@ fn main_vision_reuse_real_outputs_survive_producer_release_and_keep_prompt_input
             .unwrap_or_else(|e| panic!("producer visual: {e}"));
         let receipt = receipt.unwrap();
         assert!(!receipt.reused);
+        assert_eq!(receipt.cohort_first_job, 21);
         assert_eq!(receipt.producer_job, 21);
         assert_eq!(
             host.usage()
@@ -428,11 +432,11 @@ fn main_vision_reuse_real_outputs_survive_producer_release_and_keep_prompt_input
                 .class_allocated_bytes(HostMemoryClass::Output),
             capacity
         );
-        // The producer's request-side owners go away. The surviving binding
-        // alone must keep the originally charged output and its grant alive.
-        drop((first_inputs, producer, first_image, cohort));
+        // Only the pending survivor keeps the shared readbacks and grant alive.
+        drop((first_inputs, producer, first_image));
         pipeline.execution.execution_host = None;
         work.close().unwrap();
+        assert!(owner.upgrade().is_some());
         // The producer work grant had no Output allowance and is now closed.
         // Its cached readbacks can only survive in their original shared grant.
         let work = request_work(&host);
@@ -467,6 +471,7 @@ fn main_vision_reuse_real_outputs_survive_producer_release_and_keep_prompt_input
         );
         assert!(survivor.lookup(&Arc::new(()), &second).is_err());
         drop((actual, golden, survivor, second_image));
+        assert!(owner.upgrade().is_none());
         pipeline.execution.execution_host = None;
         work.close().unwrap();
         assert_eq!(
@@ -486,7 +491,7 @@ fn main_vision_reuse_real_outputs_survive_producer_release_and_keep_prompt_input
 fn main_vision_reuse_requires_real_output_credit_and_refunds_cancelled_pending_binding() {
     let host = HostMemoryAccount::new(
         HostMemoryLimits::new(
-            64,
+            128,
             HostMemoryClassLimits {
                 input_preprocess_bytes: 0,
                 output_bytes: 64,
@@ -498,10 +503,21 @@ fn main_vision_reuse_requires_real_output_credit_and_refunds_cancelled_pending_b
     );
     let domain = Arc::new(());
     assert!(CohortMainVisionReuse::new(&host, domain.clone(), 65, 0).is_err());
+    assert!(
+        CohortMainVisionReuse::for_cohort(&host, domain.clone(), 65, 0)
+            .unwrap()
+            .is_none()
+    );
+    assert!(CohortMainVisionReuse::for_cohort(&host, domain.clone(), 0, 0).is_err());
     let blocked = host
         .reserve_scope(&[(HostMemoryClass::Output, 64)])
         .unwrap();
-    let cohort = CohortMainVisionReuse::new(&host, domain.clone(), 64, 0).unwrap();
+    let cohort = CohortMainVisionReuse::for_cohort(&host, domain.clone(), 64, 0)
+        .unwrap()
+        .unwrap();
+    assert!(cohort.try_admit(&host, &Arc::new(())).is_err());
+    let foreign = HostMemoryAccount::new(host.limits());
+    assert!(cohort.try_admit(&foreign, &domain).is_err());
     assert!(!cohort.try_admit(&host, &domain).unwrap());
     assert_eq!(host.usage().unwrap().committed_bytes(), 64);
     assert!(cohort.output_account().is_err());
@@ -516,6 +532,12 @@ fn main_vision_reuse_requires_real_output_credit_and_refunds_cancelled_pending_b
 
 #[test]
 fn main_vision_reuse_retained_producer_ingress_cannot_create_self_owned_capacity_wait() {
+    for later_request_holds_input in [false, true] {
+        check_producer_ingress_fallback(later_request_holds_input);
+    }
+}
+
+fn check_producer_ingress_fallback(later_request_holds_input: bool) {
     let mut pipeline = pipeline();
     let host = pipeline.host_account().clone();
     let runtime = pipeline.runtime().clone();
@@ -601,15 +623,37 @@ fn main_vision_reuse_retained_producer_ingress_cannot_create_self_owned_capacity
         .check_scope_admission(&[(HostMemoryClass::InputPreprocess, fit)])
         .unwrap_err()
         .is_temporary_capacity());
-    drop(blocker);
-    let request = host
-        .reserve_scope(&[(HostMemoryClass::InputPreprocess, fit)])
-        .unwrap();
+    let fit_claim = [(HostMemoryClass::InputPreprocess, fit)];
+    let blocker = later_request_holds_input.then_some(blocker);
+    let (peak, claims) = if later_request_holds_input {
+        (&fit_peak[..1], &fit_claim)
+    } else {
+        (&before_fix_peak[..1], &original_claim)
+    };
+    assert!(matches!(
+        survivor
+            .probe_admission(&host, &domain, peak, claims, 0)
+            .unwrap(),
+        ReuseAdmission::Bypass
+    ));
+    assert_eq!(
+        host.usage()
+            .unwrap()
+            .class_allocated_bytes(HostMemoryClass::InputPreprocess),
+        current_bytes
+    );
+    assert_eq!(
+        host.usage()
+            .unwrap()
+            .class_committed_bytes(HostMemoryClass::Output),
+        0
+    );
+    let request = host.reserve_scope(claims).unwrap();
     let bytes = request
         .account()
         .allocate_zeroed(HostMemoryClass::InputPreprocess, 16)
         .unwrap();
-    drop((bytes, request, survivor));
+    drop((bytes, request, survivor, blocker));
     pipeline.shutdown().unwrap();
     drop((pipeline, recipe, stage));
     assert_eq!(runtime.snapshot().live_allocations, 0);

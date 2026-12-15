@@ -115,8 +115,64 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
     if !running.is_empty() {
         pause(worker, batch, running)?;
     }
+    let tick = advance_one(
+        worker,
+        shared,
+        batch.as_mut(),
+        running,
+        pending,
+        index,
+        false,
+    )?;
+    // A later invalid recipe can hold the output credit needed by the head.
+    // Only a stalled FIFO head permits this extra metadata wave. A cancellation
+    // or close observed during its advance still has priority over new work.
+    if index != 0
+        || tick.made_progress
+        || !running.is_empty()
+        || pending.len() < 2
+        || shared.lock().closing
+        || pending.iter().any(cancelled)
+    {
+        return Ok(tick);
+    }
+    let generator = worker.denoising_generator().unwrap();
+    if batch
+        .as_ref()
+        .is_some_and(|b| generator.batch_is_suspended(b))
+        || pending
+            .iter()
+            .filter_map(|p| p.initialization.as_ref())
+            .any(|owner| generator.initialization_blocks_denoising(owner))
+    {
+        return Ok(tick);
+    }
+    let waiter = pending[0].initialization.as_ref().unwrap();
+    let Some(index) = pending.iter().enumerate().skip(1).find_map(|(index, p)| {
+        let candidate = p.initialization.as_ref()?;
+        generator
+            .can_prepare_behind_waiter(waiter, candidate)
+            .then_some(index)
+    }) else {
+        return Ok(tick);
+    };
+    // Both attempts share the resource epoch. If neither progressed, wait for
+    // an actual capacity or preparation wake instead of polling the queue.
+    advance_one(worker, shared, None, &mut [], pending, index, true)
+}
+
+fn advance_one<R: ServiceRequest, O: Send + 'static>(
+    worker: &mut dyn BatchWorker<Request = R, Output = O>,
+    shared: &Shared<R, O>,
+    batch: Option<&mut DenoisingBatch>,
+    running: &mut [Running<R, O>],
+    pending: &mut VecDeque<Pending<R, O>>,
+    index: usize,
+    metadata_only: bool,
+) -> Result<Tick, BatchError> {
     let mut candidate = pending.remove(index).unwrap();
-    let cancel_requested = cancelled(&candidate);
+    let closing = shared.lock().closing;
+    let cancel_requested = closing || candidate.job.cancelled.load(Ordering::Acquire);
     let span = candidate
         .job
         .trace
@@ -129,7 +185,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
             &candidate.job.request,
             cancel_requested,
             &shared.resources.waker(),
-            batch.as_mut(),
+            batch,
             &mut running.iter_mut().map(|r| &mut r.state).collect::<Vec<_>>(),
         );
     candidate.job.trace.phase_finished(
@@ -147,6 +203,16 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
                 advanced: true,
                 made_progress,
             })
+        }
+        Ok(InitializationProgress::Ready(request)) if metadata_only => {
+            // A broken opt-in must never publish an out-of-order continuation.
+            // Keep both original owners in the worker's fatal recovery custody.
+            candidate.state = Some(request);
+            pending.insert(index, candidate);
+            Err(BatchError::Fatal(Box::new(service_error(
+                ServiceErrorKind::Generation,
+                "metadata-only preparation returned a denoising request",
+            ))))
         }
         Ok(InitializationProgress::Ready(request)) => {
             candidate.job.trace.phase_finished(

@@ -285,8 +285,12 @@ impl<R: DeviceRuntime> ResidentStages<R> {
         self.bindings.get(&stage).copied()
     }
     fn has_pinned_weights(&self, stage: ImageStage) -> bool {
+        self.pinned_static_bytes(stage).is_some()
+    }
+    pub(super) fn pinned_static_bytes(&self, stage: ImageStage) -> Option<u64> {
         self.weights(stage)
-            .is_some_and(|w| w.pins.load(std::sync::atomic::Ordering::Acquire) != 0)
+            .filter(|w| w.pins.load(std::sync::atomic::Ordering::Acquire) != 0)
+            .map(|w| w.origin.plan.static_bytes)
     }
     pub(super) fn new<S: ImagePipelineSourceAdapter>(sources: &S) -> Self {
         Self {

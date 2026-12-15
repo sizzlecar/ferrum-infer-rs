@@ -5,6 +5,16 @@ use crate::image_generation::continuous_trace::{
 };
 use ferrum_runtime::{HostMemoryClassLimits, HostMemoryLimits};
 
+#[test]
+fn expansion_scheduling_requires_pinned_dit_conflict_and_cold_fit() {
+    assert!(!requires_denoiser_release(100, 10, 60, None));
+    assert!(!requires_denoiser_release(100, 10, 60, Some(30)));
+    assert!(requires_denoiser_release(100, 10, 60, Some(31)));
+    assert!(requires_denoiser_release(100, 10, 90, Some(1)));
+    assert!(!requires_denoiser_release(100, 10, 91, Some(1)));
+    assert!(!requires_denoiser_release(u64::MAX, 1, u64::MAX, Some(1)));
+}
+
 fn trace_fixture() -> (
     HostMemoryAccount,
     ImageContinuousTraceRecorder,

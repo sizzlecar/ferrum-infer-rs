@@ -50,6 +50,11 @@ pub(crate) trait InitializationCohortGenerator: Send {
         &mut self,
         prepared: &mut BatchPreparation,
     ) -> Result<usize, BatchError>;
+    /// Metadata-only preference for an unstarted auxiliary cohort. Auto can
+    /// leave its FIFO head pending while a finite denoising batch advances.
+    fn defer_cohort_for_denoising(&mut self, _prepared: &mut BatchPreparation) -> bool {
+        false
+    }
     /// Metadata only; false leaves the next exact FIFO preparation untouched.
     fn initialization_cohort_compatible(
         &mut self,
@@ -230,6 +235,23 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
     };
     if maximum == 0 {
         return Ok(false);
+    }
+    if shared.config.batching == BatchPolicy::Auto
+        && !running.is_empty()
+        && generator(worker)?.defer_cohort_for_denoising(first.prepared.as_mut().unwrap())
+    {
+        let denoiser = worker.denoising_generator().unwrap();
+        if denoiser.initialization_uses_auxiliary_model()
+            && running.iter().all(|lane| {
+                denoiser
+                    .remaining_denoising_steps(&lane.state)
+                    .is_some_and(|steps| steps > 0)
+            })
+        {
+            // Suppress singleton admission too. Keep only the prepared head,
+            // with no new output credit, and retry after the next real step.
+            return Ok(true);
+        }
     }
     if running.is_empty() && maximum >= 2 && shared.config.batching == BatchPolicy::Auto {
         wait_for_prefix(worker, shared, pending, maximum);

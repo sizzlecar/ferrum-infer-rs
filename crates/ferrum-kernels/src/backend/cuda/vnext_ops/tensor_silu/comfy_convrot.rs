@@ -126,11 +126,20 @@ enum Storage {
 }
 impl Storage {
     fn fused_activation(self, width: u64) -> bool {
-        width <= 16_384
-            && matches!(
-                self,
-                Self::RotatedI8 | Self::BiasedRotatedI8 | Self::GeluTanhBiasedRotatedI8
-            )
+        self.fused_activation_function(width).is_some()
+    }
+
+    fn fused_activation_function(self, width: u64) -> Option<usize> {
+        // Width is the H256 output K. The SwiGLU input has 2K BF16 columns.
+        if !(256..=16_384).contains(&width) || !width.is_multiple_of(256) {
+            return None;
+        }
+        match self {
+            Self::CodebookW4 | Self::RotatedI8 | Self::BiasedRotatedI8 => Some(13),
+            Self::GeluTanhBiasedRotatedI8 => Some(14),
+            Self::SwiGluCodebookW4 => Some(15),
+            _ => None,
+        }
     }
 
     fn codebook(self) -> bool {
@@ -806,5 +815,30 @@ fn geometry(
 fn invalid(reason: impl Into<String>) -> VNextError {
     VNextError::InvalidExecutionPlan {
         reason: format!("CUDA ConvRot: {}", reason.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Storage;
+
+    #[test]
+    fn w4_row_fusion_selects_the_matching_input_transform_and_width() {
+        for width in [256, 5_376, 6_144, 6_400, 7_168, 14_336, 16_384] {
+            assert_eq!(
+                Storage::CodebookW4.fused_activation_function(width),
+                Some(13)
+            );
+            assert_eq!(
+                Storage::SwiGluCodebookW4.fused_activation_function(width),
+                Some(15)
+            );
+            assert!(!Storage::SwiGluRotatedI8.fused_activation(width));
+            assert!(!Storage::F32CodebookW4.fused_activation(width));
+        }
+        for width in [0, 255, 257, 16_383, 16_385, 16_384 + 256] {
+            assert!(!Storage::CodebookW4.fused_activation(width));
+            assert!(!Storage::SwiGluCodebookW4.fused_activation(width));
+        }
     }
 }

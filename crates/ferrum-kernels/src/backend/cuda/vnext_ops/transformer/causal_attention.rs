@@ -418,8 +418,8 @@ impl CudaCausalPagedAttentionProvider {
             CausalPrecision::F16,
             ProjectionWeightSupport::DenseF16,
         )?;
-        // The first explicit-table implementation uses sequence-local prepare
-        // calls. Its table pointers cannot be rebound by token-only replay.
+        // Keep the per-row prepare calls. Only packed one-token table slices
+        // at lane-stable addresses are eligible for graph capture.
         provider.packed_decode_prepare_gate = false;
         provider.descriptor = provider
             .descriptor
@@ -1414,7 +1414,17 @@ impl OperationProvider<CudaDeviceRuntime> for CudaCausalPagedAttentionProvider {
         &self,
         request: ReusableExecutionTopologyRequest<'_>,
     ) -> Result<ReusableExecutionTopology, VNextError> {
-        if self.semantics.uses_sequence_local_attention()
+        if self.semantics == CausalAttentionSemantics::ExplicitRope {
+            if self.precision != CausalPrecision::F16
+                || self.attention_policy != AttentionExecutionPolicy::Portable
+                || !explicit_decode::can_capture(
+                    request.work_shape().participant_token_ranges(),
+                    |role, port| request.binding_uses_packed_batch_coordinates(role, port),
+                )?
+            {
+                return Ok(ReusableExecutionTopology::EagerBoundary);
+            }
+        } else if self.semantics.uses_sequence_local_attention()
             && self.semantics != CausalAttentionSemantics::QsaWithinBudgetMrope
         {
             return Ok(ReusableExecutionTopology::EagerBoundary);
@@ -2039,6 +2049,23 @@ fn reusable_attention_topology(
     let ranges = request.work_shape().participant_token_ranges();
     if ranges.is_empty() {
         return Err("CUDA causal topology has no participant token ranges".to_owned());
+    }
+
+    // Every row has one token. Only the portable fallback uses a fixed
+    // launch shape with the current frontier supplied entirely by the slot.
+    if semantics == CausalAttentionSemantics::ExplicitRope {
+        for range in ranges {
+            if !CausalAttentionKernelPath::select(
+                attention_policy,
+                shape,
+                range.immediate_tokens(),
+                range.source_token_range().end,
+            )?
+            .is_fallback()
+            {
+                return Ok(ReusableExecutionTopology::EagerBoundary);
+            }
+        }
     }
 
     if semantics == CausalAttentionSemantics::QsaWithinBudgetMrope {
@@ -4275,10 +4302,23 @@ fn encode_attention(
         }
         _ => packed.and_then(|p| p.shared_rotary),
     };
+    // The first capture must prove the same packed address contract as
+    // topology selection. PreparedExplicitDecode also proves independent
+    // Sequence KV owners and canonical per-row binding slots.
+    let explicit_replay = explicit_decode.is_some()
+        && has_compiled_program_slot
+        && attention_policy == AttentionExecutionPolicy::Portable
+        && explicit_decode::can_capture(token_ranges, |role, port| {
+            super::token_binding_is_packed(&invocation, role, port)
+        })?
+        && launches.iter().all(|launch| {
+            launch.path.is_fallback() && matches!(launch.rotary, Some(RotarySource::Tables(_)))
+        });
     let replay_key = (!shape.int8_kv || has_compiled_program_slot)
         .then_some(())
         .filter(|_| {
             !semantics.uses_sequence_local_attention()
+                || explicit_replay
                 || (semantics == CausalAttentionSemantics::QsaWithinBudgetMrope
                     && independent_sequence_kv
                     && matches!(replay_rotary, Some(RotarySource::ThreeAxis { .. }))
@@ -4380,6 +4420,12 @@ fn encode_attention(
             }
             for launch in &launches {
                 let replay_envelope = launch.replay_topology.envelope();
+                if let Some(RotarySource::Tables([cos, sin])) = launch.rotary {
+                    replay_key = replay_key
+                        .bytes(b"explicit_packed_decode_f16")
+                        .u64(cos as u64)
+                        .u64(sin as u64);
+                }
                 replay_key = replay_key
                     .u64(launch.input_region as u64)
                     .u64(launch.output_region as u64)
@@ -6251,7 +6297,11 @@ fn launch_attention_scan(
     // has no cross-request dispatch overhead to amortize. Keep that latency
     // path unchanged; group Q heads only when multiple packed participants can
     // fill the wider KV-head grid and reuse each loaded K/V tile.
-    if packed.is_some() && !shape.int8_kv {
+    // Packed explicit RoPE must match independent decoding. At 256 live
+    // keys the per-head kernel changes to a parallel softmax reduction,
+    // while the grouped kernel continues to accumulate keys in series.
+    if packed.is_some() && !shape.int8_kv && !matches!(launch.rotary, Some(RotarySource::Tables(_)))
+    {
         if let Some(block_threads) = grouped_fallback_block_threads(shape) {
             return launch_grouped_fallback_attention(
                 stream,

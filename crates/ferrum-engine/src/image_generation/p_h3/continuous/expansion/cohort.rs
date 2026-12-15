@@ -5,11 +5,13 @@ use crate::image_generation::p_h3::expansion::cohort::{
     ExpansionCohortProgress, ExpansionParticipantResult, PreparedExpansionCohort,
 };
 use crate::image_generation::p_h3::expansion::product::ProductExpansionCohort;
+use crate::image_generation::p_h3::PH3ImagePromptExpansionScheduling;
 use crate::image_generation::service::{
     ImageDenoisingBatch, ImageInitializationCohortCompletion, ImageInitializationCohortGenerator,
     ImageInitializationCohortMember, ImageInitializationCohortOutcome,
     ImageInitializationCohortProgress, ImageInitializationCohortRequest,
 };
+use crate::image_generation::ImageStage;
 use std::time::Instant;
 use uuid::Uuid;
 mod admission;
@@ -51,6 +53,21 @@ fn cohort_preparation<R: DeviceRuntime>(
     })
 }
 
+// Use the first member's compiled peak as a lower bound. A cold refusal,
+// reclaimable idle weights or an uncertain physical observation must not
+// trigger deferral. Aggregate admission still checks the final cohort.
+fn requires_denoiser_release(
+    capacity: u64,
+    opaque_allowance: u64,
+    startup_peak: u64,
+    pinned_denoiser: Option<u64>,
+) -> bool {
+    capacity
+        .checked_sub(opaque_allowance)
+        .and_then(|available| available.checked_sub(startup_peak))
+        .is_some_and(|remaining| pinned_denoiser.is_some_and(|bytes| bytes > remaining))
+}
+
 impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R> {
     fn maximum_initialization_cohort_members(
         &mut self,
@@ -61,6 +78,24 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
         } else {
             0
         })
+    }
+    fn defer_cohort_for_denoising(&mut self, prepared: &mut ImageBatchPreparation) -> bool {
+        let Ok(Some(first)) = cohort_preparation::<R>(prepared) else {
+            return false;
+        };
+        first.assets.scheduling == PH3ImagePromptExpansionScheduling::DrainBeforeSwap
+            && Arc::ptr_eq(
+                &first.pipeline,
+                &self.execution.service_preparation_identity,
+            )
+            && requires_denoiser_release(
+                self.execution.config.device_capacity_bytes,
+                self.execution.device_opaque_allowance_bytes,
+                first.requirements.startup_device_bytes,
+                self.execution
+                    .resident_stages
+                    .pinned_static_bytes(ImageStage::Denoiser),
+            )
     }
     fn initialization_cohort_compatible(
         &mut self,

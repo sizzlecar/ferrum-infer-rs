@@ -5,6 +5,7 @@ use super::{
     editing::ReferenceState,
     request::{BatchGeometry, RequestGeometry},
     stages::{CompiledDecoder, CompiledSteady},
+    vision::reuse::CohortMainVisionReuse,
     PH3ImagePipeline,
 };
 use crate::image_generation::{
@@ -18,7 +19,7 @@ use ferrum_models::p_h3_image::{
     PH3ImageRefinedTextCache, PH3ImageVelocityPrecision,
 };
 use ferrum_runtime::*;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 mod budget;
 mod continuation;
 mod expansion;
@@ -49,6 +50,7 @@ struct ContinuousRequestParts<R: DeviceRuntime> {
     pub reference: Vec<ReferenceState>,
     pub persistent: HostMemoryScope,
     pub minimum_work: HostMemoryScope,
+    pub main_vision_reuse: Weak<CohortMainVisionReuse>,
     pub weights: ImageWeightOwnerPin<R>,
     pub decoder: CompiledDecoder<R>,
     pub backing: Vec<HostBackingPreparation>,
@@ -76,6 +78,9 @@ pub(in crate::image_generation) struct ContinuousRequest<R: DeviceRuntime> {
     sampling: Option<PH3ImageManagedSampling>,
     persistent: HostMemoryScope,
     minimum_work: Option<HostMemoryScope>,
+    // A lane can surrender optional credit while a later edit still owns it.
+    // The lane itself never extends the lifetime of the cohort's readbacks.
+    main_vision_reuse: Weak<CohortMainVisionReuse>,
     weights: Option<ImageWeightOwnerPin<R>>,
     decoder: CompiledDecoder<R>,
     backing: Vec<HostBackingPreparation>,
@@ -159,6 +164,7 @@ impl<R: DeviceRuntime> ContinuousRequest<R> {
             sampling: Some(sampling),
             persistent: parts.persistent,
             minimum_work: Some(parts.minimum_work),
+            main_vision_reuse: parts.main_vision_reuse,
             weights: Some(parts.weights),
             decoder: parts.decoder,
             backing: parts.backing,
@@ -556,7 +562,12 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         }
         .context("H3 continuation lost its minimum forward work authority")
         .map_err(process)?;
-        let scope = match self.execution.host.exchange_scope(old, &budget.claims()) {
+        let scope = match budget::exchange_phase_work(
+            &self.execution.host,
+            old,
+            budget,
+            requests.iter().map(|request| &request.main_vision_reuse),
+        ) {
             Ok(scope) => scope,
             Err(failure) => {
                 let (source, old) = failure.into_parts();

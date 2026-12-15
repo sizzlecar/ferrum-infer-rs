@@ -9,6 +9,33 @@ use ferrum_execution::{
     token_execution::*,
 };
 
+#[derive(Debug, Clone, Copy)]
+struct ReplayCounts {
+    waves: u64,
+    bindings: u64,
+}
+
+impl ReplayCounts {
+    fn from_metrics(metrics: &serde_json::Value) -> Self {
+        let counters = &metrics["counters"]["reusable_execution"];
+        Self {
+            waves: counters["direct_waves"].as_u64().unwrap(),
+            bindings: counters["direct_binding_nodes"].as_u64().unwrap(),
+        }
+    }
+
+    fn assert_attention_hit_since(self, start: Self) {
+        // Only the fixture's GDN and explicit attention bind mutable state.
+        // GDN alone can contribute at most one binding per direct wave.
+        let waves = self.waves.checked_sub(start.waves).unwrap();
+        let bindings = self.bindings.checked_sub(start.bindings).unwrap();
+        assert!(
+            waves > 0 && bindings > waves,
+            "missing explicit attention replay between {start:?} and {self:?}"
+        );
+    }
+}
+
 pub(super) async fn run<R: DeviceRuntime>(
     fixture: &VisualFixture,
     composition: &RuntimeComposition<R>,
@@ -22,7 +49,7 @@ pub(super) async fn run<R: DeviceRuntime>(
             .iter()
             .map(|&case| {
                 let mut request = fixture.prepare_with_limit(case, device.clone(), 12);
-                // One actual full prefill, then current one-token decode inputs.
+                // Prefill each prompt in full before the shared decode.
                 request.prefill_chunk_tokens = request.tokens.len();
                 request.engine.batching.max_num_batched_tokens = request.tokens.len();
                 request
@@ -73,19 +100,36 @@ pub(super) async fn run<R: DeviceRuntime>(
         repetition_penalty: None,
     };
     let mut tokens = vec![Vec::new(); cases.len()];
-    let decode_tokens = [0, 1, 2, 3, 0, 1, 2, 3, 0];
-    for step in 0..=decode_tokens.len() {
+    let mut interval = None;
+    // Only the last wave before cancellation can write a nonzero projected
+    // value. All subsequent inputs match the zero-value control exactly.
+    let decode_tokens = [0, 1, 2, WRITE_VALUE, 0, 1, 2, 3, 0];
+    // The tiny model's canonical token axis can be shorter than three
+    // complete prompts. Bound each prefill wave and keep every row live
+    // until the first joint decode.
+    let longest = prepared
+        .requests
+        .iter()
+        .map(|r| r.tokens.len())
+        .max()
+        .unwrap();
+    let prefill_width = prepared.engine.runtime.max_model_len.unwrap() / longest;
+    let prefill_waves = cases.len().div_ceil(prefill_width);
+    for wave in 0..prefill_waves + decode_tokens.len() {
+        let step = (wave + 1).saturating_sub(prefill_waves);
+        if step == 1 && prepared.engine.backend.enable_reusable_execution && cases.len() > 1 {
+            interval = Some(ReplayCounts::from_metrics(
+                &scope.cache_metrics_snapshot().unwrap(),
+            ));
+        }
         if step == 5 {
             if let Some(index) = cancel_after_four {
-                if prepared.engine.backend.enable_reusable_execution {
-                    assert!(
-                        scope.cache_metrics_snapshot().unwrap()["counters"]["reusable_execution"]
-                            ["direct_waves"]
-                            .as_u64()
-                            .unwrap()
-                            > 0,
-                        "the cancellation fixture must reach a real graph hit first"
-                    );
+                if let Some(start) = interval.take() {
+                    let before =
+                        ReplayCounts::from_metrics(&scope.cache_metrics_snapshot().unwrap());
+                    before.assert_attention_hit_since(start);
+                    // A lone survivor deliberately remains eager in this provider.
+                    interval = (cases.len() > 2).then_some(before);
                 }
                 let frontier = frontiers[index].take().unwrap();
                 assert!(matches!(
@@ -100,6 +144,7 @@ pub(super) async fn run<R: DeviceRuntime>(
         let live: Vec<_> = frontiers
             .iter()
             .enumerate()
+            .filter(|(i, _)| step != 0 || *i / prefill_width == wave)
             .filter_map(|(i, f)| f.as_ref().map(|f| (i, f)))
             .collect();
         let work: Vec<_> = live
@@ -109,17 +154,24 @@ pub(super) async fn run<R: DeviceRuntime>(
                 let work = if step == 0 {
                     TokenWork::Prefill(PrefillChunk::new(0, prompt, prompt).unwrap())
                 } else {
+                    let token = match decode_tokens[step - 1] {
+                        WRITE_VALUE if !cases[index].write_value => 3,
+                        token => token,
+                    };
                     TokenWork::Decode {
-                        token: TokenId::new(decode_tokens[step - 1]),
+                        token: TokenId::new(token),
                         position: prompt + step - 1,
                     }
                 };
                 ExecutionWork::new(frontier, work, &policy).unwrap()
             })
             .collect();
-        let ExecutionBatchOutcome::Completed(batch) = scope.execute_tokens(&work).await.unwrap()
-        else {
-            panic!("visual replay work must complete at its original frontier")
+        let outcome = scope.execute_tokens(&work).await.unwrap();
+        let ExecutionBatchOutcome::Completed(batch) = outcome else {
+            panic!(
+                "visual replay failed at step {step} with {} live rows: {outcome:?}",
+                live.len()
+            )
         };
         let completions = batch.into_completions();
         assert_eq!(completions.len(), live.len());
@@ -137,6 +189,9 @@ pub(super) async fn run<R: DeviceRuntime>(
         }
     }
     let metrics = scope.cache_metrics_snapshot().unwrap();
+    if let Some(start) = interval {
+        ReplayCounts::from_metrics(&metrics).assert_attention_hit_since(start);
+    }
     for frontier in frontiers.into_iter().flatten() {
         assert!(matches!(
             scope
@@ -152,6 +207,50 @@ pub(super) async fn run<R: DeviceRuntime>(
     assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
     (tokens, metrics)
+}
+
+pub(super) async fn probe_tables_and_history<R: DeviceRuntime>(
+    fixture: &VisualFixture,
+    composition: &RuntimeComposition<R>,
+    device: ferrum_types::Device,
+) -> Vec<Vec<u32>> {
+    let rows = [MIXED, OTHER, SHIFTED];
+    let (all, _) = run(fixture, composition, device.clone(), &rows, None).await;
+    let (survivors, _) = run(fixture, composition, device.clone(), &rows, Some(1)).await;
+    // The final row changes packed index as its middle peer leaves.
+    assert_eq!(survivors[0], all[0]);
+    assert_eq!(survivors[1], all[1][..5]);
+    assert_eq!(survivors[2], all[2]);
+    // Change only row 2's decode tables, at identical request and wave order.
+    let (same_phase, _) = run(
+        fixture,
+        composition,
+        device.clone(),
+        &[MIXED, OTHER, MIXED],
+        Some(1),
+    )
+    .await;
+    assert_eq!(same_phase[..2], survivors[..2]);
+    assert_eq!(same_phase[0], same_phase[2]);
+    assert_eq!(same_phase[2][0], survivors[2][0]);
+    assert_ne!(same_phase[2][1..5], survivors[2][1..5]);
+    assert_ne!(same_phase[2][5..], survivors[2][5..]);
+    let (control, _) = run(
+        fixture,
+        composition,
+        device,
+        &[ZERO_VALUE, OTHER, SHIFTED],
+        Some(1),
+    )
+    .await;
+    assert_eq!(control[0][..4], survivors[0][..4]);
+    assert_ne!(
+        control[0][5..],
+        survivors[0][5..],
+        "a previous decode KV must affect the survivor"
+    );
+    assert_eq!(control[1..], survivors[1..]);
+    all.into_iter().chain(control).chain(same_phase).collect()
 }
 
 #[test]
@@ -175,6 +274,7 @@ fn visual_decode_replay_preparation_keeps_original_inputs_and_precision() {
 async fn visual_multi_decode_retains_original_inputs_and_survivor_after_cancellation() {
     let fixture = VisualFixture::new();
     let (composition, runtime) = super::composition();
+    probe_tables_and_history(&fixture, &composition, ferrum_types::Device::CPU).await;
     let pair = run(
         &fixture,
         &composition,

@@ -7,7 +7,7 @@ use crate::image_generation::continuous_trace::{
 use crate::image_generation::p_h3::{
     expansion::MergedExpansionFixture, tests::fixture::CompleteFixture, PH3ImagePipelineOptions,
 };
-use crate::image_generation::ImageGenerationRequest;
+use crate::image_generation::{ImageGenerationRequest, ImagePipelineConfig};
 use ferrum_kernels::backend::reference::{
     reference_vnext_operation_registry, ReferenceDeviceRuntime, ReferenceVNextComposition,
 };
@@ -104,12 +104,18 @@ fn prompt_expansion_vision_rejections_finish_failed_and_return_the_same_scope() 
 
 #[test]
 fn two_actual_visual_producers_bind_both_picture_inputs_before_causal_installation() {
+    for dimensions in [(2, 3), (3, 2)] {
+        bind_both_inputs(dimensions);
+    }
+}
+
+fn bind_both_inputs((w, h): (u64, u64)) {
     let fixture = MergedExpansionFixture::new();
     let mut pipeline = pipeline();
     let host = pipeline.host_account().clone();
     let runtime = pipeline.runtime().clone();
     let images =
-        [(3, 2, [37, 91, 203, 255]), (2, 3, [217, 42, 13, 255])].map(|(width, height, pixel)| {
+        [(3, 2, [37, 91, 203, 255]), (w, h, [217, 42, 13, 255])].map(|(width, height, pixel)| {
             let mut png = Vec::new();
             write_rgba8_png(
                 &mut png,
@@ -138,11 +144,14 @@ fn two_actual_visual_producers_bind_both_picture_inputs_before_causal_installati
     let visual = PreparedVisual::prepare(
         &fixture.expansion,
         &pipeline.expansion_composition(),
-        &host,
-        &pipeline.execution.config,
+        &mut pipeline,
         &request,
     )
     .unwrap();
+    assert_eq!(
+        Arc::ptr_eq(&visual.producer, &visual.additional[0].producer),
+        (w, h) == (3, 2)
+    );
     let mut engine = ferrum_types::EngineConfig::default();
     engine.backend.device = ferrum_types::Device::CPU;
     let mut prepared = fixture
@@ -186,6 +195,101 @@ fn two_actual_visual_producers_bind_both_picture_inputs_before_causal_installati
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }
 
+fn single_image(host: &HostMemoryAccount, pixel: [u8; 4]) -> ImageEditRequest {
+    let mut png = Vec::new();
+    write_rgba8_png(
+        &mut png,
+        PngDimensions::new(3, 2).unwrap(),
+        PngLimits::default(),
+        |writer| writer.write_all(&pixel.repeat(6)),
+    )
+    .unwrap();
+    let mut input = host
+        .allocate_zeroed(HostMemoryClass::InputPreprocess, png.len())
+        .unwrap();
+    input.as_mut().copy_from_slice(&png);
+    ImageEditRequest {
+        references: Vec::new(),
+        generation: ImageGenerationRequest {
+            prompt: "cat".into(),
+            width: 32,
+            height: 32,
+            seed: 42,
+            n: 1,
+        },
+        image: input.freeze(),
+    }
+}
+
+#[test]
+fn active_visual_plan_shares_only_compilation_and_expires_with_its_last_request() {
+    let fixture = MergedExpansionFixture::new();
+    let mut pipeline = pipeline();
+    let host = pipeline.host_account().clone();
+    let composition = pipeline.expansion_composition();
+    let prepare = |pipeline: &mut PH3ImagePipeline<_>, request: &ImageEditRequest| {
+        PreparedVisual::prepare(&fixture.expansion, &composition, pipeline, request).unwrap()
+    };
+    let left = single_image(&host, [37, 91, 203, 255]);
+    let right = single_image(&host, [217, 42, 13, 255]);
+    let a = prepare(&mut pipeline, &left);
+    let b = prepare(&mut pipeline, &right);
+    assert!(Arc::ptr_eq(&a.producer, &b.producer));
+    assert!(!a.same_image(&b));
+    assert_eq!(
+        a.requirements(&host).unwrap().startup_device_bytes,
+        b.requirements(&host).unwrap().startup_device_bytes
+    );
+    let previous = Arc::downgrade(&a.producer);
+    drop(a);
+    assert!(previous.upgrade().is_some());
+    drop(b);
+    assert!(previous.upgrade().is_none());
+    let fresh = prepare(&mut pipeline, &left);
+    assert!(!previous.ptr_eq(&Arc::downgrade(&fresh.producer)));
+    assert_eq!(pipeline.runtime().snapshot().submissions, 0);
+    drop((fresh, left, right));
+    pipeline.shutdown().unwrap();
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
+fn active_visual_plan_respects_source_domain_capacity_policy_and_input_owner() {
+    let fixture = MergedExpansionFixture::new();
+    let mut other = pipeline();
+    let mut pipeline = pipeline();
+    let host = pipeline.host_account().clone();
+    let request = single_image(&host, [37, 91, 203, 255]);
+    let composition = pipeline.expansion_composition();
+    let prepare = |pipeline: &mut PH3ImagePipeline<_>, request: &ImageEditRequest| {
+        PreparedVisual::prepare(&fixture.expansion, &composition, pipeline, request)
+    };
+    let first = prepare(&mut pipeline, &request).unwrap();
+    let foreign = single_image(other.host_account(), [37, 91, 203, 255]);
+    assert!(prepare(&mut pipeline, &foreign).is_err());
+    let config = pipeline.execution.config.clone();
+    pipeline.execution.config.device_capacity_bytes = 0;
+    assert!(prepare(&mut pipeline, &request).is_err());
+    pipeline.execution.config = config.clone();
+    pipeline.execution.config.plan_cache = ImagePlanCachePolicy::Disabled;
+    let disabled = prepare(&mut pipeline, &request).unwrap();
+    assert!(!Arc::ptr_eq(&first.producer, &disabled.producer));
+    pipeline.execution.config = config;
+    let other_assets = MergedExpansionFixture::new();
+    let from_other = PreparedVisual::prepare(
+        &other_assets.expansion,
+        &composition,
+        &mut pipeline,
+        &request,
+    )
+    .unwrap();
+    assert!(!Arc::ptr_eq(&first.producer, &from_other.producer));
+    drop((disabled, from_other, first, request, foreign));
+    other.shutdown().unwrap();
+    pipeline.shutdown().unwrap();
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
 fn exercise(
     tracing: bool,
     correlated: bool,
@@ -207,34 +311,11 @@ fn exercise(
             )
             .unwrap()
     });
-    let mut png = Vec::new();
-    write_rgba8_png(
-        &mut png,
-        PngDimensions::new(3, 2).unwrap(),
-        PngLimits::default(),
-        |writer| writer.write_all(&[37, 91, 203, 255].repeat(6)),
-    )
-    .unwrap();
-    let mut input = host
-        .allocate_zeroed(HostMemoryClass::InputPreprocess, png.len())
-        .unwrap();
-    input.as_mut().copy_from_slice(&png);
-    let request = ImageEditRequest {
-        references: Vec::new(),
-        generation: ImageGenerationRequest {
-            prompt: "cat".into(),
-            width: 32,
-            height: 32,
-            seed: 42,
-            n: 1,
-        },
-        image: input.freeze(),
-    };
+    let request = single_image(&host, [37, 91, 203, 255]);
     let mut visual = PreparedVisual::prepare(
         &fixture.expansion,
         &pipeline.expansion_composition(),
-        &host,
-        &pipeline.execution.config,
+        &mut pipeline,
         &request,
     )
     .unwrap();
