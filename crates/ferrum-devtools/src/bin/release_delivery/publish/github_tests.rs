@@ -282,25 +282,35 @@ async fn existing_asset_conflict_and_query_error_do_not_upload() {
 
 #[tokio::test]
 async fn missing_tag_is_created_only_for_an_existing_accepted_commit_and_then_verified() {
+    create_tag_with_readback(false, "a").await.unwrap();
+    create_tag_with_readback(true, "a").await.unwrap();
+    let conflict = create_tag_with_readback(true, "b").await.unwrap_err();
+    assert!(conflict.contains("different candidate"));
+}
+
+async fn create_tag_with_readback(
+    mut delayed: bool,
+    sha_digit: &'static str,
+) -> Result<(), String> {
     let created = Arc::new(Mutex::new(false));
     let view = created.clone();
     let server = Server::new(move |request| {
         let mut created = view.lock().unwrap();
         if request.method == "GET" && request.path.ends_with("/git/ref/tags/v2.3.4") {
-            return if *created {
-                Response::json(
-                    200,
-                    json!({"object":{"type":"commit","sha":"a".repeat(40)}}),
-                )
-            } else {
-                Response::text(404, "missing")
-            };
+            if !*created || std::mem::take(&mut delayed) {
+                return Response::text(404, "missing");
+            }
+            return Response::json(
+                200,
+                json!({"object":{"type":"commit","sha":sha_digit.repeat(40)}}),
+            );
         }
         if request.method == "GET" && request.path.contains("/git/commits/") {
             return Response::json(200, json!({"sha":"a".repeat(40)}));
         }
         assert_eq!(request.method, "POST");
         assert_eq!(request.path, "/repos/test/repo/git/refs");
+        assert!(!*created, "a delayed read must not repeat creation");
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body["sha"], "a".repeat(40));
         assert_eq!(body["ref"], "refs/tags/v2.3.4");
@@ -308,10 +318,30 @@ async fn missing_tag_is_created_only_for_an_existing_accepted_commit_and_then_ve
         Response::json(201, json!({"ok":true}))
     });
     let directory = tempfile::tempdir().unwrap();
-    ensure_tag(&api(&server), "test/repo", &accepted(directory.path()))
-        .await
-        .unwrap();
+    let result = ensure_tag(&api(&server), "test/repo", &accepted(directory.path())).await;
     assert!(*created.lock().unwrap());
+    result
+}
+
+#[tokio::test]
+async fn created_tag_readback_bounds_missing_refs_and_propagates_other_errors() {
+    for (status, reason) in [(404, "not readable"), (503, "503"), (200, "invalid JSON")] {
+        let mut seen = false;
+        let server = Server::new(move |request| {
+            assert_eq!(request.method, "GET");
+            assert!(!seen || status == 404, "only a missing ref may be retried");
+            seen = true;
+            Response::text(status, "unavailable")
+        });
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_created_tag(&api(&server), "/git/ref/tags/v2.3.4", Duration::ZERO),
+        )
+        .await
+        .expect("persistent absence must stop the publisher")
+        .unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
 }
 
 #[test]

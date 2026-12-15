@@ -5,6 +5,7 @@ use super::{
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 #[path = "github/upload.rs"]
 mod upload;
@@ -132,12 +133,27 @@ async fn ensure_tag(api: &GitHub, repo: &str, accepted: &AcceptedRelease) -> Res
                 &json!({"ref": format!("refs/tags/{tag}"), "sha": accepted.candidate_sha}),
             )
             .await?;
-            api.get(&path)
-                .await?
-                .ok_or("created Git tag is not readable")?
+            read_created_tag(api, &path, Duration::from_millis(500)).await?
         }
     };
     verify_tag_reference(api, repo, accepted, reference).await
+}
+
+async fn read_created_tag(
+    api: &GitHub,
+    path: &str,
+    retry_delay: Duration,
+) -> Result<Value, String> {
+    // A successful create can precede visibility through the ref endpoint.
+    // Only a 404 warrants another read. Never repeat the write.
+    let mut backoff = [1, 2, 4, 8].into_iter();
+    loop {
+        if let Some(reference) = api.get(path).await? {
+            return Ok(reference);
+        }
+        let factor = backoff.next().ok_or("created Git tag is not readable")?;
+        tokio::time::sleep(retry_delay * factor).await;
+    }
 }
 
 async fn verify_tag_reference(
