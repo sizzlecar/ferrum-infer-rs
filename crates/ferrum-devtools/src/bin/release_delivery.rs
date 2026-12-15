@@ -91,6 +91,15 @@ enum Action {
     FetchVerified(fetch_verified::FetchArgs),
     /// Retrieve a candidate's original Actions ZIP on a recovery host.
     FetchArtifact(fetch_verified::artifact::ArtifactArgs),
+    /// Select the previous published version that supplies the Windows launcher.
+    LauncherBaseline {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        source_tag: String,
+    },
     /// Package or inspect a Windows CPU/CUDA portable ZIP; no publication gate.
     Portable(portable::PortableArgs),
     Inspect(installation::InspectArgs),
@@ -121,6 +130,17 @@ async fn run(action: Action) -> Result<(), String> {
     match action {
         Action::FetchVerified(args) => fetch_verified::execute(args).await,
         Action::FetchArtifact(args) => fetch_verified::artifact::execute(args).await,
+        Action::LauncherBaseline {
+            repo,
+            version,
+            source_tag,
+        } => {
+            println!(
+                "{}",
+                gate::launcher_baseline(&repo, &version, &source_tag).await?
+            );
+            Ok(())
+        }
         Action::Portable(args) => portable::execute(args).await,
         Action::Installed(args) => public_install::verify(args).await,
         Action::Entry(args) => public_entry::verify(args).await,

@@ -294,13 +294,18 @@ jobs:
           jq -r '"Required profiles: " + (.plan.release_metal.mandatory_local_profile_ids | join(", ")) + ".", "Not run: " + (.plan.release_metal.extended_profile_ids | join(", ")) + ".", .plan.release_metal.reason' "$RUNNER_TEMP/release-plan.json" >> "$RUNNER_TEMP/release-notes.md"
           printf 'Local dense-model results do not certify the untested MoE, larger-model or mixed-precision profiles.\n' >> "$RUNNER_TEMP/release-notes.md"
           printf 'active=true\nversion=%s\nrc_tag=%s\nbaseline_tag=%s\ncloud_cuda=%s\n' "$version" "$rc_tag" "$base" "$cloud_cuda" >> "$GITHUB_OUTPUT"
-      - name: Reuse the immutable stable launcher from the formal baseline
+      - name: Reuse the immutable stable launcher from the previous published release
         if: steps.plan.outputs.active == 'true'
         id: launcher
         env:
           GH_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
-          BASELINE_TAG: ${{ steps.plan.outputs.baseline_tag }}
+          SOURCE_TAG: ${{ steps.plan.outputs.baseline_tag }}
+          VERSION: ${{ steps.plan.outputs.version }}
         run: |
+          # A tagged source baseline may have no public Windows assets.
+          BASELINE_TAG=$(GITHUB_TOKEN="$GH_TOKEN" cargo run --locked -p ferrum-devtools --bin release_delivery -- \
+            launcher-baseline --repo "$GITHUB_REPOSITORY" --version "$VERSION" --source-tag "$SOURCE_TAG")
+          git merge-base --is-ancestor "refs/tags/$BASELINE_TAG^{commit}" "$GITHUB_SHA"
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$BASELINE_TAG" > "$RUNNER_TEMP/baseline-release.json"
           jq -e --arg tag "$BASELINE_TAG" '.tag_name == $tag and .draft == false and .prerelease == false' "$RUNNER_TEMP/baseline-release.json"
           release_id=$(jq -er '.id' "$RUNNER_TEMP/baseline-release.json")
