@@ -88,6 +88,20 @@ pub(super) fn submission_requires_blas<'a>(
 }
 
 impl CudaDeviceRuntime {
+    /// Warm one compute lane before preparing the tensor pool. Creating
+    /// cuBLAS later would trim idle backing. Check out and retire a normal
+    /// lane so the original quota, reset and quarantine rules still apply.
+    pub fn prepare_reusable_tensor_lane(&self) -> Result<(), CudaDeviceRuntimeError> {
+        if self.idle_native_lanes.is_none() {
+            return Err(CudaDeviceRuntimeError::contract(
+                "CUDA compute lane preparation requires native lane reuse",
+            ));
+        }
+        let mut stream = self.create_stream()?;
+        self.ensure_submission_blas(&mut stream, true)?;
+        stream.retire_prepared_lane()
+    }
+
     pub(super) fn ensure_submission_blas(
         &self,
         stream: &mut CudaDeviceStream,

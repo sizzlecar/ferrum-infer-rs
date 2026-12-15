@@ -34,7 +34,10 @@ pub(super) enum PreparedBackend {
         Option<super::host_cache::AutoHostCacheReceipt>,
     ),
     #[cfg(feature = "cuda")]
-    PH3Cuda(ferrum_engine::image_generation::p_h3::cuda::PH3ImageCudaConfig),
+    PH3Cuda(
+        ferrum_engine::image_generation::p_h3::cuda::PH3ImageCudaConfig,
+        Option<std::num::NonZeroU64>,
+    ),
     #[cfg(all(feature = "metal", target_os = "macos"))]
     Metal(ferrum_engine::image_generation::metal::QwenImage21MetalConfig),
 }
@@ -77,7 +80,10 @@ impl PreparedBackend {
             }
             resolved.options.initial_noise = config.initial_noise;
             resolved.validate()?;
-            Ok(Self::PH3Cuda(resolved))
+            Ok(Self::PH3Cuda(
+                resolved,
+                backend.initial_allocation_cache_bytes,
+            ))
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -165,7 +171,7 @@ impl PreparedBackend {
             #[cfg(feature = "cuda")]
             Self::Cuda(config, _) => &config.pipeline,
             #[cfg(feature = "cuda")]
-            Self::PH3Cuda(config) => &config.pipeline,
+            Self::PH3Cuda(config, _) => &config.pipeline,
             #[cfg(all(feature = "metal", target_os = "macos"))]
             Self::Metal(config) => &config.pipeline,
         }
@@ -183,7 +189,7 @@ impl PreparedBackend {
             #[cfg(feature = "cuda")]
             Self::Cuda(config, _) => config.host,
             #[cfg(feature = "cuda")]
-            Self::PH3Cuda(config) => config.host,
+            Self::PH3Cuda(config, _) => config.host,
             #[cfg(all(feature = "metal", target_os = "macos"))]
             Self::Metal(config) => config.host,
         };
@@ -204,14 +210,15 @@ impl PreparedBackend {
                 Ok((PreparedPipeline::Cuda(Box::new(pipeline)), receipt))
             }
             #[cfg(feature = "cuda")]
-            (Self::PH3Cuda(config), PreparedAssets::PH3Image(assets)) => {
+            (Self::PH3Cuda(config, initial_cache), PreparedAssets::PH3Image(assets)) => {
                 let automatic = matches!(
                     config.memory,
                     ferrum_engine::image_generation::cuda::ImageCudaMemoryPolicy::AutoAvailable { .. }
                 );
                 let batch = config.pipeline.maximum_batch_size;
                 let host = config.host;
-                let (pipeline, receipt) = config.create_pipeline_with_receipt(assets)?;
+                let (pipeline, receipt) =
+                    config.create_pipeline_with_initial_cache(assets, initial_cache)?;
                 if automatic {
                     eprintln!(
                         "P-H3 Comfy W4A8 text encoder/DiT, INT8 VAE, BF16→F16 prompt expansion; CUDA budget {} bytes, host {} bytes, batch limit {} (admission depends on request shape)",

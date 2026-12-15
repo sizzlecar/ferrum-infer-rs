@@ -92,9 +92,22 @@ fn only_private_native_pair(stream: &Arc<CudaStream>, blas: &CudaBlasOwner) -> b
 }
 
 impl CudaDeviceStream {
-    pub(super) fn return_retired_native_lane(&mut self) {
+    /// Startup must observe a failed reset or return before admitting work.
+    /// Consume the stream and disable a second return attempt from Drop.
+    pub(super) fn retire_prepared_lane(mut self) -> Result<(), CudaDeviceRuntimeError> {
+        let returned = self.return_retired_native_lane();
+        self.idle_native_lanes = std::sync::Weak::new();
+        if !returned {
+            return Err(CudaDeviceRuntimeError::contract(
+                "CUDA startup could not retire the initialized compute lane",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn return_retired_native_lane(&mut self) -> bool {
         let Some(cache) = self.idle_native_lanes.upgrade() else {
-            return;
+            return false;
         };
         let reason = if !exclusively_owned(&mut self.state) || !self.state.is_quiescent() {
             Some("state_not_exclusive_or_quiescent")
@@ -111,7 +124,7 @@ impl CudaDeviceStream {
         };
         if let Some(reason) = reason {
             self.log_native_return(false, reason);
-            return;
+            return false;
         }
 
         // Destruction must finish before testing exclusivity. A graph whose
@@ -139,7 +152,7 @@ impl CudaDeviceStream {
             )
         {
             self.log_native_return(false, "external_native_owner_or_uncertain_graph");
-            return;
+            return false;
         }
         let blas = self.blas.as_ref().expect("eligibility checked BLAS");
         let lane = self.tensor_lane.as_ref().expect("eligibility checked lane");
@@ -148,7 +161,7 @@ impl CudaDeviceStream {
             Ok(Err(error)) => {
                 self.retain_uncertain_native_lane();
                 tracing::warn!(stream_id = self.id, runtime_instance = self.runtime_instance, error = %error, "CUDA retired native lane reset failed; original owners retained");
-                return;
+                return false;
             }
             Err(payload) => {
                 self.retain_uncertain_native_lane();
@@ -171,6 +184,7 @@ impl CudaDeviceStream {
                 "idle_limit_or_poison"
             },
         );
+        returned
     }
 
     fn log_native_return(&self, returned: bool, reason: &'static str) {

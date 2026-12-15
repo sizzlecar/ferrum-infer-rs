@@ -15,7 +15,7 @@ use ferrum_kernels::backend::cuda::{
     vnext_ops::*,
     vnext_runtime::{
         CudaDeviceCommand, CudaDeviceRuntime, CudaNativeAllocationReuse, CudaNativeLaneReuse,
-        CudaTensorRuntimeConfig, CudaTensorRuntimeOptions,
+        CudaTensorCachePreparation, CudaTensorRuntimeConfig, CudaTensorRuntimeOptions,
     },
     CudaCudnnConfig, CudaDenseF16CausalProfile, CudaTensorAndCausalRuntimeAutoConfig,
     CudaTensorAndCausalRuntimeConfig, CudaTensorMemoryObservation, CudaTensorRuntimeAutoConfig,
@@ -103,6 +103,8 @@ pub struct PH3ImageCudaCompositionReceipt {
     pub native_lane_reuse_maximum_idle_lanes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_allocation_reuse: Option<PH3ImageNativeAllocationReuseReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_allocation_cache: Option<PH3ImageInitialCacheReceipt>,
     pub pinned_weight_upload: Option<super::PH3ImagePinnedWeightUpload>,
     pub device_capacity_bytes: u64,
     pub observed_memory: Option<CudaTensorMemoryObservation>,
@@ -130,6 +132,13 @@ pub struct PH3ImageCudaCompositionReceipt {
     pub initial_noise_policy: &'static str,
     pub vae_decoder_tile_batch: ferrum_models::p_h3_image_vae::PH3ImageVaeTileBatch,
 }
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct PH3ImageInitialCacheReceipt {
+    pub requested_bytes: u64,
+    pub outcome: &'static str,
+    pub elapsed_seconds: f64,
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct PH3ImageNativeAllocationReuseReceipt {
     pub maximum_idle_bytes: u64,
@@ -273,12 +282,29 @@ impl PH3ImageCudaConfig {
             .map(|(pipeline, _)| pipeline)
     }
     pub fn create_pipeline_with_receipt(
-        mut self,
-        mut assets: PH3ImageAssets,
+        self,
+        assets: PH3ImageAssets,
     ) -> Result<(
         PH3ImagePipeline<CudaDeviceRuntime>,
         PH3ImageCudaCompositionReceipt,
     )> {
+        self.create_pipeline_with_initial_cache(assets, None)
+    }
+
+    /// Optional startup preparation uses the existing stream and memory
+    /// allowances. Every request still obtains fresh allocation permits.
+    pub fn create_pipeline_with_initial_cache(
+        mut self,
+        mut assets: PH3ImageAssets,
+        initial_cache: Option<NonZeroU64>,
+    ) -> Result<(
+        PH3ImagePipeline<CudaDeviceRuntime>,
+        PH3ImageCudaCompositionReceipt,
+    )> {
+        ensure!(
+            initial_cache.is_none() || self.native_lane_reuse_maximum_idle_lanes().is_some(),
+            "P-H3 startup CUDA cache preparation requires native lane reuse"
+        );
         let visual_expansion = assets.has_prompt_expansion_visual();
         let bf16_expansion = self
             .prompt_expansion_causal
@@ -583,7 +609,7 @@ impl PH3ImageCudaConfig {
             &[],
         )
         .map_err(anyhow::Error::msg)?;
-        let receipt = PH3ImageCudaCompositionReceipt {
+        let mut receipt = PH3ImageCudaCompositionReceipt {
             affine_f32_numerical_profile: CUDA_AFFINE_LINEAR_F32_ROW_BIAS_NUMERICAL_PROFILE_ID,
             patch_projection_f32_numerical_profile:
                 CUDA_PATCH_PROJECTION_F32_ROW_BIAS_NUMERICAL_PROFILE_ID,
@@ -595,6 +621,7 @@ impl PH3ImageCudaConfig {
             stream_plan,
             native_lane_reuse_maximum_idle_lanes: self.native_lane_reuse_maximum_idle_lanes(),
             native_allocation_reuse: self.native_allocation_reuse_receipt(),
+            initial_allocation_cache: None,
             pinned_weight_upload: self.pinned_weight_upload,
             device_capacity_bytes: capacity.get(),
             observed_memory,
@@ -656,6 +683,18 @@ impl PH3ImageCudaConfig {
         } else {
             HostMemoryAccount::new(self.host)
         };
+        // The serial actor checks out the first lane for its lifetime. Make
+        // sure it already owns BLAS when the allocation pool is warmed.
+        // An automatically chosen ceiling can be below the configured limit.
+        // Leave room even for native streams that have not been opened yet.
+        let warm_lanes =
+            initial_cache.is_some_and(|bytes| initial_cache_fits(bytes, capacity.get(), opaque));
+        let mut elapsed = std::time::Duration::ZERO;
+        if warm_lanes {
+            let started = std::time::Instant::now();
+            runtime.prepare_reusable_tensor_lane()?;
+            elapsed = started.elapsed();
+        }
         let mut pipeline = PH3ImagePipeline::new(
             runtime,
             host,
@@ -667,6 +706,47 @@ impl PH3ImageCudaConfig {
             self.options,
         )?;
         pipeline.execution.device_opaque_allowance_bytes = opaque;
+        if let Some(bytes) = initial_cache {
+            let preparation = if !warm_lanes {
+                CudaTensorCachePreparation::CapacityUnavailable
+            } else {
+                let started = std::time::Instant::now();
+                // Expansion uses a second lane while the actor is live.
+                if receipt.prompt_expansion_causal_mode.is_some() {
+                    pipeline.runtime().prepare_reusable_tensor_lane()?;
+                }
+                let preparation = pipeline.runtime().prepare_tensor_allocation_cache(bytes)?;
+                elapsed += started.elapsed();
+                preparation
+            };
+            let outcome = match preparation {
+                CudaTensorCachePreparation::Prepared => "prepared",
+                CudaTensorCachePreparation::CapacityUnavailable => "capacity_unavailable",
+                CudaTensorCachePreparation::BackingUnavailable => "backing_unavailable",
+                CudaTensorCachePreparation::PrivatePoolUnavailable => "private_pool_unavailable",
+            };
+            let elapsed_seconds = elapsed.as_secs_f64();
+            if preparation == CudaTensorCachePreparation::Prepared {
+                tracing::info!(
+                    requested_bytes = bytes.get(),
+                    outcome,
+                    elapsed_seconds,
+                    "P-H3 startup CUDA allocation cache preparation"
+                );
+            } else {
+                tracing::warn!(
+                    requested_bytes = bytes.get(),
+                    outcome,
+                    elapsed_seconds,
+                    "P-H3 skipped CUDA allocation cache preparation"
+                );
+            }
+            receipt.initial_allocation_cache = Some(PH3ImageInitialCacheReceipt {
+                requested_bytes: bytes.get(),
+                outcome,
+                elapsed_seconds,
+            });
+        }
         Ok((pipeline, receipt))
     }
     fn declared_maximum(&self) -> Option<NonZeroU64> {
@@ -715,6 +795,11 @@ impl PH3ImageCudaConfig {
         Ok(())
     }
 }
+
+fn initial_cache_fits(bytes: NonZeroU64, capacity: u64, opaque: u64) -> bool {
+    bytes.get() <= capacity.saturating_sub(opaque) && bytes.get() <= isize::MAX as u64
+}
+
 fn profile(value: &str) -> Result<NumericalProfileId> {
     NumericalProfileId::new(value).map_err(anyhow::Error::msg)
 }

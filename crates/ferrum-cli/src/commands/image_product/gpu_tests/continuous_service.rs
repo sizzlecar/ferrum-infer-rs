@@ -395,7 +395,7 @@ async fn service_trajectory(first_exit: FirstExit) -> Result<(), ImageProductErr
     let product = ImageProductSource::ExplicitConfig(config_path.clone()).prepare()?;
     let (requests, service_config) = (|| -> Result<_> {
         ensure!(
-            matches!(&product.backend, PreparedBackend::PH3Cuda(_)),
+            matches!(&product.backend, PreparedBackend::PH3Cuda(..)),
             "this test requires the typed H3 CUDA product"
         );
         if first_exit == FirstExit::Completed {

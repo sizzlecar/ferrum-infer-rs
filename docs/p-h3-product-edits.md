@@ -125,6 +125,29 @@ cargo run --locked -q -p ferrum-devtools --bin image_trace -- \
   --summary --bench-report "$RUN/hot.json"
 ```
 
+## Check for CUDA allocation stalls with two edits
+
+When device allocations stall, P-H3 `run` and `serve` can warm the private CUDA pool with `backend.initial_allocation_cache_bytes`. The option is off by default. It requires native stream reuse. The example already sets `native_lane_reuse_maximum_idle_lanes` to 1. Startup initializes the compute lanes' cuBLAS handles before temporarily allocating, writing and freeing the requested bytes. Creating the first handle after warmup would trim the idle pages.
+
+Choose a positive byte count within the tensor budget after native allowances. Each request still obtains its own permits and initializes its tensors. Idle pages can remain on the GPU or be reclaimed. Leave the option off initially if memory is tight or other processes share the card. The values below reproduce a specific 5090 experiment.
+
+```bash
+jq 'del(.continuous_trace, .prompt_expansion_diagnostics)
+    | .backend.usable_memory_bytes = 26843545600
+    | del(.backend.native_allocation_reuse)' "$RUN/config.json" > "$RUN/base25.json"
+jq '.backend.initial_allocation_cache_bytes = 23085449216' \
+  "$RUN/base25.json" > "$RUN/warm25.json"
+jq '.samples = .samples[57:59]' "$RUN/photo100.json" > "$RUN/pair.json"
+jq '.samples = .samples[98:100]' "$RUN/photo100.json" > "$RUN/tail.json"
+jq '.samples = .samples[57:65]' "$RUN/photo100.json" > "$RUN/eight.json"
+```
+
+Start a fresh server for each configuration using the commands and port above, first with `warm25.json`, then `base25.json`. For both, set `RUST_LOG` to `warn,ferrum_engine::image_generation::p_h3::cuda=info,ferrum_engine::image_generation::timing=debug,ferrum_kernels::backend::cuda::vnext_runtime=debug`. Look for `outcome="prepared"` in the warmup arm. The server warns and skips preparation if capacity, backing memory or the private pool is unavailable. Failure to initialize or safely retire a compute lane aborts startup.
+
+Run `photo-warm.json` once, then `pair.json` and `tail.json` in order at concurrency 2 on the warm server. Add `--resource-process-scope process` to all three client commands. Use fresh tmpfs paths for each report and capture directory. Update `--server-config` to describe each setup. Check request IDs, actual execution order, `allocation_bytes` and `driver_allocation_us`. The latter measures the host call to the CUDA allocator. Record startup, shutdown and decoded pixel hashes separately.
+
+For the eight-edit control at 29 GiB, remove only the two trace settings from the original `config.json`. Keep native allocation reuse and add the same initial cache size only to the warmup arm. After the cold request, run `eight.json` once at concurrency 8. Keep startup and phase timing logs but disable allocation debug logging.
+
 ## Run the single-picture ComfyUI control
 
 Start ComfyUI on loopback port 18189 in an isolated environment with the

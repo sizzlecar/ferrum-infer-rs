@@ -149,7 +149,7 @@ fn cpu_initial_noise_default_and_explicit_policies_keep_reference_policy_and_cap
         std::fs::write(library, b"configuration-only fixture").unwrap();
         let resolved =
             super::super::factory::PreparedBackend::from_p_h3_config(config, None).unwrap();
-        let super::super::factory::PreparedBackend::PH3Cuda(resolved) = resolved else {
+        let super::super::factory::PreparedBackend::PH3Cuda(resolved, None) = resolved else {
             panic!("declared H3 backend")
         };
         assert_eq!(resolved.options.initial_noise, config.initial_noise);
@@ -176,6 +176,53 @@ fn cpu_initial_noise_default_and_explicit_policies_keep_reference_policy_and_cap
         wire["initial_noise"] = invalid;
         assert!(load(directory.path(), &wire).is_err());
     }
+}
+
+#[test]
+fn initial_allocation_cache_fits_remaining_storage_and_is_not_a_second_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wire = document();
+    let PH3ImageBackendConfig::Cuda(default) = load(dir.path(), &wire).unwrap().backend;
+    assert!(default.initial_allocation_cache_bytes.is_none());
+    let opaque = default.validate_and_opaque_bytes().unwrap();
+    let available = default.usable_memory_bytes - opaque;
+    wire["backend"]["initial_allocation_cache_bytes"] = json!(available);
+    wire["backend"]
+        .as_object_mut()
+        .unwrap()
+        .remove("native_lane_reuse_maximum_idle_lanes");
+    assert!(load(dir.path(), &wire).is_err());
+    wire["backend"]["native_lane_reuse_maximum_idle_lanes"] = json!(1);
+    let config = load(dir.path(), &wire).unwrap();
+    let PH3ImageBackendConfig::Cuda(parsed) = &config.backend;
+    assert_eq!(
+        parsed.initial_allocation_cache_bytes.unwrap().get(),
+        available
+    );
+    assert_eq!(parsed.validate_and_opaque_bytes().unwrap(), opaque);
+    #[cfg(feature = "cuda")]
+    {
+        let library = parsed.cudnn.library_path.as_ref().unwrap();
+        std::fs::create_dir_all(library.parent().unwrap()).unwrap();
+        std::fs::write(library, b"configuration only").unwrap();
+        let super::super::factory::PreparedBackend::PH3Cuda(_, hint) =
+            super::super::factory::PreparedBackend::from_p_h3_config(&config, None).unwrap()
+        else {
+            panic!("P-H3 requires CUDA");
+        };
+        assert_eq!(hint, parsed.initial_allocation_cache_bytes);
+    }
+    for invalid in [0, available + 1, u64::MAX] {
+        wire["backend"]["initial_allocation_cache_bytes"] = json!(invalid);
+        assert!(load(dir.path(), &wire).is_err());
+    }
+    wire["backend"]["initial_allocation_cache_bytes"] = json!(available);
+    wire["backend"]["native_allocation_reuse"] = json!({
+        "maximum_idle_bytes": 4096, "maximum_entry_bytes": 4096, "maximum_entries": 1
+    });
+    assert!(load(dir.path(), &wire).is_err());
+    wire["backend"]["initial_allocation_cache_bytes"] = json!(available - 4096);
+    load(dir.path(), &wire).unwrap();
 }
 
 #[test]

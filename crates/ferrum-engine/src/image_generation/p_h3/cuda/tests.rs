@@ -15,6 +15,18 @@ use ferrum_models::{
 };
 
 #[test]
+fn initial_cache_respects_all_stream_allowances_and_the_observed_ceiling() {
+    let configured = config();
+    let opaque = configured.opaque_bytes().unwrap();
+    let hint = NonZeroU64::new(64 << 20).unwrap();
+    let floor = opaque + hint.get();
+    assert!(initial_cache_fits(hint, floor, opaque));
+    assert!(!initial_cache_fits(hint, floor - 1, opaque));
+    assert!(!initial_cache_fits(hint, opaque, opaque));
+    assert!(!initial_cache_fits(NonZeroU64::MAX, u64::MAX, 0));
+}
+
+#[test]
 fn convrot_module_allowance_stays_inside_the_existing_total_capacity() {
     let mut configured = config();
     let separate = configured.opaque_bytes().unwrap();

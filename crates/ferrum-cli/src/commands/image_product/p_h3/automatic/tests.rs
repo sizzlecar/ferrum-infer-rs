@@ -114,7 +114,7 @@ fn directory_uses_observed_cuda_memory_and_json_keeps_its_explicit_ceiling() {
     .unwrap();
     let config = PH3ImageProductConfig::for_directory(&temp.path().join("test"), &options).unwrap();
     let resolve = |utilization| {
-        let PreparedBackend::PH3Cuda(backend) =
+        let PreparedBackend::PH3Cuda(backend, None) =
             PreparedBackend::from_p_h3_config(&config, utilization).unwrap()
         else {
             panic!("P-H3 must resolve to CUDA");

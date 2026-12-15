@@ -24,6 +24,49 @@ fn runtime(maximum_streams: usize) -> CudaDeviceRuntime {
     runtime_with_replay(maximum_streams, false)
 }
 
+#[test]
+#[ignore = "requires an exclusive CUDA device with stream-ordered allocation support"]
+fn warmed_compute_lanes_preserve_the_prepared_pool_and_original_quota() {
+    use std::num::NonZeroU64;
+    let runtime = runtime(2);
+    let quota = runtime.reserve_tensor_opaque(12).unwrap();
+    let mut aliased = runtime.create_stream().unwrap();
+    runtime.ensure_submission_blas(&mut aliased, true).unwrap();
+    let weak = Arc::downgrade(aliased.blas.as_ref().unwrap());
+    assert!(aliased.retire_prepared_lane().is_err());
+    assert!(weak.upgrade().is_none());
+    runtime.prepare_reusable_tensor_lane().unwrap();
+    let mut actor = runtime.create_stream().unwrap();
+    assert!(actor.blas.is_some());
+    runtime.prepare_reusable_tensor_lane().unwrap();
+    let cache = NonZeroU64::new(64 << 20).unwrap();
+    assert_eq!(
+        runtime.prepare_tensor_allocation_cache(cache).unwrap(),
+        super::super::CudaTensorCachePreparation::Prepared
+    );
+    let pool = runtime.tensor_allocation_pool().unwrap();
+    let before = pool.snapshot().unwrap();
+    let mut transfer = runtime.create_stream().unwrap();
+    let stream_id = transfer.stream.cu_stream();
+    let blas_handle = *transfer.blas.as_ref().unwrap().handle();
+    let upload = transfer.stream.clone_htod(&[1_u32]).unwrap();
+    runtime.synchronize(&mut transfer).unwrap();
+    drop(upload);
+    runtime.synchronize(&mut transfer).unwrap();
+    drop(transfer);
+    let mut expansion = runtime.create_stream().unwrap();
+    assert_eq!(expansion.stream.cu_stream(), stream_id);
+    assert_eq!(*expansion.blas.as_ref().unwrap().handle(), blas_handle);
+    assert!(runtime.create_stream().is_err());
+    gemm_with_claim(&runtime, &mut actor);
+    gemm_with_claim(&runtime, &mut expansion);
+    let after = pool.snapshot().unwrap();
+    assert_eq!(after.reserved_bytes, before.reserved_bytes);
+    assert_eq!(after.used_bytes, before.used_bytes);
+    assert!(after.reserved_bytes - after.used_bytes >= cache.get());
+    drop(quota);
+}
+
 fn runtime_with_replay(maximum_streams: usize, replay: bool) -> CudaDeviceRuntime {
     let mut tensor = CudaTensorRuntimeConfig {
         device: crate::backend::cuda::vnext_ops::cuda_tensor_runtime_config(
@@ -81,8 +124,13 @@ fn runtime_with_replay(maximum_streams: usize, replay: bool) -> CudaDeviceRuntim
 // Backend native-owner fixture: the original explicit opaque claim covers
 // these tiny buffers. It does not assert Core plan admission or Host accounting.
 fn gemm(runtime: &CudaDeviceRuntime, stream: &mut CudaDeviceStream) {
-    use cudarc::{cublas::sys, driver::DevicePtrMut};
     let quota = runtime.reserve_tensor_opaque(12).unwrap();
+    gemm_with_claim(runtime, stream);
+    drop(quota);
+}
+
+fn gemm_with_claim(runtime: &CudaDeviceRuntime, stream: &mut CudaDeviceStream) {
+    use cudarc::{cublas::sys, driver::DevicePtrMut};
     let mut data = stream.stream.clone_htod(&[2_f32, 3., 0.]).unwrap();
     runtime.ensure_submission_blas(stream, true).unwrap();
     let (base, guard) = data.device_ptr_mut(&stream.stream);
@@ -113,7 +161,6 @@ fn gemm(runtime: &CudaDeviceRuntime, stream: &mut CudaDeviceStream) {
     assert_eq!(stream.stream.clone_dtoh(&data).unwrap(), [2., 3., 6.]);
     drop(data);
     runtime.synchronize(stream).unwrap();
-    drop(quota);
 }
 
 #[test]
