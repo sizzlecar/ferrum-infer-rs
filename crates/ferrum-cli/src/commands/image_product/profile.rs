@@ -171,7 +171,7 @@ pub fn profile_image_source(
         || workload.main_text_capture.is_some()
         || workload.final_latent_capture.is_some()
         || workload.dit_input_capture.is_some())
-        && !matches!(&product.backend, PreparedBackend::PH3Cuda(_))
+        && !matches!(&product.backend, PreparedBackend::PH3Cuda(..))
     {
         return Err(anyhow::anyhow!("diagnostic capture requires the P-H3 CUDA pipeline").into());
     }

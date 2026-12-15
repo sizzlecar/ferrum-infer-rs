@@ -129,6 +129,10 @@ pub struct PH3ImageCudaBackendConfig {
     /// device ceiling. Every hit still receives fresh Core initialization.
     #[serde(default)]
     pub native_allocation_reuse: Option<PH3ImageNativeAllocationReuseConfig>,
+    /// Best-effort startup warmup of the underlying private CUDA pool. The
+    /// temporary allocation is freed before any request can be admitted.
+    #[serde(default)]
+    pub initial_allocation_cache_bytes: Option<std::num::NonZeroU64>,
     #[serde(default)]
     pub pinned_weight_upload:
         Option<ferrum_engine::image_generation::p_h3::PH3ImagePinnedWeightUpload>,
@@ -413,6 +417,11 @@ impl PH3ImageCudaBackendConfig {
             "H3 native lane reuse exceeds the resolved stream allowance"
         );
         ensure!(
+            self.initial_allocation_cache_bytes.is_none()
+                || self.native_lane_reuse_maximum_idle_lanes.is_some(),
+            "H3 initial_allocation_cache_bytes requires native_lane_reuse_maximum_idle_lanes"
+        );
+        ensure!(
             self.maximum_in_flight_per_stream > 0
                 && self.maximum_commands_per_submission > 0
                 && self.maximum_commands_per_submission <= u32::MAX as usize,
@@ -494,6 +503,12 @@ impl PH3ImageCudaBackendConfig {
         ensure!(
             opaque < self.usable_memory_bytes,
             "H3 native allowances leave no tensor storage"
+        );
+        ensure!(
+            self.initial_allocation_cache_bytes.is_none_or(|bytes| {
+                bytes.get() <= self.usable_memory_bytes - opaque && bytes.get() <= isize::MAX as u64
+            }),
+            "H3 initial CUDA allocation cache exceeds tensor storage after native allowances"
         );
         if self.cudnn.convolution_workspace
             == ferrum_engine::image_generation::ImageCudaConvolutionWorkspacePolicy::ConfiguredLimit
