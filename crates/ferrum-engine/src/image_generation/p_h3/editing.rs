@@ -1,7 +1,10 @@
 //! Ordered image editing metadata and real per-Picture reference initialization.
 //! Each PNG keeps its original ingress owner until admission and strict decode.
 use super::{
-    edit_noise::CompiledEditNoise, reference::CompiledReferenceEncoder, stages::PreparedGeneration,
+    edit_noise::CompiledEditNoise,
+    reference::CompiledReferenceEncoder,
+    stages::PreparedGeneration,
+    vision::reuse::{MainVisionReuseBinding, ReferenceLatentKey},
     PH3ImagePipeline,
 };
 use crate::image_generation::{
@@ -30,6 +33,7 @@ pub(super) struct PreparedReferenceEdit<R: DeviceRuntime> {
     pub noise: CompiledEditNoise<R>,
     pub latent_spec: ResolvedTensorSpec,
     pub patch_noise_spec: ResolvedTensorSpec,
+    pub reference_key: Option<ReferenceLatentKey>,
 }
 impl<R: DeviceRuntime> PreparedReferenceEdit<R> {
     pub fn images(&self) -> impl Iterator<Item = &Self> {
@@ -166,6 +170,9 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             self.prepare_generation_with_conditioning(&request.generation, conditioning)?;
         let mut first = images.remove(0);
         first.additional = images;
+        if assets.reference_latent_reuse && first.additional.is_empty() {
+            first.reference_key = Some(ReferenceLatentKey::new(&first, self.options.edit_noise)?);
+        }
         Ok((generation, first))
     }
 
@@ -219,12 +226,14 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             noise,
             latent_spec,
             patch_noise_spec,
+            reference_key: None,
         })
     }
 
     /// Encode the actual supplied image and retain its normalized latent and
     /// augmentation noise. Vision pixels outlive this call only until TE input
-    /// preparation. Posterior draws cover the whole image exactly once.
+    /// preparation. The optional cohort hit recovers only the fixed posterior.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn initialize_reference_edit(
         &mut self,
         prepared: &PreparedReferenceEdit<R>,
@@ -234,13 +243,26 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         job: u64,
         identity: &RequestIdentity,
         receipts: &mut Vec<ImageStageReceipt>,
+        reuse: Option<&MainVisionReuseBinding>,
     ) -> std::result::Result<(Vec<ReferenceState>, Vec<ManagedRgba8Image>), ImageGenerationFailure<R>>
     {
         let mut references = Vec::with_capacity(pixels.len());
         let mut visions = Vec::with_capacity(pixels.len());
         for (image, pixels) in prepared.images().zip(pixels) {
+            let cached = match (reuse, image.reference_key.as_ref()) {
+                (Some(binding), Some(key)) => binding
+                    .lookup_reference(
+                        &self.execution.service_preparation_identity,
+                        &image.encoded,
+                        key,
+                        persistent,
+                        job,
+                    )
+                    .map_err(ImageGenerationFailure::Preflight)?,
+                _ => None,
+            };
             let (reference, vision) = self.initialize_reference_image(
-                image, request, pixels, persistent, job, identity, receipts,
+                image, request, pixels, persistent, job, identity, receipts, cached,
             )?;
             references.push(reference);
             visions.push(vision);
@@ -248,6 +270,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         Ok((references, visions))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn initialize_reference_image(
         &mut self,
         prepared: &PreparedReferenceEdit<R>,
@@ -257,35 +280,21 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         job: u64,
         identity: &RequestIdentity,
         receipts: &mut Vec<ImageStageReceipt>,
+        cached: Option<ManagedHostTensor>,
     ) -> std::result::Result<(ReferenceState, ManagedRgba8Image), ImageGenerationFailure<R>> {
-        let work = self.execution.execution_host().clone();
-        let posterior_noise = self.execute_edit_noise(
-            &prepared.noise,
-            self.options.edit_noise.posterior_seed(),
-            &work,
-            prepared
-                .encoder
-                .recipe
-                .posterior_noise_spec()
-                .map_err(ImageGenerationFailure::Preflight)?,
-            ProgramValueId::new("value.h3.reference.posterior_noise")
-                .map_err(|e| ImageGenerationFailure::Preflight(e.into()))?,
-            job,
-            receipts,
-        )?;
-        let normalized = self.execute_reference_encoder(
-            &prepared.encoder,
-            &pixels.vae,
-            &posterior_noise,
-            job,
-            identity,
-            receipts,
-        )?;
-        drop(posterior_noise);
+        let latent = if let Some(latent) = cached {
+            latent
+        } else {
+            self.encode_reference_latent(
+                prepared,
+                &pixels.vae,
+                persistent,
+                job,
+                identity,
+                receipts,
+            )?
+        };
         drop(pixels.vae);
-        let latent = copy_reference_latent(persistent, &normalized, &prepared.latent_spec)
-            .map_err(ImageGenerationFailure::Preflight)?;
-        drop(normalized);
         let patch_noise = self.execute_edit_noise(
             &prepared.noise,
             request.generation.seed,
@@ -304,6 +313,43 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             },
             pixels.vision,
         ))
+    }
+
+    fn encode_reference_latent(
+        &mut self,
+        prepared: &PreparedReferenceEdit<R>,
+        vae: &ManagedHostTensor,
+        persistent: &HostMemoryAccount,
+        job: u64,
+        identity: &RequestIdentity,
+        receipts: &mut Vec<ImageStageReceipt>,
+    ) -> std::result::Result<ManagedHostTensor, ImageGenerationFailure<R>> {
+        let work = self.execution.execution_host().clone();
+        let posterior_noise = self.execute_edit_noise(
+            &prepared.noise,
+            self.options.edit_noise.posterior_seed(),
+            &work,
+            prepared
+                .encoder
+                .recipe
+                .posterior_noise_spec()
+                .map_err(ImageGenerationFailure::Preflight)?,
+            ProgramValueId::new("value.h3.reference.posterior_noise")
+                .map_err(|e| ImageGenerationFailure::Preflight(e.into()))?,
+            job,
+            receipts,
+        )?;
+        let normalized = self.execute_reference_encoder(
+            &prepared.encoder,
+            vae,
+            &posterior_noise,
+            job,
+            identity,
+            receipts,
+        )?;
+        drop(posterior_noise);
+        copy_reference_latent(persistent, &normalized, &prepared.latent_spec)
+            .map_err(ImageGenerationFailure::Preflight)
     }
 }
 

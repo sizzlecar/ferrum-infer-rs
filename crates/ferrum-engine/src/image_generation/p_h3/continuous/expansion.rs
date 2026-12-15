@@ -5,6 +5,7 @@ use super::super::expansion::{
     NativeTextExpansion, PreparedTextExpansion,
 };
 use super::*;
+use crate::image_generation::p_h3::vision::reuse::DeferredMainVisionReuse;
 use crate::image_generation::{
     service::{
         preparation_error, ImageBatchError, ImageBatchPreparation, ImageDenoisingRequest,
@@ -62,10 +63,12 @@ enum InitializationState<R: DeviceRuntime> {
     Expansion(ProductExpansionPhase<R>),
     PrepareDownstream {
         effective: EffectiveRequest,
+        main_vision: Option<Arc<DeferredMainVisionReuse>>,
     },
-    PreparingDownstream(
-        downstream::PreparationTask<(EffectiveRequest, PreparedContinuousRequest<R>)>,
-    ),
+    PreparingDownstream {
+        task: downstream::PreparationTask<(EffectiveRequest, PreparedContinuousRequest<R>)>,
+        main_vision: Option<Arc<DeferredMainVisionReuse>>,
+    },
     Downstream {
         effective: EffectiveRequest,
         prepared: PreparedContinuousRequest<R>,
@@ -184,7 +187,8 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         &mut self,
         input: ImageRequestRef<'_>,
     ) -> InitResult<ImageBatchPreparation> {
-        let Some(configured) = self.execution.sources.assets.expansion.as_ref() else {
+        let assets = self.execution.sources.assets.clone();
+        let Some(configured) = assets.expansion.as_ref() else {
             return self
                 .prepare_continuous_image_request(input)
                 .map(|p| ImageBatchPreparation::new(PreparedInitialization::Raw(p)))
@@ -194,7 +198,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             ImageRequestRef::Generate(request) => request,
             ImageRequestRef::Edit(request) => &request.generation,
         };
-        let validate = || -> Result<_> {
+        let mut validate = || -> Result<_> {
             ensure!(!self.is_stopped(), "H3 image pipeline is stopped");
             super::super::request::validate_request_metadata(
                 request,
@@ -227,13 +231,8 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                     None,
                 ),
                 ImageRequestRef::Edit(edit) => {
-                    let visual = PreparedVisual::prepare(
-                        &configured.assets,
-                        &composition,
-                        &self.execution.host,
-                        &self.execution.config,
-                        edit,
-                    )?;
+                    let visual =
+                        PreparedVisual::prepare(&configured.assets, &composition, self, edit)?;
                     let prepared = configured.assets.prepare_edits(
                         &request.prompt,
                         (request.width, request.height),
@@ -424,6 +423,31 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                     InitializationState::Vision(_) | InitializationState::Expansion(_)
                 )
             })
+    }
+
+    pub(super) fn can_prepare_downstream_metadata(
+        &self,
+        waiter: &ImageRequestInitialization,
+        candidate: &ImageRequestInitialization,
+    ) -> bool {
+        let (Ok(first), Ok(next)) = (
+            waiter.get::<Initialization<R>>(),
+            candidate.get::<Initialization<R>>(),
+        ) else {
+            return false;
+        };
+        // Only recipe preparation may run out of order. A completed recipe
+        // still needs its own FIFO turn for admission and device execution.
+        Arc::ptr_eq(
+            &first.pipeline,
+            &self.execution.service_preparation_identity,
+        ) && Arc::ptr_eq(&first.pipeline, &next.pipeline)
+            && matches!(first.state, InitializationState::Downstream { .. })
+            && matches!(
+                next.state,
+                InitializationState::PrepareDownstream { .. }
+                    | InitializationState::PreparingDownstream { .. }
+            )
     }
 
     pub(super) fn suspension_error(
@@ -645,8 +669,10 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                             made_progress: false,
                         });
                     };
-                    let InitializationState::PrepareDownstream { effective } =
-                        std::mem::replace(&mut initialization.state, InitializationState::Done)
+                    let InitializationState::PrepareDownstream {
+                        effective,
+                        main_vision,
+                    } = std::mem::replace(&mut initialization.state, InitializationState::Done)
                     else {
                         unreachable!()
                     };
@@ -661,42 +687,17 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                             Ok((effective, prepared))
                         })
                         .map_err(preparation_error)?;
-                    initialization.state = InitializationState::PreparingDownstream(task);
+                    initialization.state =
+                        InitializationState::PreparingDownstream { task, main_vision };
                     return Ok(ImageInitializationProgress::Pending {
                         made_progress: true,
                     });
                 }
-                let InitializationState::PrepareDownstream { effective } =
-                    std::mem::replace(&mut initialization.state, InitializationState::Done)
-                else {
-                    unreachable!()
-                };
-                if cancelled {
-                    return Ok(ImageInitializationProgress::Cancelled);
-                }
-                let prepared = match self.prepare_continuous_image_request_with_job(
-                    effective.as_ref(),
-                    initialization.job,
-                ) {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        return Ok(ImageInitializationProgress::Rejected {
-                            diagnostic: format!("expanded prompt cannot prepare image: {error:#}"),
-                        });
-                    }
-                };
-                if let Some(correlation) = initialization.correlation {
-                    prepared.link_correlation(self, correlation);
-                }
-                initialization.state = InitializationState::Downstream {
-                    effective,
-                    prepared,
-                };
-                Ok(ImageInitializationProgress::Pending {
-                    made_progress: true,
-                })
+                Ok(downstream_progress(
+                    self.prepare_downstream_on_owner(initialization),
+                ))
             }
-            InitializationState::PreparingDownstream(task) => {
+            InitializationState::PreparingDownstream { task, main_vision } => {
                 // Cancellation waits for this metadata-only owner to retire;
                 // no thread or source backing is detached from its request.
                 if cancelled {
@@ -714,16 +715,13 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                                 diagnostic: format!("expanded prompt image capacity: {error:#}"),
                             });
                         }
-                        if let Some(correlation) = initialization.correlation {
-                            prepared.link_correlation(self, correlation);
-                        }
-                        initialization.state = InitializationState::Downstream {
+                        let main_vision = main_vision.take();
+                        Ok(downstream_progress(self.finish_downstream_preparation(
+                            initialization,
                             effective,
                             prepared,
-                        };
-                        Ok(ImageInitializationProgress::Pending {
-                            made_progress: true,
-                        })
+                            main_vision,
+                        )))
                     }
                     std::task::Poll::Ready(Err(error)) => {
                         initialization.state = InitializationState::Done;
@@ -787,5 +785,63 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 "image initialization is terminal".into(),
             )),
         }
+    }
+
+    fn prepare_downstream_on_owner(
+        &self,
+        initialization: &mut Initialization<R>,
+    ) -> std::result::Result<(), String> {
+        let InitializationState::PrepareDownstream {
+            effective,
+            main_vision,
+        } = std::mem::replace(&mut initialization.state, InitializationState::Done)
+        else {
+            return Err("H3 expansion did not yield a downstream request".into());
+        };
+        let prepared = self
+            .prepare_continuous_image_request_with_job(effective.as_ref(), initialization.job)
+            .map_err(|error| format!("expanded prompt cannot prepare image: {error:#}"))?;
+        self.finish_downstream_preparation(initialization, effective, prepared, main_vision)
+    }
+
+    // Bind on the original execution owner after device validation and before admission.
+    fn finish_downstream_preparation(
+        &self,
+        initialization: &mut Initialization<R>,
+        effective: EffectiveRequest,
+        mut prepared: PreparedContinuousRequest<R>,
+        main_vision: Option<Arc<DeferredMainVisionReuse>>,
+    ) -> std::result::Result<(), String> {
+        if let Some(shared) = main_vision {
+            let host = &self.execution.host;
+            match prepared
+                .main_vision_output_capacity(host)
+                .and_then(|bytes| shared.resolve(bytes))
+            {
+                Ok(Some(cohort)) => prepared.bind_main_vision_reuse(cohort),
+                Ok(None) => (),
+                Err(error) => {
+                    initialization.state = InitializationState::Done;
+                    return Err(format!("expanded prompt main vision capacity: {error:#}"));
+                }
+            }
+        }
+        if let Some(correlation) = initialization.correlation {
+            prepared.link_correlation(self, correlation);
+        }
+        initialization.state = InitializationState::Downstream {
+            effective,
+            prepared,
+        };
+        Ok(())
+    }
+}
+
+fn downstream_progress(result: std::result::Result<(), String>) -> ImageInitializationProgress {
+    match result {
+        Ok(()) => ImageInitializationProgress::Pending {
+            made_progress: true,
+        },
+        Err(diagnostic) => ImageInitializationProgress::Rejected { diagnostic },
     }
 }

@@ -12,7 +12,7 @@ use ferrum_models::p_h3_image_vae::{
     PH3ImageVaeTileBatch,
 };
 use ferrum_runtime::*;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// The current native compressed route uses F32 sampling and VAE activations.
 /// Its explicit profiles do not assert Torch RNG or FP16 decoder equivalence.
@@ -56,6 +56,8 @@ pub struct PH3ImagePipeline<R: DeviceRuntime> {
         Option<super::final_latent_diagnostics::FinalLatentDiagnostics>,
     pub(super) dit_input_diagnostics: Option<super::dit_input_diagnostics::DitInputDiagnostics>,
     pub(super) downstream_preparation: Arc<super::continuous::PreparationSlot>,
+    /// Only live expansion requests own the compiled visual producer.
+    pub(super) expansion_visual: Weak<super::expansion::vision::PreparedExpansionVision<R>>,
 }
 impl<R: DeviceRuntime> PH3ImagePipeline<R> {
     /// Metadata preparation shares sources and bounded plans, with no actor,
@@ -76,6 +78,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             final_latent_diagnostics: None,
             dit_input_diagnostics: None,
             downstream_preparation: self.downstream_preparation.clone(),
+            expansion_visual: Weak::new(),
         }
     }
 
@@ -119,6 +122,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             final_latent_diagnostics: None,
             dit_input_diagnostics: None,
             downstream_preparation: Arc::new(super::continuous::PreparationSlot::default()),
+            expansion_visual: Weak::new(),
         })
     }
     /// Enable one synchronous borrowed capture after each validated main vision

@@ -52,6 +52,9 @@ pub struct PH3ImageProductConfig {
     /// Reuse identical main-vision outputs within one request or one cohort.
     #[serde(default)]
     pub main_vision_reuse: PH3ImageMainVisionReuse,
+    /// Retain a normalized single-image VAE latent with the cohort's main vision outputs.
+    #[serde(default)]
+    pub reference_latent_reuse: bool,
     pub metadata_directory: PathBuf,
     pub archives: PH3ImageArchivePaths,
     /// Native causal expansion is enabled by default and requires explicit
@@ -224,6 +227,11 @@ impl PH3ImageProductConfig {
                 || self.prompt_expansion.is_enabled(),
             "main vision cohort reuse requires enabled cohort prompt expansion"
         );
+        ensure!(
+            !self.reference_latent_reuse
+                || self.main_vision_reuse == PH3ImageMainVisionReuse::ExactImageWithinCohort,
+            "reference_latent_reuse requires main_vision_reuse=exact_image_within_cohort"
+        );
         self.validate_prompt_expansion_diagnostics()?;
         ensure!(self.prompt_expansion.is_enabled() == backend.prompt_expansion_causal.is_some(),
             "enabled H3 prompt expansion requires an explicit causal-module allowance; disabled mode must omit it");
@@ -346,7 +354,8 @@ impl PH3ImageProductConfig {
         }?;
         self.prompt_expansion
             .apply_weight_configuration(assets)?
-            .with_main_vision_reuse(self.main_vision_reuse)
+            .with_main_vision_reuse(self.main_vision_reuse)?
+            .with_reference_latent_reuse(self.reference_latent_reuse)
     }
     fn resolve_paths(&mut self, base: &Path) {
         let resolve = |path: &mut PathBuf| {

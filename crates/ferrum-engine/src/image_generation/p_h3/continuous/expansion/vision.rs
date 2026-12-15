@@ -5,7 +5,7 @@ use crate::image_generation::p_h3::expansion::vision::{
     ExpansionVisionFailure, ExpansionVisionHostRequirements, ExpansionVisionOptions,
     PreparedExpansionVision,
 };
-use crate::image_generation::{ImageEditRequest, ImagePipelineConfig};
+use crate::image_generation::{ImageEditRequest, ImagePlanCachePolicy};
 use ferrum_execution::TensorExecutionOutput;
 use ferrum_models::{
     qwen3_vl_vision::hf::Qwen3VLVisionHfImagePlan,
@@ -14,7 +14,7 @@ use ferrum_models::{
 
 pub(super) struct PreparedVisual<R: DeviceRuntime> {
     additional: Vec<PreparedVisual<R>>,
-    producer: PreparedExpansionVision<R>,
+    producer: Arc<PreparedExpansionVision<R>>,
     encoded: ManagedHostBytes,
     dimensions: (u32, u32),
     limits: ImageInputLimits,
@@ -23,8 +23,7 @@ impl<R: DeviceRuntime> PreparedVisual<R> {
     pub fn prepare(
         assets: &NativeTextExpansion,
         composition: &RuntimeComposition<R>,
-        host: &HostMemoryAccount,
-        config: &ImagePipelineConfig,
+        pipeline: &mut PH3ImagePipeline<R>,
         request: &ImageEditRequest,
     ) -> Result<Self> {
         ensure!(
@@ -33,7 +32,7 @@ impl<R: DeviceRuntime> PreparedVisual<R> {
         );
         let mut images = request
             .images()
-            .map(|image| Self::prepare_image(assets, composition, host, config, image))
+            .map(|image| Self::prepare_image(assets, composition, pipeline, image))
             .collect::<Result<Vec<_>>>()?;
         let mut first = images.remove(0);
         first.additional = images;
@@ -42,10 +41,12 @@ impl<R: DeviceRuntime> PreparedVisual<R> {
     fn prepare_image(
         assets: &NativeTextExpansion,
         composition: &RuntimeComposition<R>,
-        host: &HostMemoryAccount,
-        config: &ImagePipelineConfig,
+        pipeline: &mut PH3ImagePipeline<R>,
         image: &ManagedHostBytes,
     ) -> Result<Self> {
+        let host = &pipeline.execution.host;
+        let config = &pipeline.execution.config;
+        let active = &mut pipeline.expansion_visual;
         ensure!(
             host.owns(image) && image.class() == HostMemoryClass::InputPreprocess,
             "prompt expansion PNG requires its original Input Host owner"
@@ -56,19 +57,34 @@ impl<R: DeviceRuntime> PreparedVisual<R> {
         let limits = visual.processor().image_limits();
         let dimensions = png_dimensions_hint(image.bytes(), limits)
             .context("prompt expansion requires a bounded static RGB/RGBA8 PNG header")?;
-        let producer = PreparedExpansionVision::compile_assets(
-            composition,
-            visual.clone(),
-            dimensions.0,
-            dimensions.1,
-            ExpansionVisionOptions {
-                limits: visual.limits(),
-                profile: visual.profile().clone(),
-                device_capacity_bytes: config.device_capacity_bytes,
-                static_policy: config.static_initialization,
-                executor: config.executor.clone(),
-            },
-        )?;
+        let options = ExpansionVisionOptions {
+            limits: visual.limits(),
+            profile: visual.profile().clone(),
+            device_capacity_bytes: config.device_capacity_bytes,
+            static_policy: config.static_initialization,
+            executor: config.executor,
+        };
+        // Compile once for adjacent live requests. Each input still owns its PNG
+        // and obtains fresh Host requirements, grants and execution sessions.
+        let reuse = config.plan_cache != ImagePlanCachePolicy::Disabled;
+        let producer = match active.upgrade().filter(|plan| {
+            reuse && plan.matches_compilation(visual, composition.runtime(), dimensions, &options)
+        }) {
+            Some(plan) => plan,
+            None => {
+                let plan = Arc::new(PreparedExpansionVision::compile_assets(
+                    composition,
+                    visual.clone(),
+                    dimensions.0,
+                    dimensions.1,
+                    options,
+                )?);
+                if reuse {
+                    *active = Arc::downgrade(&plan);
+                }
+                plan
+            }
+        };
         Ok(Self {
             additional: Vec::new(),
             producer,

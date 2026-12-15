@@ -34,6 +34,130 @@ fn image(host: &HostMemoryAccount, color: [u8; 4], prompt: &str) -> ImageEditReq
 }
 
 #[test]
+fn main_vision_cohort_defers_each_edit_and_retires_cancelled_metadata() {
+    use crate::image_generation::p_h3::PH3ImageMainVisionReuse;
+    use ferrum_kernels::backend::reference::ReferenceDeviceRuntime;
+
+    let fixture = MergedExpansionFixture::new();
+    let mut pipeline = super::super::super::vision::tests::pipeline();
+    Arc::get_mut(&mut pipeline.execution.sources.assets)
+        .unwrap()
+        .main_vision_reuse = PH3ImageMainVisionReuse::ExactImageWithinCohort;
+    let host = pipeline.host_account().clone();
+    let requests = [
+        image(&host, [31, 91, 203, 255], "cat"),
+        image(&host, [31, 91, 203, 255], "dog"),
+    ];
+    let views = requests
+        .each_ref()
+        .map(|edit| ImageInitializationCohortRequest {
+            request_id: Uuid::new_v4(),
+            request: ImageRequestRef::Edit(edit),
+            cancelled: false,
+        });
+    // Start with two successful retired prompts. Reference supports the
+    // isolated vision producer but not the full downstream H3 recipe.
+    let mut cohort = Cohort {
+        pipeline: pipeline.execution.service_preparation_identity.clone(),
+        assets: fixture.expansion.clone(),
+        members: views
+            .iter()
+            .enumerate()
+            .map(|(index, view)| Member {
+                request_id: view.request_id,
+                correlation: None,
+                identity: IngressIdentity::new(view.request),
+                job: index as u64,
+                output_credit: 0,
+                ingress_backing_bytes: requests[index].encoded_backing_bytes(),
+                prompt_trace: None,
+            })
+            .collect(),
+        receipts: vec![],
+        stage: CohortPhase::Done,
+        phase: None,
+        preparations: vec![],
+        visuals: vec![],
+        next_visual: 2,
+        retained_visual: None,
+        native: None,
+        active_indices: vec![],
+        outcomes: requests
+            .iter()
+            .map(|r| {
+                Some(ExpansionParticipantResult::Expanded(
+                    r.generation.prompt.clone(),
+                ))
+            })
+            .collect(),
+        unvalidated_outcomes: vec![],
+        retired_at: Some(Instant::now()),
+        inputs: vec![],
+        _requirements: None,
+    };
+    let wake = futures::task::noop_waker();
+    let progress = pipeline.advance_cohort(&mut cohort, &views, &wake).unwrap();
+    let mut pending = progress
+        .completed
+        .into_iter()
+        .map(|completion| {
+            let ImageInitializationCohortOutcome::Pending(initialization) = completion.outcome
+            else {
+                panic!("retirement compiled a visual recipe")
+            };
+            initialization
+        })
+        .collect::<Vec<_>>();
+    let plan = |owner: &ImageRequestInitialization| {
+        let state = &owner
+            .get::<Initialization<ReferenceDeviceRuntime>>()
+            .unwrap()
+            .state;
+        let InitializationState::PrepareDownstream {
+            main_vision: Some(shared),
+            ..
+        } = state
+        else {
+            panic!("missing pending cohort plan")
+        };
+        Arc::downgrade(shared)
+    };
+    let shared = plan(&pending[0]);
+    assert!(shared.ptr_eq(&plan(&pending[1])));
+    assert!(matches!(
+        pipeline
+            .advance_initialization(&mut pending[0], views[0].request, false, &wake)
+            .unwrap(),
+        ImageInitializationProgress::Pending {
+            made_progress: true
+        }
+    ));
+    assert!(matches!(
+        pending[0]
+            .get::<Initialization<ReferenceDeviceRuntime>>()
+            .unwrap()
+            .state,
+        InitializationState::PreparingDownstream {
+            main_vision: Some(_),
+            ..
+        }
+    ));
+    assert!(shared.ptr_eq(&plan(&pending[1])));
+    for (owner, view) in pending.iter_mut().zip(&views) {
+        assert!(matches!(
+            pipeline
+                .advance_initialization(owner, view.request, true, &wake)
+                .unwrap(),
+            ImageInitializationProgress::Cancelled
+        ));
+    }
+    assert!(shared.upgrade().is_none());
+    drop((pending, cohort, requests));
+    pipeline.shutdown().unwrap();
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
 fn cohort_exact_image_reuses_only_retired_output_and_survives_producer_cancellation() {
     for (policy, different_image, cancel_producer) in [
         (Policy::Off, false, false),
@@ -72,8 +196,7 @@ fn cohort_exact_image_reuses_only_retired_output_and_survives_producer_cancellat
                 PreparedVisual::prepare(
                     &fixture.expansion,
                     &pipeline.expansion_composition(),
-                    &host,
-                    &pipeline.execution.config,
+                    &mut pipeline,
                     request,
                 )
                 .unwrap()
@@ -194,8 +317,7 @@ fn cohort_exact_image_reuses_only_retired_output_and_survives_producer_cancellat
             let other = PreparedVisual::prepare(
                 &foreign.expansion,
                 &pipeline.expansion_composition(),
-                &host,
-                &pipeline.execution.config,
+                &mut pipeline,
                 &requests[1],
             )
             .unwrap();

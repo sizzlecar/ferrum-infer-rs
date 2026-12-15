@@ -105,6 +105,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             "vae_decoder_tile_batch":self.options.vae_decoder_tile_batch,
             "pipeline":{
                 "main_vision_reuse":self.execution.sources.assets.main_vision_reuse,
+                "reference_latent_reuse":self.execution.sources.assets.reference_latent_reuse,
                 "device_capacity_bytes":config.device_capacity_bytes,
                 "maximum_user_tokens":config.maximum_user_tokens,
                 "maximum_width":config.maximum_width,

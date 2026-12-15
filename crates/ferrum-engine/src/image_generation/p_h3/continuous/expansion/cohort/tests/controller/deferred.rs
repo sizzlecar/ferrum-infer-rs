@@ -201,7 +201,39 @@ async fn run_cohort_drives_the_same_deferred_rejection_without_parking() {
 }
 
 #[tokio::test]
-async fn explicit_main_vision_reuse_preserves_eager_recipe_validation() {
+async fn run_reuse_cohort_rejects_invalid_expanded_recipes_before_starting_any_lane() {
+    let (mut pipeline, _fixture) =
+        pipeline_with_main_vision_reuse(PH3ImageMainVisionReuse::ExactImageWithinCohort);
+    let host = pipeline.host_account().clone();
+    let runtime = pipeline.runtime().clone();
+    let requests = [
+        request(),
+        ImageGenerationRequest {
+            seed: 43,
+            ..request()
+        },
+    ];
+    let inputs = requests.each_ref().map(ImageRequestRef::Generate);
+    let preparations = inputs
+        .iter()
+        .map(|&input| pipeline.prepare_initialization(input).unwrap())
+        .collect();
+    // The CPU fixture cannot compile a downstream image recipe. With reuse
+    // enabled, run must reject the whole group before it can start a peer.
+    assert!(matches!(
+        pipeline.prepare_run_initializations(preparations, &inputs),
+        Err(ImageBatchError::Rejected(message))
+            if message.contains("expanded prompt cannot prepare image")
+    ));
+    assert!(!pipeline.is_stopped());
+    assert_eq!(runtime.resident_bytes(), 0);
+    pipeline.shutdown().unwrap();
+    drop(pipeline);
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[tokio::test]
+async fn explicit_main_vision_reuse_defers_generation_without_a_shared_slot() {
     let (mut pipeline, _fixture) =
         pipeline_with_main_vision_reuse(PH3ImageMainVisionReuse::ExactImageWithinCohort);
     let host = pipeline.host_account().clone();
@@ -219,15 +251,29 @@ async fn explicit_main_vision_reuse_preserves_eager_recipe_validation() {
         .begin_initialization_cohort(&mut prepared, &inputs)
         .unwrap();
     let result = advance(&mut pipeline, &mut owner, &inputs).await;
-    // The explicit reuse path still builds every recipe before calculating its
-    // shared output capacity, and rejects this backend's unsupported H3 union.
-    assert!(result.completed.iter().all(|completion| matches!(
-        completion.outcome,
-        ImageInitializationCohortOutcome::Rejected { .. }
-    )));
+    for (completion, input) in result.completed.into_iter().zip(inputs) {
+        let ImageInitializationCohortOutcome::Pending(initialization) = completion.outcome else {
+            panic!("a generation cohort must defer downstream validation")
+        };
+        assert!(matches!(
+            initialization
+                .get::<Initialization<CpuDeviceRuntime>>()
+                .unwrap()
+                .state,
+            InitializationState::PrepareDownstream {
+                main_vision: None,
+                ..
+            }
+        ));
+        // The unsupported backend still rejects each recipe when it is driven.
+        assert!(matches!(
+            pipeline.continue_initialization_blocking(initialization, input.request),
+            Err(ImageBatchError::Rejected(_))
+        ));
+    }
     assert_eq!(runtime.resident_bytes(), 0);
     assert!(!pipeline.is_stopped());
-    drop((result, owner, prepared));
+    drop((owner, prepared));
     pipeline.shutdown().unwrap();
     drop(pipeline);
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);

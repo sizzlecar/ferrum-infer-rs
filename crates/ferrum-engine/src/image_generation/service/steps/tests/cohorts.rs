@@ -10,6 +10,7 @@ enum Mode {
     Ready,
     Handoff,
     AuxiliaryTail,
+    AuxiliaryLong { defer: bool },
     AuxiliaryUnknownProgress,
     Unknown,
     Duplicate,
@@ -21,8 +22,10 @@ enum Mode {
     PreparationRejected,
     BeginRejected,
     BlockedDownstream,
+    WaitingForCredit,
     ReadyCapacity,
 }
+struct PendingRecipe(u64);
 struct FormatterPanic;
 impl fmt::Display for FormatterPanic {
     fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -43,6 +46,7 @@ struct State {
     prefix_cancel_entered: bool,
     deferred_ready_join: bool,
     downstream_waited: bool,
+    recipe_ready: bool,
     pressure: Option<ManagedHostBuffer>,
     capacity_subscription: Option<ImageOutputLease>,
     release_metadata: bool,
@@ -196,11 +200,14 @@ impl ImageDenoisingGenerator for Cohorted {
     fn initialization_uses_auxiliary_model(&self) -> bool {
         matches!(
             self.mode,
-            Mode::AuxiliaryTail | Mode::AuxiliaryUnknownProgress
+            Mode::AuxiliaryTail | Mode::AuxiliaryLong { .. } | Mode::AuxiliaryUnknownProgress
         )
     }
     fn remaining_denoising_steps(&self, request: &ImageDenoisingRequest) -> Option<usize> {
-        if !matches!(self.mode, Mode::AuxiliaryTail | Mode::Handoff) {
+        if !matches!(
+            self.mode,
+            Mode::AuxiliaryTail | Mode::AuxiliaryLong { .. } | Mode::Handoff
+        ) {
             return None;
         }
         let (_, completed, _) = request
@@ -249,6 +256,13 @@ impl ImageDenoisingGenerator for Cohorted {
     ) -> Result<ImageDenoisingRequest, ImageBatchError> {
         self.inner.start_request(p, r)
     }
+    fn can_prepare_behind_waiter(
+        &self,
+        waiter: &ImageRequestInitialization,
+        candidate: &ImageRequestInitialization,
+    ) -> bool {
+        waiter.get::<u64>().is_ok() && candidate.get::<PendingRecipe>().is_ok()
+    }
     fn advance_image_initialization(
         &mut self,
         owner: &mut ImageRequestInitialization,
@@ -256,7 +270,11 @@ impl ImageDenoisingGenerator for Cohorted {
         cancelled: bool,
         wake: &Waker,
     ) -> Result<ImageInitializationProgress, ImageBatchError> {
-        let seed = *owner.get::<u64>()?;
+        let recipe = owner.get::<PendingRecipe>().ok().map(|recipe| recipe.0);
+        let seed = match recipe {
+            Some(seed) => seed,
+            None => *owner.get::<u64>()?,
+        };
         if cancelled {
             self.control
                 .state
@@ -270,7 +288,31 @@ impl ImageDenoisingGenerator for Cohorted {
             unreachable!()
         };
         assert_eq!(seed, request.seed);
-        if matches!(self.mode, Mode::BlockedDownstream) && seed == 2 {
+        if recipe.is_some() {
+            let mut state = self.control.state.lock().unwrap();
+            assert!(!state.live);
+            if seed == 2 {
+                if !state.recipe_ready {
+                    state.wake = Some(wake.clone());
+                    self.control.changed.notify_one();
+                    return Ok(ImageInitializationProgress::Pending {
+                        made_progress: false,
+                    });
+                }
+                return Ok(ImageInitializationProgress::Rejected {
+                    diagnostic: "invalid expanded recipe".into(),
+                });
+            }
+            *owner = ImageRequestInitialization::new(seed);
+            state.events.push("recipe prepared");
+            return Ok(ImageInitializationProgress::Pending {
+                made_progress: true,
+            });
+        }
+        if matches!(
+            (self.mode, seed),
+            (Mode::BlockedDownstream, 2) | (Mode::WaitingForCredit, 1)
+        ) {
             match self
                 .host_account()
                 .allocate_zeroed(HostMemoryClass::Output, 128 * 1024)
@@ -392,11 +434,17 @@ impl ImageInitializationCohortGenerator for Cohorted {
         self.control.changed.notify_one();
         Ok(if *p.get_mut::<u64>()? == 0 {
             0
-        } else if matches!(self.mode, Mode::ReadyCapacity) {
+        } else if matches!(self.mode, Mode::ReadyCapacity | Mode::WaitingForCredit) {
             self.inner.pipeline.execution.config.maximum_batch_size
         } else {
             2
         })
+    }
+    fn defer_cohort_for_denoising(&mut self, _: &mut ImageBatchPreparation) -> bool {
+        matches!(
+            self.mode,
+            Mode::AuxiliaryLong { defer: true } | Mode::AuxiliaryUnknownProgress
+        )
     }
     fn initialization_cohort_compatible(
         &mut self,
@@ -562,12 +610,18 @@ impl ImageInitializationCohortGenerator for Cohorted {
             };
             let outcome = if member.cancelled {
                 ImageInitializationCohortOutcome::Cancelled
+            } else if matches!(self.mode, Mode::WaitingForCredit) && request.seed != 1 {
+                ImageInitializationCohortOutcome::Pending(ImageRequestInitialization::new(
+                    PendingRecipe(request.seed),
+                ))
             } else if matches!(
                 self.mode,
                 Mode::Handoff
                     | Mode::AuxiliaryTail
+                    | Mode::AuxiliaryLong { .. }
                     | Mode::AuxiliaryUnknownProgress
                     | Mode::BlockedDownstream
+                    | Mode::WaitingForCredit
                     | Mode::ReadyCapacity
             ) {
                 ImageInitializationCohortOutcome::Pending(ImageRequestInitialization::new(
@@ -670,6 +724,9 @@ fn start_cohort_with_capacity(
     } else {
         None
     };
+    if matches!(mode, Mode::AuxiliaryLong { .. }) {
+        extended_schedule(&mut pipeline);
+    }
     if matches!(mode, Mode::BlockedDownstream) {
         extended_schedule(&mut pipeline);
         pipeline.execution.config.maximum_batch_size = 3;
@@ -712,6 +769,97 @@ fn start_cohort_with_capacity(
     .unwrap();
     (service, boundary, trace, runtime, control)
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auxiliary_drain_waits_for_real_solver_completion_before_sealing_the_fifo_prefix() {
+    for (defer, policy, drain) in [
+        (false, ImageBatchPolicy::Auto, false),
+        (true, ImageBatchPolicy::Configured, false),
+        (true, ImageBatchPolicy::Auto, true),
+    ] {
+        let (service, boundary, trace, runtime, control) =
+            start_cohort_with_policy(Mode::AuxiliaryLong { defer }, 0, policy);
+        let _release = Release(control.clone());
+        let _steps = ReleaseOnDrop(boundary.clone());
+        let resident = service.try_submit(request(0)).unwrap();
+        boundary.wait(1).await;
+        let first = service.try_submit(request(1)).unwrap();
+        let second = service.try_submit(request(2)).unwrap();
+        control.metadata();
+        control.finish();
+        boundary.release(2);
+        let outputs = [
+            resident.wait().await.unwrap(),
+            first.wait().await.unwrap(),
+            second.wait().await.unwrap(),
+        ];
+        let steps = outputs[0].receipt.steps.len();
+        assert_eq!(outputs.map(|output| output.receipt.seed), [0, 1, 2]);
+        {
+            let state = control.state.lock().unwrap();
+            let before_first_expansion = state.events.iter().position(|e| *e == "begin").unwrap();
+            let prefix = state.groups[0]
+                .iter()
+                .map(|(_, seed)| *seed)
+                .collect::<Vec<_>>();
+            if drain {
+                assert_eq!(before_first_expansion, steps);
+                assert_eq!(prefix, [1, 2]);
+                assert!(trace
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .skip(steps)
+                    .any(|wave| wave.len() == 2));
+            } else {
+                assert!(before_first_expansion < steps);
+                assert_eq!(prefix, [1]);
+            }
+        }
+        finish(&service, &runtime).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auxiliary_drain_retires_cancelled_metadata_and_keeps_the_next_request() {
+    let (service, boundary, _, runtime, control) =
+        start_cohort(Mode::AuxiliaryLong { defer: true });
+    let _release = Release(control.clone());
+    let _steps = ReleaseOnDrop(boundary.clone());
+    let resident = service.try_submit(request(0)).unwrap();
+    boundary.wait(1).await;
+    let cancelled = service.try_submit(request(1)).unwrap();
+    let next = service.try_submit(request(2)).unwrap();
+    control.metadata();
+    control.finish();
+    boundary.release(1);
+    boundary.wait(2).await;
+    {
+        let state = control.state.lock().unwrap();
+        assert!(state.metadata_entered && state.groups.is_empty());
+    }
+    cancelled.cancel();
+    boundary.release(2);
+    assert_eq!(
+        cancelled.wait().await.err().unwrap().kind(),
+        ImageServiceErrorKind::Cancelled
+    );
+    assert_eq!(resident.wait().await.unwrap().receipt.seed, 0);
+    assert_eq!(next.wait().await.unwrap().receipt.seed, 2);
+    assert_eq!(
+        control
+            .state
+            .lock()
+            .unwrap()
+            .groups
+            .iter()
+            .flatten()
+            .map(|(_, seed)| *seed)
+            .collect::<Vec<_>>(),
+        [2]
+    );
+    finish(&service, &runtime).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auxiliary_final_step_admission_preserves_ready_joins_and_regroups_the_queued_prefix() {
     let independent = [
@@ -1287,6 +1435,77 @@ async fn finite_initialization_cohort_does_not_apply_idle_wait_to_a_real_survivo
     let b = b.wait().await.unwrap();
     drop((a, b));
     finish(&service, &runtime).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recipe_behind_waiter_releases_output_credit_without_bypassing_fifo() {
+    for (valid_peer, cancel) in [(false, false), (true, false), (false, true)] {
+        let (service, boundary, trace, runtime, control) =
+            start_cohort_with_capacity(Mode::WaitingForCredit, 0, ImageBatchPolicy::Auto, Some(3));
+        let _release = Release(control.clone());
+        let _steps = ReleaseOnDrop(boundary.clone());
+        boundary.state.lock().unwrap().all = true;
+        let first = service.try_submit(request(1)).unwrap();
+        control.wait(|s| s.metadata_entered).await;
+        let peer = valid_peer.then(|| service.try_submit(request(3)).unwrap());
+        // This peer's real lease prevents the first request's 128 KiB
+        // initialization from fitting in the fixture's 256 KiB Output class.
+        let invalid = service
+            .try_submit_with_output(
+                request(2),
+                Arc::new(HostOutputGate {
+                    host: service.host_account().clone(),
+                    logical: 160 * 1024,
+                }),
+            )
+            .unwrap();
+        control.metadata();
+        control.wait(|s| s.live && s.wake.is_some()).await;
+        control.finish();
+        control
+            .wait(|s| s.downstream_waited && s.wake.is_some())
+            .await;
+        {
+            let state = control.state.lock().unwrap();
+            assert!(state.initialized.is_empty());
+            assert_eq!(state.events.contains(&"recipe prepared"), valid_peer);
+        }
+        assert!(trace.lock().unwrap().is_empty());
+        if cancel {
+            invalid.cancel();
+        } else {
+            control.state.lock().unwrap().recipe_ready = true;
+            control.finish();
+        }
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let error = invalid.wait().await.err().expect("invalid peer cannot run");
+            if cancel {
+                assert_eq!(error.kind(), ImageServiceErrorKind::Cancelled);
+                assert_eq!(
+                    control.state.lock().unwrap().cancelled_initializations,
+                    [(2, 0)]
+                );
+            } else {
+                assert_eq!(error.kind(), ImageServiceErrorKind::Generation);
+                assert!(error.to_string().contains("invalid expanded recipe"));
+            }
+            assert_eq!(first.wait().await.unwrap().receipt.seed, 1);
+            if let Some(peer) = peer {
+                assert_eq!(peer.wait().await.unwrap().receipt.seed, 3);
+            }
+        })
+        .await
+        .expect("retiring the peer must unblock the original FIFO head");
+        let initialized = control.state.lock().unwrap().initialized.clone();
+        assert_eq!(
+            initialized
+                .iter()
+                .map(|&(seed, _)| seed)
+                .collect::<Vec<_>>(),
+            if valid_peer { vec![1, 3] } else { vec![1] }
+        );
+        finish(&service, &runtime).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

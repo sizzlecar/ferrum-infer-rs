@@ -15,23 +15,41 @@ pub(super) const POSITIVE_TEXT: &str =
     "Edit <Picture 1>. Keep the subject and change the sky to red.";
 pub(super) const NEGATIVE_TEXT: &str =
     "Edit <Picture 1>. Keep the subject and change the sky to blue.";
+// A synthetic token outside the prompt, both possible answers and EOS.
+pub(super) const WRITE_VALUE: u32 = SECOND_ANSWER_ID + 1;
 
 #[derive(Clone, Copy)]
 pub(super) struct VisualCase {
     pub signs: &'static [f32],
     pub quarter_turn: f32,
     pub chunk: usize,
+    pub decode_phase: usize,
+    pub write_value: bool,
 }
 
 pub(super) const MIXED: VisualCase = VisualCase {
     signs: &[1., -1.],
     quarter_turn: 1.,
     chunk: 2,
+    decode_phase: 0,
+    write_value: true,
 };
 pub(super) const OTHER: VisualCase = VisualCase {
     signs: &[1., 1., 1., 1.],
     quarter_turn: -1.,
     chunk: 3,
+    decode_phase: 1,
+    write_value: true,
+};
+
+pub(super) const SHIFTED: VisualCase = VisualCase {
+    decode_phase: 2,
+    ..MIXED
+};
+
+pub(super) const ZERO_VALUE: VisualCase = VisualCase {
+    write_value: false,
+    ..MIXED
 };
 
 pub(super) struct VisualFixture {
@@ -51,6 +69,8 @@ impl VisualFixture {
         config["vision_start_token_id"] = 4.into();
         config["image_token_id"] = 5.into();
         config["vision_end_token_id"] = 6.into();
+        config["vocab_size"] = (WRITE_VALUE + 1).into();
+        config["text_config"]["vocab_size"] = (WRITE_VALUE + 1).into();
         config["text_config"]["rope_parameters"] = serde_json::json!({
             "rope_type": "default", "rope_theta": 10000.,
             "partial_rotary_factor": 1., "mrope_interleaved": true,
@@ -65,17 +85,25 @@ impl VisualFixture {
             .tensors()
             .into_iter()
             .map(|(name, tensor)| {
-                let mut values = vec![0f32; tensor.shape().iter().product()];
+                let mut shape = tensor.shape().to_vec();
+                if matches!(
+                    name.as_str(),
+                    "model.embed_tokens.weight" | "model.lm_head.weight"
+                ) {
+                    assert_eq!(shape, [WRITE_VALUE as usize, 2]);
+                    shape[0] += 1;
+                }
+                let mut values = vec![0f32; shape.iter().product()];
                 match name.as_str() {
                     "model.embed_tokens.weight" => {
                         for (id, row) in values.chunks_exact_mut(2).enumerate() {
                             // The two answer embeddings force a real EOS on
                             // the next decode, even with nonzero cached values.
-                            row[0] = if [ANSWER_ID, SECOND_ANSWER_ID].contains(&(id as u32)) {
-                                -100.
-                            } else {
-                                1.
-                            };
+                            row.copy_from_slice(match id as u32 {
+                                ANSWER_ID | SECOND_ANSWER_ID => &[-100., 0.],
+                                WRITE_VALUE => &[0., 1.],
+                                _ => &[1., 0.],
+                            });
                         }
                     }
                     "model.lm_head.weight" => {
@@ -103,7 +131,7 @@ impl VisualFixture {
                     .into_iter()
                     .flat_map(|v| half::bf16::from_f32(v).to_le_bytes())
                     .collect::<Vec<_>>();
-                (name, tensor.shape().to_vec(), bytes)
+                (name, shape, bytes)
             })
             .collect::<Vec<_>>();
         let views = owned.iter().map(|(name, shape, data)| {
@@ -123,6 +151,7 @@ impl VisualFixture {
         });
         vocab.insert(format!("</think> {POSITIVE_TEXT}"), ANSWER_ID.into());
         vocab.insert(format!("</think> {NEGATIVE_TEXT}"), SECOND_ANSWER_ID.into());
+        vocab.insert("teacher_only".to_owned(), WRITE_VALUE.into());
         std::fs::write(tokenizer_path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
         let sources = Arc::new(
             ProductionModelSourceBundle::open_colocated_safetensors(&files.directory).unwrap(),
@@ -231,16 +260,16 @@ fn bind_positions(
     let n = plan.tokens().maximum_tokens();
     let features = input(host, &half_bytes(case.signs.iter().flat_map(|&s| [0., s])));
     let mask = input(host, &vec![1; run.rows()]);
-    // Exact tables cover every physical prompt/decode position. Only visual
-    // keys rotate; the final ordinary query is [1,0]. For the mixed +/- rows,
-    // a positive quarter turn favors the negative value, and vice versa.
+    // Prompt tables stay fixed. Each teacher-forced row receives its own
+    // continuation, independent of batch order or cancellation.
+    let decode_index = |i: usize| (i - prepared.tokens.len() + case.decode_phase) % 4;
     let cos = input(
         host,
         &half_bytes((0..n).map(|i| {
             if (start..start + run.rows()).contains(&i) {
                 0.
             } else if varying_decode && i >= prepared.tokens.len() {
-                [1., 0., -1., 0.][(i - prepared.tokens.len()) % 4]
+                [1., 0., -1., 0.][decode_index(i)]
             } else {
                 1.
             }
@@ -252,7 +281,7 @@ fn bind_positions(
             if (start..start + run.rows()).contains(&i) {
                 case.quarter_turn
             } else if varying_decode && i >= prepared.tokens.len() {
-                [0., 1., 0., -1.][(i - prepared.tokens.len()) % 4]
+                [0., 1., 0., -1.][decode_index(i)]
             } else {
                 0.
             }

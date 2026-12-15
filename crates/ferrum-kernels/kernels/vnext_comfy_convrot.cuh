@@ -90,16 +90,24 @@ __device__ __forceinline__ void ferrum_comfy_h4_registers(float (&v)[4]) {
         v[j] = __fmul_rn(0.5f, ferrum_comfy_h4(j, a, b, c, d));
 }
 
-template<bool Gelu>
+template<bool Gelu, bool SwiGlu>
 __device__ __forceinline__ float ferrum_comfy_rotate_group(
-    const uint16_t* x, uint16_t* rounded, unsigned lane) {
+    const uint16_t* x, uint16_t* rounded, unsigned lane, uint64_t k) {
+    static_assert(!(Gelu && SwiGlu));
     float values[2][4];
 #pragma unroll
     for (unsigned h = 0; h < 2; ++h) {
 #pragma unroll
         for (unsigned j = 0; j < 4; ++j) {
-            float v = ferrum_bf16_decode(x[128 * h + 4 * lane + j]);
+            const unsigned i = 128 * h + 4 * lane + j;
+            float v = ferrum_bf16_decode(x[i]);
             if constexpr (Gelu) v = ferrum_comfy_gelu_tanh(v);
+            if constexpr (SwiGlu) {
+                // Match the staged gate|up kernel through H256 in FP32.
+                const float up = ferrum_bf16_decode(x[k + i]);
+                const float silu = __fdiv_rn(v, __fadd_rn(1.0f, expf(-v)));
+                v = __fmul_rn(silu, up);
+            }
             values[h][j] = v;
         }
         ferrum_comfy_h4_registers(values[h]);
@@ -128,7 +136,7 @@ __device__ __forceinline__ float ferrum_comfy_rotate_group(
 
 // Keep only the rounded numerator in shared memory. The scale comes from the
 // pre-rounding FP32 maximum, matching the original two-kernel path.
-template<bool Gelu>
+template<bool Gelu, bool SwiGlu = false>
 __device__ __forceinline__ void ferrum_comfy_rotate_quantize_rows(
     const uint16_t* input, int8_t* codes, float* scales, uint64_t rows, uint64_t k) {
     extern __shared__ uint16_t rounded[];
@@ -136,10 +144,11 @@ __device__ __forceinline__ void ferrum_comfy_rotate_quantize_rows(
     const unsigned thread = threadIdx.x, lane = thread & 31, warp = thread / 32;
     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const uint64_t base = row * k;
+        const uint16_t* input_row = input + (SwiGlu ? 2 * base : base);
         float maximum = 0.f;
         for (unsigned col = warp * 256; col < k; col += 8 * blockDim.x)
-            maximum = fmaxf(maximum, ferrum_comfy_rotate_group<Gelu>(
-                input + base + col, rounded + col, lane));
+            maximum = fmaxf(maximum, ferrum_comfy_rotate_group<Gelu, SwiGlu>(
+                input_row + col, rounded + col, lane, k));
 #pragma unroll
         for (unsigned step = 16; step; step /= 2)
             maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, step));
@@ -176,6 +185,11 @@ extern "C" __global__ void ferrum_comfy_convrot_quantize_bf16_i8(
 extern "C" __global__ void ferrum_comfy_gelu_convrot_quantize_bf16_i8(
     const uint16_t* x, int8_t* codes, float* scales, uint64_t rows, uint64_t k) {
     ferrum_comfy_rotate_quantize_rows<true>(x, codes, scales, rows, k);
+}
+
+extern "C" __global__ void ferrum_comfy_swiglu_convrot_quantize_bf16_i8(
+    const uint16_t* gate_up, int8_t* codes, float* scales, uint64_t rows, uint64_t k) {
+    ferrum_comfy_rotate_quantize_rows<false, true>(gate_up, codes, scales, rows, k);
 }
 
 // A separately declared activation profile: libdevice expf with precise RN32
@@ -304,18 +318,47 @@ __device__ __forceinline__ float ferrum_comfy_e4m3fn(uint8_t bits) {
     return (bits & 128) ? -value : value;
 }
 
+__device__ __forceinline__ int8_t ferrum_comfy_w4_value(float code, float scale) {
+    const float value = __fmul_rn(code, scale);
+    return static_cast<int8_t>(fminf(127.0f, fmaxf(-127.0f, nearbyintf(value))));
+}
+
+__device__ __forceinline__ uint32_t ferrum_comfy_w4_quad(
+    uint32_t packed, const float* codebook, float scale) {
+    uint32_t bytes = 0;
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned code = (packed >> (4 * i)) & 15u;
+        const uint8_t value = static_cast<uint8_t>(ferrum_comfy_w4_value(codebook[code], scale));
+        bytes |= uint32_t(value) << (8 * i);
+    }
+    return bytes;
+}
+
 // Even K is the low nibble, odd K the high nibble. Decode to the INT8 grid
 // BEFORE channel scaling; floating codebook * scales alone is not this format.
 extern "C" __global__ void ferrum_comfy_decode_codebook_w4_i8(
     const uint8_t* packed, const uint8_t* relative, const float* codebook,
     int8_t* decoded, uint64_t elements) {
     const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
-    for (uint64_t index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-         index < elements; index += stride) {
+    const uint64_t thread = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    // Eight consecutive codes fit in one word and share a 16-value scale.
+    // Subviews need not preserve either alignment. Keep those fully scalar.
+    const bool aligned = uintptr_t(packed) % alignof(uint32_t) == 0
+                      && uintptr_t(decoded) % alignof(uint2) == 0;
+    const uint64_t words = aligned ? elements / 8 : 0;
+    for (uint64_t i = thread; i < words; i += stride) {
+        const uint32_t bits = reinterpret_cast<const uint32_t*>(packed)[i];
+        const float scale = ferrum_comfy_e4m3fn(relative[i / 2]);
+        reinterpret_cast<uint2*>(decoded)[i] = make_uint2(
+            ferrum_comfy_w4_quad(bits, codebook, scale),
+            ferrum_comfy_w4_quad(bits >> 16, codebook, scale));
+    }
+    for (uint64_t index = words * 8 + thread; index < elements; index += stride) {
         const uint8_t word = packed[index / 2];
         const unsigned code = (index & 1) ? (word >> 4) : (word & 15);
-        const float value = __fmul_rn(codebook[code], ferrum_comfy_e4m3fn(relative[index / 16]));
-        decoded[index] = static_cast<int8_t>(fminf(127.0f, fmaxf(-127.0f, nearbyintf(value))));
+        decoded[index] = ferrum_comfy_w4_value(
+            codebook[code], ferrum_comfy_e4m3fn(relative[index / 16]));
     }
 }
 

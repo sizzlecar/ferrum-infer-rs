@@ -2,8 +2,8 @@
 //! remain separate; loading never downloads a model or executes source code.
 use anyhow::{ensure, Context, Result};
 use ferrum_engine::image_generation::p_h3::{
-    PH3ImagePromptExpansionOptions, PH3ImagePromptExpansionSourceBacking,
-    PH3ImagePromptExpansionVisionReuse,
+    PH3ImagePromptExpansionOptions, PH3ImagePromptExpansionScheduling,
+    PH3ImagePromptExpansionSourceBacking, PH3ImagePromptExpansionVisionReuse,
 };
 use ferrum_models::{
     p_h3_image::PH3ImagePromptExpansionLimits,
@@ -70,6 +70,8 @@ pub struct PH3ImagePromptExpansionEnabledConfig {
     #[serde(default)]
     pub vision_reuse: PH3ImagePromptExpansionVisionReuse,
     #[serde(default)]
+    pub scheduling: PH3ImagePromptExpansionScheduling,
+    #[serde(default)]
     pub mtp: ferrum_engine::image_generation::p_h3::PH3ImagePromptExpansionMtp,
     #[serde(default = "default_context")]
     pub max_context_tokens: usize,
@@ -116,6 +118,7 @@ impl Default for PH3ImagePromptExpansionEnabledConfig {
             processor_config: PathBuf::new(),
             vision_limits: Default::default(),
             vision_reuse: Default::default(),
+            scheduling: Default::default(),
             mtp: Default::default(),
             max_context_tokens: default_context(),
             max_new_tokens: default_output(),
@@ -346,6 +349,7 @@ impl PH3ImagePromptExpansionConfig {
                     )?,
                 )?
                 .with_prompt_expansion_vision_reuse(config.vision_reuse)?
+                .with_prompt_expansion_scheduling(config.scheduling)?
                 .with_prompt_expansion_mtp(config.mtp),
             Self::Disabled => Ok(assets),
         }

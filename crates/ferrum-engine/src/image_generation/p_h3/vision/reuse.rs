@@ -1,9 +1,15 @@
-//! Reuse immutable main-vision readbacks only in the selected scope.
-//! Each consumer builds its own text inputs.
+//! Reuse immutable main-vision readbacks only in the selected scope. A cohort
+//! may also retain one normalized reference latent with those readbacks.
+//! Each consumer builds its own text inputs and reference augmentation.
 use super::*;
 use ferrum_execution::TensorExecutionOutput;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
+
+mod deferred;
+mod reference;
+pub(in crate::image_generation::p_h3) use deferred::DeferredMainVisionReuse;
+pub(in crate::image_generation::p_h3) use reference::ReferenceLatentKey;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,11 +37,28 @@ struct Retained {
     dimensions: (u32, u32),
     outputs: Vec<TensorExecutionOutput>,
     receipt: MainVisionBindingReceipt,
+    reference: Option<reference::RetainedReference>,
 }
 #[derive(Default)]
 struct Slot {
     retained: Option<Retained>,
     scope: Option<HostMemoryScope>,
+    bypassed: bool,
+}
+
+impl Slot {
+    fn bypass(&mut self) {
+        *self = Self {
+            bypassed: true,
+            ..Self::default()
+        };
+    }
+}
+
+pub(in crate::image_generation::p_h3) enum ReuseAdmission {
+    Ready,
+    Wait,
+    Bypass,
 }
 
 pub(in crate::image_generation::p_h3) struct CohortMainVisionReuse {
@@ -53,6 +76,20 @@ pub(in crate::image_generation::p_h3) struct MainVisionReuseBinding {
 }
 
 impl CohortMainVisionReuse {
+    /// Separate stages can fit even when retaining their combined outputs
+    /// would exceed the Output limit. Leave those edits on the ordinary path.
+    pub fn for_cohort(
+        parent: &HostMemoryAccount,
+        domain: Arc<()>,
+        capacity: usize,
+        first_job: u64,
+    ) -> Result<Option<Arc<Self>>> {
+        if capacity > parent.limits().class_bytes(HostMemoryClass::Output) {
+            return Ok(None);
+        }
+        Self::new(parent, domain, capacity, first_job).map(Some)
+    }
+
     pub fn new(
         parent: &HostMemoryAccount,
         domain: Arc<()>,
@@ -75,26 +112,43 @@ impl CohortMainVisionReuse {
     pub fn capacity(&self) -> usize {
         self.capacity
     }
-    pub fn unreserved_capacity(&self) -> Result<usize> {
-        let slot = self
-            .slot
+    pub fn release_for_phase(&self, host: &HostMemoryAccount, error: &HostMemoryError) -> bool {
+        use HostMemoryPressureScope::{Class, Total};
+        if !self.parent.same_parent(host) {
+            return false;
+        }
+        let Ok(mut slot) = self.slot() else {
+            return false;
+        };
+        let helps = match error {
+            HostMemoryError::Capacity {
+                scope: Total | Class(HostMemoryClass::Output),
+                ..
+            } => true,
+            HostMemoryError::Capacity {
+                scope: Class(HostMemoryClass::InputPreprocess),
+                ..
+            } => slot.retained.is_some(),
+            _ => false,
+        };
+        if slot.scope.is_none() || !helps {
+            return false;
+        }
+        slot.bypass();
+        true
+    }
+    fn slot(&self) -> Result<std::sync::MutexGuard<'_, Slot>> {
+        self.slot
             .lock()
-            .map_err(|_| anyhow::anyhow!("main vision reuse poisoned"))?;
-        Ok(if slot.scope.is_some() {
-            0
-        } else {
-            self.capacity
-        })
+            .map_err(|_| anyhow::anyhow!("main vision reuse poisoned"))
     }
     pub fn try_admit(&self, host: &HostMemoryAccount, domain: &Arc<()>) -> Result<bool> {
         ensure!(
             self.parent.same_parent(host) && Arc::ptr_eq(&self.domain, domain),
             "foreign main vision reuse owner"
         );
-        let mut slot = self
-            .slot
-            .lock()
-            .map_err(|_| anyhow::anyhow!("main vision reuse poisoned"))?;
+        let mut slot = self.slot()?;
+        ensure!(!slot.bypassed, "main vision reuse was bypassed");
         if slot.scope.is_some() {
             return Ok(true);
         }
@@ -124,6 +178,60 @@ impl CohortMainVisionReuse {
 }
 
 impl MainVisionReuseBinding {
+    /// Later FIFO members can already hold their response grants. They cannot
+    /// run to release them while this member waits. Give up only optional
+    /// storage here, then retry ordinary admission under the same limits.
+    pub fn probe_admission(
+        &self,
+        host: &HostMemoryAccount,
+        domain: &Arc<()>,
+        request_peak: &[(HostMemoryClass, usize)],
+        claims: &[(HostMemoryClass, usize)],
+        diagnostic_output_bytes: usize,
+    ) -> Result<ReuseAdmission> {
+        ensure!(
+            Arc::ptr_eq(domain, &self.cohort.domain),
+            "foreign main vision reuse owner"
+        );
+        let slot = self.cohort.slot()?;
+        if slot.bypassed {
+            return Ok(ReuseAdmission::Bypass);
+        }
+        // A distinct producer PNG may be the last owner of input credit.
+        // An alias of this request's ingress cannot free any such credit.
+        let holds_extra_input = slot
+            .retained
+            .as_ref()
+            .is_some_and(|saved| !saved.encoded.same_region(&self.encoded));
+        let mut admission = claims.to_vec();
+        if slot.scope.is_none() {
+            admission.push((HostMemoryClass::Output, self.cohort.capacity()));
+        }
+        drop(slot);
+        let mut peak = request_peak.to_vec();
+        peak.push((HostMemoryClass::Output, self.cohort.capacity()));
+        let result = self
+            .check_request_capacity(host, &peak, diagnostic_output_bytes)
+            .and_then(|()| Ok(host.check_scope_admission(&admission)?));
+        let Err(error) = result else {
+            return Ok(ReuseAdmission::Ready);
+        };
+        use HostMemoryPressureScope::{Class, Total};
+        match error.downcast_ref::<HostMemoryError>() {
+            Some(HostMemoryError::Capacity { scope, .. })
+                if matches!(scope, Total | Class(HostMemoryClass::Output))
+                    || (holds_extra_input && *scope == Class(HostMemoryClass::InputPreprocess)) =>
+            {
+                // Drop retained readbacks, latent and PNG before the grant.
+                // Even previously resolved bindings observe this decision.
+                self.cohort.slot()?.bypass();
+                Ok(ReuseAdmission::Bypass)
+            }
+            Some(e) if e.is_temporary_capacity() => Ok(ReuseAdmission::Wait),
+            _ => Err(error),
+        }
+    }
+
     /// `request_peak` already includes this request's original ingress and
     /// the cohort Output grant. A distinct producer PNG is also self-owned by
     /// this binding until lookup, so it cannot be treated as external pressure
@@ -234,6 +342,7 @@ impl MainVisionReuseBinding {
             dimensions: (recipe.source_width, recipe.source_height),
             outputs,
             receipt: receipt.clone(),
+            reference: None,
         });
         Ok(receipt)
     }

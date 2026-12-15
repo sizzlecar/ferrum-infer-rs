@@ -111,6 +111,21 @@ fn main_vision_reuse_is_explicit_and_uses_the_shared_asset_configuration() {
 }
 
 #[test]
+fn reference_latent_reuse_requires_explicit_cohort_main_vision() {
+    let root = tempfile::tempdir().unwrap();
+    let mut wire = enabled_document();
+    assert!(!load(root.path(), &wire).unwrap().reference_latent_reuse);
+    wire["reference_latent_reuse"] = json!(true);
+    assert!(load(root.path(), &wire).is_err());
+    wire["main_vision_reuse"] = json!("exact_image_within_request");
+    assert!(load(root.path(), &wire).is_err());
+    wire["main_vision_reuse"] = json!("exact_image_within_cohort");
+    assert!(load(root.path(), &wire).unwrap().reference_latent_reuse);
+    wire["reference_latent_reuse"] = json!("true");
+    assert!(load(root.path(), &wire).is_err());
+}
+
+#[test]
 fn cpu_initial_noise_default_and_explicit_policies_keep_reference_policy_and_capacity() {
     let directory = tempfile::tempdir().unwrap();
     let mut wire = document();
@@ -732,6 +747,29 @@ fn prompt_expansion_vision_reuse_is_explicit_and_shared_configuration_preserves_
         !root.path().join("weights").exists(),
         "configuration parsing must not open source weights"
     );
+}
+
+#[test]
+fn prompt_expansion_scheduling_is_opt_in_and_rejects_invalid_modes() {
+    use ferrum_engine::image_generation::p_h3::PH3ImagePromptExpansionScheduling as Policy;
+    let root = tempfile::tempdir().unwrap();
+    let mut wire = enabled_document();
+    let policy = |wire: &Value| {
+        let PH3ImagePromptExpansionConfig::Enabled(config) =
+            load(root.path(), wire).unwrap().prompt_expansion
+        else {
+            panic!("enabled fixture")
+        };
+        config.scheduling
+    };
+    assert_eq!(policy(&wire), Policy::Interleave);
+    wire["prompt_expansion"]["scheduling"] = json!("drain_before_swap");
+    assert_eq!(policy(&wire), Policy::DrainBeforeSwap);
+    wire["prompt_expansion"]["scheduling"] = json!("unknown");
+    assert!(load(root.path(), &wire).is_err());
+    let mut disabled = document();
+    disabled["prompt_expansion"]["scheduling"] = json!("drain_before_swap");
+    assert!(load(root.path(), &disabled).is_err());
 }
 
 #[test]

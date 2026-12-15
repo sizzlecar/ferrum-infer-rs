@@ -74,6 +74,16 @@ pub enum PH3ImagePromptExpansionVisionReuse {
     ExactImageWithinCohort,
 }
 
+/// Admission order for new expansion cohorts during automatic serving.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PH3ImagePromptExpansionScheduling {
+    #[default]
+    Interleave,
+    /// Finish finite denoising work if the first expansion needs its weights evicted.
+    DrainBeforeSwap,
+}
+
 /// Greedy speculative expansion with the checkpoint's native MTP head.
 /// Disabled by default until the selected device/workload is qualified.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -98,6 +108,7 @@ pub(crate) struct NativeTextExpansion {
     source_backing: PH3ImagePromptExpansionSourceBacking,
     source_conversion_policy: ferrum_quantization::Bf16F16ConversionPolicy,
     vision_reuse: PH3ImagePromptExpansionVisionReuse,
+    pub(super) scheduling: PH3ImagePromptExpansionScheduling,
     mtp: PH3ImagePromptExpansionMtp,
     protocol: PH3ImagePromptExpansionProtocol,
     domain: Arc<()>,
@@ -242,6 +253,7 @@ impl NativeTextExpansion {
             "source_backing": self.source_backing,
             "source_conversion_workers": self.source_conversion_policy.maximum_workers().get(),
             "vision_reuse": self.vision_reuse,
+            "scheduling": self.scheduling,
             "mtp": self.mtp,
             "visual": visual,
             "visual_causal_family_fingerprint": self.visual_model.as_ref()
@@ -341,6 +353,7 @@ impl NativeTextExpansion {
             source_backing: PH3ImagePromptExpansionSourceBacking::default(),
             source_conversion_policy: ferrum_quantization::Bf16F16ConversionPolicy::default(),
             vision_reuse: PH3ImagePromptExpansionVisionReuse::default(),
+            scheduling: Default::default(),
             mtp: PH3ImagePromptExpansionMtp::default(),
             protocol,
             domain: Arc::new(()),

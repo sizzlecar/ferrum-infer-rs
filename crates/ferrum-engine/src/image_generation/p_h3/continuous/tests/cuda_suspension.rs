@@ -77,6 +77,13 @@ fn oracle(pipeline: &mut Pipeline, seed: u64) -> Vec<[Vec<u8>; 2]> {
     result
 }
 pub(super) fn pipeline(fixture: &CompleteFixture, expansion: &MergedExpansionFixture) -> Pipeline {
+    pipeline_with_reference_reuse(fixture, expansion, false)
+}
+pub(super) fn pipeline_with_reference_reuse(
+    fixture: &CompleteFixture,
+    expansion: &MergedExpansionFixture,
+    reuse: bool,
+) -> Pipeline {
     let mut engine = EngineConfig::default();
     engine.backend.device = Device::CUDA(0);
     engine.runtime.max_model_len = Some(64);
@@ -86,6 +93,16 @@ pub(super) fn pipeline(fixture: &CompleteFixture, expansion: &MergedExpansionFix
             MergedExpansionFixture::native_options(engine),
         )
         .unwrap();
+    let assets = if reuse {
+        use crate::image_generation::p_h3::PH3ImageMainVisionReuse::ExactImageWithinCohort;
+        assets
+            .with_main_vision_reuse(ExactImageWithinCohort)
+            .unwrap()
+            .with_reference_latent_reuse(true)
+            .unwrap()
+    } else {
+        assets
+    };
     let mut configured = cuda_pipeline::config().unwrap();
     configured.pipeline.maximum_batch_size = 2;
     configured.prompt_expansion_causal = Some(

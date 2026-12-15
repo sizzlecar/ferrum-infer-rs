@@ -411,8 +411,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         // The native owner and all visual sessions are quiescent. Release the
         // final initialization-only aliases before preparing downstream work.
         cohort.inputs.clear();
-        let reuse_main_vision = self.execution.sources.assets.main_vision_reuse
-            == crate::image_generation::p_h3::PH3ImageMainVisionReuse::ExactImageWithinCohort;
+        let main_vision = self.deferred_main_vision(&cohort.members, requests, &outcomes);
         let mut completed = Vec::with_capacity(outcomes.len());
         for ((member, input), outcome) in std::mem::take(&mut cohort.members)
             .into_iter()
@@ -425,47 +424,23 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 match outcome {
                     ExpansionParticipantResult::Expanded(text) => {
                         let effective = EffectiveRequest::from_expanded(input.request, text);
-                        let state = if reuse_main_vision {
-                            // This explicit policy needs every prepared visual output
-                            // extent before admitting its shared cohort allocation.
-                            self.prepare_continuous_image_request_with_job(
-                                effective.as_ref(),
-                                member.job,
-                            )
-                            .map(|prepared| {
-                                if let Some(correlation) = member.correlation {
-                                    prepared.link_correlation(self, correlation);
-                                }
-                                InitializationState::Downstream {
+                        // No recipe compilation or Output reservation on the
+                        // retirement boundary, including when reuse is enabled.
+                        ImageInitializationCohortOutcome::Pending(ImageRequestInitialization::new(
+                            Initialization::<R> {
+                                correlation: member.correlation,
+                                prompt_trace: None,
+                                pipeline: cohort.pipeline.clone(),
+                                identity: member.identity,
+                                job: member.job,
+                                output_credit: member.output_credit,
+                                receipts: std::mem::take(&mut cohort.receipts),
+                                state: InitializationState::PrepareDownstream {
                                     effective,
-                                    prepared,
-                                }
-                            })
-                        } else {
-                            // Return independent requests after native retirement.
-                            // The worker prepares only the member it next advances,
-                            // so the first image does not wait for every recipe.
-                            Ok(InitializationState::PrepareDownstream { effective })
-                        };
-                        match state {
-                            Ok(state) => ImageInitializationCohortOutcome::Pending(
-                                ImageRequestInitialization::new(Initialization::<R> {
-                                    correlation: member.correlation,
-                                    prompt_trace: None,
-                                    pipeline: cohort.pipeline.clone(),
-                                    identity: member.identity,
-                                    job: member.job,
-                                    output_credit: member.output_credit,
-                                    receipts: std::mem::take(&mut cohort.receipts),
-                                    state,
-                                }),
-                            ),
-                            Err(error) => ImageInitializationCohortOutcome::Rejected {
-                                diagnostic: format!(
-                                    "expanded prompt cannot prepare image: {error:#}"
-                                ),
+                                    main_vision: main_vision.clone(),
+                                },
                             },
-                        }
+                        ))
                     }
                     ExpansionParticipantResult::Cancelled => {
                         ImageInitializationCohortOutcome::Cancelled
@@ -482,56 +457,41 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 outcome,
             });
         }
-        if reuse_main_vision {
-            let mut capacity = 0;
-            let mut count = 0;
-            let mut first_job = u64::MAX;
-            for member in &mut completed {
-                if let ImageInitializationCohortOutcome::Pending(initialization) =
-                    &mut member.outcome
-                {
-                    let initialization = initialization.get_mut::<Initialization<R>>()?;
-                    if let InitializationState::Downstream { prepared, .. } = &initialization.state
-                    {
-                        let bytes = prepared
-                            .main_vision_output_capacity(&self.execution.host)
-                            .map_err(|e| preparation_error(e.into()))?;
-                        if bytes > 0 {
-                            capacity = capacity.max(bytes);
-                            count += 1;
-                            first_job = first_job.min(initialization.job);
-                        }
-                    }
-                }
-            }
-            // Single-image and generation cohorts keep the original route.
-            if count > 1 {
-                let shared =
-                    crate::image_generation::p_h3::vision::reuse::CohortMainVisionReuse::new(
-                        &self.execution.host,
-                        self.execution.service_preparation_identity.clone(),
-                        capacity,
-                        first_job,
-                    )
-                    .map_err(|e| preparation_error(e.into()))?;
-                for member in &mut completed {
-                    if let ImageInitializationCohortOutcome::Pending(initialization) =
-                        &mut member.outcome
-                    {
-                        if let InitializationState::Downstream { prepared, .. } =
-                            &mut initialization.get_mut::<Initialization<R>>()?.state
-                        {
-                            prepared.bind_main_vision_reuse(shared.clone());
-                        }
-                    }
-                }
-            }
-        }
         Ok(ImageInitializationCohortProgress {
             made_progress: true,
             finished: true,
             completed,
         })
+    }
+
+    fn deferred_main_vision(
+        &self,
+        members: &[Member],
+        requests: &[ImageInitializationCohortRequest<'_>],
+        outcomes: &[ExpansionParticipantResult],
+    ) -> Option<Arc<DeferredMainVisionReuse>> {
+        use crate::image_generation::p_h3::PH3ImageMainVisionReuse;
+        if self.execution.sources.assets.main_vision_reuse
+            != PH3ImageMainVisionReuse::ExactImageWithinCohort
+        {
+            return None;
+        }
+        let mut jobs = members.iter().zip(requests).zip(outcomes).filter_map(
+            |((member, input), outcome)| {
+                (!input.cancelled
+                    && matches!(outcome, ExpansionParticipantResult::Expanded(_))
+                    && matches!(input.request, ImageRequestRef::Edit(edit) if edit.image_count() == 1))
+                .then_some(member.job)
+            },
+        );
+        // Require two eligible survivors. The cohort identity stays fixed
+        // even if the lowest-numbered job cancels before producing anything.
+        let first_job = jobs.next()?.min(jobs.min()?);
+        Some(DeferredMainVisionReuse::new(
+            &self.execution.host,
+            self.execution.service_preparation_identity.clone(),
+            first_job,
+        ))
     }
 }
 fn pending(made_progress: bool) -> ImageInitializationCohortProgress {

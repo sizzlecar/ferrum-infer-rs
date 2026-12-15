@@ -34,6 +34,8 @@ pub(crate) struct ExpansionVisionOptions {
 
 pub(crate) struct PreparedExpansionVision<R: DeviceRuntime> {
     plan: Qwen3VLVisionHfImagePlan,
+    source_dimensions: (u32, u32),
+    device_capacity_bytes: u64,
     assets: Arc<ExpansionVisualAssets>,
     component: CompiledTensorComponent<R>,
     runtime: Arc<R>,
@@ -225,6 +227,8 @@ impl<R: DeviceRuntime> PreparedExpansionVision<R> {
         );
         Ok(Self {
             plan,
+            source_dimensions: (source_width, source_height),
+            device_capacity_bytes: options.device_capacity_bytes,
             assets,
             component,
             runtime: composition.runtime_handle(),
@@ -234,6 +238,24 @@ impl<R: DeviceRuntime> PreparedExpansionVision<R> {
     }
     pub(crate) fn plan(&self) -> &Qwen3VLVisionHfImagePlan {
         &self.plan
+    }
+    /// The source owner fixes the processor, architecture, profile and limits.
+    /// Equal resized grids alone do not imply equal source resize plans.
+    pub(in crate::image_generation::p_h3) fn matches_compilation(
+        &self,
+        assets: &Arc<ExpansionVisualAssets>,
+        runtime: &R,
+        dimensions: (u32, u32),
+        options: &ExpansionVisionOptions,
+    ) -> bool {
+        Arc::ptr_eq(&self.assets, assets)
+            && std::ptr::eq(self.runtime.as_ref(), runtime)
+            && self.source_dimensions == dimensions
+            && self.device_capacity_bytes == options.device_capacity_bytes
+            && self.static_policy == options.static_policy
+            && self.executor.maximum_backing_maintenance_passes
+                == options.executor.maximum_backing_maintenance_passes
+            && self.executor.device_timing_mode == options.executor.device_timing_mode
     }
     /// Pointer identity is deliberately stricter than equal model names or
     /// paths: this binds the original frozen source, processor and profile.

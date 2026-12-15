@@ -121,7 +121,10 @@ pub(super) fn request(seed: u64) -> ImageGenerationRequest {
     }
 }
 
-pub(super) fn edit(host: &HostMemoryAccount, seed: u64) -> Result<ImageEditRequest> {
+pub(in crate::image_generation::p_h3) fn edit(
+    host: &HostMemoryAccount,
+    seed: u64,
+) -> Result<ImageEditRequest> {
     edit_with_pattern(host, seed, false)
 }
 

@@ -340,6 +340,22 @@ fn project_metrics(scope: &ExecutorScope) -> Value {
                     selected.insert(key.into(), value);
                 }
             }
+            // Keep replay evidence bounded even when the graph catalog grows.
+            if let Some(Value::Object(mut replay)) = counters.remove("reusable_execution") {
+                let mut totals = Map::new();
+                for key in [
+                    "direct_waves",
+                    "direct_segments",
+                    "direct_binding_nodes",
+                    "direct_fallbacks",
+                    "catalog_misses",
+                ] {
+                    if let Some(value) = replay.remove(key).and_then(|v| v.as_u64()) {
+                        totals.insert(key.into(), value.into());
+                    }
+                }
+                selected.insert("reusable_execution".into(), Value::Object(totals));
+            }
             projected.insert("counters".into(), Value::Object(selected));
         }
     }
