@@ -188,14 +188,15 @@ pub async fn verify(args: GateArgs) -> Result<AcceptedRelease, String> {
     }
     // The candidate's reachable base can be older than today's main releases.
     // Reject a historical downgrade before any public channel can be mutated.
-    verify_public_version(&args.repo, &args.version).await?;
+    let source_tag = text(&document["provenance"], "release_base_tag")?;
+    let launcher_tag = launcher_baseline(&args.repo, &args.version, &source_tag).await?;
     let windows = windows_assets::verify(
         &args.windows_staged,
         &args.version,
         &candidate,
         args.ci_run_id,
         args.windows_cuda_staging_run_id,
-        &text(&document["provenance"], "release_base_tag")?,
+        &launcher_tag,
         &args.repo,
     )?;
     let mut distributions = BTreeMap::new();
@@ -319,7 +320,7 @@ pub async fn verify(args: GateArgs) -> Result<AcceptedRelease, String> {
         args.ci_run_id,
         &candidate,
         &plan,
-        &text(&document["provenance"], "release_base_tag")?,
+        &source_tag,
         &args.version,
         &distributions[&(Backend::Metal, "aarch64-apple-darwin".into(), None)].binary_sha256,
         &args.workspace,
@@ -1092,21 +1093,44 @@ fn verify_obligations_with(plan: &Plan, evidence: &ci_evidence::CiEvidence) -> R
     Ok(())
 }
 
-async fn verify_public_version(repo: &str, target: &str) -> Result<(), String> {
+/// A formal Git tag can precede publication of any downloadable assets.
+/// Both staging and the publication gate independently resolve the launcher.
+pub(super) async fn launcher_baseline(
+    repo: &str,
+    target: &str,
+    source_tag: &str,
+) -> Result<String, String> {
+    validate_repo(repo)?;
     let client = reqwest::Client::builder()
         .user_agent("ferrum-release-delivery")
-        .timeout(Duration::from_secs(30))
+        // Each inventory page embeds the assets of up to 100 releases.
+        .read_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(180))
         .build()
         .map_err(|_| "cannot construct release inventory client")?;
     let token = std::env::var("GITHUB_TOKEN").ok();
-    public_version_at(
+    let previous = public_version_at(
         &client,
         "https://api.github.com",
         repo,
         target,
         token.as_deref(),
     )
-    .await
+    .await?;
+    launcher_tag(previous, source_tag)
+}
+
+fn launcher_tag(previous: Option<semver::Version>, source_tag: &str) -> Result<String, String> {
+    let previous = previous.ok_or("no previous published formal release for Windows launcher")?;
+    let source = source_tag
+        .strip_prefix('v')
+        .and_then(|v| semver::Version::parse(v).ok())
+        .filter(|v| v.pre.is_empty() && v.build.is_empty() && format!("v{v}") == source_tag)
+        .ok_or("invalid launcher source baseline tag")?;
+    if previous > source {
+        return Err("published launcher version is newer than the source baseline".into());
+    }
+    Ok(format!("v{previous}"))
 }
 
 /// Equality permits reconciling the current published version. Candidate/tag
@@ -1117,7 +1141,7 @@ async fn public_version_at(
     repo: &str,
     target: &str,
     token: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<semver::Version>, String> {
     let target_version =
         semver::Version::parse(target).map_err(|_| "invalid formal target version")?;
     if !target_version.pre.is_empty()
@@ -1126,7 +1150,7 @@ async fn public_version_at(
     {
         return Err("release target must be a canonical formal version".into());
     }
-    let mut highest: Option<semver::Version> = None;
+    let mut previous: Option<semver::Version> = None;
     let mut page = 1u64;
     loop {
         let mut request = client
@@ -1148,9 +1172,13 @@ async fn public_version_at(
                 response.status()
             ));
         }
-        let value: Value = response
-            .json()
-            .await
+        let bytes = response.bytes().await.map_err(|err| {
+            format!(
+                "failed to read release inventory page {page}: {}",
+                err.without_url()
+            )
+        })?;
+        let value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| "published release inventory is not valid JSON")?;
         let rows = value
             .as_array()
@@ -1187,8 +1215,15 @@ async fn public_version_at(
             {
                 return Err("formal release inventory omits publication confirmation".into());
             }
-            if highest.as_ref().is_none_or(|current| &version > current) {
-                highest = Some(version);
+            if version > target_version {
+                return Err(format!("target release {target} is older than already published formal release {version}; refusing downgrade"));
+            }
+            // Reconciliation of an already published target must select the
+            // same launcher as the original staging job.
+            if version < target_version
+                && previous.as_ref().is_none_or(|current| &version > current)
+            {
+                previous = Some(version);
             }
         }
         if rows.len() < 100 {
@@ -1198,12 +1233,7 @@ async fn public_version_at(
             .checked_add(1)
             .ok_or("release inventory pagination overflow")?;
     }
-    if let Some(highest) = highest {
-        if target_version < highest {
-            return Err(format!("target release {target} is older than already published formal release {highest}; refusing downgrade"));
-        }
-    }
-    Ok(())
+    Ok(previous)
 }
 
 async fn ci_get(

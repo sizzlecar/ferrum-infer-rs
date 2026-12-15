@@ -1811,7 +1811,10 @@ fn plan_version_must_advance_its_formal_base_even_when_resuming_the_candidate() 
     }
 }
 
-async fn published_fixture(pages: Vec<(u16, Value)>, target: &str) -> Result<(), String> {
+async fn published_fixture(
+    pages: Vec<(u16, Value)>,
+    target: &str,
+) -> Result<Option<semver::Version>, String> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1901,6 +1904,42 @@ async fn published_inventory_rejects_historical_downgrades_but_allows_identical_
     published_fixture(vec![(200, json!([]))], "2.3.10")
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn launcher_uses_latest_published_predecessor_even_on_resume() {
+    let mut draft = published("v2.3.11");
+    draft["draft"] = json!(true);
+    let mut preview = published("v2.3.12");
+    preview["prerelease"] = json!(true);
+    let mut first = vec![published("native-assets"); 100];
+    first[..4].clone_from_slice(&[
+        published("v2.3.9"),
+        draft,
+        preview,
+        published("v2.3.13-rc.1"),
+    ]);
+    for resume in [false, true] {
+        if resume {
+            first[4] = published("v2.3.13");
+        }
+        let previous = published_fixture(
+            vec![(200, json!(first)), (200, json!([published("v2.3.10")]))],
+            "2.3.13",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            launcher_tag(previous.clone(), "v2.3.12").unwrap(),
+            "v2.3.10"
+        );
+        assert_eq!(
+            launcher_tag(previous.clone(), "v2.3.10").unwrap(),
+            "v2.3.10"
+        );
+        assert!(launcher_tag(previous, "v2.3.9").is_err());
+    }
+    assert!(launcher_tag(None, "v2.3.12").is_err());
 }
 
 #[tokio::test]
