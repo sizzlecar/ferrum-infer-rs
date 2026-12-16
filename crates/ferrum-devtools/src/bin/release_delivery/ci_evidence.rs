@@ -39,6 +39,8 @@ const JSON_LIMIT: u64 = 4 * 1024 * 1024;
 
 #[path = "ci_quality_sources.rs"]
 mod quality_sources;
+#[path = "ci_upload_receipt.rs"]
+mod upload_receipt;
 
 #[derive(Default)]
 pub(super) struct CiEvidence {
@@ -307,8 +309,13 @@ fn artifact_provenance(
     }
     Ok(())
 }
-fn uploaded_during(metadata: &Value, job: &Job, execute: &str, upload: &str) -> Result<(), String> {
-    ordered(job, execute, upload)?;
+#[derive(Debug, PartialEq, Eq)]
+enum UploadTiming {
+    InStep,
+    NeedsReceipt,
+}
+
+fn upload_timing(metadata: &Value, job: &Job, upload: &str) -> Result<UploadTiming, String> {
     let upload = step(job, upload)?;
     let (start, end) = interval(upload.started_at.as_deref(), upload.completed_at.as_deref())?;
     let created = timestamp(
@@ -321,9 +328,44 @@ fn uploaded_during(metadata: &Value, job: &Job, execute: &str, upload: &str) -> 
             .as_str()
             .ok_or("artifact update time missing")?,
     )?;
-    if created > updated || created.timestamp() < start || updated.timestamp() > end {
-        return Err(
-            "artifact was not created and finalized during its successful producer upload".into(),
+    if created <= updated && created.timestamp() >= start && updated.timestamp() <= end {
+        return Ok(UploadTiming::InStep);
+    }
+    // The Actions artifact service and runner report different clocks. A single
+    // late registration is eligible for independent proof, never a later edit.
+    let (_, job_end) = interval(job.started_at.as_deref(), job.completed_at.as_deref())?;
+    if upload.name == SUBMISSION_UPLOAD
+        && created == updated
+        && created.timestamp() > end
+        && created.timestamp() <= job_end
+    {
+        return Ok(UploadTiming::NeedsReceipt);
+    }
+    Err(format!(
+        "artifact {} is outside its successful upload step in job {}",
+        metadata["name"], job.id
+    ))
+}
+
+fn uploaded_during(metadata: &Value, job: &Job, execute: &str, upload: &str) -> Result<(), String> {
+    ordered(job, execute, upload)?;
+    match upload_timing(metadata, job, upload)? {
+        UploadTiming::InStep => Ok(()),
+        UploadTiming::NeedsReceipt => Err("upload step requires an independent receipt".into()),
+    }
+}
+
+async fn verify_numerical_upload(github: &Github, raw: &Artifact) -> Result<(), String> {
+    let job = &raw.producer;
+    if upload_timing(&raw.metadata, job, SUBMISSION_UPLOAD)? == UploadTiming::NeedsReceipt {
+        // producer() returns the original execution, including on a failed-jobs retry.
+        let log = github
+            .bytes(&format!("actions/jobs/{}/logs", job.id), FILE_LIMIT)
+            .await?;
+        upload_receipt::verify_log(&log, &github.repo, &raw.metadata, job)?;
+        eprintln!(
+            "Verified numerical upload receipt for artifact {} in original job {}",
+            raw.metadata["id"], job.id
         );
     }
     Ok(())
@@ -712,12 +754,8 @@ async fn load_inner(
                 "backend-numerics-metal",
             )
             .await?;
-        uploaded_during(
-            &raw.metadata,
-            &raw.producer,
-            SUBMISSION_EXECUTE,
-            SUBMISSION_UPLOAD,
-        )?;
+        ordered(&raw.producer, SUBMISSION_EXECUTE, SUBMISSION_UPLOAD)?;
+        verify_numerical_upload(&github, &raw).await?;
         let verified = submission::verify(
             &fs::read(raw.directory.path().join("submission.json")).map_err(|e| e.to_string())?,
             &SubmissionConfig {
@@ -745,30 +783,25 @@ async fn load_inner(
         // Legacy Metal and vNext device assertions share the same immutable
         // producer archive. Reuse it without accepting one route for the other.
         if !consumed.iter().any(|raw| raw.metadata["name"] == name) {
-            consumed.push(
-                quality
-                    .artifact(
-                        &github,
-                        match backend {
-                            Backend::Cpu => quality_sources::Check::Cpu,
-                            Backend::Metal => quality_sources::Check::MetalRuntime,
-                            Backend::Cuda => quality_sources::Check::CudaRuntime,
-                        },
-                        name,
-                    )
-                    .await?,
-            );
+            let raw = quality
+                .artifact(
+                    &github,
+                    match backend {
+                        Backend::Cpu => quality_sources::Check::Cpu,
+                        Backend::Metal => quality_sources::Check::MetalRuntime,
+                        Backend::Cuda => quality_sources::Check::CudaRuntime,
+                    },
+                    name,
+                )
+                .await?;
+            verify_numerical_upload(&github, &raw).await?;
+            consumed.push(raw);
         }
         let raw = consumed
             .iter()
             .find(|raw| raw.metadata["name"] == name)
             .unwrap();
-        uploaded_during(
-            &raw.metadata,
-            &raw.producer,
-            DEVICE_EXECUTE,
-            SUBMISSION_UPLOAD,
-        )?;
+        ordered(&raw.producer, DEVICE_EXECUTE, SUBMISSION_UPLOAD)?;
         let report: BackendContractReport =
             super::read(&raw.directory.path().join("contracts.json"))?;
         evidence
