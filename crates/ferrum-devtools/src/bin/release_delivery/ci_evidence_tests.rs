@@ -152,6 +152,31 @@ fn artifact_requires_same_repository_candidate_run_and_nonexpired_bounded_bytes(
 }
 
 #[test]
+fn only_an_unchanged_late_numerical_registration_can_request_a_receipt() {
+    let mut producer = job();
+    producer.steps[1].name = SUBMISSION_UPLOAD.into();
+    let mut artifact = artifact_record();
+    let timing = |metadata: &Value| upload_timing(metadata, &producer, SUBMISSION_UPLOAD);
+    assert_eq!(timing(&artifact).unwrap(), UploadTiming::InStep);
+    artifact["created_at"] = json!("2026-09-06T00:00:07Z");
+    artifact["updated_at"] = artifact["created_at"].clone();
+    assert_eq!(timing(&artifact).unwrap(), UploadTiming::NeedsReceipt);
+    assert!(uploaded_during(&artifact, &producer, PERFORMANCE_PREPARE, SUBMISSION_UPLOAD).is_err());
+    assert!(upload_timing(&artifact, &job(), PERFORMANCE_REGISTER).is_err());
+    for (created, updated) in [
+        ("03", "03"), // before the upload
+        ("04", "07"), // late modification
+        ("07", "08"), // separate creation and update after completion
+        ("08", "07"), // reversed timestamps
+        ("31", "31"), // outside the job
+    ] {
+        artifact["created_at"] = json!(format!("2026-09-06T00:00:{created}Z"));
+        artifact["updated_at"] = json!(format!("2026-09-06T00:00:{updated}Z"));
+        assert!(timing(&artifact).is_err(), "{created}/{updated}");
+    }
+}
+
+#[test]
 fn registration_must_finish_before_measurement_and_within_the_upload_step() {
     preregistered(&artifact_record(), &job()).unwrap();
     for (created, updated) in [
