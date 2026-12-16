@@ -3,7 +3,7 @@ import powerShellInstaller from "../scripts/install.ps1";
 
 const SITE_ORIGIN = "https://ferrum.pandaailabs.com";
 const REPOSITORY = "https://github.com/sizzlecar/ferrum-infer-rs";
-const RELEASE_VERSION = "0.23.0";
+const RELEASE_VERSION = "0.23.1";
 const RELEASE_URL = `${REPOSITORY}/releases/tag/v${RELEASE_VERSION}`;
 const IMAGE_GUIDE_URL = `${REPOSITORY}/blob/v${RELEASE_VERSION}/docs/image-generation.md`;
 const VIDEO_GUIDE_URL = `${REPOSITORY}/blob/v${RELEASE_VERSION}/docs/video-generation.md`;
