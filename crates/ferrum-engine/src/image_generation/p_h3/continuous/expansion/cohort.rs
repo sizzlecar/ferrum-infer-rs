@@ -144,6 +144,19 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
                     .pinned_static_bytes(ImageStage::Denoiser),
             )
     }
+    fn blocking_handoff_steps(&mut self, prepared: &mut ImageBatchPreparation) -> Option<usize> {
+        let first = cohort_preparation::<R>(prepared).ok()??;
+        if !Arc::ptr_eq(
+            &first.pipeline,
+            &self.execution.service_preparation_identity,
+        ) {
+            return None;
+        }
+        // Retirement and PrepareDownstream each yield a real forward.
+        // An asynchronous recipe also yields when PreparingDownstream
+        // publishes its result. Only Downstream can attempt a join.
+        Some(2 + usize::from(self.asynchronous_preparation()))
+    }
     fn initialization_cohort_compatible(
         &mut self,
         first: &mut ImageBatchPreparation,

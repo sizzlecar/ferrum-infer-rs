@@ -1,14 +1,16 @@
-//! Batch independent explicit-position decode CTAs without changing their math.
+//! Replay explicit-position decode and batch independent CTAs without changing their math.
 use super::*;
 use std::ops::Range;
 
 /// Packed inputs are rewritten at the same row on every wave. An unbound
 /// table would instead capture a slice at a moving source position.
 pub(super) fn can_capture<E>(
+    precision: CausalPrecision,
+    policy: AttentionExecutionPolicy,
     rows: &[ferrum_runtime::BatchParticipantTokenRange],
     packed: impl FnMut(ResolvedValueRole, u32) -> Result<bool, E>,
 ) -> Result<bool, E> {
-    if !(2..=usize::from(u16::MAX)).contains(&rows.len())
+    if !capture_shape(precision, policy, rows.len())
         || !rows.iter().enumerate().all(|(index, row)| {
             continuation(
                 index as u64,
@@ -21,6 +23,16 @@ pub(super) fn can_capture<E>(
         return Ok(false);
     }
     packed_operands(packed)
+}
+
+fn capture_shape(
+    precision: CausalPrecision,
+    policy: AttentionExecutionPolicy,
+    rows: usize,
+) -> bool {
+    precision == CausalPrecision::F16
+        && policy == AttentionExecutionPolicy::Portable
+        && (1..=usize::from(u16::MAX)).contains(&rows)
 }
 
 fn continuation(row: u64, packed: Range<u64>, source: Range<u64>, full: u64) -> bool {
@@ -42,6 +54,38 @@ fn packed_operands<E>(
 
 pub(super) struct PreparedExplicitDecode(PackedFallbackLaunch);
 
+fn canonical_row(launch: &CausalAttentionLaunch, index: usize, binding: BindingLayout) -> bool {
+    launch.tokens == 1
+        && launch.rotary.is_some()
+        && launch.packed_token_start == index as u64
+        && Some(launch.binding_offset) == (index as u64).checked_mul(binding.slot_bytes)
+}
+
+/// Packed preparation already verifies the row-to-slot mapping. A scalar
+/// launch bypasses it, so prove the same contract for slot zero here.
+pub(super) fn replayable_launches(
+    launches: &[CausalAttentionLaunch],
+    binding: BindingLayout,
+    independent_sequence_kv: bool,
+    prepared: Option<&PreparedExplicitDecode>,
+) -> bool {
+    let valid_slots = match launches {
+        [] => false,
+        [row] => {
+            independent_sequence_kv
+                && binding.required_bytes == binding.slot_bytes
+                && binding.slot_bytes >= BINDING_CONTROL_BYTES
+                && row.group_mask.is_none()
+                && canonical_row(row, 0, binding)
+        }
+        _ => prepared.is_some(),
+    };
+    valid_slots
+        && launches.iter().all(|launch| {
+            launch.path.is_fallback() && matches!(launch.rotary, Some(RotarySource::Tables(_)))
+        })
+}
+
 impl PreparedExplicitDecode {
     pub(super) fn for_launches(
         launches: &[CausalAttentionLaunch],
@@ -53,12 +97,10 @@ impl PreparedExplicitDecode {
         if !independent_sequence_kv
             || launches.len() > u16::MAX as usize
             || binding.slot_bytes < BINDING_CONTROL_BYTES
-            || launches.iter().enumerate().any(|(index, launch)| {
-                launch.tokens != 1
-                    || launch.rotary.is_none()
-                    || launch.packed_token_start != index as u64
-                    || Some(launch.binding_offset) != (index as u64).checked_mul(binding.slot_bytes)
-            })
+            || !launches
+                .iter()
+                .enumerate()
+                .all(|(index, launch)| canonical_row(launch, index, binding))
         {
             return Ok(None);
         }
@@ -146,6 +188,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_decode_capture_requires_portable_f16_and_a_nonempty_grid() {
+        use AttentionExecutionPolicy::{Auto, NativeAdaptive, Portable};
+        use CausalPrecision::{Bf16, F32Master, F16};
+        assert!(capture_shape(F16, Portable, 1));
+        assert!(capture_shape(F16, Portable, u16::MAX as usize));
+        assert!(!capture_shape(F16, Portable, 0));
+        assert!(!capture_shape(F16, Portable, u16::MAX as usize + 1));
+        assert!(!capture_shape(Bf16, Portable, 1));
+        assert!(!capture_shape(F32Master, Portable, 1));
+        assert!(!capture_shape(F16, NativeAdaptive, 1));
+        assert!(!capture_shape(F16, Auto, 1));
+    }
+
+    #[test]
     fn explicit_decode_capture_requires_stable_rows_at_the_current_frontier() {
         assert!(continuation(0, 0..1, 15..16, 16));
         assert!(continuation(1, 1..2, 1024..1025, 1025));
@@ -197,6 +253,90 @@ mod tests {
     }
 
     #[test]
+    fn explicit_decode_single_replays_only_the_original_row_and_its_own_slot() {
+        let layout = BindingLayout {
+            required_bytes: 256,
+            slot_bytes: 256,
+        };
+        let row = launch(0);
+        assert!(replayable_launches(&[row], layout, true, None));
+        assert!(!replayable_launches(&[row], layout, false, None));
+        assert!(!replayable_launches(&[row, launch(1)], layout, true, None));
+        let undersized = BindingLayout {
+            required_bytes: BINDING_CONTROL_BYTES - 1,
+            slot_bytes: BINDING_CONTROL_BYTES - 1,
+        };
+        assert!(!replayable_launches(&[row], undersized, true, None));
+        let invalidations: [fn(&mut CausalAttentionLaunch); 6] = [
+            |row| row.tokens = 2,
+            |row| row.binding_offset = 256,
+            |row| row.packed_token_start = 1,
+            |row| row.path = CausalAttentionKernelPath::VllmAddressedDecodeV1,
+            |row| row.rotary = None,
+            |row| {
+                row.rotary = Some(RotarySource::ThreeAxis {
+                    offsets: 2,
+                    height: 8,
+                    width: 8,
+                })
+            },
+        ];
+        for change in invalidations {
+            let mut invalid = row;
+            change(&mut invalid);
+            assert!(!replayable_launches(&[invalid], layout, true, None));
+        }
+    }
+
+    #[test]
+    fn explicit_decode_single_topology_survives_kv_growth_and_parallel_scan_transition() {
+        use super::super::tests::goal_shape;
+        let policy = AttentionExecutionPolicy::Portable;
+        let mut addressed = goal_shape(16, 2, 256, 4096);
+        // Without the optional vLLM feature full-prefix addressed attention
+        // selects varlen. Exercise the portable fallback in either build.
+        if !cfg!(feature = "vllm-paged-attn-v2") {
+            addressed.sliding_window_tokens = 1024;
+        }
+        for shape in [addressed, goal_shape(12, 3, 128, 4096)] {
+            let layout = BindingLayout::new(shape, 1).unwrap();
+            let topology = |sequence_tokens| {
+                let mut row = launch(0);
+                row.path =
+                    CausalAttentionKernelPath::select(policy, shape, 1, sequence_tokens).unwrap();
+                row.sequence_tokens = sequence_tokens;
+                row.sequence_tokens_i32 = sequence_tokens as i32;
+                row.table_entries_i32 = shape.table_entries(sequence_tokens).unwrap() as i32;
+                row.replay_topology =
+                    CausalAttentionReplayTopology::new(shape, row.path, sequence_tokens).unwrap();
+                assert!(row.replay_topology.is_partition_stable());
+                assert!(replayable_launches(&[row], layout, true, None));
+                assert!(continuation(
+                    0,
+                    0..1,
+                    sequence_tokens - 1..sequence_tokens,
+                    sequence_tokens
+                ));
+                reusable_attention_topology_from_rows(
+                    policy,
+                    shape,
+                    1,
+                    [Ok(CausalAttentionTopologyRow {
+                        active_tokens: 1,
+                        sequence_tokens,
+                    })],
+                )
+                .unwrap()
+            };
+            let first = topology(255);
+            assert!(matches!(first, ReusableExecutionTopology::Dynamic(_)));
+            assert_eq!(first, topology(256));
+            assert_eq!(first, topology(257));
+            assert_eq!(first, topology(1025));
+        }
+    }
+
+    #[test]
     fn explicit_decode_requires_independent_single_rows_and_canonical_binding_slots() {
         let layout = BindingLayout {
             required_bytes: 512,
@@ -206,6 +346,7 @@ mod tests {
         let prepared = PreparedExplicitDecode::for_launches(&rows, layout, true)
             .unwrap()
             .unwrap();
+        assert!(replayable_launches(&rows, layout, true, Some(&prepared)));
         assert_eq!(prepared.0.participant_grid, 2);
         assert_eq!(prepared.0.binding_slot_bytes, 256);
         assert_eq!(prepared.dispatch_count(true, false), 11);

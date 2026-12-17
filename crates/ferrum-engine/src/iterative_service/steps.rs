@@ -161,6 +161,11 @@ pub(crate) trait DenoisingGenerator: Send {
     fn initialization_blocks_denoising(&mut self, _initialization: &RequestInitialization) -> bool {
         false
     }
+    /// A quiescent handoff is about to start exclusive device work. It can
+    /// yield to a final solver step without holding a native owner.
+    fn starts_exclusive_stage(&mut self, _initialization: &RequestInitialization) -> bool {
+        false
+    }
     /// While the FIFO head waits, one later owner may advance pure metadata.
     /// The next advance must not admit work or submit to a device. Successful
     /// preparation stays Pending until the owner's regular FIFO turn.
@@ -288,12 +293,15 @@ pub(crate) trait DenoisingGenerator: Send {
 
 pub(crate) struct Running<R: ServiceRequest, O> {
     pub(crate) job: Queued<R, O>,
+    pub(crate) solo_cohort: Option<Duration>,
+    pub(crate) solo_step: Option<Duration>,
     pub(crate) state: DenoisingRequest,
     pub(crate) complete: bool,
     pub(crate) output_subscription: Option<OutputLease>,
 }
 pub(crate) struct Pending<R: ServiceRequest, O> {
     pub(super) admission_recorded: bool,
+    solo_cohort: Option<Duration>,
     pub(crate) job: Queued<R, O>,
     pub(crate) prepared: Option<BatchPreparation>,
     pub(crate) state: Option<DenoisingRequest>,
@@ -305,6 +313,7 @@ impl<R: ServiceRequest, O> Pending<R, O> {
     pub(crate) fn new(job: Queued<R, O>) -> Self {
         Self {
             admission_recorded: false,
+            solo_cohort: None,
             job,
             prepared: None,
             state: None,
@@ -846,8 +855,8 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
             // A final real forward releases resident requests and lets the next
             // queued prefix initialize together. Starting an auxiliary model
             // now would suspend that tail and split the prefix into singletons.
-            // Existing initialization/Ready owners still advance and join; this
-            // only defers starting new work for one actual solver transition.
+            // Active native owners and ready lanes still advance. A quiescent
+            // handoff checks the same rule before starting another device stage.
             let finish_tail = finish_tail_before_auxiliary_initialization(
                 worker,
                 shared.config.batching,
@@ -1061,6 +1070,8 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                             .transition("denoising_admitted", Some((first, running.len() + 1)));
                         running.push(Running {
                             job: candidate.job,
+                            solo_cohort: candidate.solo_cohort,
+                            solo_step: None,
                             state: candidate.state.take().unwrap(),
                             complete: false,
                             output_subscription: None,
@@ -1246,12 +1257,15 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                     tracing::debug!(target: "ferrum_engine::request_retirement", job_id = %r.job.trace.correlation.request_id, "denoising step entered");
                 }
             }
+            let solo_start = matches!(running.as_slice(), [lane] if lane.solo_cohort.is_some())
+                .then(Instant::now);
             let result = worker.denoising_generator().unwrap().advance_batch(
                 batch.as_mut().unwrap(),
                 &mut running.iter_mut().map(|r| &mut r.state).collect::<Vec<_>>(),
             );
             match result {
                 Ok(flags) if flags.len() == running.len() => {
+                    let solo_step = solo_start.map(|start| start.elapsed());
                     if tracing::enabled!(target: "ferrum_engine::request_retirement", tracing::Level::DEBUG)
                     {
                         for r in &running {
@@ -1262,6 +1276,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                     auxiliary_survivor_forward_due = false;
                     for (r, complete) in running.iter_mut().zip(flags) {
                         r.complete = complete;
+                        r.solo_step = solo_step;
                     }
                     let mut s = shared.lock();
                     s.executed_batches = s.executed_batches.saturating_add(1);

@@ -2,6 +2,9 @@
 //! launchers. Executor cancellation remains covered by the existing cohort tests.
 use super::*;
 
+#[path = "decode_pages_tests.rs"]
+mod decode_pages_tests;
+
 trait AttentionScalar: cudarc::driver::DeviceRepr + Copy + PartialEq + std::fmt::Debug {
     const BF16: bool;
     const TOLERANCE: f64;

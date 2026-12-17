@@ -1415,13 +1415,12 @@ impl OperationProvider<CudaDeviceRuntime> for CudaCausalPagedAttentionProvider {
         request: ReusableExecutionTopologyRequest<'_>,
     ) -> Result<ReusableExecutionTopology, VNextError> {
         if self.semantics == CausalAttentionSemantics::ExplicitRope {
-            if self.precision != CausalPrecision::F16
-                || self.attention_policy != AttentionExecutionPolicy::Portable
-                || !explicit_decode::can_capture(
-                    request.work_shape().participant_token_ranges(),
-                    |role, port| request.binding_uses_packed_batch_coordinates(role, port),
-                )?
-            {
+            if !explicit_decode::can_capture(
+                self.precision,
+                self.attention_policy,
+                request.work_shape().participant_token_ranges(),
+                |role, port| request.binding_uses_packed_batch_coordinates(role, port),
+            )? {
                 return Ok(ReusableExecutionTopology::EagerBoundary);
             }
         } else if self.semantics.uses_sequence_local_attention()
@@ -4302,18 +4301,22 @@ fn encode_attention(
         }
         _ => packed.and_then(|p| p.shared_rotary),
     };
-    // The first capture must prove the same packed address contract as
-    // topology selection. PreparedExplicitDecode also proves independent
-    // Sequence KV owners and canonical per-row binding slots.
-    let explicit_replay = explicit_decode.is_some()
+    // A single row still runs enqueue_attention. Only the fixed addresses and
+    // device-updated control slot are shared with packed decode replay.
+    let explicit_replay = semantics == CausalAttentionSemantics::ExplicitRope
         && has_compiled_program_slot
-        && attention_policy == AttentionExecutionPolicy::Portable
-        && explicit_decode::can_capture(token_ranges, |role, port| {
-            super::token_binding_is_packed(&invocation, role, port)
-        })?
-        && launches.iter().all(|launch| {
-            launch.path.is_fallback() && matches!(launch.rotary, Some(RotarySource::Tables(_)))
-        });
+        && explicit_decode::replayable_launches(
+            &launches,
+            binding_layout,
+            independent_sequence_kv,
+            explicit_decode.as_ref(),
+        )
+        && explicit_decode::can_capture(
+            precision,
+            attention_policy,
+            token_ranges,
+            |role, port| super::token_binding_is_packed(&invocation, role, port),
+        )?;
     let replay_key = (!shape.int8_kv || has_compiled_program_slot)
         .then_some(())
         .filter(|_| {

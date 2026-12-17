@@ -496,6 +496,20 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             })
     }
 
+    pub(super) fn starts_downstream_stage(&self, pending: &ImageRequestInitialization) -> bool {
+        pending.get::<Initialization<R>>().is_ok_and(|init| {
+            Arc::ptr_eq(&init.pipeline, &self.execution.service_preparation_identity)
+                && matches!(init.state, InitializationState::Downstream { .. })
+        })
+    }
+
+    fn asynchronous_preparation(&self) -> bool {
+        self.main_text_diagnostics.is_none()
+            && self.main_vision_diagnostics.is_none()
+            && self.final_latent_diagnostics.is_none()
+            && self.dit_input_diagnostics.is_none()
+    }
+
     pub(super) fn can_prepare_downstream_metadata(
         &self,
         waiter: &ImageRequestInitialization,
@@ -738,11 +752,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 }
                 // Diagnostic callbacks stay on their original synchronous path.
                 // A cohort may prepare one request while existing lanes execute.
-                if self.main_text_diagnostics.is_none()
-                    && self.main_vision_diagnostics.is_none()
-                    && self.final_latent_diagnostics.is_none()
-                    && self.dit_input_diagnostics.is_none()
-                {
+                if self.asynchronous_preparation() {
                     let Some(permit) = downstream::PreparationPermit::try_acquire(
                         &self.downstream_preparation,
                         Some(wake),

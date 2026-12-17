@@ -161,6 +161,32 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
     let Some(index) = index else {
         return Ok(Tick::default());
     };
+    // A CPU recipe may become ready just before a batch retires. Check the
+    // actual device boundary too, before acquiring output or pausing the batch.
+    // Cancellation, native retirement and suspended batches always go first.
+    if index == 0
+        && !cancelled(&pending[0])
+        && finish_tail_before_auxiliary_initialization(worker, shared.config.batching, running)
+    {
+        let generator = worker.denoising_generator().unwrap();
+        if generator.starts_exclusive_stage(pending[0].initialization.as_ref().unwrap())
+            && !batch
+                .as_ref()
+                .is_some_and(|b| generator.batch_is_suspended(b))
+            && !pending
+                .iter()
+                .filter_map(|p| p.initialization.as_ref())
+                .any(|init| generator.initialization_blocks_denoising(init))
+        {
+            pending[0]
+                .job
+                .waiting(Wait::FinalStep, Some(running[0].job.id()));
+            return Ok(Tick {
+                advanced: true,
+                made_progress: false,
+            });
+        }
+    }
     if !cancelled(&pending[index]) {
         let candidate = &mut pending[index];
         if let HandoffOutput::Deferred(subscription) = &mut candidate.handoff_output {

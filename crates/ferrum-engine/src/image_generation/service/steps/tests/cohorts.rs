@@ -3,6 +3,7 @@
 use super::*;
 use ferrum_runtime::{HostMemoryScope, ManagedHostBuffer};
 use std::task::Waker;
+mod handoff;
 mod ready_capacity;
 mod staging;
 
@@ -11,8 +12,15 @@ enum Mode {
     Ready,
     Handoff,
     AuxiliaryTail,
-    AuxiliaryLong { defer: bool },
+    AuxiliaryLong {
+        defer: bool,
+    },
     AuxiliaryUnknownProgress,
+    ExclusiveHandoff,
+    BlockingHandoff {
+        unknown_peer: bool,
+        asynchronous: bool,
+    },
     Unknown,
     Duplicate,
     Omitted,
@@ -204,20 +212,39 @@ impl ImageDenoisingGenerator for Cohorted {
     fn initialization_uses_auxiliary_model(&self) -> bool {
         matches!(
             self.mode,
-            Mode::AuxiliaryTail | Mode::AuxiliaryLong { .. } | Mode::AuxiliaryUnknownProgress
+            Mode::AuxiliaryTail
+                | Mode::AuxiliaryLong { .. }
+                | Mode::AuxiliaryUnknownProgress
+                | Mode::ExclusiveHandoff
+                | Mode::BlockingHandoff { .. }
         )
     }
     fn remaining_denoising_steps(&self, request: &ImageDenoisingRequest) -> Option<usize> {
         if !matches!(
             self.mode,
-            Mode::AuxiliaryTail | Mode::AuxiliaryLong { .. } | Mode::Handoff
+            Mode::AuxiliaryTail
+                | Mode::AuxiliaryLong { .. }
+                | Mode::Handoff
+                | Mode::ExclusiveHandoff
+                | Mode::BlockingHandoff { .. }
         ) {
             return None;
         }
-        let (_, completed, _) = request
+        let (seed, completed, _) = request
             .get::<ContinuousRequest<Runtime>>()
             .ok()?
             .fixture_snapshot();
+        if seed == 1
+            && matches!(
+                self.mode,
+                Mode::BlockingHandoff {
+                    unknown_peer: true,
+                    ..
+                }
+            )
+        {
+            return None;
+        }
         self.inner
             .pipeline
             .execution
@@ -262,6 +289,12 @@ impl ImageDenoisingGenerator for Cohorted {
     ) -> Result<ImageDenoisingRequest, ImageBatchError> {
         self.inner.start_request(p, r)
     }
+    fn starts_exclusive_stage(&self, initialization: &ImageRequestInitialization) -> bool {
+        matches!(
+            self.mode,
+            Mode::ExclusiveHandoff | Mode::BlockingHandoff { .. }
+        ) && initialization.get::<u64>().is_ok()
+    }
     fn can_prepare_behind_waiter(
         &self,
         waiter: &ImageRequestInitialization,
@@ -287,6 +320,16 @@ impl ImageDenoisingGenerator for Cohorted {
         cancelled: bool,
         wake: &Waker,
     ) -> Result<ImageInitializationProgress, ImageBatchError> {
+        if let Ok(launch) = owner.get::<handoff::LaunchRecipe>() {
+            let seed = launch.0;
+            if !cancelled {
+                *owner = ImageRequestInitialization::new(PendingRecipe(seed));
+                return Ok(ImageInitializationProgress::Pending {
+                    made_progress: true,
+                });
+            }
+            *owner = ImageRequestInitialization::new(seed);
+        }
         let recipe = owner.get::<PendingRecipe>().ok().map(|recipe| recipe.0);
         let seed = match recipe {
             Some(seed) => seed,
@@ -324,7 +367,7 @@ impl ImageDenoisingGenerator for Cohorted {
         if recipe.is_some() {
             let mut state = self.control.state.lock().unwrap();
             assert!(!state.live);
-            if seed == 2 {
+            if seed == 2 && matches!(self.mode, Mode::WaitingForCredit) {
                 if !state.recipe_ready {
                     state.wake = Some(wake.clone());
                     self.control.changed.notify_one();
@@ -531,6 +574,12 @@ impl ImageInitializationCohortGenerator for Cohorted {
             Mode::AuxiliaryLong { defer: true } | Mode::AuxiliaryUnknownProgress
         )
     }
+    fn blocking_handoff_steps(&mut self, _: &mut ImageBatchPreparation) -> Option<usize> {
+        match self.mode {
+            Mode::BlockingHandoff { asynchronous, .. } => Some(2 + usize::from(asynchronous)),
+            _ => None,
+        }
+    }
     fn initialization_cohort_compatible(
         &mut self,
         a: &mut ImageBatchPreparation,
@@ -719,7 +768,21 @@ impl ImageInitializationCohortGenerator for Cohorted {
             };
             let outcome = if member.cancelled {
                 ImageInitializationCohortOutcome::Cancelled
-            } else if matches!(self.mode, Mode::WaitingForCredit) && request.seed != 1 {
+            } else if matches!(
+                self.mode,
+                Mode::BlockingHandoff {
+                    asynchronous: true,
+                    ..
+                }
+            ) {
+                ImageInitializationCohortOutcome::Pending(ImageRequestInitialization::new(
+                    handoff::LaunchRecipe(request.seed),
+                ))
+            } else if matches!(
+                self.mode,
+                Mode::BlockingHandoff { .. } | Mode::ExclusiveHandoff
+            ) || matches!(self.mode, Mode::WaitingForCredit) && request.seed != 1
+            {
                 ImageInitializationCohortOutcome::Pending(ImageRequestInitialization::new(
                     PendingRecipe(request.seed),
                 ))
@@ -776,9 +839,15 @@ fn start_cohort(
     start_cohort_with_wait(mode, 0)
 }
 fn extended_schedule(pipeline: &mut QwenImage21Pipeline<Runtime>) {
+    set_schedule(
+        pipeline,
+        &[1.0, 0.875, 0.75, 0.625, 0.5, 0.375, 0.25, 0.125],
+    );
+}
+fn set_schedule(pipeline: &mut QwenImage21Pipeline<Runtime>, sigmas: &[f64]) {
     use ferrum_models::qwen_image21::sampling_schedule::QwenImage21SamplingPlan;
     let index = serde_json::json!({"scheduler":["diffusers","FlowMatchEulerDiscreteScheduler"],
-        "sample_sigmas":[1.0,0.875,0.75,0.625,0.5,0.375,0.25,0.125]});
+        "sample_sigmas":sigmas});
     let scheduler = serde_json::json!({"_class_name":"FlowMatchEulerDiscreteScheduler","_diffusers_version":"fixture",
         "base_image_seq_len":256,"base_shift":0.5,"invert_sigmas":false,"max_image_seq_len":8192,
         "max_shift":0.9,"num_train_timesteps":1000,"shift":1.0,"shift_terminal":null,
@@ -838,12 +907,31 @@ fn start_cohort_with_capacity(
     } else {
         None
     };
-    if matches!(mode, Mode::AuxiliaryLong { .. }) {
+    if matches!(
+        mode,
+        Mode::AuxiliaryLong { .. }
+            | Mode::BlockingHandoff {
+                asynchronous: true,
+                ..
+            }
+    ) {
         extended_schedule(&mut pipeline);
+    }
+    if matches!(
+        mode,
+        Mode::BlockingHandoff {
+            asynchronous: false,
+            ..
+        }
+    ) {
+        set_schedule(&mut pipeline, &[1.0, 0.875, 0.75, 0.5, 0.375, 0.125]);
     }
     if matches!(mode, Mode::BlockedDownstream) {
         extended_schedule(&mut pipeline);
         pipeline.execution.config.maximum_batch_size = 3;
+    }
+    if matches!(mode, Mode::ExclusiveHandoff) {
+        set_schedule(&mut pipeline, &[1.0, 0.75, 0.5, 0.25]);
     }
     if let Some(capacity) = capacity {
         pipeline.execution.config.maximum_batch_size = capacity;

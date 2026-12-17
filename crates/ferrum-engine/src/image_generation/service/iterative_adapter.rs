@@ -287,6 +287,11 @@ impl<T: BatchWorker> core::DenoisingGenerator for T {
             .expect("declared image step capability remains stable")
             .initialization_blocks_denoising(_initialization)
     }
+    fn starts_exclusive_stage(&mut self, initialization: &ImageRequestInitialization) -> bool {
+        BatchWorker::denoising_generator(self)
+            .expect("declared image step capability remains stable")
+            .starts_exclusive_stage(initialization)
+    }
     fn can_prepare_behind_waiter(
         &mut self,
         waiter: &ImageRequestInitialization,
@@ -449,6 +454,12 @@ impl<T: BatchWorker> core::InitializationCohortGenerator for T {
             .and_then(|generator| generator.initialization_cohort_generator())
             .expect("declared image cohort capability remains stable")
             .defer_cohort_for_denoising(prepared)
+    }
+    fn blocking_handoff_steps(&mut self, prepared: &mut ImageBatchPreparation) -> Option<usize> {
+        BatchWorker::denoising_generator(self)
+            .and_then(|generator| generator.initialization_cohort_generator())
+            .expect("declared image cohort capability remains stable")
+            .blocking_handoff_steps(prepared)
     }
     fn initialization_cohort_compatible(
         &mut self,

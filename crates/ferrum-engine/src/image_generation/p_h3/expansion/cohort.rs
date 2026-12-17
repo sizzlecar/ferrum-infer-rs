@@ -572,6 +572,7 @@ impl NativeExpansionCohort {
                 self.state = Some(CohortState::Stopped);
                 let retired = report.phase() == ExecutorShutdownPhase::Retired;
                 let retirement = report.result();
+                let mut summary = super::diagnostics::CohortSummary::enabled();
                 for (participant, &cancelled) in self.participants.iter_mut().zip(cancelled) {
                     if let Some(observation) = participant.observation.take() {
                         let (outcome, text) = if !retired {
@@ -589,8 +590,14 @@ impl NativeExpansionCohort {
                                 _ => ("failed", None),
                             }
                         };
+                        if let Some(summary) = &mut summary {
+                            summary.observe(&observation, outcome);
+                        }
                         observation.record(retired, outcome, text);
                     }
+                }
+                if let Some(summary) = summary {
+                    summary.emit(self.participants.len(), retired);
                 }
                 if !retired {
                     return Err(report.error().cloned().unwrap_or_else(|| {

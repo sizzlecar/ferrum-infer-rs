@@ -106,6 +106,11 @@ pub trait ImageDenoisingGenerator: Send {
     ) -> bool {
         false
     }
+    /// This handoff is quiescent and its next advance starts exclusive device
+    /// work. Auto may finish a resident batch before beginning that stage.
+    fn starts_exclusive_stage(&self, _initialization: &ImageRequestInitialization) -> bool {
+        false
+    }
     /// Permit one metadata-only advance while the FIFO head waits for capacity.
     /// This advance may reject an invalid recipe and release its output credit.
     /// Success must remain Pending without admission or device submission.
@@ -430,6 +435,13 @@ pub trait ImageInitializationCohortGenerator: Send {
     /// worker keeps this preparation and retries at a completed step boundary.
     fn defer_cohort_for_denoising(&mut self, _prepared: &mut ImageBatchPreparation) -> bool {
         false
+    }
+    /// Earliest joint step for an exclusive initializer, expressed in survivor
+    /// forwards assuming stable membership. Include the retirement boundary.
+    /// Cancellation can skip a forward, so this is only a scheduling hint.
+    /// Return None for nonexclusive work or unknown handoff timing.
+    fn blocking_handoff_steps(&mut self, _prepared: &mut ImageBatchPreparation) -> Option<usize> {
+        None
     }
     /// Metadata only; false leaves the next exact FIFO preparation untouched.
     fn initialization_cohort_compatible(

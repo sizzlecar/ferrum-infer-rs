@@ -153,6 +153,9 @@ impl<R: DeviceRuntime> ImageDenoisingGenerator for PH3ImagePipeline<R> {
     fn initialization_blocks_denoising(&self, initialization: &ImageRequestInitialization) -> bool {
         self.initialization_has_auxiliary_owner(initialization)
     }
+    fn starts_exclusive_stage(&self, initialization: &ImageRequestInitialization) -> bool {
+        self.starts_downstream_stage(initialization)
+    }
     fn can_prepare_behind_waiter(
         &self,
         waiter: &ImageRequestInitialization,

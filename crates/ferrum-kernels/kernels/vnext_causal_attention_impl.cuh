@@ -521,7 +521,10 @@ extern "C" __global__ void vnext_causal_prepare_mrope_bf16(
 #undef VNEXT_PREPARE_PARAMETERS
 #undef VNEXT_PREPARE_INPUTS
 
-template<bool Indexed>
+// A fixed decode geometry lets the compiler keep one query and one PV
+// accumulator per dimension in registers and resolve the layout outside the
+// KV loop. Keep the generic scan as the single source of reduction order.
+template<bool Indexed, int FixedHead = 0, bool Addressed = false>
 static __device__ __forceinline__ void causal_attention_scan(
     const CausalScalar* __restrict__ query,
     const CausalScalar* __restrict__ query_raw,
@@ -529,16 +532,20 @@ static __device__ __forceinline__ void causal_attention_scan(
     const unsigned long long* __restrict__ page_pointers,
     CausalScalar* __restrict__ output,
     const int page_elements,
-    const int kv_layout,
+    const int runtime_layout,
     const int query_heads,
     const int kv_heads,
-    const int head_dim,
+    const int runtime_head,
     const int query_projection_stride,
     const int output_gate,
     const float attention_scale,
     const int sliding_window,
     const unsigned long long binding_slot_bytes,
     const uint32_t* selected_groups, const int group_size, const int mask_words) {
+  static_assert(FixedHead % VNEXT_WARP_SIZE == 0);
+  constexpr int chunks =
+      FixedHead ? FixedHead / VNEXT_WARP_SIZE : VNEXT_MAX_HEAD_CHUNKS;
+  const int head_dim = FixedHead ? FixedHead : runtime_head;
   const int participant = blockIdx.z;
   if (binding_slot_bytes != 0) {
     control = vnext_participant_control(
@@ -574,11 +581,11 @@ static __device__ __forceinline__ void causal_attention_scan(
                         ? 16
                         : 1;
   if (warp >= warps) return;
-  float query_values[VNEXT_MAX_HEAD_CHUNKS];
-  float accumulated[VNEXT_MAX_HEAD_CHUNKS];
+  float query_values[chunks];
+  float accumulated[chunks];
 
 #pragma unroll
-  for (int chunk = 0; chunk < VNEXT_MAX_HEAD_CHUNKS; ++chunk) {
+  for (int chunk = 0; chunk < chunks; ++chunk) {
     const int dim = lane + chunk * VNEXT_WARP_SIZE;
     query_values[chunk] =
         dim < head_dim
@@ -602,18 +609,48 @@ static __device__ __forceinline__ void causal_attention_scan(
         if ((word & (1u << (group % 32))) == 0) continue;
       }
     }
+    // Resolve a block once for all K and V channels. A 32-channel step
+    // advances by 32 full token columns in both addressed layouts because
+    // a warp covers an integral number of K packs.
+    const CausalScalar* keys = nullptr;
+    const CausalScalar* values = nullptr;
+    if constexpr (Addressed) {
+      static_assert(VNEXT_WARP_SIZE % VNEXT_VLLM_K_PACK == 0);
+      const auto* block = vnext_vllm_block_pointer(page_pointers, page_count, key_position);
+      if (block) {
+        const int offset = key_position % VNEXT_VLLM_BLOCK_TOKENS;
+        keys = block + vnext_vllm_k_offset(offset, kv_head, lane, head_dim);
+        values = block + vnext_vllm_v_offset(offset, kv_head, lane, kv_heads, head_dim);
+      }
+    } else if constexpr (FixedHead != 0) {
+      // The aligned token-major specialization never straddles a page.
+      keys = vnext_paged_element(page_pointers, page_count, page_elements,
+          vnext_kv_element_index(key_position, 0, kv_head, lane, kv_heads, head_dim));
+      values = vnext_paged_element(page_pointers, page_count, page_elements,
+          vnext_kv_element_index(key_position, 1, kv_head, lane, kv_heads, head_dim));
+    }
+    const auto load_channel = [&](int kind, int chunk) {
+      if constexpr (FixedHead != 0) {
+        constexpr int stride =
+            VNEXT_WARP_SIZE * (Addressed ? VNEXT_VLLM_BLOCK_TOKENS : 1);
+        const auto* row = kind == 0 ? keys : values;
+        return row ? causal_float(row[chunk * stride]) : 0.0f;
+      } else {
+        const int dim = lane + chunk * VNEXT_WARP_SIZE;
+        return runtime_layout != 0
+                   ? vnext_load_vllm_kv(page_pointers, page_count, key_position,
+                                        kind, kv_head, dim, kv_heads, head_dim)
+                   : vnext_load_kv(page_pointers, page_count, page_elements,
+                                   key_position, kind, kv_head, dim, kv_heads,
+                                   head_dim);
+      }
+    };
     float partial_dot = 0.0f;
 #pragma unroll
-    for (int chunk = 0; chunk < VNEXT_MAX_HEAD_CHUNKS; ++chunk) {
+    for (int chunk = 0; chunk < chunks; ++chunk) {
       const int dim = lane + chunk * VNEXT_WARP_SIZE;
       if (dim < head_dim) {
-        const float key =
-            kv_layout != 0
-                ? vnext_load_vllm_kv(page_pointers, page_count, key_position,
-                                     0, kv_head, dim, kv_heads, head_dim)
-                : vnext_load_kv(page_pointers, page_count, page_elements,
-                                key_position, 0, kv_head, dim, kv_heads,
-                                head_dim);
+        const float key = load_channel(0, chunk);
         partial_dot += query_values[chunk] * key;
       }
     }
@@ -624,16 +661,10 @@ static __device__ __forceinline__ void causal_attention_scan(
     const float value_scale = expf(score - next_max);
     running_sum = running_sum * previous_scale + value_scale;
 #pragma unroll
-    for (int chunk = 0; chunk < VNEXT_MAX_HEAD_CHUNKS; ++chunk) {
+    for (int chunk = 0; chunk < chunks; ++chunk) {
       const int dim = lane + chunk * VNEXT_WARP_SIZE;
       if (dim < head_dim) {
-        const float value =
-            kv_layout != 0
-                ? vnext_load_vllm_kv(page_pointers, page_count, key_position,
-                                     1, kv_head, dim, kv_heads, head_dim)
-                : vnext_load_kv(page_pointers, page_count, page_elements,
-                                key_position, 1, kv_head, dim, kv_heads,
-                                head_dim);
+        const float value = load_channel(1, chunk);
         accumulated[chunk] = accumulated[chunk] * previous_scale +
                              value * value_scale;
       }
@@ -652,7 +683,7 @@ static __device__ __forceinline__ void causal_attention_scan(
       partial[1] = running_sum;
     }
 #pragma unroll
-    for (int chunk = 0; chunk < VNEXT_MAX_HEAD_CHUNKS; ++chunk) {
+    for (int chunk = 0; chunk < chunks; ++chunk) {
       const int dim = lane + chunk * VNEXT_WARP_SIZE;
       if (dim < head_dim) partial[2 + dim] = accumulated[chunk];
     }
@@ -665,7 +696,7 @@ static __device__ __forceinline__ void causal_attention_scan(
     }
     running_sum = 0.0f;
 #pragma unroll
-    for (int chunk = 0; chunk < VNEXT_MAX_HEAD_CHUNKS; ++chunk)
+    for (int chunk = 0; chunk < chunks; ++chunk)
       accumulated[chunk] = 0.0f;
     for (int part = 0; part < warps; ++part) {
       const float* row = partials + part * stride;
@@ -673,7 +704,7 @@ static __device__ __forceinline__ void causal_attention_scan(
       const float scale = expf(row[0] - running_max);
       running_sum += row[1] * scale;
 #pragma unroll
-      for (int chunk = 0; chunk < VNEXT_MAX_HEAD_CHUNKS; ++chunk) {
+      for (int chunk = 0; chunk < chunks; ++chunk) {
         const int dim = lane + chunk * VNEXT_WARP_SIZE;
         if (dim < head_dim) accumulated[chunk] += row[2 + dim] * scale;
       }
@@ -682,7 +713,7 @@ static __device__ __forceinline__ void causal_attention_scan(
 
   const float inverse_sum = 1.0f / running_sum;
 #pragma unroll
-  for (int chunk = 0; chunk < VNEXT_MAX_HEAD_CHUNKS; ++chunk) {
+  for (int chunk = 0; chunk < chunks; ++chunk) {
     const int dim = lane + chunk * VNEXT_WARP_SIZE;
     if (dim < head_dim) {
       float value = accumulated[chunk] * inverse_sum;
@@ -715,6 +746,20 @@ extern "C" __global__ void vnext_causal_attention_f16(
     const float attention_scale,
     const int sliding_window,
     const unsigned long long binding_slot_bytes) {
+  if (head_dim == 256 && blockDim.x == 16 * VNEXT_WARP_SIZE) {
+    if (kv_layout != 0) {
+      return causal_attention_scan<false, 256, true>(query, query_raw, control,
+          page_pointers, output, page_elements, kv_layout, query_heads, kv_heads,
+          head_dim, query_projection_stride, output_gate, attention_scale,
+          sliding_window, binding_slot_bytes, nullptr, 0, 0);
+    }
+    if (page_elements > 0 && page_elements % 256 == 0) {
+      return causal_attention_scan<false, 256>(query, query_raw, control,
+          page_pointers, output, page_elements, kv_layout, query_heads, kv_heads,
+          head_dim, query_projection_stride, output_gate, attention_scale,
+          sliding_window, binding_slot_bytes, nullptr, 0, 0);
+    }
+  }
   causal_attention_scan<false>(query, query_raw, control, page_pointers, output, page_elements,
       kv_layout, query_heads, kv_heads, head_dim, query_projection_stride,
       output_gate, attention_scale, sliding_window, binding_slot_bytes, nullptr, 0, 0);

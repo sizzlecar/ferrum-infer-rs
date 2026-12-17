@@ -1,4 +1,8 @@
 use super::*;
+use crate::image_generation::continuous_trace::{
+    ImageContinuousTraceLimits, ImageContinuousTraceRecorder,
+};
+use ferrum_runtime::{HostMemoryAccount, HostMemoryClassLimits, HostMemoryLimits};
 
 #[test]
 fn prompt_expansion_diagnostics_policy_is_explicit_bounded_and_rejects_unknown_controls() {
@@ -31,13 +35,11 @@ fn prompt_expansion_diagnostics_policy_is_explicit_bounded_and_rejects_unknown_c
     }
 }
 
-#[test]
-fn prompt_expansion_vision_receipts_preserve_producer_identity_in_original_trace_backing() {
-    use crate::image_generation::continuous_trace::{
-        ImageContinuousTraceLimits, ImageContinuousTraceRecorder,
-    };
-    use ferrum_runtime::{HostMemoryAccount, HostMemoryClassLimits, HostMemoryLimits};
-
+fn trace() -> (
+    HostMemoryAccount,
+    ImageContinuousTraceRecorder,
+    ImageContinuousTraceHandle,
+) {
     let host = HostMemoryAccount::new(
         HostMemoryLimits::new(
             65536,
@@ -57,6 +59,91 @@ fn prompt_expansion_vision_receipts_preserve_producer_identity_in_original_trace
         },
     )
     .unwrap();
+    (host, recorder, handle)
+}
+
+#[test]
+fn executor_summary_counts_shared_waves_once_and_keeps_partial_histories_explicit() {
+    let (_host, _recorder, handle) = trace();
+    let owner = SharedOwner {
+        id: Uuid::new_v4(),
+        participants: 3,
+    };
+    let phase = |samples: u64, ns: u64| {
+        serde_json::json!({
+            "clock": "host_monotonic",
+            "submitted_wave_total": {"samples": samples, "total_ns": ns},
+            "resource_prepare_attempt": {"total_ns": 31}
+        })
+    };
+    let snapshot = serde_json::json!({
+        "wave_timing_by_phase": {
+            "prefill": phase(1, 301),
+            "mixed": phase(2, 420),
+            "decode": phase(3, 880)
+        }
+    });
+    let mut summary = CohortSummary::default();
+    for job in 0..3 {
+        let mut observation = PhaseObservation::new(
+            DiagnosticContext {
+                policy: PH3ImagePromptExpansionDiagnosticPolicy::Summary,
+                trace: handle.clone(),
+                job,
+                request_id: None,
+            },
+            8,
+            2,
+            Instant::now(),
+        )
+        .with_shared_owner(owner);
+        if job == 0 {
+            summary.observe(&observation, "cancelled");
+            assert_eq!(summary.decode.samples, None);
+        } else {
+            observation.tokens(&[9, 2], FinishReason::EOS);
+            observation.set_metrics(snapshot.clone());
+            summary.observe(&observation, "expanded");
+        }
+    }
+    assert_eq!(
+        (summary.observed, summary.cancelled, summary.expanded),
+        (3, 1, 2)
+    );
+    assert_eq!(
+        (
+            summary.prompt_tokens,
+            summary.histories,
+            summary.output_tokens
+        ),
+        (24, 2, 4)
+    );
+    assert_eq!(summary.prefill.samples, Some(1));
+    assert_eq!(summary.prefill.submitted_ns, Some(301));
+    assert_eq!(summary.mixed.samples, Some(2));
+    assert_eq!(summary.mixed.submitted_ns, Some(420));
+    assert_eq!(summary.decode.samples, Some(3));
+    assert_eq!(summary.decode.submitted_ns, Some(880));
+    assert_eq!(summary.decode.prepare_ns, Some(31));
+}
+
+#[test]
+fn executor_summary_distinguishes_zero_samples_from_an_unavailable_host_clock() {
+    let mut phase = serde_json::json!({
+        "clock": "device",
+        "submitted_wave_total": {"samples": 0, "total_ns": 0}
+    });
+    assert_eq!(WaveTiming::from_phase(&phase).samples, None);
+    phase["clock"] = "host_monotonic".into();
+    let timing = WaveTiming::from_phase(&phase);
+    assert_eq!(timing.samples, Some(0));
+    assert_eq!(timing.submitted_ns, Some(0));
+    assert_eq!(timing.prepare_ns, None);
+}
+
+#[test]
+fn prompt_expansion_vision_receipts_preserve_producer_identity_in_original_trace_backing() {
+    let (host, recorder, handle) = trace();
     let producer = Uuid::new_v4();
     let receipts = [
         None,

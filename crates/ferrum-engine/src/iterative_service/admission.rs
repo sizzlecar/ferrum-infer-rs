@@ -18,6 +18,8 @@ pub(super) enum Wait {
     InitializationActive,
     InitializationAdmission,
     DeferForDenoising,
+    CompletionBeforeJoin,
+    ShorterThanInterruption,
     AwaitDenoisingProgress,
     DenoisingAdmission,
     DeviceCapacity,
@@ -44,6 +46,8 @@ impl Wait {
             // P-H3 uses this preference for drain_before_swap. Other adapters
             // can opt in independently, so do not infer a specific model policy.
             Self::DeferForDenoising => "defer_cohort_for_denoising",
+            Self::CompletionBeforeJoin => "completion_before_cohort_join",
+            Self::ShorterThanInterruption => "remaining_steps_shorter_than_interruption",
             Self::AwaitDenoisingProgress => "await_denoising_progress",
             Self::DenoisingAdmission => "denoising_admission_pending",
             Self::DeviceCapacity => "device_capacity",
