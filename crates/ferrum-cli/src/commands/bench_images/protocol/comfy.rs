@@ -81,7 +81,7 @@ pub(super) async fn receive(
         tokio::pin!(exchange);
         tokio::select! {
             biased;
-            _ = control.stopped() => Err((ImageFailureKind::ClientTask, "benchmark cancelled or stopped after unknown remote state")),
+            _ = control.stopped() => Err((ImageFailureKind::ClientCancelled, "benchmark cancelled or stopped after unknown remote state")),
             result = tokio::time::timeout(Duration::from_secs(config.timeout_seconds), &mut exchange) => {
                 result.unwrap_or(Err((ImageFailureKind::Timeout, "Comfy request exceeded its complete protocol deadline")))
             }

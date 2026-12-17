@@ -385,6 +385,7 @@ impl PH3ImageAssets {
             anyhow::anyhow!("configure vision reuse before sharing expansion assets")
         })?;
         assets.configure_vision_reuse(policy);
+        validate_cohort_selection(assets)?;
         Ok(self)
     }
 
@@ -403,6 +404,36 @@ impl PH3ImageAssets {
         Ok(self)
     }
 
+    pub fn with_prompt_expansion_cohort_selection(
+        mut self,
+        policy: super::PH3ImagePromptExpansionCohortSelection,
+    ) -> Result<Self> {
+        let expansion = self
+            .expansion
+            .as_mut()
+            .context("cohort selection requires prompt expansion")?;
+        let assets = Arc::get_mut(&mut expansion.assets)
+            .context("configure cohort selection before sharing expansion assets")?;
+        assets.cohort_selection = policy;
+        validate_cohort_selection(assets)?;
+        Ok(self)
+    }
+
+    pub fn with_prompt_expansion_weight_residency(
+        mut self,
+        policy: super::PH3ImagePromptExpansionWeightResidency,
+    ) -> Result<Self> {
+        let expansion = self
+            .expansion
+            .as_mut()
+            .context("weight residency requires configured prompt expansion")?;
+        let assets = Arc::get_mut(&mut expansion.assets)
+            .context("configure weight residency before sharing expansion assets")?;
+        assets.weight_residency = policy;
+        validate_cohort_selection(assets)?;
+        Ok(self)
+    }
+
     pub fn with_prompt_expansion_mtp(
         mut self,
         policy: super::PH3ImagePromptExpansionMtp,
@@ -414,6 +445,7 @@ impl PH3ImageAssets {
         let assets = Arc::get_mut(&mut expansion.assets)
             .ok_or_else(|| anyhow::anyhow!("configure MTP before sharing expansion assets"))?;
         assets.configure_mtp(policy)?;
+        validate_cohort_selection(assets)?;
         Ok(self)
     }
     /// Reuse exact execution-precision weights through a bounded private file.
@@ -534,6 +566,19 @@ impl PH3ImageAssets {
         self.vae.spatial_scale()
     }
 }
+fn validate_cohort_selection(assets: &super::expansion::NativeTextExpansion) -> Result<()> {
+    use super::PH3ImagePromptExpansionCohortSelection as Selection;
+    ensure!(
+        assets.cohort_selection == Selection::AtAdmission || assets.selects_after_vision(),
+        "deferred cohort selection requires prompt expansion MTP and vision reuse off"
+    );
+    ensure!(
+        assets.cohort_selection != Selection::BeforePrefill || assets.selects_before_prefill(),
+        "before_prefill requires adaptive prompt expansion weight residency"
+    );
+    Ok(())
+}
+
 fn stored_bytes(schema: &WeightSchema) -> Result<u64> {
     schema.components.iter().try_fold(0u64, |sum, component| {
         sum.checked_add(component.physical_bytes()?)

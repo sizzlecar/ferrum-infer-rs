@@ -5,9 +5,10 @@ use crate::image_generation::p_h3::expansion::vision::ExpansionVisionHostRequire
 
 pub(super) struct InitializationRequirements {
     budget: ExecutionHostBudget,
-    pub startup_device_bytes: u64,
+    attached: ExecutionHostBudget,
+    pub peak: AuxiliaryPeak,
     // Both original warm-backing assumptions survive through initialization.
-    _causal: ExpansionHostRequirements,
+    pub causal: ExpansionHostRequirements,
     _visual: Option<ExpansionVisionHostRequirements>,
 }
 impl InitializationRequirements {
@@ -20,18 +21,27 @@ impl InitializationRequirements {
             Some(visual) => sequential_budget(causal.budget, visual.budget, decoded_rgba)?,
             None => causal.budget,
         };
-        let startup_device_bytes = causal
-            .startup_device_bytes
-            .max(visual.as_ref().map_or(0, |v| v.startup_device_bytes));
+        let attached = match &visual {
+            Some(visual) => {
+                sequential_budget(causal.attached_budget(), visual.budget, decoded_rgba)?
+            }
+            None => causal.attached_budget(),
+        };
+        let peak = AuxiliaryPeak {
+            program: causal.startup_device_bytes,
+            program_static: causal.static_bytes,
+            producer: visual.as_ref().map_or(0, |v| v.startup_device_bytes),
+        };
         Ok(Self {
             budget,
-            startup_device_bytes,
-            _causal: causal,
+            attached,
+            peak,
+            causal,
             _visual: visual,
         })
     }
-    pub fn claims(&self) -> [(HostMemoryClass, usize); 4] {
-        self.budget.claims()
+    pub fn claims(&self, reuse: bool) -> [(HostMemoryClass, usize); 4] {
+        if reuse { self.attached } else { self.budget }.claims()
     }
 }
 

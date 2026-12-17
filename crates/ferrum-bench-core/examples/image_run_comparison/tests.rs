@@ -1,7 +1,7 @@
 use super::*;
 use ferrum_bench_core::images::{
-    sha256, ImageDataset, ImageFailureKind, ImageMetrics, ImageRequestMode, ImageRequestPhase,
-    ImageRequestRecord, ImageResponseLimits, ImageSample, ValidatedImage,
+    sha256, ImageArrivalRecord, ImageDataset, ImageFailureKind, ImageMetrics, ImageRequestMode,
+    ImageRequestPhase, ImageRequestRecord, ImageResponseLimits, ImageSample, ValidatedImage,
 };
 use input::*;
 
@@ -90,6 +90,7 @@ fn fixture(repetitions: usize) -> (Workload, BenchInput) {
         .collect();
     let report = BenchInput {
         schema_version: 1,
+        complete: Some(true),
         client_version: "fixture-client".into(),
         started_unix_ms: 1,
         dataset_sha256: dataset.fingerprint().unwrap(),
@@ -111,6 +112,7 @@ fn fixture(repetitions: usize) -> (Workload, BenchInput) {
         },
         endpoints: vec![EndpointReport {
             endpoint_index: 0,
+            arrivals: Vec::new(),
             measured: ImageMetrics::from_records(2.0 * repetitions as f64, &measured, Some(100.0)),
             repetitions: rounds,
             requests,
@@ -265,8 +267,60 @@ fn workload_dispatch_checks_actual_bounds_and_arrival_including_legacy_reports()
 }
 
 #[test]
+fn offset_replay_binds_arrival_evidence_and_clock_across_arms() {
+    let (workload, mut report) = fixture(1);
+    let arm = &workload.baseline;
+    let observe = |report| validate_report(report, 0, &workload, arm);
+    let mut dispatch = WorkloadDispatch::default();
+    for ms in [0.0, 138.5] {
+        report.configuration.arrival = Arrival::Offsets {
+            offsets_ms: vec![ms],
+            tasks: vec![],
+        };
+        let endpoint = &mut report.endpoints[0];
+        for attempt in &mut endpoint.requests {
+            attempt.client_attempt_id = Some(uuid::Uuid::new_v4());
+        }
+        endpoint.arrivals = endpoint
+            .requests
+            .iter()
+            .map(|r| ImageArrivalRecord {
+                sample_index: r.sample_index,
+                phase: r.phase,
+                repetition: r.repetition,
+                scheduled_offset_ms: Some(ms),
+                dispatched_offset_ms: Some(ms + 1.0),
+                dispatch_lag_ms: Some(1.0),
+            })
+            .collect();
+        let reload =
+            || serde_json::from_slice::<BenchInput>(&serde_json::to_vec(&report).unwrap()).unwrap();
+        let valid = observe(reload()).unwrap();
+        assert!(valid.eligible);
+        assert_eq!(valid.measured_delivery.len(), 1);
+        assert_eq!(valid.measured_delivery[&0].decoded_tasks, 1);
+        assert!(valid.measured_delivery[&0].deadlines.is_none());
+        for complete in [Some(false), None] {
+            let mut interrupted = reload();
+            interrupted.complete = complete;
+            let observation = observe(interrupted).unwrap();
+            assert_eq!(observation.measured.errors, 0);
+            assert!(!observation.eligible);
+        }
+        assert_eq!(dispatch.check(arm, &valid).is_ok(), ms == 0.0);
+        let mut wrong = reload();
+        wrong.endpoints[0].arrivals[0].scheduled_offset_ms = Some(ms + 1.0);
+        assert!(observe(wrong).is_err());
+        let mut missing = reload();
+        missing.endpoints[0].arrivals.pop();
+        assert!(observe(missing).is_err());
+    }
+}
+
+#[test]
 fn typed_reader_excludes_warmup_and_checks_complete_records_and_summary() {
     let (w, mut r) = fixture(2);
+    r.complete = None; // Legacy reports predate graceful cancellation.
     r.endpoints[0].requests[0].e2e_ms = 999.0;
     r.endpoints[0].repetitions[0].metrics =
         ImageMetrics::from_records(2.0, &r.endpoints[0].requests[..1], None);

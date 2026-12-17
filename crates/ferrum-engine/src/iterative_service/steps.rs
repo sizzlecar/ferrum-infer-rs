@@ -1,5 +1,6 @@
 //! Original completed-forward lifecycle, independent of request payload.
 use super::*;
+use admission::Wait;
 pub(crate) mod cohorts;
 pub use cohorts::{
     InitializationCohortCompletion, InitializationCohortMember, InitializationCohortOutcome,
@@ -21,23 +22,34 @@ pub enum DenoisingExitReason {
 
 /// A quiescent request continuation. Submitted work belongs to a step batch or
 /// the original typed fatal error, never to a queued prompt/recovery String.
-pub struct DenoisingRequest(Box<dyn Any + Send>);
+pub struct DenoisingRequest {
+    owner: Box<dyn Any + Send>,
+    host_wait: Option<HostMemoryAccount>,
+}
 impl DenoisingRequest {
     pub fn new<T: Any + Send>(value: T) -> Self {
-        Self(Box::new(value))
+        Self {
+            owner: Box::new(value),
+            host_wait: None,
+        }
+    }
+    /// A clean decoder deferral can have many causes. Only mark a real
+    /// temporary Host refusal on the account whose refund can unblock it.
+    pub(crate) fn mark_host_wait(&mut self, host: &HostMemoryAccount) {
+        self.host_wait = Some(host.clone());
     }
     pub fn get<T: Any + Send>(&self) -> Result<&T, BatchError> {
-        self.0.downcast_ref().ok_or_else(|| {
+        self.owner.downcast_ref().ok_or_else(|| {
             BatchError::Rejected("denoising request belongs to another generator".into())
         })
     }
     pub fn get_mut<T: Any + Send>(&mut self) -> Result<&mut T, BatchError> {
-        self.0.downcast_mut().ok_or_else(|| {
+        self.owner.downcast_mut().ok_or_else(|| {
             BatchError::Rejected("denoising request belongs to another generator".into())
         })
     }
     pub fn into_inner<T: Any + Send>(self) -> Result<T, BatchError> {
-        self.0.downcast::<T>().map(|v| *v).map_err(|_| {
+        self.owner.downcast::<T>().map(|v| *v).map_err(|_| {
             BatchError::Rejected("denoising request belongs to another generator".into())
         })
     }
@@ -149,6 +161,11 @@ pub(crate) trait DenoisingGenerator: Send {
     fn initialization_blocks_denoising(&mut self, _initialization: &RequestInitialization) -> bool {
         false
     }
+    /// A quiescent handoff is about to start exclusive device work. It can
+    /// yield to a final solver step without holding a native owner.
+    fn starts_exclusive_stage(&mut self, _initialization: &RequestInitialization) -> bool {
+        false
+    }
     /// While the FIFO head waits, one later owner may advance pure metadata.
     /// The next advance must not admit work or submit to a device. Successful
     /// preparation stays Pending until the owner's regular FIFO turn.
@@ -158,6 +175,25 @@ pub(crate) trait DenoisingGenerator: Send {
         _candidate: &RequestInitialization,
     ) -> bool {
         false
+    }
+    /// The scheduler calls this only for a peer selected by
+    /// `can_prepare_behind_waiter`. It must not admit work or change residency.
+    /// Existing opt-ins already implement that contract at the empty boundary.
+    fn advance_initialization_metadata(
+        &mut self,
+        initialization: &mut RequestInitialization,
+        request: &Self::Request,
+        cancelled: bool,
+        wake: &std::task::Waker,
+    ) -> Result<InitializationProgress, BatchError> {
+        self.advance_initialization_at_boundary(
+            initialization,
+            request,
+            cancelled,
+            wake,
+            None,
+            &mut [],
+        )
     }
     /// Restore at an actual auxiliary retirement boundary, without advancing
     /// any solver. Errors must preserve the suspended batch and request owners.
@@ -257,32 +293,40 @@ pub(crate) trait DenoisingGenerator: Send {
 
 pub(crate) struct Running<R: ServiceRequest, O> {
     pub(crate) job: Queued<R, O>,
+    pub(crate) solo_cohort: Option<Duration>,
+    pub(crate) solo_step: Option<Duration>,
     pub(crate) state: DenoisingRequest,
     pub(crate) complete: bool,
+    pub(crate) output_subscription: Option<OutputLease>,
 }
 pub(crate) struct Pending<R: ServiceRequest, O> {
-    admission_recorded: bool,
+    pub(super) admission_recorded: bool,
+    solo_cohort: Option<Duration>,
     pub(crate) job: Queued<R, O>,
     pub(crate) prepared: Option<BatchPreparation>,
     pub(crate) state: Option<DenoisingRequest>,
     pub(crate) initialization: Option<RequestInitialization>,
     pub(crate) initialization_trace: Option<u64>,
+    handoff_output: initialization::HandoffOutput,
 }
 impl<R: ServiceRequest, O> Pending<R, O> {
     pub(crate) fn new(job: Queued<R, O>) -> Self {
         Self {
             admission_recorded: false,
+            solo_cohort: None,
             job,
             prepared: None,
             state: None,
             initialization: None,
             initialization_trace: None,
+            handoff_output: initialization::HandoffOutput::Bound,
         }
     }
     fn record_first_admission(&mut self, at: Instant, batch_index: usize, batch_size: usize) {
         // A temporary capacity failure may return this original owner to the pending queue.
         if !self.admission_recorded {
             self.admission_recorded = true;
+            self.job.transition("initialization_admitted", None);
             self.job.record_admission(at, batch_index, batch_size);
         }
     }
@@ -478,17 +522,59 @@ fn try_output<R: ServiceRequest, O: Send + 'static>(
         return Ok(true);
     }
     if !super::scheduler::output_prefix_available(worker, std::slice::from_ref(job), 0, shared)? {
+        job.waiting(Wait::OutputCredit, None);
         return Ok(false);
     }
     if let Some(output) = &mut job.output {
         match output.gate.try_acquire() {
             Ok(Some(lease)) => output.lease = Some(lease),
-            Ok(None) => return Ok(false),
+            Ok(None) => {
+                job.waiting(Wait::OutputCredit, None);
+                return Ok(false);
+            }
             Err(OutputGateError::Capacity(e)) => return Err(BatchError::Overloaded(e)),
             Err(OutputGateError::Failed(e)) => return Err(BatchError::Rejected(e)),
         }
     }
     Ok(true)
+}
+
+/// Only a later job's response credit charged to this Host can unblock the
+/// current FIFO waiter. The caller proves the job has no in-flight work.
+fn release_host_output<R: ServiceRequest, O>(
+    job: &mut Queued<R, O>,
+    shared: &Shared<R, O>,
+) -> bool {
+    let (Some(host), Some(output)) = (&shared.host, &mut job.output) else {
+        return false;
+    };
+    if output.gate.host_output_bytes(host) == 0 || output.lease.take().is_none() {
+        return false;
+    }
+    job.transition("output_released_for_predecessor", None);
+    true
+}
+
+/// A response gate can also depend on a separate session quota. Subscribe
+/// before retry and keep the subscription alive across the worker's wait.
+fn restore_output<R: ServiceRequest, O: Send + 'static>(
+    worker: &dyn BatchWorker<Request = R, Output = O>,
+    job: &mut Queued<R, O>,
+    shared: &Shared<R, O>,
+    subscription: &mut Option<OutputLease>,
+) -> Result<bool, BatchError> {
+    let Some(output) = job.output.as_ref().filter(|output| output.lease.is_none()) else {
+        return Ok(true);
+    };
+    subscription.get_or_insert_with(|| output.gate.subscribe_capacity(shared.resources.waker()));
+    let result = try_output(worker, job, shared);
+    if !matches!(result, Ok(false)) {
+        drop(subscription.take());
+    }
+    if matches!(result, Ok(true)) {
+        job.transition("output_reacquired", None);
+    }
+    result
 }
 fn deliver<R: ServiceRequest, O>(shared: &Shared<R, O>, job: Queued<R, O>, output: O) {
     let Queued {
@@ -534,16 +620,21 @@ fn pull<R: ServiceRequest, O: Send + 'static>(
         return false;
     }
     prune_cancelled(&mut state.queue);
-    let Some(first) = state.queue.front() else {
+    let Some(first) = state.queue.front_mut() else {
         return false;
     };
     if !worker
         .denoising_generator()
         .is_some_and(|generator| generator.supports_request(&first.request))
-        || running
-            .first()
-            .is_some_and(|r| !super::scheduler::compatible_queued(worker, &r.job, first))
     {
+        first.waiting(Wait::UnsupportedStep, running.first().map(|r| r.job.id()));
+        return false;
+    }
+    if let Some(r) = running
+        .first()
+        .filter(|r| !super::scheduler::compatible_queued(worker, &r.job, first))
+    {
+        first.waiting(Wait::RunningIncompatible, Some(r.job.id()));
         return false;
     }
     let job = state.queue.pop_front().unwrap();
@@ -636,6 +727,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                     &mut batch,
                     &mut running,
                     &mut finishing,
+                    &mut pending,
                     true,
                 ) {
                     return Err(fatal(
@@ -732,6 +824,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                 &mut batch,
                 &mut running,
                 &mut finishing,
+                &mut pending,
                 initializing,
             ) {
                 return Err(fatal(
@@ -762,13 +855,31 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
             // A final real forward releases resident requests and lets the next
             // queued prefix initialize together. Starting an auxiliary model
             // now would suspend that tail and split the prefix into singletons.
-            // Existing initialization/Ready owners still advance and join; this
-            // only defers starting new work for one actual solver transition.
+            // Active native owners and ready lanes still advance. A quiescent
+            // handoff checks the same rule before starting another device stage.
             let finish_tail = finish_tail_before_auxiliary_initialization(
                 worker,
                 shared.config.batching,
                 &running,
             );
+            if !closing && !initialization_tick.advanced {
+                if let Some(first) = finishing.front() {
+                    admission::waiting_head(shared, &mut pending, Wait::Completing, first.job.id());
+                } else if let Some(first) = running.first() {
+                    let reason = if finish_tail {
+                        Some(Wait::FinalStep)
+                    } else if survivor_forward_due || auxiliary_survivor_forward_due {
+                        Some(Wait::SurvivorStep)
+                    } else if running.len() >= shared.config.max_num_seqs {
+                        Some(Wait::LaneLimit)
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        admission::waiting_head(shared, &mut pending, reason, first.job.id());
+                    }
+                }
+            }
             // Rejections and late cancellations consume an attempt too. New
             // arrivals cannot replenish this turn's budget before a real forward.
             if !closing
@@ -849,6 +960,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                 }
                 let mut candidate = pending.pop_front().unwrap();
                 let was_ready = candidate.state.is_some();
+                let mut attempted_membership = false;
                 gate_subscription = candidate
                     .job
                     .output
@@ -879,6 +991,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                                 &mut running.iter_mut().map(|r| &mut r.state).collect::<Vec<_>>(),
                             )?
                         {
+                            candidate.job.waiting(Wait::InitializationAdmission, None);
                             return Ok(None);
                         }
                         // Conditioning may run synchronously inside begin_initialization.
@@ -928,10 +1041,18 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                         .map(|r| &mut r.state)
                         .chain(std::iter::once(candidate.state.as_mut().unwrap()))
                         .collect::<Vec<_>>();
-                    worker
+                    attempted_membership = true;
+                    let next = worker
                         .denoising_generator()
                         .unwrap()
-                        .try_prepare_batch(&mut members, batch.as_mut())
+                        .try_prepare_batch(&mut members, batch.as_mut())?;
+                    if next.is_none() && !running.is_empty() {
+                        candidate.job.waiting(
+                            Wait::DenoisingAdmission,
+                            running.first().map(|r| r.job.id()),
+                        );
+                    }
+                    Ok(next)
                 })();
                 let rejection = match attempt {
                     Ok(Some(next)) => {
@@ -943,10 +1064,17 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                             s.active += 1;
                             s.executed_requests = s.executed_requests.saturating_add(1);
                         }
+                        let first = running.first().map_or(candidate.job.id(), |r| r.job.id());
+                        candidate
+                            .job
+                            .transition("denoising_admitted", Some((first, running.len() + 1)));
                         running.push(Running {
                             job: candidate.job,
+                            solo_cohort: candidate.solo_cohort,
+                            solo_step: None,
                             state: candidate.state.take().unwrap(),
                             complete: false,
+                            output_subscription: None,
                         });
                         drop(candidate.prepared);
                         batch = Some(next);
@@ -984,7 +1112,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                             },
                         )
                     }
-                    Ok(None) if running.is_empty() && candidate.state.is_some() => {
+                    Ok(None) if running.is_empty() && attempted_membership => {
                         // There is no runnable cohort to restore, and no generic
                         // native-capacity subscription in this protocol. Give a
                         // finite result instead of waiting on an unobservable
@@ -1002,6 +1130,9 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                         break;
                     }
                     Err(BatchError::Capacity { proof, .. }) if !running.is_empty() => {
+                        candidate
+                            .job
+                            .waiting(Wait::DeviceCapacity, Some(running[0].job.id()));
                         tracing::debug!(target: "ferrum.image.capacity",
                             candidate_request_id = %candidate.job.trace.correlation.request_id,
                             candidate_batch_size = running.len() + 1,
@@ -1030,11 +1161,15 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                         // Host account. Keep the accepted FIFO request even
                         // without a runnable batch: an output/codec owner may
                         // refund the required credit independently.
+                        candidate.job.waiting(Wait::HostCapacity, None);
                         pending.push_front(candidate);
                         break;
                     }
                     Err(BatchError::InitializationAwaitDenoisingProgress { diagnostic }) => {
                         if !running.is_empty() {
+                            candidate
+                                .job
+                                .waiting(Wait::AwaitDenoisingProgress, Some(running[0].job.id()));
                             pending.push_front(candidate);
                             break;
                         }
@@ -1122,12 +1257,15 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                     tracing::debug!(target: "ferrum_engine::request_retirement", job_id = %r.job.trace.correlation.request_id, "denoising step entered");
                 }
             }
+            let solo_start = matches!(running.as_slice(), [lane] if lane.solo_cohort.is_some())
+                .then(Instant::now);
             let result = worker.denoising_generator().unwrap().advance_batch(
                 batch.as_mut().unwrap(),
                 &mut running.iter_mut().map(|r| &mut r.state).collect::<Vec<_>>(),
             );
             match result {
                 Ok(flags) if flags.len() == running.len() => {
+                    let solo_step = solo_start.map(|start| start.elapsed());
                     if tracing::enabled!(target: "ferrum_engine::request_retirement", tracing::Level::DEBUG)
                     {
                         for r in &running {
@@ -1138,6 +1276,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                     auxiliary_survivor_forward_due = false;
                     for (r, complete) in running.iter_mut().zip(flags) {
                         r.complete = complete;
+                        r.solo_step = solo_step;
                     }
                     let mut s = shared.lock();
                     s.executed_batches = s.executed_batches.saturating_add(1);

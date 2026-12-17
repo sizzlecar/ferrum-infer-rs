@@ -41,6 +41,62 @@ pub(super) fn config(batch: usize) -> PH3ImageDiTConfig {
     .unwrap()
 }
 #[test]
+fn typed_registration_reuses_one_checked_composition_and_releases_it_on_shape_change() {
+    let family = PH3ImageDiTFamily::new(limits()).unwrap();
+    let c = config(1);
+    let reference = program::compose(&c, limits()).unwrap();
+    assert_eq!(family.compile_options(&c).unwrap(), reference.options);
+    let first = family.compose(&c).unwrap();
+    let raw = serde_json::to_value(&c).unwrap();
+    family.validated_external_metadata_id(&raw, &c).unwrap();
+    let prepared = TypedFamilyRegistration::new(family.clone())
+        .prepare_with_profile(&raw, &reference.profile.id)
+        .unwrap();
+    assert_eq!(prepared.program(), &reference.program);
+    assert_eq!(
+        family.weights(&c).unwrap(),
+        ModelWeights::Stored(reference.schema)
+    );
+    assert!(Arc::ptr_eq(&first, &family.compose(&c).unwrap()));
+
+    let mut malformed = c.clone();
+    malformed.requests[0].text_rows += 1;
+    assert!(family.compile_options(&malformed).is_err());
+    assert!(family
+        .validate_config_identity(&serde_json::json!({}), &c)
+        .is_err());
+    assert!(Arc::ptr_eq(&first, &family.compose(&c).unwrap()));
+    let old = Arc::downgrade(&first);
+    drop(first);
+    let next = config(2);
+    let changed = family.compile_options(&next).unwrap();
+    assert_eq!(changed, program::compose(&next, limits()).unwrap().options);
+    assert_ne!(changed, reference.options);
+    assert!(old.upgrade().is_none());
+}
+
+#[test]
+fn cached_dit_does_not_mix_phases_profiles_or_limits() {
+    let family = PH3ImageDiTFamily::new(limits()).unwrap();
+    let c = config(1);
+    let initial = family.compose(&c).unwrap();
+    let steady = c.clone().with_phase(PH3ImageDiTPhase::RefinedText);
+    assert!(family.semantic_program(&steady, &initial.profile).is_err());
+    let sequential = family.compose(&steady).unwrap();
+    let sdpa = steady
+        .with_attention_policy(PH3ImageDenoiserAttentionPolicy::CudnnSdpaExperimentalV1)
+        .unwrap();
+    assert!(family.semantic_program(&sdpa, &sequential.profile).is_err());
+    assert_ne!(family.compose(&sdpa).unwrap().profile, sequential.profile);
+    let small = PH3ImageDiTFamily::new(PH3ImageDiTLimits {
+        max_metadata_bytes: 64,
+        ..limits()
+    })
+    .unwrap();
+    assert!(small.compile_options(&sdpa).is_err());
+}
+
+#[test]
 fn explicit_sdpa_profiles_preserve_payloads_and_disclose_vendor_arithmetic() {
     for phase in [
         PH3ImageDiTPhase::WithTextRefiner,

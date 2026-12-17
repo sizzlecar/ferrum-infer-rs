@@ -287,6 +287,11 @@ impl<T: BatchWorker> core::DenoisingGenerator for T {
             .expect("declared image step capability remains stable")
             .initialization_blocks_denoising(_initialization)
     }
+    fn starts_exclusive_stage(&mut self, initialization: &ImageRequestInitialization) -> bool {
+        BatchWorker::denoising_generator(self)
+            .expect("declared image step capability remains stable")
+            .starts_exclusive_stage(initialization)
+    }
     fn can_prepare_behind_waiter(
         &mut self,
         waiter: &ImageRequestInitialization,
@@ -295,6 +300,22 @@ impl<T: BatchWorker> core::DenoisingGenerator for T {
         BatchWorker::denoising_generator(self)
             .expect("declared image step capability remains stable")
             .can_prepare_behind_waiter(waiter, candidate)
+    }
+    fn advance_initialization_metadata(
+        &mut self,
+        initialization: &mut ImageRequestInitialization,
+        request: &Self::Request,
+        cancelled: bool,
+        wake: &std::task::Waker,
+    ) -> Result<ImageInitializationProgress, ImageBatchError> {
+        BatchWorker::denoising_generator(self)
+            .expect("declared image step capability remains stable")
+            .advance_image_initialization_metadata(
+                initialization,
+                request.image_request_ref(),
+                cancelled,
+                wake,
+            )
     }
     fn restore_suspended_batch(
         &mut self,
@@ -434,6 +455,12 @@ impl<T: BatchWorker> core::InitializationCohortGenerator for T {
             .expect("declared image cohort capability remains stable")
             .defer_cohort_for_denoising(prepared)
     }
+    fn blocking_handoff_steps(&mut self, prepared: &mut ImageBatchPreparation) -> Option<usize> {
+        BatchWorker::denoising_generator(self)
+            .and_then(|generator| generator.initialization_cohort_generator())
+            .expect("declared image cohort capability remains stable")
+            .blocking_handoff_steps(prepared)
+    }
     fn initialization_cohort_compatible(
         &mut self,
         first: &mut ImageBatchPreparation,
@@ -443,6 +470,32 @@ impl<T: BatchWorker> core::InitializationCohortGenerator for T {
             .and_then(|generator| generator.initialization_cohort_generator())
             .expect("declared image cohort capability remains stable")
             .initialization_cohort_compatible(first, next)
+    }
+    fn stage_before_cohort_selection(&mut self, prepared: &mut ImageBatchPreparation) -> bool {
+        BatchWorker::denoising_generator(self)
+            .and_then(|generator| generator.initialization_cohort_generator())
+            .expect("declared image cohort capability remains stable")
+            .stage_before_cohort_selection(prepared)
+    }
+    fn stage_initialization_candidate(
+        &mut self,
+        prepared: &mut ImageBatchPreparation,
+        resources: ImagePreparationResources,
+    ) -> Result<bool, ImageBatchError> {
+        BatchWorker::denoising_generator(self)
+            .and_then(|generator| generator.initialization_cohort_generator())
+            .expect("declared image cohort capability remains stable")
+            .stage_initialization_candidate(prepared, resources)
+    }
+    fn prepare_staged_cohort(
+        &mut self,
+        first: &mut ImageInitializationCohortMember,
+        additional: &mut [ImageInitializationCohortMember],
+    ) -> Result<(ImageBatchPreparation, usize), ImageBatchError> {
+        BatchWorker::denoising_generator(self)
+            .and_then(|generator| generator.initialization_cohort_generator())
+            .expect("declared image cohort capability remains stable")
+            .prepare_staged_cohort(first, additional)
     }
     fn prepare_initialization_cohort(
         &mut self,

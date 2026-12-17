@@ -195,6 +195,10 @@ impl VisualFixture {
         let mut engine = EngineConfig::default();
         engine.backend.device = device;
         if self.replay {
+            if matches!(engine.backend.device, ferrum_types::Device::CUDA(_)) {
+                engine.runtime.invocation_preparation_strategy =
+                    ferrum_types::InvocationPreparationStrategy::DecodeSegment;
+            }
             engine.backend.reusable_execution_capture.scope =
                 ferrum_types::ReusableExecutionCaptureScope::DecodeOnly;
             engine.backend.reusable_execution_capture.preparation =

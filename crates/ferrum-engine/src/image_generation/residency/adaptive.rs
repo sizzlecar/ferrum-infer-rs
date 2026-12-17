@@ -2,6 +2,12 @@
 //! evidence, not a reservation or a query of other users of the device ledger.
 use super::*;
 
+#[derive(Clone, Copy, Debug)]
+enum Eviction {
+    Image(ImageStage),
+    Auxiliary,
+}
+
 impl<R: DeviceRuntime> ResidentStages<R> {
     #[cfg(test)]
     pub(in crate::image_generation) fn set_weight_reload_timing(
@@ -67,22 +73,22 @@ impl<R: DeviceRuntime> ResidentStages<R> {
     /// weight reload observation. Missing observations retain the LRU fallback.
     fn minimum_reload_weight_evictions(
         &self,
-        target: ImageStage,
+        target: Option<ImageStage>,
         required_bytes: u64,
-    ) -> Option<Vec<ImageStage>> {
+    ) -> Option<Vec<Eviction>> {
         if required_bytes == 0 {
             return Some(Vec::new());
         }
         let mut candidates = Vec::new();
         let mut owners = std::collections::BTreeSet::new();
-        for stage in self.eviction_order(target) {
+        for stage in self.reclamation_order(target) {
             // Checked-out sessions own active execution or prefix state. The
             // target's installation is needed again immediately, so releasing
             // it would not satisfy the predicted steady-state capacity deficit.
-            if stage == target
+            if Some(stage) == target
                 || self.stage(stage).is_none()
                 || self.has_pinned_weights(stage)
-                || self.owner_key(stage) == self.owner_key(target)
+                || target.is_some_and(|target| self.owner_key(stage) == self.owner_key(target))
             {
                 continue;
             }
@@ -97,10 +103,16 @@ impl<R: DeviceRuntime> ResidentStages<R> {
                 return None;
             }
             candidates.push((
-                stage,
+                Eviction::Image(stage),
                 receipt.plan.static_bytes,
                 receipt.initialization_wall_duration_us,
             ));
+        }
+        // The incoming auxiliary may itself be attached to this snapshot.
+        if target.is_some() {
+            if let ResidentProgram::Ready { reload_us, .. } = &self.auxiliary {
+                candidates.push((Eviction::Auxiliary, self.auxiliary.bytes(), *reload_us));
+            }
         }
         let mut best = None;
         for mask in 1_usize..(1 << candidates.len()) {
@@ -148,6 +160,41 @@ fn idle_receipt(receipt: &mut ImageStageExecutionReceipt) {
 }
 
 impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, S> {
+    /// If the already compiled mandatory stage cannot coexist with the
+    /// auxiliary installation even with all idle components removed, retire
+    /// it before earlier producers start competing for cache space.
+    pub(in crate::image_generation) fn prepare_for_required_stage(
+        &mut self,
+        stage: &PreparedStage<R>,
+    ) -> Result<(), ImageGenerationFailure<R>> {
+        if self
+            .requires_auxiliary_retirement(stage)
+            .map_err(ImageGenerationFailure::Preflight)?
+        {
+            self.resident_stages.auxiliary.retire()?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::image_generation) fn requires_auxiliary_retirement(
+        &self,
+        stage: &PreparedStage<R>,
+    ) -> anyhow::Result<bool> {
+        let bytes = self.resident_stages.auxiliary.bytes();
+        if bytes == 0 {
+            return Ok(false);
+        }
+        let report = self.capacity_with_prefix(&[stage], None)?;
+        let swap = requires_swap(report, bytes);
+        if swap {
+            tracing::debug!(target: "ferrum.image.capacity",
+                stage = ?stage.plan.stage, required_bytes = report.required_bytes,
+                capacity_bytes = report.capacity_bytes, program_bytes = bytes,
+                "required image stage cannot coexist with auxiliary program");
+        }
+        Ok(swap)
+    }
+
     /// Check a separately compiled component's peak before its Host or device
     /// admission. This creates no reservation. Only this pipeline's actual
     /// idle, unpinned owners may retire; checked-out sessions remain active.
@@ -157,6 +204,26 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
         required_peak: u64,
         receipts: &mut Vec<ImageStageReceipt>,
     ) -> Result<bool, ImageGenerationFailure<R>> {
+        self.admit_program_peak(
+            AuxiliaryPeak {
+                program: required_peak,
+                producer: 0,
+                program_static: 0,
+            },
+            false,
+            receipts,
+        )
+    }
+
+    /// Compatibility is checked by the caller against the actual compiled
+    /// program. Never evict an image weight solely to keep a warm producer.
+    pub(in crate::image_generation) fn admit_program_peak(
+        &mut self,
+        peak: AuxiliaryPeak,
+        compatible: bool,
+        receipts: &mut Vec<ImageStageReceipt>,
+    ) -> Result<bool, ImageGenerationFailure<R>> {
+        let required_peak = peak.cold();
         let preflight = ImageGenerationFailure::Preflight;
         let cold = required_peak
             .checked_add(self.device_opaque_allowance_bytes)
@@ -178,7 +245,19 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
                 "auxiliary image capacity admission refused");
             return Ok(false);
         }
-        if self.auxiliary_peak_fits(required_peak).map_err(preflight)? {
+        let cached = &self.resident_stages.auxiliary;
+        let warm = compatible && cached.ready().is_some();
+        let additional = if warm {
+            peak.additional()
+                .context("program static bytes exceed its peak")
+                .map_err(preflight)?
+        } else {
+            if cached.bytes() != 0 {
+                self.resident_stages.auxiliary.retire()?;
+            }
+            required_peak
+        };
+        if self.auxiliary_peak_fits(additional).map_err(preflight)? {
             return Ok(true);
         }
         let order = self.resident_stages.reclamation_order(None);
@@ -189,10 +268,32 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
             if self
                 .reclaim_idle_dynamic(stage, receipts)?
                 .is_some_and(|bytes| bytes != 0)
-                && self.auxiliary_peak_fits(required_peak).map_err(preflight)?
+                && self.auxiliary_peak_fits(additional).map_err(preflight)?
             {
                 return Ok(true);
             }
+        }
+        // If keeping the installation during the producer raises the logical
+        // peak, prefer the original sequential execution over displacing other
+        // components. Otherwise keep the hit while reclaiming idle images.
+        let mut demand = additional;
+        if warm
+            && additional
+                .checked_add(self.resident_stages.auxiliary.bytes())
+                .is_none_or(|n| n > required_peak)
+        {
+            self.resident_stages.auxiliary.retire()?;
+            demand = required_peak;
+            if self.auxiliary_peak_fits(demand).map_err(preflight)? {
+                return Ok(true);
+            }
+        }
+        // A serial auxiliary can displace most of the image pipeline. Cost
+        // the full shortfall once, before LRU would discard several small
+        // encoders and only then the one unavoidable large installation.
+        // Bare peaks have no program identity and keep the original order.
+        if peak.program_static != 0 && self.reclaim_for_program(demand, receipts)? {
+            return Ok(true);
         }
         for stage in order {
             let before = receipts.len();
@@ -202,7 +303,7 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
                         ImageStageRetirement::SharedWeightsClosed { receipt }
                         if receipt.released_static_resources() != 0)
                 });
-                if released && self.auxiliary_peak_fits(required_peak).map_err(preflight)? {
+                if released && self.auxiliary_peak_fits(demand).map_err(preflight)? {
                     return Ok(true);
                 }
             }
@@ -210,11 +311,83 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
         Ok(false)
     }
 
-    fn auxiliary_peak_fits(&self, required_peak: u64) -> anyhow::Result<bool> {
+    /// An auxiliary which has already published its weights must keep that
+    /// installation. Only idle image owners are candidates, and only when
+    /// a full set can cover the deficit. Failure keeps the singleton viable.
+    pub(in crate::image_generation) fn admit_program_extension(
+        &mut self,
+        peak: AuxiliaryPeak,
+        compatible: bool,
+        receipts: &mut Vec<ImageStageReceipt>,
+    ) -> Result<bool, ImageGenerationFailure<R>> {
+        let preflight = ImageGenerationFailure::Preflight;
+        if self.resident_stages.auxiliary.ready().is_none() {
+            return self.auxiliary_peak_fits(peak.cold()).map_err(preflight);
+        }
+        if !compatible {
+            return Ok(false);
+        }
+        let additional = peak
+            .additional()
+            .context("invalid static extent in auxiliary program")
+            .map_err(preflight)?;
+        if self.auxiliary_peak_fits(additional).map_err(preflight)? {
+            return Ok(true);
+        }
+        self.reclaim_for_program(additional, receipts)
+    }
+
+    fn reclaim_for_program(
+        &mut self,
+        demand: u64,
+        receipts: &mut Vec<ImageStageReceipt>,
+    ) -> Result<bool, ImageGenerationFailure<R>> {
+        let preflight = ImageGenerationFailure::Preflight;
+        let logical = self
+            .auxiliary_required_bytes(demand)
+            .map_err(preflight)?
+            .saturating_sub(self.config.device_capacity_bytes);
+        let physical = self
+            .runtime
+            .memory_availability()
+            .map_err(|e| preflight(e.into()))?
+            .map_or(0, |memory| {
+                demand.saturating_sub(
+                    memory
+                        .available_bytes()
+                        .saturating_sub(self.device_opaque_allowance_bytes),
+                )
+            });
+        let deficit = logical.max(physical);
+        if let Some(evictions) = self
+            .resident_stages
+            .minimum_reload_weight_evictions(None, deficit)
+        {
+            tracing::debug!(target: "ferrum.image.capacity", logical, physical, stages = ?evictions,
+                "auxiliary weight reclamation selected by observed reload cost");
+            for eviction in evictions {
+                let Eviction::Image(stage) = eviction else {
+                    continue;
+                };
+                if self.reclaim_idle_weights(stage, receipts)?
+                    && self.auxiliary_peak_fits(demand).map_err(preflight)?
+                {
+                    return Ok(true);
+                }
+            }
+            if deficit == 0 && self.auxiliary_peak_fits(demand).map_err(preflight)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    fn auxiliary_required_bytes(&self, required_peak: u64) -> anyhow::Result<u64> {
         let cold = required_peak
             .checked_add(self.device_opaque_allowance_bytes)
             .context("auxiliary active capacity overflows")?;
-        let mut required = cold;
+        let mut required = cold
+            .checked_add(self.resident_stages.auxiliary.bytes())
+            .context("auxiliary retained program capacity overflows")?;
         // The map contains each physical weight owner once, even when several
         // stage roles attach to it or it has no retained idle session.
         for weights in self.resident_stages.weights.values().flatten() {
@@ -227,6 +400,12 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
                 .checked_add(self.resident_stages.dynamic_bytes(stage))
                 .context("auxiliary retained dynamic capacity overflows")?;
         }
+        Ok(required)
+    }
+
+    fn auxiliary_peak_fits(&self, required_peak: u64) -> anyhow::Result<bool> {
+        let required = self.auxiliary_required_bytes(required_peak)?;
+        let cold = required_peak + self.device_opaque_allowance_bytes;
         if required > self.config.device_capacity_bytes {
             tracing::debug!(target: "ferrum.image.capacity",
                 reason = "resident_configured_ceiling",
@@ -293,7 +472,11 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
         let Some(memory) = self.runtime.memory_availability()? else {
             return Ok(self.config.device_capacity_bytes);
         };
-        let mut reclaimable = 0_u64;
+        let mut reclaimable = self
+            .resident_stages
+            .auxiliary
+            .ready()
+            .map_or(0, |weights| weights.evidence().physical_bytes());
         for stage in RETAINABLE_STAGES {
             if self.resident_stages.stage(stage).is_some() {
                 reclaimable = reclaimable
@@ -344,6 +527,9 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
         if reclaimed {
             return Ok(true);
         }
+        if self.resident_stages.auxiliary.retire()? {
+            return Ok(true);
+        }
         for stage in order {
             if self.reclaim_idle_weights(stage, receipts)? {
                 return Ok(true);
@@ -385,7 +571,10 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
 
     fn adaptive_required_bytes(&self, prepared: &PreparedStage<R>) -> anyhow::Result<u64> {
         let target = prepared.plan.stage;
-        let mut bytes = self.device_opaque_allowance_bytes;
+        let mut bytes = self
+            .device_opaque_allowance_bytes
+            .checked_add(self.resident_stages.auxiliary.bytes())
+            .context("adaptive program capacity overflows")?;
         for weights in self.resident_stages.weights.values().flatten() {
             bytes = bytes
                 .checked_add(weights.origin.plan.static_bytes)
@@ -512,21 +701,31 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
         let required_bytes = logical_deficit.max(physical_deficit);
         if let Some(evictions) = self
             .resident_stages
-            .minimum_reload_weight_evictions(target, required_bytes)
+            .minimum_reload_weight_evictions(Some(target), required_bytes)
         {
             tracing::debug!(target: "ferrum_engine::image_generation::timing",
                 stage = ?target, required_bytes, stages = ?evictions,
                 "image idle weight reclamation selected by observed reload cost");
-            for stage in evictions {
+            for eviction in evictions {
                 // This selection is only an estimate. Real free storage and
                 // actual managed ownership remain authoritative after every
                 // release, including when another owner changes capacity.
                 if self.adaptive_stage_fits(prepared).map_err(preflight)? {
                     return Ok(());
                 }
-                self.adaptive_close_session(stage, receipts)?;
-                self.adaptive_close_weights(stage, receipts)?;
+                match eviction {
+                    Eviction::Image(stage) => {
+                        self.adaptive_close_session(stage, receipts)?;
+                        self.adaptive_close_weights(stage, receipts)?;
+                    }
+                    Eviction::Auxiliary => {
+                        self.resident_stages.auxiliary.retire()?;
+                    }
+                }
             }
+        }
+        if !self.adaptive_stage_fits(prepared).map_err(preflight)? {
+            self.resident_stages.auxiliary.retire()?;
         }
         for stage in order {
             if self.adaptive_stage_fits(prepared).map_err(preflight)? {
@@ -666,6 +865,15 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
         }
         Ok(())
     }
+}
+
+// A rejected or incomplete plan is never evidence to evict an installation.
+fn requires_swap(report: ImageDeviceCapacityReport, retained: u64) -> bool {
+    report.complete_batch
+        && report
+            .capacity_bytes
+            .checked_sub(report.required_bytes)
+            .is_some_and(|available| retained > available)
 }
 
 fn auxiliary_physical_fits(

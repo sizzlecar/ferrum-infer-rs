@@ -25,6 +25,7 @@ pub(crate) enum ProductExpansionCohort<R: DeviceRuntime> {
     Mtp(MtpOwner<R>),
 }
 impl<R: DeviceRuntime> ProductExpansionCohort<R> {
+    #[cfg(test)]
     pub(crate) fn initialize_with_diagnostics(
         assets: Arc<NativeTextExpansion>,
         composition: RuntimeComposition<R>,
@@ -32,13 +33,25 @@ impl<R: DeviceRuntime> ProductExpansionCohort<R> {
         phase: HostMemoryScope,
         diagnostics: Vec<Option<DiagnosticContext>>,
     ) -> ExecutorBuildResult<Self> {
+        Self::initialize_in_pipeline(assets, composition, prepared, phase, diagnostics, None)
+    }
+
+    pub(in crate::image_generation::p_h3) fn initialize_in_pipeline(
+        assets: Arc<NativeTextExpansion>,
+        composition: RuntimeComposition<R>,
+        prepared: PreparedExpansionCohort,
+        phase: HostMemoryScope,
+        diagnostics: Vec<Option<DiagnosticContext>>,
+        slot: Option<&mut ResidentProgram<R>>,
+    ) -> ExecutorBuildResult<Self> {
         if assets.mtp == PH3ImagePromptExpansionMtp::Off {
-            return NativeExpansionCohort::initialize_with_diagnostics(
+            return NativeExpansionCohort::initialize_prepared(
                 assets,
                 &composition,
                 prepared,
                 phase,
                 diagnostics,
+                slot,
             )
             .map(Self::Ordinary);
         }
@@ -268,24 +281,26 @@ pub(crate) struct ProductExpansionPhase<R: DeviceRuntime> {
     cohort: ProductExpansionCohort<R>,
 }
 impl<R: DeviceRuntime> ProductExpansionPhase<R> {
-    pub(crate) fn initialize_with_diagnostics(
+    pub(in crate::image_generation::p_h3) fn initialize_with_diagnostics(
         assets: Arc<NativeTextExpansion>,
         composition: RuntimeComposition<R>,
         prepared: PreparedTextExpansion,
         phase: HostMemoryScope,
         diagnostic: Option<DiagnosticContext>,
+        slot: Option<&mut ResidentProgram<R>>,
     ) -> ExecutorBuildResult<Self> {
         let prepared = if assets.mtp == PH3ImagePromptExpansionMtp::Off {
             PreparedExpansionCohort::single(prepared)
         } else {
             assets.prepare_cohort(vec![prepared])?
         };
-        ProductExpansionCohort::initialize_with_diagnostics(
+        ProductExpansionCohort::initialize_in_pipeline(
             assets,
             composition,
             prepared,
             phase,
             vec![diagnostic],
+            slot,
         )
         .map(|cohort| Self { cohort })
     }

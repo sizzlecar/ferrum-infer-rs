@@ -3,15 +3,24 @@
 use super::*;
 use ferrum_runtime::{HostMemoryScope, ManagedHostBuffer};
 use std::task::Waker;
+mod handoff;
 mod ready_capacity;
+mod staging;
 
 #[derive(Clone, Copy)]
 enum Mode {
     Ready,
     Handoff,
     AuxiliaryTail,
-    AuxiliaryLong { defer: bool },
+    AuxiliaryLong {
+        defer: bool,
+    },
     AuxiliaryUnknownProgress,
+    ExclusiveHandoff,
+    BlockingHandoff {
+        unknown_peer: bool,
+        asynchronous: bool,
+    },
     Unknown,
     Duplicate,
     Omitted,
@@ -24,6 +33,7 @@ enum Mode {
     BlockedDownstream,
     WaitingForCredit,
     ReadyCapacity,
+    Staging(staging::Behavior),
 }
 struct PendingRecipe(u64);
 struct FormatterPanic;
@@ -40,12 +50,14 @@ impl fmt::Debug for FormatterPanic {
 impl Error for FormatterPanic {}
 #[derive(Default)]
 struct State {
+    staging: staging::Observations,
     metadata_entered: bool,
     maximum_probed: bool,
     prefix_cancel_wait: Option<(Arc<ResourceSignal>, u64)>,
     prefix_cancel_entered: bool,
     deferred_ready_join: bool,
     downstream_waited: bool,
+    metadata_turns: Vec<u64>,
     recipe_ready: bool,
     pressure: Option<ManagedHostBuffer>,
     capacity_subscription: Option<ImageOutputLease>,
@@ -200,20 +212,39 @@ impl ImageDenoisingGenerator for Cohorted {
     fn initialization_uses_auxiliary_model(&self) -> bool {
         matches!(
             self.mode,
-            Mode::AuxiliaryTail | Mode::AuxiliaryLong { .. } | Mode::AuxiliaryUnknownProgress
+            Mode::AuxiliaryTail
+                | Mode::AuxiliaryLong { .. }
+                | Mode::AuxiliaryUnknownProgress
+                | Mode::ExclusiveHandoff
+                | Mode::BlockingHandoff { .. }
         )
     }
     fn remaining_denoising_steps(&self, request: &ImageDenoisingRequest) -> Option<usize> {
         if !matches!(
             self.mode,
-            Mode::AuxiliaryTail | Mode::AuxiliaryLong { .. } | Mode::Handoff
+            Mode::AuxiliaryTail
+                | Mode::AuxiliaryLong { .. }
+                | Mode::Handoff
+                | Mode::ExclusiveHandoff
+                | Mode::BlockingHandoff { .. }
         ) {
             return None;
         }
-        let (_, completed, _) = request
+        let (seed, completed, _) = request
             .get::<ContinuousRequest<Runtime>>()
             .ok()?
             .fixture_snapshot();
+        if seed == 1
+            && matches!(
+                self.mode,
+                Mode::BlockingHandoff {
+                    unknown_peer: true,
+                    ..
+                }
+            )
+        {
+            return None;
+        }
         self.inner
             .pipeline
             .execution
@@ -232,7 +263,9 @@ impl ImageDenoisingGenerator for Cohorted {
         &mut self,
         r: &ImageGenerationRequest,
     ) -> Result<ImageBatchPreparation, ImageBatchError> {
-        if r.seed == 1 {
+        if let Mode::Staging(behavior) = self.mode {
+            self.inspect_metadata(behavior, r.seed)?;
+        } else if r.seed == 1 {
             let mut s = self.control.state.lock().unwrap();
             s.metadata_entered = true;
             self.control.changed.notify_one();
@@ -256,12 +289,29 @@ impl ImageDenoisingGenerator for Cohorted {
     ) -> Result<ImageDenoisingRequest, ImageBatchError> {
         self.inner.start_request(p, r)
     }
+    fn starts_exclusive_stage(&self, initialization: &ImageRequestInitialization) -> bool {
+        matches!(
+            self.mode,
+            Mode::ExclusiveHandoff | Mode::BlockingHandoff { .. }
+        ) && initialization.get::<u64>().is_ok()
+    }
     fn can_prepare_behind_waiter(
         &self,
         waiter: &ImageRequestInitialization,
         candidate: &ImageRequestInitialization,
     ) -> bool {
         waiter.get::<u64>().is_ok() && candidate.get::<PendingRecipe>().is_ok()
+    }
+    fn advance_image_initialization_metadata(
+        &mut self,
+        owner: &mut ImageRequestInitialization,
+        request: ImageRequestRef<'_>,
+        cancelled: bool,
+        wake: &Waker,
+    ) -> Result<ImageInitializationProgress, ImageBatchError> {
+        let seed = owner.get::<PendingRecipe>()?.0;
+        self.control.state.lock().unwrap().metadata_turns.push(seed);
+        self.advance_image_initialization(owner, request, cancelled, wake)
     }
     fn advance_image_initialization(
         &mut self,
@@ -270,6 +320,16 @@ impl ImageDenoisingGenerator for Cohorted {
         cancelled: bool,
         wake: &Waker,
     ) -> Result<ImageInitializationProgress, ImageBatchError> {
+        if let Ok(launch) = owner.get::<handoff::LaunchRecipe>() {
+            let seed = launch.0;
+            if !cancelled {
+                *owner = ImageRequestInitialization::new(PendingRecipe(seed));
+                return Ok(ImageInitializationProgress::Pending {
+                    made_progress: true,
+                });
+            }
+            *owner = ImageRequestInitialization::new(seed);
+        }
         let recipe = owner.get::<PendingRecipe>().ok().map(|recipe| recipe.0);
         let seed = match recipe {
             Some(seed) => seed,
@@ -288,10 +348,26 @@ impl ImageDenoisingGenerator for Cohorted {
             unreachable!()
         };
         assert_eq!(seed, request.seed);
+        if seed == 1
+            && matches!(
+                self.mode,
+                Mode::Staging(staging::Behavior::IndependentWait { decoder: false })
+            )
+        {
+            let mut state = self.control.state.lock().unwrap();
+            if !state.recipe_ready {
+                state.downstream_waited = true;
+                state.wake = Some(wake.clone());
+                self.control.changed.notify_one();
+                return Ok(ImageInitializationProgress::Pending {
+                    made_progress: false,
+                });
+            }
+        }
         if recipe.is_some() {
             let mut state = self.control.state.lock().unwrap();
             assert!(!state.live);
-            if seed == 2 {
+            if seed == 2 && matches!(self.mode, Mode::WaitingForCredit) {
                 if !state.recipe_ready {
                     state.wake = Some(wake.clone());
                     self.control.changed.notify_one();
@@ -311,7 +387,13 @@ impl ImageDenoisingGenerator for Cohorted {
         }
         if matches!(
             (self.mode, seed),
-            (Mode::BlockedDownstream, 2) | (Mode::WaitingForCredit, 1)
+            (Mode::BlockedDownstream, 2)
+                | (Mode::WaitingForCredit, 1)
+                | (Mode::Staging(staging::Behavior::ReadyAfterRejection), 1)
+                | (
+                    Mode::Staging(staging::Behavior::OutputPressure { decoder: false, .. }),
+                    1
+                )
         ) {
             match self
                 .host_account()
@@ -326,11 +408,17 @@ impl ImageDenoisingGenerator for Cohorted {
                     state.capacity_subscription = Some(subscription);
                     drop(state);
                     self.control.changed.notify_one();
-                    return Ok(ImageInitializationProgress::Pending {
-                        made_progress: false,
-                    });
+                    return Ok(owner.pending_host_capacity(self.host_account()));
                 }
                 Err(error) => return Err(ImageBatchError::Rejected(error.to_string())),
+            }
+            if matches!(
+                self.mode,
+                Mode::Staging(staging::Behavior::ReadyAfterRejection)
+            ) {
+                return Ok(ImageInitializationProgress::Rejected {
+                    diagnostic: "invalid head after Host admission".into(),
+                });
             }
         }
         let ready = self
@@ -424,6 +512,43 @@ impl ImageDenoisingGenerator for Cohorted {
         }
         self.inner.finish_request(r, b)
     }
+    fn try_finish_request(
+        &mut self,
+        r: &mut ImageDenoisingRequest,
+        b: &mut ImageDenoisingBatch,
+    ) -> Result<Option<ImageGenerationOutput>, ImageBatchError> {
+        if matches!(
+            self.mode,
+            Mode::Staging(staging::Behavior::IndependentWait { decoder: true })
+        ) && r.get::<ContinuousRequest<Runtime>>()?.fixture_snapshot().0 == 1
+        {
+            let mut state = self.control.state.lock().unwrap();
+            if !state.recipe_ready {
+                state.downstream_waited = true;
+                self.control.changed.notify_one();
+                return Ok(None);
+            }
+        }
+        if matches!(
+            self.mode,
+            Mode::Staging(staging::Behavior::OutputPressure { decoder: true, .. })
+        ) && r.get::<ContinuousRequest<Runtime>>()?.fixture_snapshot().0 == 1
+        {
+            match self
+                .host_account()
+                .allocate_zeroed(HostMemoryClass::Output, 128 * 1024)
+            {
+                Ok(bytes) => drop(bytes),
+                Err(error) if error.is_temporary_capacity() => {
+                    self.control.state.lock().unwrap().downstream_waited = true;
+                    r.mark_host_wait(self.host_account());
+                    return Ok(None);
+                }
+                Err(error) => return Err(ImageBatchError::Rejected(error.to_string())),
+            }
+        }
+        self.finish_request(r, b).map(Some)
+    }
 }
 impl ImageInitializationCohortGenerator for Cohorted {
     fn maximum_initialization_cohort_members(
@@ -434,7 +559,10 @@ impl ImageInitializationCohortGenerator for Cohorted {
         self.control.changed.notify_one();
         Ok(if *p.get_mut::<u64>()? == 0 {
             0
-        } else if matches!(self.mode, Mode::ReadyCapacity | Mode::WaitingForCredit) {
+        } else if matches!(
+            self.mode,
+            Mode::ReadyCapacity | Mode::WaitingForCredit | Mode::Staging(_)
+        ) {
             self.inner.pipeline.execution.config.maximum_batch_size
         } else {
             2
@@ -446,12 +574,42 @@ impl ImageInitializationCohortGenerator for Cohorted {
             Mode::AuxiliaryLong { defer: true } | Mode::AuxiliaryUnknownProgress
         )
     }
+    fn blocking_handoff_steps(&mut self, _: &mut ImageBatchPreparation) -> Option<usize> {
+        match self.mode {
+            Mode::BlockingHandoff { asynchronous, .. } => Some(2 + usize::from(asynchronous)),
+            _ => None,
+        }
+    }
     fn initialization_cohort_compatible(
         &mut self,
         a: &mut ImageBatchPreparation,
         b: &mut ImageBatchPreparation,
     ) -> Result<bool, ImageBatchError> {
+        if let Ok(staged) = a.get_mut::<staging::Staged>() {
+            return Ok(staged.seed > 0 && *b.get_mut::<u64>()? > 0);
+        }
         Ok(*a.get_mut::<u64>()? > 0 && *b.get_mut::<u64>()? > 0)
+    }
+    fn stage_before_cohort_selection(&mut self, prepared: &mut ImageBatchPreparation) -> bool {
+        matches!(self.mode, Mode::Staging(staging::Behavior::SelectQueued))
+            && prepared.get_mut::<u64>().is_ok_and(|seed| *seed == 1)
+    }
+    fn stage_initialization_candidate(
+        &mut self,
+        prepared: &mut ImageBatchPreparation,
+        resources: ImagePreparationResources,
+    ) -> Result<bool, ImageBatchError> {
+        match self.mode {
+            Mode::Staging(behavior) => self.stage_head(behavior, prepared, resources),
+            _ => Ok(false),
+        }
+    }
+    fn prepare_staged_cohort(
+        &mut self,
+        first: &mut ImageInitializationCohortMember,
+        additional: &mut [ImageInitializationCohortMember],
+    ) -> Result<(ImageBatchPreparation, usize), ImageBatchError> {
+        self.finish_staged(first, additional)
     }
     fn prepare_initialization_cohort(
         &mut self,
@@ -610,7 +768,21 @@ impl ImageInitializationCohortGenerator for Cohorted {
             };
             let outcome = if member.cancelled {
                 ImageInitializationCohortOutcome::Cancelled
-            } else if matches!(self.mode, Mode::WaitingForCredit) && request.seed != 1 {
+            } else if matches!(
+                self.mode,
+                Mode::BlockingHandoff {
+                    asynchronous: true,
+                    ..
+                }
+            ) {
+                ImageInitializationCohortOutcome::Pending(ImageRequestInitialization::new(
+                    handoff::LaunchRecipe(request.seed),
+                ))
+            } else if matches!(
+                self.mode,
+                Mode::BlockingHandoff { .. } | Mode::ExclusiveHandoff
+            ) || matches!(self.mode, Mode::WaitingForCredit) && request.seed != 1
+            {
                 ImageInitializationCohortOutcome::Pending(ImageRequestInitialization::new(
                     PendingRecipe(request.seed),
                 ))
@@ -623,6 +795,11 @@ impl ImageInitializationCohortGenerator for Cohorted {
                     | Mode::BlockedDownstream
                     | Mode::WaitingForCredit
                     | Mode::ReadyCapacity
+                    | Mode::Staging(staging::Behavior::IndependentWait { decoder: false })
+                    | Mode::Staging(staging::Behavior::OutputPressure { decoder: false, .. })
+            ) || matches!(
+                (self.mode, request.seed),
+                (Mode::Staging(staging::Behavior::ReadyAfterRejection), 1)
             ) {
                 ImageInitializationCohortOutcome::Pending(ImageRequestInitialization::new(
                     request.seed,
@@ -662,9 +839,15 @@ fn start_cohort(
     start_cohort_with_wait(mode, 0)
 }
 fn extended_schedule(pipeline: &mut QwenImage21Pipeline<Runtime>) {
+    set_schedule(
+        pipeline,
+        &[1.0, 0.875, 0.75, 0.625, 0.5, 0.375, 0.25, 0.125],
+    );
+}
+fn set_schedule(pipeline: &mut QwenImage21Pipeline<Runtime>, sigmas: &[f64]) {
     use ferrum_models::qwen_image21::sampling_schedule::QwenImage21SamplingPlan;
     let index = serde_json::json!({"scheduler":["diffusers","FlowMatchEulerDiscreteScheduler"],
-        "sample_sigmas":[1.0,0.875,0.75,0.625,0.5,0.375,0.25,0.125]});
+        "sample_sigmas":sigmas});
     let scheduler = serde_json::json!({"_class_name":"FlowMatchEulerDiscreteScheduler","_diffusers_version":"fixture",
         "base_image_seq_len":256,"base_shift":0.5,"invert_sigmas":false,"max_image_seq_len":8192,
         "max_shift":0.9,"num_train_timesteps":1000,"shift":1.0,"shift_terminal":null,
@@ -724,12 +907,31 @@ fn start_cohort_with_capacity(
     } else {
         None
     };
-    if matches!(mode, Mode::AuxiliaryLong { .. }) {
+    if matches!(
+        mode,
+        Mode::AuxiliaryLong { .. }
+            | Mode::BlockingHandoff {
+                asynchronous: true,
+                ..
+            }
+    ) {
         extended_schedule(&mut pipeline);
+    }
+    if matches!(
+        mode,
+        Mode::BlockingHandoff {
+            asynchronous: false,
+            ..
+        }
+    ) {
+        set_schedule(&mut pipeline, &[1.0, 0.875, 0.75, 0.5, 0.375, 0.125]);
     }
     if matches!(mode, Mode::BlockedDownstream) {
         extended_schedule(&mut pipeline);
         pipeline.execution.config.maximum_batch_size = 3;
+    }
+    if matches!(mode, Mode::ExclusiveHandoff) {
+        set_schedule(&mut pipeline, &[1.0, 0.75, 0.5, 0.25]);
     }
     if let Some(capacity) = capacity {
         pipeline.execution.config.maximum_batch_size = capacity;
@@ -1469,6 +1671,11 @@ async fn recipe_behind_waiter_releases_output_credit_without_bypassing_fifo() {
             let state = control.state.lock().unwrap();
             assert!(state.initialized.is_empty());
             assert_eq!(state.events.contains(&"recipe prepared"), valid_peer);
+            // All advances have an empty batch. Only the two peers behind
+            // the blocked head must receive the metadata-only boundary.
+            assert!(state.metadata_turns.contains(&2));
+            assert_eq!(state.metadata_turns.contains(&3), valid_peer);
+            assert!(!state.metadata_turns.contains(&1));
         }
         assert!(trace.lock().unwrap().is_empty());
         if cancel {

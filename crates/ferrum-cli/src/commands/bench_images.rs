@@ -13,17 +13,18 @@ use std::{
     fs::OpenOptions,
     io::{BufWriter, Read, Write},
     num::NonZeroU64,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 mod arrival;
 mod capture;
-pub use arrival::{ImageArrivalMode, ImageArrivalPolicy, ImageArrivalRecord};
+pub use arrival::ImageArrivalMode;
 pub use capture::{
     PngCaptureConfig, PngCaptureDurability, PngCaptureFailureKind, PngCaptureRecord,
     PngCaptureResult, PngCaptureSummary,
 };
+pub use ferrum_bench_core::images::{ImageArrivalPolicy, ImageArrivalRecord};
 mod edit;
 mod protocol;
 pub use protocol::{
@@ -92,13 +93,23 @@ pub struct BenchImagesCommand {
     pub capture_durability: Option<PngCaptureDurability>,
     #[arg(long, default_value_t = 8)]
     pub concurrency: usize,
-    /// Closed-loop waits for completion; burst and fixed-interval arrivals use
-    /// an absolute clock and explicitly count arrivals the client cannot send.
+    /// Closed-loop waits for completion. All other modes use an absolute clock
+    /// and explicitly count arrivals the client cannot send.
     #[arg(long, value_enum, default_value = "closed-loop")]
     pub arrival_mode: ImageArrivalMode,
     /// Positive interval between planned arrivals; required for fixed-interval.
     #[arg(long)]
     pub arrival_interval_ms: Option<f64>,
+    /// Required only for offsets mode. JSON array in dataset order, e.g.
+    /// [{"sample_id":"a","offset_ms":0},{"sample_id":"b","offset_ms":138.5}].
+    /// Nondecreasing milliseconds from each round start. Ties are allowed.
+    /// Optional task_id groups explicit attempts within a round. Use opaque
+    /// IDs only. The optional deadline_offset_ms is measured from round start
+    /// and is shared by retries. It is used for reporting only. This command
+    /// never creates retries or changes the HTTP timeout to meet a deadline.
+    /// The file is subject to --maximum-dataset-bytes.
+    #[arg(long)]
+    pub arrival_offsets: Option<PathBuf>,
     /// Open-loop client bound, including PNG validation/capture. Defaults to
     /// --concurrency; reaching it records an unsent arrival, never a server 429.
     #[arg(long)]
@@ -231,7 +242,7 @@ impl ImageBenchmarkConfig {
             (1..=1024).contains(&self.concurrency),
             "concurrency must be within 1..=1024"
         );
-        self.arrival.validate(dataset.samples.len())?;
+        self.arrival.validate(dataset)?;
         if let Some(maximum) = self.maximum_in_flight {
             ensure!(
                 self.arrival.is_open_loop(),
@@ -342,6 +353,9 @@ pub struct ImageBenchmarkRepetition {
     pub phase: ImageRequestPhase,
     pub repetition: usize,
     pub metrics: ImageMetrics,
+    /// Per-task diagnostics for offset replay. HTTP metrics above count attempts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<ferrum_bench_core::images::ImageDeliveryDiagnostics>,
     /// First send to final body receipt; overlaps local validation, excludes its tail.
     /// Not an isolated network-only/server-only throughput measurement.
     pub http_completion_span_seconds: f64,
@@ -443,22 +457,34 @@ pub async fn execute(command: BenchImagesCommand) -> ferrum_types::Result<()> {
         .map_err(|e| ferrum_types::FerrumError::model(format!("bench-images: {e:#}")))
 }
 
-async fn execute_inner(command: BenchImagesCommand) -> anyhow::Result<()> {
+fn read_input(path: &Path, limit: usize, kind: &str) -> anyhow::Result<Vec<u8>> {
     ensure!(
-        command.maximum_dataset_bytes > 0 && command.maximum_dataset_bytes < isize::MAX as usize,
+        limit > 0 && limit < isize::MAX as usize,
         "dataset byte limit must fit the host address space"
     );
     let mut bytes = Vec::new();
-    std::fs::File::open(&command.dataset)
-        .context("open image dataset")?
-        .take(command.maximum_dataset_bytes as u64 + 1)
+    std::fs::File::open(path)
+        .with_context(|| format!("open {kind}"))?
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= command.maximum_dataset_bytes,
-        "dataset exceeds byte limit"
-    );
+    ensure!(bytes.len() <= limit, "{kind} exceeds byte limit");
+    Ok(bytes)
+}
+
+async fn execute_inner(command: BenchImagesCommand) -> anyhow::Result<()> {
+    let bytes = read_input(
+        &command.dataset,
+        command.maximum_dataset_bytes,
+        "image dataset",
+    )?;
     let mut dataset: ImageDataset =
         serde_json::from_slice(&bytes).context("invalid image dataset JSON")?;
+    let arrival = command.arrival_mode.policy(
+        command.arrival_interval_ms,
+        command.arrival_offsets.as_deref(),
+        command.maximum_dataset_bytes,
+        &dataset,
+    )?;
     for mode in std::iter::once(&mut dataset.mode).chain(
         dataset
             .samples
@@ -529,7 +555,7 @@ async fn execute_inner(command: BenchImagesCommand) -> anyhow::Result<()> {
     let config = ImageBenchmarkConfig {
         endpoints,
         concurrency: command.concurrency,
-        arrival: ImageArrivalPolicy::from_cli(command.arrival_mode, command.arrival_interval_ms)?,
+        arrival,
         maximum_in_flight: command.maximum_in_flight,
         repetitions: command.repetitions,
         warmup_repetitions: command.warmup_repetitions,

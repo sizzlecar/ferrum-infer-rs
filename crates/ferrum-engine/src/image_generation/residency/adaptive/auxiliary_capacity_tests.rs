@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn only_an_admissible_mandatory_stage_can_force_an_early_swap() {
+    let mut report = ImageDeviceCapacityReport {
+        complete_batch: true,
+        required_bytes: 1024,
+        capacity_bytes: 1536,
+        retained_static_bytes: 0,
+        active_stage_peak_bytes: 896,
+        retained_dynamic_allowance_bytes: 0,
+        native_allowance_bytes: 128,
+    };
+    assert!(!requires_swap(report, 512));
+    assert!(requires_swap(report, 513));
+    report.complete_batch = false;
+    assert!(!requires_swap(report, 513));
+    report.complete_batch = true;
+    report.capacity_bytes = 1023;
+    assert!(!requires_swap(report, u64::MAX));
+}
+
+#[test]
 fn auxiliary_physical_availability_counts_only_the_new_peak_and_native_margin() {
     let memory = DeviceMemoryAvailability {
         total_bytes: 4096,

@@ -69,6 +69,95 @@ fn advance_until(
 }
 
 #[tokio::test]
+async fn resident_program_reuses_only_static_storage_across_fresh_cohorts() {
+    let mut fixture = Fixture::new_two_answers();
+    let mut assets = fixture.take_expansion();
+    Arc::get_mut(&mut assets)
+        .unwrap()
+        .configure_source_backing(PH3ImagePromptExpansionSourceBacking::ReusableSingleSlot)
+        .unwrap();
+    let (composition, runtime) = composition();
+    let host = host();
+    let mut slot = ResidentProgram::default();
+    for (index, (first, cancel)) in [(0, false), (1, false), (0, true), (1, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut pair = requests(&assets, 2);
+        let prepared = assets
+            .prepare_text_cohort(vec![pair.remove(first)])
+            .unwrap();
+        let requirements = assets
+            .cohort_host_requirements(&composition, &prepared, &host)
+            .unwrap();
+        let budget = if index == 0 {
+            requirements.budget
+        } else {
+            assert!(assets
+                .can_attach(
+                    &composition,
+                    ExpansionPlanRef::Cohort(&prepared),
+                    &host,
+                    slot.ready().unwrap()
+                )
+                .unwrap());
+            requirements.attached_budget()
+        };
+        let phase = host.reserve_scope(&budget.claims()).unwrap();
+        let mut cohort = NativeExpansionCohort::initialize_prepared(
+            assets.clone(),
+            &composition,
+            prepared,
+            phase,
+            vec![None],
+            Some(&mut slot),
+        )
+        .unwrap();
+        let outcome = complete(&mut cohort, &[cancel])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        match outcome {
+            ExpansionParticipantResult::Cancelled => assert!(cancel),
+            ExpansionParticipantResult::Expanded(text) => {
+                assert!(!cancel);
+                assert_eq!(
+                    text,
+                    ["A small red cat sits quietly.", "A blue dog runs quickly."][first]
+                );
+            }
+            ExpansionParticipantResult::Failed(error) => panic!("{error}"),
+        }
+        assert_eq!(
+            cohort.cleanup().snapshot().phase(),
+            ExecutorShutdownPhase::Retired
+        );
+        drop(cohort);
+        assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+        assert_eq!(slot.bytes(), requirements.static_bytes);
+        assert_eq!(runtime.resident_bytes() as u64, slot.bytes());
+    }
+    let original = slot.ready().unwrap().clone();
+    let Err(crate::image_generation::ImageGenerationFailure::ProgramWeightsReferenced { weights }) =
+        slot.retire()
+    else {
+        panic!("referenced installation must preserve its sealed owner")
+    };
+    assert!(slot.ready().is_none());
+    assert_eq!(
+        runtime.resident_bytes() as u64,
+        original.evidence().physical_bytes()
+    );
+    drop(original);
+    assert!(matches!(
+        weights.close(),
+        Ok(ferrum_execution::driver::SharedProgramWeightsCloseOutcome::Closed(_))
+    ));
+    assert_eq!(runtime.resident_bytes(), 0);
+}
+
+#[tokio::test]
 async fn two_real_qwen_requests_share_one_installation_and_keep_independent_eos_histories() {
     check_two_real_requests(PH3ImagePromptExpansionSourceBacking::Fresh).await;
 }

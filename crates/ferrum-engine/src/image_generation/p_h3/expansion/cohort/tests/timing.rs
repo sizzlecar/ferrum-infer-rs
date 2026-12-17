@@ -10,6 +10,69 @@ use crate::image_generation::p_h3::expansion::{
 };
 use ferrum_runtime::DeviceTimingMode;
 
+#[test]
+fn cold_weight_installation_records_one_interval_even_on_insufficient_backing() {
+    let mut fixture = Fixture::new_two_answers();
+    let mut assets = fixture.take_expansion();
+    Arc::get_mut(&mut assets)
+        .unwrap()
+        .configure_source_backing(PH3ImagePromptExpansionSourceBacking::ReusableSingleSlot)
+        .unwrap();
+    let (composition, runtime) = composition();
+    let host = host();
+    let prepared = assets
+        .prepare_text_cohort(vec![requests(&assets, 2).remove(0)])
+        .unwrap();
+    let requirements = assets
+        .cohort_host_requirements(&composition, &prepared, &host)
+        .unwrap();
+    // Only the cold budget provides backing for a new installation.
+    for (budget, outcome) in [
+        (requirements.attached_budget(), "failed"),
+        (requirements.budget, "completed"),
+    ] {
+        let (recorder, trace) = ImageContinuousTraceRecorder::new(
+            &host,
+            ImageContinuousTraceLimits {
+                maximum_bytes: 4096,
+            },
+        )
+        .unwrap();
+        let id = uuid::Uuid::new_v4();
+        let mut slot = ResidentProgram::default();
+        let phase = host.reserve_scope(&budget.claims()).unwrap();
+        let result = assets.publish_before_prefill(
+            &composition,
+            &prepared,
+            phase,
+            &mut slot,
+            Some((trace.clone(), id)),
+        );
+        assert_eq!(result.is_ok(), outcome == "completed");
+        assert_eq!(slot.ready().is_some(), result.is_ok());
+        drop(result);
+        assert!(matches!(slot.retire(), Ok(retired) if retired == (outcome == "completed")));
+        assert_eq!(runtime.resident_bytes(), 0);
+        recorder.seal();
+        let mut bytes = Vec::new();
+        let status = trace.write_jsonl(&mut bytes).unwrap();
+        assert!(!status.truncated && status.recorded == 2);
+        let mut events =
+            serde_json::Deserializer::from_slice(&bytes).into_iter::<serde_json::Value>();
+        let start = events.next().unwrap().unwrap();
+        let end = events.next().unwrap().unwrap();
+        assert_eq!(start["event"]["request_id"], id.to_string());
+        assert_eq!(
+            start["event"]["phase"],
+            "prompt_expansion_weight_installation"
+        );
+        assert_eq!(end["event"]["start_sequence"], start["sequence"]);
+        assert_eq!(end["event"]["outcome"], outcome);
+        assert!(start["event_ns"].as_u64().unwrap() <= end["event_ns"].as_u64().unwrap());
+    }
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
 #[tokio::test]
 async fn expansion_kernel_timing_single_request_preserves_answer_and_refunds() {
     for mode in [DeviceTimingMode::Off, DeviceTimingMode::Kernel] {

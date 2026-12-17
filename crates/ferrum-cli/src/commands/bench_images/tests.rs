@@ -17,6 +17,8 @@ use tokio::sync::Barrier;
 
 #[path = "tests/correlation.rs"]
 mod correlation;
+#[path = "tests/offsets.rs"]
+mod offsets;
 
 pub(super) struct Server(tokio::task::JoinHandle<()>);
 impl Drop for Server {
@@ -392,14 +394,14 @@ async fn fixed_arrivals_do_not_wait_for_slow_responses_or_retry_unsent_samples()
 
 #[test]
 fn arrival_options_are_explicit_and_bounded() {
+    let policy = |mode: ImageArrivalMode, interval| mode.policy(interval, None, 1024, &dataset(1));
     for interval in [f64::NAN, f64::INFINITY, -1.0, 0.0, 1e-20] {
-        assert!(
-            ImageArrivalPolicy::from_cli(ImageArrivalMode::FixedInterval, Some(interval)).is_err()
-        );
+        assert!(policy(ImageArrivalMode::FixedInterval, Some(interval)).is_err());
     }
-    assert!(ImageArrivalPolicy::from_cli(ImageArrivalMode::FixedInterval, None).is_err());
-    assert!(ImageArrivalPolicy::from_cli(ImageArrivalMode::ClosedLoop, Some(1.0)).is_err());
-    assert!(ImageArrivalPolicy::from_cli(ImageArrivalMode::Burst, Some(1.0)).is_err());
+    assert!(policy(ImageArrivalMode::FixedInterval, None).is_err());
+    assert!(policy(ImageArrivalMode::ClosedLoop, Some(1.0)).is_err());
+    assert!(policy(ImageArrivalMode::Burst, Some(1.0)).is_err());
+    assert!(policy(ImageArrivalMode::Offsets, None).is_err());
     let mut cfg = config("http://127.0.0.1/v1/images/generations".into());
     cfg.maximum_in_flight = Some(2);
     assert!(cfg.validate(&dataset(1)).is_err());

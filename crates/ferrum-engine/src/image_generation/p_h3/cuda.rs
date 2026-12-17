@@ -192,6 +192,23 @@ impl PH3ImageCudaConfig {
         if let Some(policy) = self.pinned_weight_upload {
             policy.validate()?;
         }
+        let init = self.pipeline.static_initialization;
+        if init.double_buffered_mapped_upload() {
+            let pins = self
+                .pinned_weight_upload
+                .context("mapped upload requires a pinned upload policy")?;
+            let size = init
+                .mapped_upload_slot_backing_bytes(
+                    CudaDeviceRuntime::pinned_weight_upload_alignment()?,
+                )
+                .context("staging cannot hold the two aligned mapped-upload slots")?;
+            ensure!(
+                (pins.minimum_allocation_bytes..=pins.maximum_allocation_bytes.get())
+                    .contains(&size)
+                    && size <= pins.maximum_registered_bytes.get() / 2,
+                "pinned upload limits cannot register two mapped-upload slots of {size} bytes"
+            );
+        }
         ensure!(
             self.pipeline.decoder_batch_policy == ImageDecoderBatchPolicy::SingleImage
                 && self.pipeline.edit_prefix_policy == ImageEditPrefixPolicy::Recompute,
@@ -454,7 +471,7 @@ impl PH3ImageCudaConfig {
             native_allocation_reuse: self.native_allocation_reuse,
             pinned_weight_upload: self.pinned_weight_upload.map(|policy| {
                 ferrum_kernels::backend::cuda::vnext_runtime::CudaPinnedWeightUploadConfig {
-                    minimum_allocation_bytes: 0,
+                    minimum_allocation_bytes: policy.minimum_allocation_bytes,
                     maximum_allocation_bytes: policy.maximum_allocation_bytes,
                     maximum_registered_bytes: policy.maximum_registered_bytes,
                 }

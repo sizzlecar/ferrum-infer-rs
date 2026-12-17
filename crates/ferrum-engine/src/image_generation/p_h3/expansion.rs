@@ -23,6 +23,7 @@ mod visual_assets;
 mod visual_inputs;
 mod visual_preparation;
 
+use crate::image_generation::residency::ResidentProgram;
 #[cfg(test)]
 use ferrum_execution::ProgramExecutor;
 use ferrum_execution::{
@@ -48,6 +49,10 @@ use ferrum_types::{EngineConfig, FerrumError, Result, SamplingParams, TokenId};
 use std::sync::Arc;
 
 pub(crate) use preparation::ExpansionHostRequirements;
+pub(crate) enum ExpansionPlanRef<'a> {
+    Single(&'a PreparedTextExpansion),
+    Cohort(&'a cohort::PreparedExpansionCohort),
+}
 mod diagnostics;
 pub(in crate::image_generation::p_h3) use diagnostics::DiagnosticContext;
 pub(in crate::image_generation::p_h3) use diagnostics::VisionBindingReceipt;
@@ -84,6 +89,27 @@ pub enum PH3ImagePromptExpansionScheduling {
     DrainBeforeSwap,
 }
 
+/// Only the ordinary executor can borrow a pipeline-owned installation.
+/// Adaptive image residency still decides whether the installation fits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PH3ImagePromptExpansionWeightResidency {
+    #[default]
+    Private,
+    Adaptive,
+}
+
+/// When the automatic service takes its final snapshot of compatible requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PH3ImagePromptExpansionCohortSelection {
+    #[default]
+    AtAdmission,
+    AfterVision,
+    /// Keep selection open through installation of reusable causal weights.
+    BeforePrefill,
+}
+
 /// Greedy speculative expansion with the checkpoint's native MTP head.
 /// Disabled by default until the selected device/workload is qualified.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -109,6 +135,8 @@ pub(crate) struct NativeTextExpansion {
     source_conversion_policy: ferrum_quantization::Bf16F16ConversionPolicy,
     vision_reuse: PH3ImagePromptExpansionVisionReuse,
     pub(super) scheduling: PH3ImagePromptExpansionScheduling,
+    pub(super) weight_residency: PH3ImagePromptExpansionWeightResidency,
+    pub(super) cohort_selection: PH3ImagePromptExpansionCohortSelection,
     mtp: PH3ImagePromptExpansionMtp,
     protocol: PH3ImagePromptExpansionProtocol,
     domain: Arc<()>,
@@ -133,6 +161,30 @@ pub(crate) struct PreparedTextExpansion {
 }
 
 impl PreparedTextExpansion {
+    /// Only request metadata can be used to plan an alternative group.
+    /// Bound feature storage and its grant stay with the staged head.
+    pub(super) fn candidate_metadata(&self) -> Result<Self> {
+        if self.causal_inputs.is_some() || self.vision_binding.is_some() {
+            return Err(FerrumError::request_validation(
+                "candidate already has bound inputs",
+            ));
+        }
+        Ok(Self {
+            domain: self.domain.clone(),
+            prompt: self.prompt.clone(),
+            width: self.width,
+            height: self.height,
+            tokens: self.tokens.clone(),
+            generation: self.generation,
+            prefill_chunk_tokens: self.prefill_chunk_tokens,
+            engine: self.engine.clone(),
+            visual: self.visual.clone(),
+            causal_inputs: None,
+            vision_binding: None,
+            device_timing: self.device_timing,
+        })
+    }
+
     pub(in crate::image_generation::p_h3) fn record_vision_binding(
         &mut self,
         receipt: diagnostics::VisionBindingReceipt,
@@ -148,6 +200,21 @@ impl PreparedTextExpansion {
 }
 
 impl NativeTextExpansion {
+    pub(super) fn selects_after_vision(&self) -> bool {
+        matches!(
+            self.cohort_selection,
+            PH3ImagePromptExpansionCohortSelection::AfterVision
+                | PH3ImagePromptExpansionCohortSelection::BeforePrefill
+        ) && self.mtp == PH3ImagePromptExpansionMtp::Off
+            && self.vision_reuse == PH3ImagePromptExpansionVisionReuse::Off
+    }
+
+    pub(super) fn selects_before_prefill(&self) -> bool {
+        self.cohort_selection == PH3ImagePromptExpansionCohortSelection::BeforePrefill
+            && self.weight_residency == PH3ImagePromptExpansionWeightResidency::Adaptive
+            && self.selects_after_vision()
+    }
+
     pub(crate) fn configure_mtp(&mut self, policy: PH3ImagePromptExpansionMtp) -> Result<()> {
         if self.precision == ferrum_models::vnext::qwen35::Qwen35DensePrecision::Bf16
             && policy != PH3ImagePromptExpansionMtp::Off
@@ -254,6 +321,8 @@ impl NativeTextExpansion {
             "source_conversion_workers": self.source_conversion_policy.maximum_workers().get(),
             "vision_reuse": self.vision_reuse,
             "scheduling": self.scheduling,
+            "weight_residency": self.weight_residency,
+            "cohort_selection": self.cohort_selection,
             "mtp": self.mtp,
             "visual": visual,
             "visual_causal_family_fingerprint": self.visual_model.as_ref()
@@ -354,6 +423,8 @@ impl NativeTextExpansion {
             source_conversion_policy: ferrum_quantization::Bf16F16ConversionPolicy::default(),
             vision_reuse: PH3ImagePromptExpansionVisionReuse::default(),
             scheduling: Default::default(),
+            weight_residency: Default::default(),
+            cohort_selection: Default::default(),
             mtp: PH3ImagePromptExpansionMtp::default(),
             protocol,
             domain: Arc::new(()),
@@ -537,7 +608,7 @@ impl NativeTextExpansion {
         prepared: &PreparedTextExpansion,
         phase: ferrum_runtime::HostMemoryScope,
     ) -> ExecutorBuildResult<ferrum_execution::executor_lifecycle::ExecutorOwner> {
-        self.initialize_owned_with_engine(composition, prepared, &prepared.engine, phase)
+        self.initialize_owned_with_engine(composition, prepared, &prepared.engine, phase, None)
     }
 
     fn initialize_owned_with_engine<R: DeviceRuntime>(
@@ -546,23 +617,77 @@ impl NativeTextExpansion {
         prepared: &PreparedTextExpansion,
         engine: &EngineConfig,
         phase: ferrum_runtime::HostMemoryScope,
+        slot: Option<&mut ResidentProgram<R>>,
     ) -> ExecutorBuildResult<ferrum_execution::executor_lifecycle::ExecutorOwner> {
         let host = phase.account();
         self.validate_bound_inputs(prepared)?;
         let source = self.selected_model(prepared)?.weight_source(&host);
         let compiled = self.compile_with_engine(composition, &source, prepared, engine)?;
+        let resolve = |policy: &ferrum_runtime::ResolvedRuntimePolicy,
+                       catalog: &ferrum_runtime::CapabilityCatalog,
+                       compilation: &ferrum_runtime::ProgramPlanCompilation| {
+            self.resolve_with_engine(prepared, engine, policy, catalog, compilation)
+        };
+        if let Some(weights) = slot.as_deref().and_then(ResidentProgram::ready) {
+            // No static materializer, source conversion, or transfer staging.
+            // The executor owns just this phase and its independent KV pools.
+            let owner = compiled.initialize_with_shared_weights_and_managed_io_retained(
+                weights,
+                &host,
+                self.managed_io_profile(),
+                phase,
+                resolve,
+            )?;
+            prepare_owned_startup(&owner)?;
+            tracing::debug!(target: "ferrum.image.capacity",
+                static_bytes = weights.evidence().physical_bytes(), reused = true,
+                "auxiliary program initialized");
+            return Ok(owner);
+        }
+        let started = std::time::Instant::now();
         let backing = compiled.prepare_static_host_backing()?;
         self.prepare_static_source(
             &source,
             compiled.compilation().executable().execution_plan(),
         )?;
+        if let Some(slot) = slot {
+            if !matches!(slot, ResidentProgram::Empty) {
+                return Err(
+                    FerrumError::internal("auxiliary program retirement is incomplete").into(),
+                );
+            }
+            match compiled.validate_shared_publication() {
+                Ok(()) => {
+                    let (owner, weights) = compiled
+                        .initialize_shared_weights_with_managed_io_retained(
+                            &host,
+                            self.managed_io_profile(),
+                            (phase, backing),
+                            resolve,
+                        )?;
+                    // Publication to the pipeline follows successful startup.
+                    // A failed executor still owns its original shutdown chain.
+                    if let Err(error) = prepare_owned_startup(&owner) {
+                        *slot = ResidentProgram::Retiring(weights);
+                        return Err(error);
+                    }
+                    let reload_us =
+                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    tracing::debug!(target: "ferrum.image.capacity",
+                        static_bytes = weights.evidence().physical_bytes(), reused = false, reload_us,
+                        "auxiliary program initialized");
+                    *slot = ResidentProgram::Ready { weights, reload_us };
+                    return Ok(owner);
+                }
+                Err(error) => tracing::debug!(target: "ferrum.image.capacity",
+                    %error, "auxiliary program requires a private installation"),
+            }
+        }
         let owner = compiled.initialize_with_managed_io_retained(
             &host,
             self.managed_io_profile(),
             (phase, backing),
-            |policy, catalog, compilation| {
-                self.resolve_with_engine(prepared, engine, policy, catalog, compilation)
-            },
+            resolve,
         )?;
         prepare_owned_startup(&owner)?;
         Ok(owner)

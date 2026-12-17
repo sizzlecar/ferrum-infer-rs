@@ -15,9 +15,13 @@ fn expansion_source_backing_defaults_fresh_and_selects_explicit_installation_reu
         ("fresh", Policy::Fresh),
         ("reusable_single_slot", Policy::ReusableSingleSlot),
         ("bounded_streaming", Policy::BoundedStreaming),
+        ("double_buffered_streaming", Policy::DoubleBufferedStreaming),
     ] {
         let mut wire = enabled_document();
         wire["prompt_expansion"]["source_backing"] = json!(name);
+        if expected.supports_parallel_conversion() {
+            wire["prompt_expansion"]["source_conversion_workers"] = json!(4);
+        }
         let config = load(directory.path(), &wire).unwrap();
         let PH3ImagePromptExpansionConfig::Enabled(expansion) = config.prompt_expansion else {
             panic!("enabled fixture")
@@ -88,7 +92,12 @@ fn expansion_source_backing_rejects_unknown_disabled_and_process_mapped_combinat
         wire["prompt_expansion"]["source_backing"] = invalid;
         assert!(load(directory.path(), &wire).is_err());
     }
-    for policy in ["fresh", "reusable_single_slot", "bounded_streaming"] {
+    for policy in [
+        "fresh",
+        "reusable_single_slot",
+        "bounded_streaming",
+        "double_buffered_streaming",
+    ] {
         let mut wire = document();
         wire["prompt_expansion"]["source_backing"] = json!(policy);
         assert!(
@@ -103,7 +112,11 @@ fn expansion_source_backing_rejects_unknown_disabled_and_process_mapped_combinat
     });
     wire["prompt_expansion"]["source_backing"] = json!("fresh");
     load(directory.path(), &wire).unwrap();
-    for policy in ["reusable_single_slot", "bounded_streaming"] {
+    for policy in [
+        "reusable_single_slot",
+        "bounded_streaming",
+        "double_buffered_streaming",
+    ] {
         wire["prompt_expansion"]["source_backing"] = json!(policy);
         let error = load(directory.path(), &wire).err().unwrap();
         assert!(format!("{error:#}").contains("cannot be combined with process-mapped"));
@@ -159,6 +172,10 @@ fn bf16_causal_config_selects_matching_model_kv_and_decode_replay_but_rejects_mt
         ferrum_types::KvCacheDtype::Bf16
     );
     assert!(options.engine.backend.enable_reusable_execution);
+    assert_eq!(
+        options.engine.runtime.invocation_preparation_strategy,
+        ferrum_types::InvocationPreparationStrategy::DecodeSegment
+    );
     let capture = options.engine.backend.reusable_execution_capture;
     assert_eq!(
         capture.scope,
@@ -178,12 +195,36 @@ fn bf16_causal_config_selects_matching_model_kv_and_decode_replay_but_rejects_mt
 }
 
 #[test]
+fn mapped_upload_opt_in_requires_two_registered_slots_and_staging() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut wire = enabled_document();
+    wire["backend"]["double_buffered_mapped_upload"] = json!(true);
+    assert!(load(directory.path(), &wire).is_err());
+    wire["backend"]["pinned_weight_upload"] = json!({
+        "minimum_allocation_bytes":33554431, "maximum_allocation_bytes":67108864,
+        "maximum_registered_bytes":67108864
+    });
+    wire["backend"]["pipeline"]["maximum_staging_bytes"] = json!(67108864);
+    wire["backend"]["host"]["transfer_staging_bytes"] = json!(67108864);
+    load(directory.path(), &wire).unwrap();
+    wire["backend"]["pinned_weight_upload"]["minimum_allocation_bytes"] = json!(33554433);
+    assert!(load(directory.path(), &wire).is_err());
+    wire["backend"]["pinned_weight_upload"]["minimum_allocation_bytes"] = json!(33554431);
+    wire["backend"]["pipeline"]["maximum_staging_bytes"] = json!(1048576);
+    assert!(load(directory.path(), &wire).is_err());
+}
+
+#[test]
 fn pinned_upload_config_bounds_physical_owner_and_total_before_source_reads() {
     let directory = tempfile::tempdir().unwrap();
     let mut wire = enabled_document();
     wire["backend"]["pinned_weight_upload"] =
         json!({"maximum_allocation_bytes":67108864,"maximum_registered_bytes":268435456});
     load(directory.path(), &wire).unwrap();
+    wire["backend"]["pinned_weight_upload"]["minimum_allocation_bytes"] = json!(67108864);
+    load(directory.path(), &wire).unwrap();
+    wire["backend"]["pinned_weight_upload"]["minimum_allocation_bytes"] = json!(67108865);
+    assert!(load(directory.path(), &wire).is_err());
     for (owner, total) in [(0u64, 1u64), (2, 1), (1, 0), (1, u64::MAX)] {
         wire["backend"]["pinned_weight_upload"] =
             json!({"maximum_allocation_bytes":owner,"maximum_registered_bytes":total});

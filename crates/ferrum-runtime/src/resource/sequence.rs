@@ -2237,6 +2237,12 @@ where
         self.request.static_provisioning()
     }
 
+    /// The current plan owns sequence admission even when its immutable
+    /// weights came from a separate installation.
+    pub(crate) fn maximum_active_sequences(&self) -> u32 {
+        self.request.plan.dynamic_pools().maximum_active_sequences()
+    }
+
     /// Resolve immutable storage through this exact consumer root. Shared
     /// roots translate validated readonly subsets to the original physical
     /// installation; ordinary roots retain exact slot/allocation validation.

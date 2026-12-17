@@ -442,6 +442,32 @@ impl<'a, R: DeviceRuntime> CompiledProgram<'a, R> {
         &self.compilation
     }
 
+    /// Check the frozen weight source metadata and readonly installation layout
+    /// before budgeting a shared publication. This reads no weight payloads and
+    /// grants no resources. Initialization still validates the resolved plan.
+    pub fn validate_shared_publication(&self) -> Result<()> {
+        self.prepared
+            .resolved_sources()
+            .validate_role(
+                self.prepared.original_sources(),
+                ModelArtifactSourceRole::Weights,
+            )
+            .map_err(|e| FerrumError::model(format!("shared weight source: {e}")))?;
+        SharedComponentWeights::<R>::validate_plan(self.compilation.executable().execution_plan())
+            .map_err(|e| FerrumError::model(format!("shared static publication: {e}")))
+    }
+
+    /// Check whether this exact compilation can attach to the live installation
+    /// without reading the source or acquiring a lease. Binding rechecks the
+    /// contract under the installation gate and creates fresh dynamic pools.
+    pub fn validate_shared_weights(&self, weights: &SharedProgramWeights<R>) -> Result<()> {
+        weights.validate_for(
+            self.compilation.executable().execution_plan(),
+            &self.composition.runtime,
+            &self.prepared.resolved_sources().weights,
+        )
+    }
+
     /// Additional materializer WeightBacking for this retained plan and source.
     /// Keep the returned lease through initialization: its warm backing may
     /// already be charged to the caller's Host account. Source-adapter backing
@@ -630,6 +656,72 @@ impl<'a, R: DeviceRuntime> CompiledProgram<'a, R> {
             resolve_plan,
         )
         .map(|(owner, _)| owner)
+    }
+
+    /// Install only the readonly resources. No sequence, worker, execution
+    /// lane or KV cache is started. Return the original Host grant once the
+    /// provisioning plan has closed. Later executors must independently prove
+    /// compatibility with the published bytes and admit their dynamic pools.
+    pub fn publish_weights_retained<F, P>(
+        self,
+        host: &HostMemoryAccount,
+        owned_phase: P,
+        resolve_plan: F,
+    ) -> crate::ExecutorBuildResult<(SharedProgramWeights<R>, P)>
+    where
+        P: Send + 'static,
+        F: FnOnce(
+            &ResolvedRuntimePolicy,
+            &CapabilityCatalog,
+            &ProgramPlanCompilation,
+        ) -> Result<ResolvedModelPlan>,
+    {
+        self.validate_shared_publication()?;
+        let plan = resolve_plan(
+            &self.config.runtime_policy,
+            &self.composition.catalog,
+            &self.compilation,
+        )?;
+        if plan.execution_plan() != self.compilation.executable().execution_plan() {
+            return Err(FerrumError::internal("publication changed the compiled plan").into());
+        }
+        self.prepared.validate_resolved_plan(&plan)?;
+        static_installation::validate_static_installation(
+            self.composition,
+            self.prepared,
+            &plan,
+            &StaticInstallation::PublishShared,
+        )?;
+        let run = RunId::new(format!("run.vnext.{}", uuid::Uuid::new_v4()))
+            .map_err(|error| FerrumError::internal(error.to_string()))?;
+        let custody = phase_custody::PhaseCustody::new(owned_phase);
+        let result = static_installation::initialize_program_resources(
+            self.composition,
+            self.prepared,
+            &plan,
+            StaticInstallation::PublishShared,
+            Some(host),
+            self.config.static_initialization,
+            &run,
+            Some(custody.native_started()),
+        )
+        .and_then(|initialized| {
+            let closed = shutdown::close_publication(initialized.plan_resources)?;
+            let weights = initialized
+                .published_weights
+                .expect("validated shared publication");
+            Ok((weights, closed))
+        });
+        match result {
+            Ok((weights, closed)) => {
+                self.executor_startup.finish();
+                Ok((weights, custody.after_plan_close(closed)))
+            }
+            Err(error) => {
+                custody.finish_error(&error);
+                Err(error)
+            }
+        }
     }
 
     /// Publish one completed static installation while the original phase

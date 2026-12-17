@@ -347,11 +347,11 @@ pub struct Qwen3VLVisionComfyWeightSource<'a> {
     index: &'a BTreeMap<WeightId, usize>,
     dense: ManagedDenseArchiveSource<'a>,
 }
-impl WeightComponentSource for Qwen3VLVisionComfyWeightSource<'_> {
-    fn component<'s>(
-        &'s self,
+impl Qwen3VLVisionComfyWeightSource<'_> {
+    pub(super) fn validate_component(
+        &self,
         c: &WeightComponentSpec,
-    ) -> std::result::Result<WeightComponentPayload<'s>, VNextError> {
+    ) -> std::result::Result<(), VNextError> {
         let i = self
             .index
             .get(&c.id)
@@ -361,6 +361,15 @@ impl WeightComponentSource for Qwen3VLVisionComfyWeightSource<'_> {
                 "vision component differs from checked original projection contract",
             ));
         }
+        Ok(())
+    }
+}
+impl WeightComponentSource for Qwen3VLVisionComfyWeightSource<'_> {
+    fn component<'s>(
+        &'s self,
+        c: &WeightComponentSpec,
+    ) -> std::result::Result<WeightComponentPayload<'s>, VNextError> {
+        self.validate_component(c)?;
         self.dense.component(c)
     }
 }

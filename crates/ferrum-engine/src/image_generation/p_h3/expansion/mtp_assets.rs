@@ -246,21 +246,11 @@ impl<'source> MtpExpansionSource<'source> {
         // Consumers attach to an existing installation. They must not arm or
         // materialize another source slot, even when their recipes are equal.
         if self.role == Qwen35MtpRole::InstallUnion {
-            match self.assets.source_backing {
-                PH3ImagePromptExpansionSourceBacking::Fresh => {}
-                PH3ImagePromptExpansionSourceBacking::ReusableSingleSlot => self
-                    .source
-                    .prepare_reusable_static_backing(plan)
-                    .map_err(model_error)?,
-                PH3ImagePromptExpansionSourceBacking::BoundedStreaming => self
-                    .source
-                    .prepare_bounded_streaming_static_backing_with_policy(
-                        plan,
-                        64 << 20,
-                        self.assets.conversion,
-                    )
-                    .map_err(model_error)?,
-            }
+            self.assets.source_backing.prepare_installation(
+                &self.source,
+                plan,
+                self.assets.conversion,
+            )?;
         }
         let backing = if self.role == Qwen35MtpRole::InstallUnion {
             plan.prepare_host_backing(model.family(), Some(&self.source))

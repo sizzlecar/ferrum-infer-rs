@@ -135,6 +135,120 @@ struct TokenHistoryFacts {
     finish: FinishReason,
 }
 
+const TIMING_TARGET: &str = "ferrum_engine::image_generation::timing";
+
+/// Exclusive executor wave kinds. A mixed wave contributes to neither of
+/// the pure phases. Preparation attempts include retries outside submission.
+#[derive(Default)]
+struct WaveTiming {
+    samples: Option<u64>,
+    submitted_ns: Option<u64>,
+    prepare_ns: Option<u64>,
+}
+
+impl WaveTiming {
+    fn from_phase(phase: &Value) -> Self {
+        if phase["clock"] != "host_monotonic" {
+            return Self::default();
+        }
+        let submitted = &phase["submitted_wave_total"];
+        Self {
+            samples: submitted["samples"].as_u64(),
+            submitted_ns: submitted["total_ns"].as_u64(),
+            prepare_ns: phase["resource_prepare_attempt"]["total_ns"].as_u64(),
+        }
+    }
+}
+
+/// One accumulator per original ordinary executor, consumed at its terminal
+/// boundary. No prompt, model identifiers, token IDs or trace backing escape.
+#[derive(Default)]
+pub(super) struct CohortSummary {
+    first_observed_request: Option<Uuid>,
+    observed: usize,
+    expanded: usize,
+    cancelled: usize,
+    failed: usize,
+    prompt_tokens: usize,
+    histories: usize,
+    output_tokens: usize,
+    prefill: WaveTiming,
+    decode: WaveTiming,
+    mixed: WaveTiming,
+    has_snapshot: bool,
+}
+
+impl CohortSummary {
+    pub(super) fn enabled() -> Option<Self> {
+        tracing::enabled!(target: TIMING_TARGET, tracing::Level::DEBUG).then(Self::default)
+    }
+
+    pub(super) fn observe(&mut self, observation: &PhaseObservation, outcome: &str) {
+        if observation.context.policy == PH3ImagePromptExpansionDiagnosticPolicy::Disabled {
+            return;
+        }
+        self.first_observed_request = self
+            .first_observed_request
+            .or(observation.context.request_id);
+        self.observed += 1;
+        self.expanded += usize::from(outcome == "expanded");
+        self.cancelled += usize::from(outcome == "cancelled");
+        self.failed += usize::from(outcome == "failed");
+        self.prompt_tokens = self.prompt_tokens.saturating_add(observation.prompt_tokens);
+        if let Some(history) = &observation.token_history {
+            self.histories += 1;
+            self.output_tokens = self
+                .output_tokens
+                .saturating_add(history.output_tokens_including_eos);
+        }
+        // Each member snapshots the same scope. Operation averages weight
+        // elapsed time by participants and cannot recover shared wave costs.
+        if !self.has_snapshot {
+            if let Some(phases) = observation
+                .metrics
+                .as_ref()
+                .and_then(|metrics| metrics.get("wave_timing_by_phase"))
+            {
+                self.prefill = WaveTiming::from_phase(&phases["prefill"]);
+                self.decode = WaveTiming::from_phase(&phases["decode"]);
+                self.mixed = WaveTiming::from_phase(&phases["mixed"]);
+                self.has_snapshot = true;
+            }
+        }
+    }
+
+    pub(super) fn emit(self, members: usize, retired: bool) {
+        if self.observed == 0 {
+            return;
+        }
+        // These sums cover executor host intervals. They exclude visual
+        // producers, queueing, installation, retirement and downstream work.
+        tracing::debug!(target: TIMING_TARGET,
+            first_observed_request_id = self.first_observed_request.map(tracing::field::display),
+            executor_retired = retired,
+            members,
+            observed_members = self.observed,
+            expanded_members = self.expanded,
+            cancelled_members = self.cancelled,
+            failed_members = self.failed,
+            planned_prompt_tokens = self.prompt_tokens,
+            token_histories = self.histories,
+            output_tokens_including_eos = (self.histories > 0).then_some(self.output_tokens),
+            timing_scope = "executor_host_wave_sums",
+            prefill_waves = self.prefill.samples,
+            prefill_submitted_ns = self.prefill.submitted_ns,
+            prefill_prepare_ns = self.prefill.prepare_ns,
+            decode_waves = self.decode.samples,
+            decode_submitted_ns = self.decode.submitted_ns,
+            decode_prepare_ns = self.decode.prepare_ns,
+            mixed_waves = self.mixed.samples,
+            mixed_submitted_ns = self.mixed.submitted_ns,
+            mixed_prepare_ns = self.mixed.prepare_ns,
+            "P-H3 prompt expansion executor summary"
+        );
+    }
+}
+
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum PromptCapture<'a> {

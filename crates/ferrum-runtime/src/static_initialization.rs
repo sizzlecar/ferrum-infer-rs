@@ -5,6 +5,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+mod mapped_upload;
+
 use super::{
     defer_device_cleanup, deferred_device_cleanup_status, maintain_deferred_device_cleanups,
     new_deferred_device_cleanup_domain, BufferUsage, DeferredDeviceCleanupDisposition,
@@ -60,6 +62,7 @@ pub fn maintain_static_initialization_cleanups(
 pub struct StaticInitializationPolicy {
     maximum_staging_bytes: u64,
     maximum_commands_per_batch: usize,
+    double_buffered_mapped_upload: bool,
 }
 
 /// Scheduling metadata for one blocking operation. Its streams have retired
@@ -102,7 +105,20 @@ impl StaticInitializationPolicy {
         Ok(Self {
             maximum_staging_bytes,
             maximum_commands_per_batch,
+            double_buffered_mapped_upload: false,
         })
+    }
+
+    /// Stage eligible immutable mappings through two reusable allocations
+    /// under the existing transfer budget. Native pinning remains a backend
+    /// policy. Other installations keep their original upload route.
+    pub const fn with_double_buffered_mapped_upload(mut self) -> Self {
+        self.double_buffered_mapped_upload = true;
+        self
+    }
+
+    pub const fn double_buffered_mapped_upload(self) -> bool {
+        self.double_buffered_mapped_upload
     }
 
     pub const fn maximum_staging_bytes(self) -> u64 {
@@ -959,6 +975,12 @@ where
     let mut slowest_component_id = None;
     let mut slowest_component_materialization_duration = Duration::ZERO;
     let mut source_files = BTreeSet::new();
+    let mut stage_mappings = managed_host.is_some()
+        && weight_import.is_none()
+        && !has_required_weight_transforms
+        && streaming_components.is_empty()
+        && mapped_upload::eligible(runtime.as_ref(), policy, &placements);
+    let mut mapped_slots = None;
 
     for allocation in plan.payload().memory().static_allocations() {
         if allocation.usage() == BufferUsage::Weights && weight_import.is_some() {
@@ -1010,7 +1032,9 @@ where
             }
         }
 
-        for components in materialization_groups {
+        let mut groups = materialization_groups.into_iter().peekable();
+        let mut prefetched: Option<PreparedRange> = None;
+        while let Some(components) = groups.next() {
             if let Some(transform) = plan
                 .static_weight_transform_for_components(&components)
                 .map_err(contract_failure)?
@@ -1085,9 +1109,8 @@ where
             }
             if let Some(spec) = streaming_components.get(&components[0].id) {
                 // Identity proof above establishes exactly one source and one
-                // output. Complete earlier work before the sole mutable slot
-                // can be acquired, then retire every range before requesting
-                // another. Existing submit/wait recovery retains unknown work.
+                // output. A second slot can prepare only the next contiguous
+                // range. No work crosses a full group or a transform boundary.
                 if components.len() != 1 {
                     return Err(contract_failure(VNextError::InvalidExecutionPlan {
                         reason: "streamed identity component cannot share a materialization group"
@@ -1124,24 +1147,49 @@ where
                         reason: "streamed component exceeds address space".into(),
                     })
                 })?;
+                let adjacent = groups.peek().and_then(|group| match group.as_slice() {
+                    [next] if !has_required_weight_transforms => streaming_components.get(&next.id),
+                    _ => None,
+                });
                 source_files.extend(spec.source_files().iter().cloned());
                 let mut offset = 0;
                 let mut materialization_duration = Duration::ZERO;
                 while offset < full_bytes {
                     let length = maximum.min(full_bytes - offset);
-                    let request = WeightComponentRangeRequest::new(spec, offset, length)
-                        .map_err(contract_failure)?;
-                    let started = Instant::now();
-                    let bytes = source
-                        .component_range(&request)
-                        .map_err(contract_failure)?
-                        .validate_and_take(&request, host)
+                    let PreparedRange {
+                        request,
+                        bytes,
+                        elapsed,
+                    } = match prefetched.take() {
+                        Some(range) => {
+                            if range.request.spec() != spec
+                                || range.request.offset_bytes() != offset
+                                || range.request.length_bytes() != length
+                            {
+                                return Err(contract_failure(VNextError::InvalidExecutionPlan {
+                                    reason:
+                                        "prefetched range differs from the next placed interval"
+                                            .into(),
+                                }));
+                            }
+                            range
+                        }
+                        None => PreparedRange::load(
+                            source,
+                            host,
+                            WeightComponentRangeRequest::new(spec, offset, length)
+                                .map_err(contract_failure)?,
+                        )
+                        .map_err(contract_failure)?,
+                    };
+                    materialization_duration += elapsed;
+                    let next = request
+                        .following(adjacent, policy.maximum_staging_bytes())
                         .map_err(contract_failure)?;
                     // Zero-copy custody across encode/submit unwinding. Only
                     // one range is in flight; success drops this alias before
                     // the source can uniquely reclaim its slot for the next.
-                    let mut source_backing = Some(bytes.clone());
-                    materialization_duration += started.elapsed();
+                    let source_backing = Some(bytes.clone());
                     let layout = HostTransferLayout::new(
                         component.physical_element_type(),
                         length as u64 / element_bytes,
@@ -1178,21 +1226,19 @@ where
                     pending.push(command);
                     pending_staging_bytes = length as u64;
                     upload_command_count += 1;
-                    submission_wait_duration += submit_pending(
+                    let (wait, ready) = submit_pending_with_prefetch(
                         &runtime,
                         &mut stream,
                         &mut pending,
                         &mut pending_staging_bytes,
-                    )
-                    .map_err(|mut failure| {
-                        if let InitializationStepFailure::Indeterminate { recovery, .. } =
-                            &mut failure
-                        {
-                            recovery.source_backing = source_backing.take();
-                        }
-                        failure
-                    })?;
-                    drop(source_backing);
+                        source_backing,
+                        || {
+                            next.map(|request| PreparedRange::load(source, host, request))
+                                .transpose()
+                        },
+                    )?;
+                    submission_wait_duration += wait;
+                    prefetched = ready;
                     submission_batch_count += 1;
                     offset += length;
                 }
@@ -1308,6 +1354,99 @@ where
                     // reuse this reservation for a differently sized fallback.
                     drop(first_staging.take());
                     retained_group_source = true;
+                }
+                if mapped_source.is_none() {
+                    // A subsequent full or staged component may need the
+                    // entire original class grant. All mapped fences retired.
+                    drop(mapped_slots.take());
+                }
+                if let (true, Some(mapping), Some(chunk)) = (
+                    stage_mappings,
+                    mapped_source.as_ref(),
+                    mapped_upload::chunk_bytes(bytes.len()),
+                ) {
+                    if !pending.is_empty() {
+                        submission_wait_duration += submit_pending(
+                            &runtime,
+                            &mut stream,
+                            &mut pending,
+                            &mut pending_staging_bytes,
+                        )?;
+                        submission_batch_count += 1;
+                    }
+                    if mapped_slots.is_none() {
+                        let started = Instant::now();
+                        mapped_slots = mapped_upload::Slots::reserve(
+                            managed_host.expect("mapped staging needs its admitted Host scope"),
+                            policy,
+                        )
+                        .map_err(|error| {
+                            InitializationStepFailure::Quiescent(resource_failure(
+                                "mapped_staging_reserve",
+                                error,
+                            ))
+                        })?;
+                        staging_copy_duration += started.elapsed();
+                        stage_mappings = mapped_slots.is_some();
+                    }
+                    if let Some(slots) = mapped_slots.take() {
+                        let (slots, timing) = slots.upload(
+                            &runtime,
+                            &mut stream,
+                            mapping,
+                            chunk,
+                            |source, offset| {
+                                let layout = HostTransferLayout::new(
+                                    upload.element_type(),
+                                    source.len() as u64 / element_bytes,
+                                )
+                                .map_err(contract_failure)?;
+                                let destination = placement
+                                    .offset_bytes
+                                    .checked_add(offset)
+                                    .ok_or_else(|| {
+                                        contract_failure(VNextError::InvalidExecutionPlan {
+                                            reason: "staged mapping destination overflows".into(),
+                                        })
+                                    })?;
+                                with_static_buffer(transaction, &placement.resource_id, |buffer| {
+                                    runtime.encode_managed_upload(
+                                        source,
+                                        layout,
+                                        buffer,
+                                        destination,
+                                    )
+                                })
+                                .map_err(|error| {
+                                    runtime_or_contract_failure(
+                                        &runtime,
+                                        error,
+                                        "static_managed_upload_encode",
+                                    )
+                                })?
+                                .ok_or_else(|| {
+                                    contract_failure(VNextError::InvalidExecutionPlan {
+                                        reason: "runtime declined staged managed upload".into(),
+                                    })
+                                })
+                            },
+                        )?;
+                        mapped_slots = Some(slots);
+                        staging_copy_duration += timing.stage;
+                        device_encode_duration += timing.encode;
+                        submission_wait_duration += timing.wait;
+                        upload_command_count += timing.copies;
+                        submission_batch_count += timing.copies;
+                        uploaded_component_count += 1;
+                        uploaded_bytes = uploaded_bytes
+                            .checked_add(placement.length_bytes)
+                            .ok_or_else(|| {
+                                contract_failure(VNextError::InvalidExecutionPlan {
+                                    reason: "staged mapping upload bytes overflow".into(),
+                                })
+                            })?;
+                        continue;
+                    }
                 }
                 let mut source_offset = 0_usize;
                 while source_offset < bytes.len() {
@@ -1523,6 +1662,8 @@ where
         })?;
         import_seal_duration += seal_started.elapsed();
     }
+    // Include the last pinned backing releases in the installation interval.
+    drop(mapped_slots);
     Ok(StaticInitializationReceipt {
         initialized_resource_count: plan.payload().memory().static_allocations().len(),
         uploaded_component_count,
@@ -1574,6 +1715,30 @@ fn copy_staged_upload(
     Ok(reservation.allocate_copy(bytes)?.freeze())
 }
 
+struct PreparedRange {
+    request: WeightComponentRangeRequest,
+    bytes: ManagedHostBytes,
+    elapsed: Duration,
+}
+
+impl PreparedRange {
+    fn load(
+        source: &dyn WeightComponentSource,
+        host: &HostMemoryAccount,
+        request: WeightComponentRangeRequest,
+    ) -> Result<Self, VNextError> {
+        let started = Instant::now();
+        let bytes = source
+            .component_range(&request)?
+            .validate_and_take(&request, host)?;
+        Ok(Self {
+            request,
+            bytes,
+            elapsed: started.elapsed(),
+        })
+    }
+}
+
 fn submit_pending<R>(
     runtime: &Arc<R>,
     stream: &mut Option<R::Stream>,
@@ -1583,6 +1748,25 @@ fn submit_pending<R>(
 where
     R: DeviceRuntime,
 {
+    submit_pending_with_prefetch(
+        runtime,
+        stream,
+        pending,
+        pending_staging_bytes,
+        None,
+        || Ok(()),
+    )
+    .map(|(elapsed, _)| elapsed)
+}
+
+fn submit_pending_with_prefetch<R: DeviceRuntime, T>(
+    runtime: &Arc<R>,
+    stream: &mut Option<R::Stream>,
+    pending: &mut Vec<R::Command>,
+    pending_staging_bytes: &mut u64,
+    source_backing: Option<ManagedHostBytes>,
+    prepare: impl FnOnce() -> Result<T, VNextError>,
+) -> Result<(Duration, T), InitializationStepFailure<R>> {
     let started = Instant::now();
     debug_assert!(!pending.is_empty());
     let commands = std::mem::take(pending);
@@ -1621,15 +1805,31 @@ where
                         .take()
                         .expect("static initialization owns its stream"),
                     fence: None,
-                    source_backing: None,
+                    source_backing,
                 },
             })
         }
     };
+    // Only CPU preparation can overlap this one fence. Even a source panic
+    // must retire the submission or return its original indeterminate owner.
+    let prepare_started = Instant::now();
+    let prepared = catch_unwind(AssertUnwindSafe(prepare));
+    let preparation = prepare_started.elapsed();
     let waited = catch_unwind(AssertUnwindSafe(|| runtime.wait_fence(&fence)));
     match waited {
         Ok(Ok(receipt)) => match receipt.into_parts().0 {
-            DeviceTerminal::Succeeded => Ok(started.elapsed()),
+            DeviceTerminal::Succeeded => {
+                let ready = prepared
+                    .map_err(|payload| {
+                        InitializationStepFailure::Quiescent(resource_failure(
+                            "static_prefetch_panic",
+                            panic_message(payload),
+                        ))
+                    })?
+                    .map_err(contract_failure)?;
+                // Source materialization or staging accounts for the CPU work.
+                Ok((started.elapsed().saturating_sub(preparation), ready))
+            }
             DeviceTerminal::FailedButQuiescent(error) => Err(InitializationStepFailure::Quiescent(
                 device_failure(runtime, &error, "static_fence_failed"),
             )),
@@ -1641,7 +1841,7 @@ where
                     .take()
                     .expect("static initialization owns its stream"),
                 fence: Some(fence),
-                source_backing: None,
+                source_backing,
             },
         }),
         Err(payload) => Err(InitializationStepFailure::Indeterminate {
@@ -1656,7 +1856,7 @@ where
                     .take()
                     .expect("static initialization owns its stream"),
                 fence: Some(fence),
-                source_backing: None,
+                source_backing,
             },
         }),
     }

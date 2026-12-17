@@ -1,8 +1,8 @@
 //! The declared H3 capability consumes the existing step worker. Its native
 //! owner, original Host account and typed failure retirement stay unchanged.
 use super::{
-    clean_capacity_failure, ContinuousBatch as H3Batch, ContinuousRequest as H3Request,
-    PH3ImagePipeline,
+    clean_capacity_failure, expansion::InitializationBoundary, ContinuousBatch as H3Batch,
+    ContinuousRequest as H3Request, PH3ImagePipeline,
 };
 use crate::image_generation::{
     service::{
@@ -153,12 +153,30 @@ impl<R: DeviceRuntime> ImageDenoisingGenerator for PH3ImagePipeline<R> {
     fn initialization_blocks_denoising(&self, initialization: &ImageRequestInitialization) -> bool {
         self.initialization_has_auxiliary_owner(initialization)
     }
+    fn starts_exclusive_stage(&self, initialization: &ImageRequestInitialization) -> bool {
+        self.starts_downstream_stage(initialization)
+    }
     fn can_prepare_behind_waiter(
         &self,
         waiter: &ImageRequestInitialization,
         candidate: &ImageRequestInitialization,
     ) -> bool {
         self.can_prepare_downstream_metadata(waiter, candidate)
+    }
+    fn advance_image_initialization_metadata(
+        &mut self,
+        initialization: &mut ImageRequestInitialization,
+        request: ImageRequestRef<'_>,
+        cancelled: bool,
+        wake: &std::task::Waker,
+    ) -> Result<ImageInitializationProgress, ImageBatchError> {
+        self.advance_initialization_at_boundary(
+            initialization,
+            request,
+            cancelled,
+            wake,
+            InitializationBoundary::MetadataOnly,
+        )
     }
     fn restore_suspended_batch(
         &mut self,
@@ -219,7 +237,10 @@ impl<R: DeviceRuntime> ImageDenoisingGenerator for PH3ImagePipeline<R> {
             request,
             cancelled,
             wake,
-            batch.map(|batch| (batch, requests.as_slice())),
+            match batch {
+                Some(batch) => InitializationBoundary::Paused(batch, &requests),
+                None => InitializationBoundary::Idle,
+            },
         )
     }
     fn try_prepare_batch(
@@ -298,6 +319,7 @@ impl<R: DeviceRuntime> ImageDenoisingGenerator for PH3ImagePipeline<R> {
                         .is_some_and(ferrum_runtime::HostMemoryError::is_temporary_capacity)
                 }) =>
             {
+                request.mark_host_wait(self.host_account());
                 Ok(None)
             }
             Err(source) => {

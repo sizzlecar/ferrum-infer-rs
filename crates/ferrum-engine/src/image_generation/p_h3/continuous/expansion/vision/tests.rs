@@ -9,7 +9,8 @@ use crate::image_generation::p_h3::{
 };
 use crate::image_generation::{ImageGenerationRequest, ImagePipelineConfig};
 use ferrum_kernels::backend::reference::{
-    reference_vnext_operation_registry, ReferenceDeviceRuntime, ReferenceVNextComposition,
+    reference_vnext_operation_registry, ReferenceDeviceRuntime, ReferenceDeviceRuntimeSnapshot,
+    ReferenceVNextComposition,
 };
 use ferrum_output::png::{write_rgba8_png, PngDimensions, PngLimits};
 use serde_json::{json, Value};
@@ -105,13 +106,34 @@ fn prompt_expansion_vision_rejections_finish_failed_and_return_the_same_scope() 
 #[test]
 fn two_actual_visual_producers_bind_both_picture_inputs_before_causal_installation() {
     for dimensions in [(2, 3), (3, 2)] {
-        bind_both_inputs(dimensions);
+        let (baseline, expected) = bind_both_inputs(dimensions, ImagePlanCachePolicy::Disabled);
+        let (candidate, outputs) = bind_both_inputs(dimensions, Default::default());
+        assert_eq!(
+            outputs, expected,
+            "both ordered picture features must match"
+        );
+        assert!(baseline.dense_linear_launches > 0);
+        assert_eq!(
+            candidate.dense_linear_launches,
+            baseline.dense_linear_launches
+        );
+        assert_eq!(candidate.readback_bytes, baseline.readback_bytes);
+        if dimensions == (3, 2) {
+            assert!(candidate.uploaded_bytes < baseline.uploaded_bytes);
+            assert!(candidate.allocations < baseline.allocations);
+        } else {
+            assert_eq!(candidate.uploaded_bytes, baseline.uploaded_bytes);
+        }
     }
 }
 
-fn bind_both_inputs((w, h): (u64, u64)) {
+fn bind_both_inputs(
+    (w, h): (u64, u64),
+    plan_cache: ImagePlanCachePolicy,
+) -> (ReferenceDeviceRuntimeSnapshot, Vec<Vec<u8>>) {
     let fixture = MergedExpansionFixture::new();
     let mut pipeline = pipeline();
+    pipeline.execution.config.plan_cache = plan_cache;
     let host = pipeline.host_account().clone();
     let runtime = pipeline.runtime().clone();
     let images =
@@ -150,27 +172,9 @@ fn bind_both_inputs((w, h): (u64, u64)) {
     .unwrap();
     assert_eq!(
         Arc::ptr_eq(&visual.producer, &visual.additional[0].producer),
-        (w, h) == (3, 2)
+        plan_cache != ImagePlanCachePolicy::Disabled && (w, h) == (3, 2)
     );
-    let mut engine = ferrum_types::EngineConfig::default();
-    engine.backend.device = ferrum_types::Device::CPU;
-    let mut prepared = fixture
-        .expansion
-        .prepare_edits(
-            "cat",
-            (32, 32),
-            &visual.grids(),
-            visual.plan().config().architecture().merge_size(),
-            &MergedExpansionFixture::native_options(engine),
-        )
-        .unwrap();
-    let report = visual.requirements(&host).unwrap();
-    // Execute visual forwards and the causal input bridge, without installing
-    // the causal model on this Reference-only visual composition.
-    let mut budget = report.budget;
-    budget.input += visual.decoded_backing_bytes(&host).unwrap()
-        + prepared.retained_visual_input_bytes(&host).unwrap();
-    let phase = host.reserve_scope(&budget.claims()).unwrap();
+    let (mut prepared, report, phase) = prepare_visual_phase(&fixture, &visual, &host);
     let original = phase.account();
     let result = pipeline
         .bind_visual_input(&fixture.expansion, &mut prepared, &visual, phase, 7, None)
@@ -182,17 +186,49 @@ fn bind_both_inputs((w, h): (u64, u64)) {
     assert_ne!(output[0].bytes().bytes(), output[1].bytes().bytes());
     assert!(output.iter().all(|o| original.owns(o.bytes())));
     assert!(prepared.retained_causal_inputs().is_some());
+    let snapshot = runtime.snapshot();
     assert_eq!(
-        runtime.snapshot().live_allocations,
-        0,
-        "both visual owners retired before causal installation"
+        snapshot.live_allocations, 0,
+        "visual sessions must close before causal installation"
     );
+    let features = output.iter().map(|o| o.bytes().bytes().to_vec()).collect();
     drop((output, prepared, visual, request, images, report, original));
     phase.close().unwrap();
     pipeline
         .shutdown()
         .unwrap_or_else(|e| panic!("shutdown: {e}"));
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    (snapshot, features)
+}
+
+// Admit the exact visual peaks and the causal bridge on the reference runtime.
+fn prepare_visual_phase(
+    fixture: &MergedExpansionFixture,
+    visual: &PreparedVisual<ReferenceDeviceRuntime>,
+    host: &HostMemoryAccount,
+) -> (
+    PreparedTextExpansion,
+    ExpansionVisionHostRequirements,
+    HostMemoryScope,
+) {
+    let mut engine = ferrum_types::EngineConfig::default();
+    engine.backend.device = ferrum_types::Device::CPU;
+    let prepared = fixture
+        .expansion
+        .prepare_edits(
+            "cat",
+            (32, 32),
+            &visual.grids(),
+            visual.plan().config().architecture().merge_size(),
+            &MergedExpansionFixture::native_options(engine),
+        )
+        .unwrap();
+    let report = visual.requirements(host).unwrap();
+    let mut budget = report.budget;
+    budget.input += visual.decoded_backing_bytes(host).unwrap()
+        + prepared.retained_visual_input_bytes(host).unwrap();
+    let phase = host.reserve_scope(&budget.claims()).unwrap();
+    (prepared, report, phase)
 }
 
 fn single_image(host: &HostMemoryAccount, pixel: [u8; 4]) -> ImageEditRequest {
@@ -219,6 +255,64 @@ fn single_image(host: &HostMemoryAccount, pixel: [u8; 4]) -> ImageEditRequest {
         },
         image: input.freeze(),
     }
+}
+
+#[test]
+fn corrupt_second_picture_closes_the_live_session_and_returns_the_same_grant() {
+    let fixture = MergedExpansionFixture::new();
+    let mut pipeline = pipeline();
+    let host = pipeline.host_account().clone();
+    let runtime = pipeline.runtime().clone();
+    let mut request = single_image(&host, [37, 91, 203, 255]);
+    let second = single_image(&host, [217, 42, 13, 255]);
+    // A complete header passes admission. Truncation must fail strict decode
+    // after the first picture has already executed on the shared session.
+    let bytes = second.image.bytes();
+    let mut corrupt = host
+        .allocate_zeroed(HostMemoryClass::InputPreprocess, bytes.len() - 12)
+        .unwrap();
+    corrupt.as_mut().copy_from_slice(&bytes[..bytes.len() - 12]);
+    request.references.push(corrupt.freeze());
+    let mut visual = PreparedVisual::prepare(
+        &fixture.expansion,
+        &pipeline.expansion_composition(),
+        &mut pipeline,
+        &request,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(
+        &visual.producer,
+        &visual.additional[0].producer
+    ));
+    let (mut prepared, report, phase) = prepare_visual_phase(&fixture, &visual, &host);
+    let account = phase.account();
+    let before = account.usage().unwrap().allocated_bytes();
+    let result = pipeline
+        .bind_visual_input(&fixture.expansion, &mut prepared, &visual, phase, 7, None)
+        .unwrap();
+    let VisualInputBinding::Rejected { phase, diagnostic } = result else {
+        panic!("the bad second picture must reject the request")
+    };
+    assert!(diagnostic.contains("visual PNG decode"));
+    assert!(runtime.snapshot().readback_bytes > 0);
+    assert_eq!(runtime.snapshot().live_allocations, 0);
+    assert_eq!(account.usage().unwrap().allocated_bytes(), before);
+    assert!(prepared.retained_causal_inputs().is_none());
+    assert!(!pipeline.execution.stopped);
+    // A valid follow-up must still run from the original, unbound grant.
+    visual.additional[0].encoded = second.image;
+    let result = pipeline
+        .bind_visual_input(&fixture.expansion, &mut prepared, &visual, phase, 8, None)
+        .unwrap();
+    let VisualInputBinding::Bound { phase, output } = result else {
+        panic!("a recovered grant must be usable")
+    };
+    assert!(output.iter().all(|o| account.owns(o.bytes())));
+    assert_eq!(runtime.snapshot().live_allocations, 0);
+    drop((output, visual, request, report, prepared, account));
+    phase.close().unwrap();
+    pipeline.shutdown().unwrap();
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }
 
 #[test]

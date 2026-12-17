@@ -5,6 +5,7 @@ mod cuda;
 mod fixture;
 mod metadata;
 mod replay;
+mod residency;
 use ferrum_execution::{ManagedCausalIoWork, ManagedCausalReadback};
 use ferrum_runtime::{
     HostMemoryClass, HostMemoryClassLimits, HostMemoryError, HostMemoryLimits,

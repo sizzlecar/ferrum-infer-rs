@@ -1,10 +1,11 @@
-//! Absolute arrival schedules. Client capacity never delays a due arrival:
-//! callers record an unsent sample instead of silently slowing the workload.
+//! Bind a replay clock to the same ordered sample IDs before starting HTTP.
 
+use super::{read_input, ImageArrivalPolicy, ImageDataset};
 use anyhow::{ensure, Context};
 use clap::ValueEnum;
-use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use ferrum_bench_core::images::ImageTaskPlan;
+use serde::Deserialize;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum ImageArrivalMode {
@@ -12,82 +13,62 @@ pub enum ImageArrivalMode {
     ClosedLoop,
     Burst,
     FixedInterval,
+    Offsets,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ImageArrivalPolicy {
-    #[default]
-    ClosedLoop,
-    Burst,
-    FixedInterval {
-        interval_ms: f64,
-    },
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SampleOffset {
+    sample_id: String,
+    offset_ms: f64,
+    task_id: Option<String>,
+    deadline_offset_ms: Option<f64>,
 }
 
-impl ImageArrivalPolicy {
-    pub(super) fn from_cli(
-        mode: ImageArrivalMode,
+impl ImageArrivalMode {
+    pub(super) fn policy(
+        self,
         interval_ms: Option<f64>,
-    ) -> anyhow::Result<Self> {
-        match (mode, interval_ms) {
-            (ImageArrivalMode::ClosedLoop, None) => Ok(Self::ClosedLoop),
-            (ImageArrivalMode::Burst, None) => Ok(Self::Burst),
-            (ImageArrivalMode::FixedInterval, Some(interval_ms)) => {
-                let policy = Self::FixedInterval { interval_ms };
-                policy.validate(1)?;
-                Ok(policy)
+        offsets: Option<&Path>,
+        maximum_bytes: usize,
+        dataset: &ImageDataset,
+    ) -> anyhow::Result<ImageArrivalPolicy> {
+        let policy = match (self, interval_ms, offsets) {
+            (Self::ClosedLoop, None, None) => ImageArrivalPolicy::ClosedLoop,
+            (Self::Burst, None, None) => ImageArrivalPolicy::Burst,
+            (Self::FixedInterval, Some(interval_ms), None) => {
+                ImageArrivalPolicy::FixedInterval { interval_ms }
             }
+            (Self::Offsets, None, Some(path)) => {
+                let bytes = read_input(path, maximum_bytes, "arrival offsets")?;
+                let entries: Vec<SampleOffset> =
+                    serde_json::from_slice(&bytes).context("invalid arrival offsets JSON")?;
+                ensure!(
+                    entries
+                        .iter()
+                        .map(|entry| &entry.sample_id)
+                        .eq(dataset.samples.iter().map(|sample| &sample.id)),
+                    "arrival offsets must match every sample ID in dataset order"
+                );
+                let offsets_ms = entries.iter().map(|entry| entry.offset_ms).collect();
+                let tasks = if entries.iter().any(|e| e.task_id.is_some() || e.deadline_offset_ms.is_some()) {
+                    entries.into_iter().map(|e| ImageTaskPlan {
+                        task_id: e.task_id,
+                        deadline_offset_ms: e.deadline_offset_ms,
+                    }).collect()
+                } else {
+                    Vec::new()
+                };
+                ImageArrivalPolicy::Offsets { offsets_ms, tasks }
+            }
+            (Self::Offsets, _, None) | (_, _, Some(_)) => anyhow::bail!(
+                "use --arrival-offsets only with --arrival-mode offsets and no --arrival-interval-ms"
+            ),
             _ => anyhow::bail!(
                 "--arrival-interval-ms is required only with --arrival-mode fixed-interval"
             ),
-        }
+        };
+        policy.validate(dataset)?;
+        Ok(policy)
     }
-
-    pub(super) fn validate(self, sample_count: usize) -> anyhow::Result<()> {
-        if let Self::FixedInterval { interval_ms } = self {
-            let interval = Duration::try_from_secs_f64(interval_ms / 1000.0)
-                .context("arrival interval must be finite, positive and representable")?;
-            ensure!(
-                !interval.is_zero(),
-                "arrival interval must be at least one nanosecond"
-            );
-            let last = self
-                .offset(sample_count.saturating_sub(1))
-                .context("arrival schedule exceeds the clock range")?;
-            Instant::now()
-                .checked_add(last)
-                .context("arrival schedule exceeds the clock range")?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn offset(self, sample_index: usize) -> Option<Duration> {
-        match self {
-            Self::ClosedLoop => None,
-            Self::Burst => Some(Duration::ZERO),
-            Self::FixedInterval { interval_ms } => {
-                Duration::try_from_secs_f64(interval_ms / 1000.0)
-                    .ok()?
-                    .checked_mul(u32::try_from(sample_index).ok()?)
-            }
-        }
-    }
-
-    pub(super) fn is_open_loop(self) -> bool {
-        !matches!(self, Self::ClosedLoop)
-    }
-}
-
-/// Clock evidence for every intended arrival, including client-capacity drops.
-/// IDs align with request records; None means no HTTP send was initiated.
-#[derive(Debug, Clone, Serialize)]
-pub struct ImageArrivalRecord {
-    pub sample_index: usize,
-    pub phase: ferrum_bench_core::images::ImageRequestPhase,
-    pub repetition: usize,
-    pub scheduled_offset_ms: Option<f64>,
-    pub dispatched_offset_ms: Option<f64>,
-    /// Actual dispatch lateness, not a replacement for server queue latency.
-    pub dispatch_lag_ms: Option<f64>,
 }

@@ -51,6 +51,38 @@ fn bf16_to_f16_simd_exhaustive_bit_patterns_preserve_scalar_bits_and_errors() {
 }
 
 #[test]
+fn bf16_to_f16_exhaustive_mixed_lanes_preserve_unaligned_prefix_and_error_tail() {
+    // A full block precedes the probe. The second block contains normal
+    // numbers, both signs of zero, exact subnormals and halfway ties. Rotate
+    // each tested bit pattern across lanes and follow it with a scalar tail.
+    let lanes = [0x8000u16, 0x3300, 0x33c0, 0x387f, 0x3880, 0xc77f, 0x8001, 0];
+    let mut storage = [0xabu8; 1 + 2 * BLOCK_BYTES + 6];
+    for (i, bytes) in storage[1..].chunks_exact_mut(2).enumerate() {
+        bytes.copy_from_slice(&lanes[i % lanes.len()].to_le_bytes());
+    }
+    for bits in 0..=u16::MAX {
+        let lane = bits as usize % 8;
+        let offset = 1 + BLOCK_BYTES + 2 * lane;
+        storage[offset..offset + 2].copy_from_slice(&bits.to_le_bytes());
+        let source = &storage[1..];
+        let mut actual = [0xcdu8; 3 + 2 * BLOCK_BYTES + 6 + 1];
+        let mut expected = actual;
+        let extent = 3..3 + source.len();
+        assert_eq!(
+            convert(source, &mut actual[extent.clone()]),
+            oracle(source, &mut expected[extent]),
+            "bits {bits:#06x} at lane {lane}",
+        );
+        assert_eq!(actual, expected, "bits {bits:#06x} at lane {lane}");
+        storage[offset..offset + 2].copy_from_slice(&lanes[lane].to_le_bytes());
+    }
+    let mut untouched = [0x5a; BLOCK_BYTES + 1];
+    assert!(convert(&[0; BLOCK_BYTES], &mut untouched).is_err());
+    assert!(convert(&[0; BLOCK_BYTES + 1], &mut untouched).is_err());
+    assert_eq!(untouched, [0x5a; BLOCK_BYTES + 1]);
+}
+
+#[test]
 fn bf16_to_f16_simd_mixed_blocks_tails_and_unaligned_bytes_stay_exact() {
     let cases = [
         0, 0x8000, 0x3880, 0xb880, 0x3f80, 0xbf80, 0x477f, 0xc77f, 0x0001, 0x8001, 0x387f, 0x7f80,
@@ -96,5 +128,63 @@ fn bf16_to_f16_simd_block_checks_all_lanes_before_writing() {
         // SAFETY: both arrays cover the complete block; unaligned is permitted.
         assert!(!unsafe { normal_block(input.as_ptr(), output.as_mut_ptr()) });
         assert_eq!(output, [0x12; BLOCK_BYTES]);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[test]
+#[ignore = "manual release-mode CPU timing on an AVX2 + F16C host"]
+fn bf16_to_f16_avx2_f16c_timing() {
+    use std::{hint::black_box, time::Instant};
+    assert!(has_avx2_f16c(), "requires AVX2 and F16C");
+    let mut input = vec![0u8; 32 << 20];
+    let mut baseline = vec![0u8; input.len()];
+    let mut actual = vec![0u8; input.len()];
+    for tiny_per_1024 in [0u32, 4, 64] {
+        let mut state = 0x54321abcu32;
+        for bytes in input.chunks_exact_mut(2) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let exponent = if state & 1023 < tiny_per_1024 {
+                0x3480
+            } else {
+                0x3b80
+            };
+            let word = exponent | ((state >> 16) as u16 & 0x807f);
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        let run = |fast: bool, output: &mut [u8]| {
+            let start = Instant::now();
+            if fast {
+                convert(black_box(&input), black_box(output)).unwrap();
+            } else {
+                convert_counted::<false>(
+                    black_box(&input),
+                    black_box(output),
+                    &mut Bf16ToF16BlockCounts::default(),
+                )
+                .unwrap();
+            }
+            start.elapsed().as_micros()
+        };
+        run(false, &mut baseline);
+        run(true, &mut actual);
+        assert!(baseline == actual);
+        let mut old_us = [0; 7];
+        let mut new_us = [0; 7];
+        for i in 0..old_us.len() {
+            if i % 2 == 0 {
+                old_us[i] = run(false, &mut baseline);
+                new_us[i] = run(true, &mut actual);
+            } else {
+                new_us[i] = run(true, &mut actual);
+                old_us[i] = run(false, &mut baseline);
+            }
+        }
+        assert!(baseline == actual);
+        old_us.sort_unstable();
+        new_us.sort_unstable();
+        eprintln!("synthetic bytes={} tiny_per_1024={tiny_per_1024} sse2_us={old_us:?} avx2_f16c_us={new_us:?}", input.len());
     }
 }

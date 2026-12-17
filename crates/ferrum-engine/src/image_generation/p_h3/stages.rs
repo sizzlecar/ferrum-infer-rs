@@ -151,8 +151,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                     == Some(u64::from(request.width)),
             "conditioning geometry differs from generation dimensions"
         );
-        let conditioning =
-            metadata_phase("compile_conditioning", || self.compile_conditioning(recipe))?;
+        let (conditioning, denoising) = self.prepare_stage_plans(recipe)?;
         let recipe = &conditioning.recipe;
         let layout =
             JointNoiseLayout::new(&recipe.geometry.image_sample, &recipe.geometry.audio_sample)?;
@@ -181,24 +180,6 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             }
         };
         let noise = CompiledNoise { layout, execution };
-        let geometry = metadata_phase("denoiser_geometry", || {
-            BatchGeometry::new(
-                assets.denoiser.transformer(),
-                vec![&recipe.geometry],
-                self.execution.config.maximum_batch_size,
-                assets.limits.denoiser.max_metadata_bytes,
-            )
-        })?;
-        let install = metadata_phase("denoiser_install_plan", || {
-            self.compile_weight_installation(&geometry)
-        })?;
-        let refine = metadata_phase("denoiser_refine_plan", || {
-            self.compile_denoiser_phase(&geometry, PH3ImageDenoiserPhase::RefineFreshText)
-        })?;
-        let steady = metadata_phase("denoiser_steady_plan", || {
-            self.compile_steady_batch(&geometry)
-        })?;
-        drop(geometry);
         let decoder_recipe = metadata_phase("decoder_recipe", || {
             assets.vae.prepare_decoder_with_tile_batch(
                 1,
@@ -234,15 +215,92 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         Ok(PreparedGeneration {
             conditioning,
             noise,
-            denoising: CompiledDenoising {
-                install,
-                refine,
-                steady,
-            },
+            denoising,
             decoder: CompiledDecoder {
                 recipe: decoder_recipe,
                 stages: decoder,
             },
+        })
+    }
+
+    /// After expansion, geometry is final. The conditioning, refinement and
+    /// steady plans have no data dependency on each other's compilation.
+    /// Only the single admitted metadata job may fan out. No actor, device
+    /// allocation or request Host grant is lent to another thread.
+    fn prepare_stage_plans(
+        &self,
+        recipe: PreparedConditioning,
+    ) -> Result<(CompiledConditioning<R>, CompiledDenoising<R>)> {
+        let assets = &self.execution.sources.assets;
+        let input = recipe.geometry.clone();
+        let geometry = metadata_phase("denoiser_geometry", || {
+            BatchGeometry::new(
+                assets.denoiser.transformer(),
+                vec![&input],
+                self.execution.config.maximum_batch_size,
+                assets.limits.denoiser.max_metadata_bytes,
+            )
+        })?;
+        let condition =
+            || metadata_phase("compile_conditioning", || self.compile_conditioning(recipe));
+        let install = || {
+            metadata_phase("denoiser_install_plan", || {
+                self.compile_weight_installation(&geometry)
+            })
+        };
+        let refine = |pipeline: &Self| {
+            metadata_phase("denoiser_refine_plan", || {
+                pipeline.compile_denoiser_phase(&geometry, PH3ImageDenoiserPhase::RefineFreshText)
+            })
+        };
+        let steady = |pipeline: &Self| {
+            metadata_phase("denoiser_steady_plan", || {
+                pipeline.compile_steady_batch(&geometry)
+            })
+        };
+        if !self.execution.preparation_only
+            || !std::thread::available_parallelism().is_ok_and(|cores| cores.get() >= 3)
+        {
+            return Ok((
+                condition()?,
+                CompiledDenoising {
+                    install: install()?,
+                    refine: refine(self)?,
+                    steady: steady(self)?,
+                },
+            ));
+        }
+        std::thread::scope(|scope| {
+            let fork = self.metadata_preparation_fork();
+            let refinement = std::thread::Builder::new()
+                .name("h3-refine-plan".into())
+                .spawn_scoped(scope, move || refine(&fork));
+            let fork = self.metadata_preparation_fork();
+            let denoising = std::thread::Builder::new()
+                .name("h3-steady-plan".into())
+                .spawn_scoped(scope, move || steady(&fork));
+            let conditioning = condition()?;
+            let install = install()?;
+            let refine = match refinement {
+                Ok(task) => task
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("refinement preparation panicked"))??,
+                Err(_) => refine(self)?,
+            };
+            let steady = match denoising {
+                Ok(task) => task
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("denoising preparation panicked"))??,
+                Err(_) => steady(self)?,
+            };
+            Ok((
+                conditioning,
+                CompiledDenoising {
+                    install,
+                    refine,
+                    steady,
+                },
+            ))
         })
     }
 

@@ -44,12 +44,16 @@ struct Source {
     expected_family: ModelFamilyId,
     trace: Arc<Mutex<RuntimeTrace>>,
     owner: Mutex<Option<ManagedHostBytes>>,
+    alternate: Mutex<Option<ManagedHostBytes>>,
     addresses: Mutex<Vec<usize>>,
     components: AtomicUsize,
     unknown: AtomicBool,
     streaming: bool,
+    double_buffered: bool,
+    outstanding_during_conversion: Mutex<Vec<u64>>,
     range_requests: Mutex<Vec<(WeightId, usize, usize)>>,
     fail_after_ranges: Option<usize>,
+    panic_after_ranges: Option<usize>,
     hold_range: bool,
     held: Mutex<Option<ManagedHostBytes>>,
     submit_panic: bool,
@@ -68,12 +72,16 @@ impl Source {
             expected_family: family.family_id().clone(),
             trace,
             owner: Mutex::new(None),
+            alternate: Mutex::new(None),
             addresses: Mutex::new(Vec::new()),
             components: AtomicUsize::new(0),
             unknown: AtomicBool::new(false),
             streaming: false,
+            double_buffered: false,
+            outstanding_during_conversion: Mutex::new(Vec::new()),
             range_requests: Mutex::new(Vec::new()),
             fail_after_ranges: None,
+            panic_after_ranges: None,
             hold_range: false,
             held: Mutex::new(None),
             submit_panic: false,
@@ -88,11 +96,16 @@ impl WeightComponentSource for Source {
     ) -> Result<Option<WeightComponentStreamSpec>, VNextError> {
         self.streaming
             .then(|| {
-                WeightComponentStreamSpec::new(
+                let spec = WeightComponentStreamSpec::new(
                     component,
                     vec!["model.safetensors".into(); component.external_names.len()],
                     4,
-                )
+                )?;
+                Ok(if self.double_buffered {
+                    spec.with_double_buffering()
+                } else {
+                    spec
+                })
             })
             .transpose()
     }
@@ -102,10 +115,25 @@ impl WeightComponentSource for Source {
         request: &WeightComponentRangeRequest,
     ) -> Result<WeightComponentRange, VNextError> {
         let mut requests = self.range_requests.lock().unwrap();
+        {
+            let trace = self.trace.lock().unwrap();
+            self.outstanding_during_conversion
+                .lock()
+                .unwrap()
+                .push(trace.submit_calls - trace.wait_fence_calls);
+        }
+        if self.panic_after_ranges == Some(requests.len()) {
+            drop(requests);
+            panic!("injected range panic");
+        }
         if self.fail_after_ranges == Some(requests.len()) {
             return Err(invalid("late range conversion failed"));
         }
-        let mut slot = self.owner.lock().unwrap();
+        let mut slot = match request.slot() {
+            0 => self.owner.lock().unwrap(),
+            1 if self.double_buffered => self.alternate.lock().unwrap(),
+            _ => return Err(invalid("range requested an unavailable slot")),
+        };
         let owner = slot.take().ok_or_else(|| invalid("source not prepared"))?;
         let mut buffer = match owner.try_thaw() {
             Ok(buffer) => buffer,
@@ -172,6 +200,14 @@ impl WeightComponentSource for Source {
         let mut slot = self.owner.lock().unwrap();
         if slot.is_some() {
             return Err(invalid("installation is already claimed"));
+        }
+        if self.double_buffered {
+            *self.alternate.lock().unwrap() = Some(
+                self.host
+                    .allocate_zeroed(HostMemoryClass::WeightBacking, 4)
+                    .map_err(|error| invalid(error.to_string()))?
+                    .freeze(),
+            );
         }
         *slot = Some(owner);
         Ok(())
@@ -421,6 +457,10 @@ fn streaming_source_reuses_one_bounded_owner_with_contiguous_exact_device_bytes(
         .flat_map(|c| [(c.id.clone(), 0, 4), (c.id.clone(), 4, 4)])
         .collect::<Vec<_>>();
     assert_eq!(*source.range_requests.lock().unwrap(), expected);
+    assert_eq!(
+        *source.outstanding_during_conversion.lock().unwrap(),
+        [0; 4]
+    );
     let pointers = source.addresses.lock().unwrap();
     assert!(pointers.windows(2).all(|pair| pair[0] == pair[1]));
     let t = trace.lock().unwrap();
@@ -444,6 +484,131 @@ fn streaming_source_reuses_one_bounded_owner_with_contiguous_exact_device_bytes(
     assert_eq!(account.usage().unwrap().allocated_bytes(), 7);
     drop(source);
     assert_eq!(account.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
+fn double_buffered_streaming_prepares_the_other_slot_before_wait_across_components() {
+    let (resolved, plan, runtime, trace) = test_plan();
+    enable(&trace);
+    let account = host_aligned(14, 7, 4);
+    let family = &resolved.parts().prepared_family;
+    let mut source = Source::new(account.clone(), family, &plan, trace.clone());
+    source.streaming = true;
+    source.double_buffered = true;
+    let initialized = committed_transaction(&plan, runtime, "two-stream-slots")
+        .initialize_static_managed(
+            family,
+            &plan,
+            &source,
+            &account,
+            StaticInitializationPolicy::new(4, 8).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        *source.outstanding_during_conversion.lock().unwrap(),
+        [0, 1, 1, 1]
+    );
+    let pointers = source.addresses.lock().unwrap().clone();
+    assert_ne!(pointers[0], pointers[1]);
+    assert_eq!(pointers[..2], pointers[2..]);
+    let t = trace.lock().unwrap();
+    assert_eq!(t.wait_fence_calls, t.submit_calls);
+    assert_eq!(t.managed_upload_backing_bytes, [7; 4]);
+    for (uploads, component) in t
+        .uploaded_ranges
+        .chunks_exact(2)
+        .zip(&family.stored_weight_schema().unwrap().components)
+    {
+        assert_eq!(uploads[1].1, uploads[0].1 + 4);
+        assert_eq!(
+            uploads
+                .iter()
+                .flat_map(|(_, _, bytes)| bytes.clone())
+                .collect::<Vec<_>>(),
+            payload_bytes(component)
+        );
+    }
+    drop(t);
+    assert_eq!(initialized.receipt().uploaded_bytes(), 16);
+    close(handoff(initialized));
+    assert_eq!(account.usage().unwrap().allocated_bytes(), 14);
+    drop(source);
+    assert_eq!(account.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
+fn double_buffered_streaming_retires_a_submitted_range_before_returning_source_failures() {
+    for (panic, hold_alias) in [(false, false), (true, false), (false, true)] {
+        let (resolved, plan, runtime, trace) = test_plan();
+        enable(&trace);
+        let account = host_aligned(14, 7, 4);
+        let family = &resolved.parts().prepared_family;
+        let mut source = Source::new(account.clone(), family, &plan, trace.clone());
+        source.streaming = true;
+        source.double_buffered = true;
+        source.hold_range = hold_alias;
+        source.fail_after_ranges = (!panic && !hold_alias).then_some(1);
+        source.panic_after_ranges = panic.then_some(1);
+        let failure = committed_transaction(&plan, runtime, "failed-second-slot")
+            .initialize_static_managed(
+                family,
+                &plan,
+                &source,
+                &account,
+                StaticInitializationPolicy::new(4, 8).unwrap(),
+            )
+            .err()
+            .expect("an invalid range must stop initialization");
+        assert!(!failure.is_indeterminate());
+        let t = trace.lock().unwrap();
+        assert_eq!(t.wait_fence_calls, t.submit_calls);
+        assert_eq!(t.uploaded_ranges.len(), if hold_alias { 2 } else { 1 });
+        if hold_alias {
+            assert_eq!(
+                source.held.lock().unwrap().as_ref().unwrap().bytes(),
+                &payload_bytes(&family.stored_weight_schema().unwrap().components[0])[..4]
+            );
+        }
+        drop(t);
+        drop(failure.recover().unwrap());
+        drop(source);
+        assert_eq!(account.usage().unwrap().committed_bytes(), 0);
+    }
+}
+
+#[test]
+fn double_buffered_streaming_retains_only_the_submitted_owner_on_indeterminate_completion() {
+    for panic in [false, true] {
+        let (resolved, plan, runtime, trace) = test_plan();
+        enable(&trace);
+        let account = host_aligned(14, 7, 4);
+        let family = &resolved.parts().prepared_family;
+        let mut source = Source::new(account.clone(), family, &plan, trace.clone());
+        source.streaming = true;
+        source.double_buffered = true;
+        source.unknown.store(true, Ordering::SeqCst);
+        source.panic_after_ranges = panic.then_some(1);
+        let failure = committed_transaction(&plan, runtime, "inflight-first-slot")
+            .initialize_static_managed(
+                family,
+                &plan,
+                &source,
+                &account,
+                StaticInitializationPolicy::new(4, 8).unwrap(),
+            )
+            .err()
+            .expect("indeterminate copy cannot publish an installation");
+        assert!(failure.is_indeterminate());
+        assert_eq!(
+            *source.outstanding_during_conversion.lock().unwrap(),
+            [0, 1]
+        );
+        drop(source);
+        assert_eq!(account.usage().unwrap().allocated_bytes(), 7);
+        trace.lock().unwrap().fence_behavior = FenceBehavior::Succeeded;
+        drop(failure.recover().unwrap());
+        assert_eq!(account.usage().unwrap().committed_bytes(), 0);
+    }
 }
 
 #[test]

@@ -85,6 +85,52 @@ fn account(
         .unwrap()
 }
 #[test]
+fn bound_head_retains_input_once_during_the_next_visual_and_causal_wave() {
+    let g = geometry();
+    let p = |n| g.backing_bytes(n).unwrap();
+    let (causal, persistent, [first, next]) = budgets(&g);
+    let head = VisualRequirements {
+        report: None,
+        decoded_rgba: 0,
+        persistent_input: first.3,
+    };
+    let remaining =
+        sequential_budget(causal, persistent, [head.host_demand(), next].into_iter()).unwrap();
+    assert_eq!(remaining.input, first.3 + next.2 + next.0.input);
+    assert_eq!(remaining.output, next.0.output.max(causal.output));
+    assert!(remaining.output < first.0.output);
+    assert_eq!(remaining.weights, persistent + next.0.weights);
+
+    let host = account(remaining, 0, 0, None);
+    let phase = host
+        .reserve_scope(&[(HostMemoryClass::InputPreprocess, first.3)])
+        .unwrap();
+    let bound = phase
+        .account()
+        .allocate_zeroed(HostMemoryClass::InputPreprocess, 17)
+        .unwrap();
+    assert!(host.check_scope_capacity(&remaining.claims()).is_ok());
+    let mut free = remaining;
+    free.input -= first.3;
+    let phase = host.exchange_scope(phase, &free.claims()).unwrap();
+    let input = |size| {
+        phase
+            .account()
+            .allocate_zeroed(HostMemoryClass::InputPreprocess, size)
+    };
+    let pixels = input(57).unwrap();
+    let patches = input(45).unwrap();
+    assert!(input(1).is_err());
+    drop((pixels, patches));
+    let other = input(33).unwrap();
+    let wave = input(3).unwrap();
+    drop((phase, other, wave));
+    assert_eq!(host.usage().unwrap().committed_bytes(), p(17));
+    drop(bound);
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
 fn visual_cohort_scope_covers_prior_inputs_and_max_conversion_with_original_credits_once() {
     let g = geometry();
     let p = |n| g.backing_bytes(n).unwrap();

@@ -880,11 +880,11 @@ fn validate_prepared_participant_authority<'runtime, 'a, R: DeviceRuntime>(
             != runtime.descriptor().runtime_implementation_fingerprint
         || active_binding.static_provisioning_identity() != lease_identity
         || admission != static_lease.map(|lease| lease.admission())
+        || participant.maximum_active_sequences() != memory.maximum_active_sequences()
         || admission.is_some_and(|admission| {
             admission.device_capacity_bytes() != memory.device_capacity_bytes()
                 || admission.usable_capacity_bytes() != memory.usable_capacity_bytes()
                 || admission.plan_static_bytes() != expected_static_bytes
-                || admission.maximum_active_sequences() != memory.maximum_active_sequences()
         })
         || parts.resource_id.is_some()
         || parts.resource_generation.is_some()

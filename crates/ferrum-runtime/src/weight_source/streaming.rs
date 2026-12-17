@@ -8,6 +8,7 @@ pub struct WeightComponentStreamSpec {
     component: WeightComponentSpec,
     source_files: Vec<String>,
     maximum_range_bytes: usize,
+    double_buffered: bool,
 }
 
 impl WeightComponentStreamSpec {
@@ -31,7 +32,19 @@ impl WeightComponentStreamSpec {
             component: component.clone(),
             source_files,
             maximum_range_bytes,
+            double_buffered: false,
         })
+    }
+
+    /// Declare two independent Host slots within the installation's original
+    /// admission. Core may prepare the other slot before the current fence.
+    pub fn with_double_buffering(mut self) -> Self {
+        self.double_buffered = true;
+        self
+    }
+
+    pub const fn is_double_buffered(&self) -> bool {
+        self.double_buffered
     }
 
     pub fn component(&self) -> &WeightComponentSpec {
@@ -54,6 +67,7 @@ pub struct WeightComponentRangeRequest {
     spec: WeightComponentStreamSpec,
     offset_bytes: usize,
     length_bytes: usize,
+    slot: usize,
 }
 
 impl WeightComponentRangeRequest {
@@ -80,7 +94,43 @@ impl WeightComponentRangeRequest {
             spec: spec.clone(),
             offset_bytes,
             length_bytes,
+            slot: 0,
         })
+    }
+
+    /// At most one prefetched interval, either the contiguous tail or the
+    /// first interval of the immediately adjacent, independently proven stream.
+    pub(crate) fn following(
+        &self,
+        adjacent: Option<&WeightComponentStreamSpec>,
+        staging_limit: u64,
+    ) -> Result<Option<Self>, VNextError> {
+        if !self.spec.double_buffered {
+            return Ok(None);
+        }
+        let end = self.offset_bytes + self.length_bytes; // checked at construction
+        let (spec, offset) = if end as u64 == self.component().physical_bytes()? {
+            let Some(next) = adjacent.filter(|next| next.double_buffered) else {
+                return Ok(None);
+            };
+            (next, 0)
+        } else {
+            (&self.spec, end)
+        };
+        let element = spec.component.physical_element_type().size_bytes();
+        let remaining = spec.component.physical_bytes()? - offset as u64;
+        let length = remaining
+            .min(staging_limit)
+            .min(spec.maximum_range_bytes as u64);
+        let mut next = Self::new(spec, offset, (length - length % element) as usize)?;
+        next.slot = 1 - self.slot;
+        Ok(Some(next))
+    }
+
+    /// Core assigns slot zero for serial streams. A double-buffered source
+    /// must prove unique access to this exact slot before writing its bytes.
+    pub const fn slot(&self) -> usize {
+        self.slot
     }
 
     pub fn spec(&self) -> &WeightComponentStreamSpec {

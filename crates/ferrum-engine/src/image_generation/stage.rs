@@ -222,6 +222,14 @@ pub enum ImageGenerationFailure<R: DeviceRuntime> {
         stage: ImageStage,
         source: SharedComponentWeightsCloseFailure<R>,
     },
+    /// A close seals the program against new bindings. Preserve the original
+    /// physical owner for the caller to retry after executor retirement.
+    ProgramWeightsReferenced {
+        weights: ferrum_execution::driver::SharedProgramWeights<R>,
+    },
+    ProgramWeightsClose {
+        source: SharedComponentWeightsCloseFailure<R>,
+    },
 }
 
 #[must_use = "keep recovery owners until quiescence and explicit retirement"]
@@ -320,6 +328,12 @@ impl<R: DeviceRuntime> fmt::Display for ImageGenerationFailure<R> {
             ),
             ImageGenerationFailure::SharedWeightsReferenced { stage, .. } => {
                 write!(f, "image {stage:?} weight snapshot still has live owners")
+            }
+            ImageGenerationFailure::ProgramWeightsReferenced { .. } => {
+                write!(f, "auxiliary program still has live owners")
+            }
+            ImageGenerationFailure::ProgramWeightsClose { source } => {
+                write!(f, "auxiliary program retirement: {:?}", source.failure())
             }
             ImageGenerationFailure::SharedWeightsClose { stage, source } => {
                 write!(

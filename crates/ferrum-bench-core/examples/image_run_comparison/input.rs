@@ -1,8 +1,10 @@
 //! Owned typed projections of the existing bench-images JSON. Unrelated
 //! diagnostic fields are intentionally accepted; required evidence is checked.
+pub use ferrum_bench_core::images::ImageArrivalPolicy as Arrival;
 use ferrum_bench_core::images::{
-    sha256, ImageDataset, ImageMetrics, ImageRequestMode, ImageRequestPhase, ImageRequestRecord,
-    ImageResponseLimits, ImageSampleReferences, ImageSloStatus, ValidatedImage,
+    image_delivery_diagnostics, sha256, ImageArrivalRecord, ImageDataset, ImageDeliveryDiagnostics,
+    ImageMetrics, ImageRequestMode, ImageRequestPhase, ImageRequestRecord, ImageResponseLimits,
+    ImageSampleReferences, ImageSloStatus, ValidatedImage,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -151,6 +153,8 @@ pub fn read_bounded(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct BenchInput {
     pub schema_version: u32,
+    /// Old clients could omit this field. Offset replay always emits it.
+    pub complete: Option<bool>,
     pub client_version: String,
     pub started_unix_ms: u128,
     pub dataset_sha256: String,
@@ -183,17 +187,6 @@ pub struct Configuration {
     pub capture: Option<CapturePresence>,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Arrival {
-    #[default]
-    ClosedLoop,
-    Burst,
-    FixedInterval {
-        interval_ms: f64,
-    },
-}
-
 /// The comparison plan permits different concurrency per arm. For a given
 /// declared concurrency the actual dispatch bound must be stable across all
 /// arms and runs, and the workload must use one arrival clock throughout.
@@ -205,8 +198,8 @@ pub struct WorkloadDispatch {
 
 impl WorkloadDispatch {
     pub fn check(&mut self, arm: &Arm, run: &Observation) -> Result<(), String> {
-        if *self.arrival.get_or_insert(run.arrival) != run.arrival {
-            return Err("arrival mode or interval differs within the workload".into());
+        if *self.arrival.get_or_insert_with(|| run.arrival.clone()) != run.arrival {
+            return Err("arrival schedule differs within the workload".into());
         }
         if *self
             .bounds
@@ -250,6 +243,8 @@ pub struct EndpointReport {
     pub measured: ImageMetrics,
     pub repetitions: Vec<Repetition>,
     pub requests: Vec<ImageRequestRecord>,
+    #[serde(default)]
+    pub arrivals: Vec<ImageArrivalRecord>,
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Repetition {
@@ -268,10 +263,14 @@ pub struct RunOutcome {
 #[derive(Debug, Serialize)]
 pub struct Observation {
     pub client_version: String,
+    pub complete: Option<bool>,
     pub started_unix_ms: u128,
     pub arrival: Arrival,
     pub effective_maximum_in_flight: usize,
     pub measured: ImageMetrics,
+    /// Recomputed from raw arrivals. Keep deadlines and P95 per measured round.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub measured_delivery: BTreeMap<usize, ImageDeliveryDiagnostics>,
     pub warmup_errors: usize,
     pub eligible: bool,
 }
@@ -423,13 +422,9 @@ pub fn validate_report(
     {
         return fail("invalid in-flight limit for arrival mode");
     }
-    if let Arrival::FixedInterval { interval_ms } = c.arrival {
-        if !std::time::Duration::try_from_secs_f64(interval_ms / 1000.0)
-            .is_ok_and(|interval| !interval.is_zero())
-        {
-            return fail("invalid fixed arrival interval");
-        }
-    }
+    c.arrival
+        .validate(&report.dataset)
+        .map_err(|e| e.to_string())?;
     report
         .dataset
         .validate(&c.limits)
@@ -490,6 +485,10 @@ pub fn validate_report(
     if endpoint.requests.len() != expected || endpoint.repetitions.len() != total_rounds {
         return fail("incomplete request/round coverage");
     }
+    let replay = matches!(c.arrival, Arrival::Offsets { .. });
+    if replay && endpoint.arrivals.len() != expected {
+        return fail("incomplete offset replay evidence");
+    }
     let mut keys = BTreeSet::new();
     for r in &endpoint.requests {
         let measured = r.phase == ImageRequestPhase::Measured;
@@ -532,6 +531,7 @@ pub fn validate_report(
         }
     }
     let mut rounds = BTreeSet::new();
+    let mut measured_delivery = BTreeMap::new();
     let mut elapsed = 0.0;
     for r in &endpoint.repetitions {
         let measured = r.phase == ImageRequestPhase::Measured;
@@ -561,6 +561,21 @@ pub fn validate_report(
         if !metrics_equal(&metrics, &r.metrics) {
             return fail("round metrics disagree with request records");
         }
+        if replay {
+            let arrivals: Vec<_> = endpoint
+                .arrivals
+                .iter()
+                .filter(|v| v.phase == r.phase && v.repetition == r.repetition)
+                .cloned()
+                .collect();
+            let summary =
+                image_delivery_diagnostics(&c.arrival, &report.dataset, &records, &arrivals)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("missing replay diagnostics")?;
+            if measured {
+                measured_delivery.insert(r.repetition, summary);
+            }
+        }
         if measured {
             elapsed += r.metrics.elapsed_seconds;
         }
@@ -583,16 +598,21 @@ pub fn validate_report(
     let capture_ok = report
         .capture
         .is_none_or(|r| r.complete && r.failed == 0 && r.not_produced == 0);
-    let eligible = warmup_errors == 0
+    // A stop can arrive while the final body is being validated. All request
+    // records may then succeed even though the runner declared an interruption.
+    let eligible = report.complete.unwrap_or(!replay)
+        && warmup_errors == 0
         && metrics.errors == 0
         && metrics.latency_slo_status == ImageSloStatus::Met
         && capture_ok;
     Ok(Observation {
         client_version: report.client_version,
+        complete: report.complete,
         started_unix_ms: report.started_unix_ms,
-        arrival: c.arrival,
+        arrival: report.configuration.arrival,
         effective_maximum_in_flight,
         measured: metrics,
+        measured_delivery,
         warmup_errors,
         eligible,
     })

@@ -1,6 +1,8 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 
+mod delivery;
+
 #[test]
 fn image_request_correlation_fields_preserve_legacy_reports_and_validate_uuid_wire() {
     let legacy = serde_json::json!({

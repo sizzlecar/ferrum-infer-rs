@@ -1,6 +1,7 @@
 //! Bounded normalization of metadata-validated immutable BF16 archive ranges.
 use super::*;
 use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Explicit CPU parallelism within one existing, charged conversion slot.
 /// This changes neither conversion arithmetic nor the number of payloads.
@@ -64,7 +65,13 @@ pub type PreparedBf16F16Component<'archive> = PreparedDenseArchiveComponent<'arc
 pub struct ManagedDenseArchiveStreamingSlot<'host> {
     host: &'host HostMemoryAccount,
     backing: ReusableBacking,
+    workers: Arc<ConversionWorkers>,
 }
+
+/// One installation owns its workers. No worker keeps a borrowed archive or
+/// destination after a range returns. Alternating slots share the same pool.
+#[derive(Default)]
+pub(super) struct ConversionWorkers(Mutex<Option<rayon::ThreadPool>>);
 
 impl<'archive> ManagedDenseArchiveSource<'archive> {
     /// Validate a plain BF16 -> dense F16 single tensor or ordered composite.
@@ -201,11 +208,24 @@ impl<'archive> ManagedDenseArchiveSource<'archive> {
         Ok(ManagedDenseArchiveStreamingSlot {
             host: self.host,
             backing: ReusableBacking::new(self.host, logical_bytes)?,
+            workers: Arc::default(),
         })
     }
 }
 
 impl ManagedDenseArchiveStreamingSlot<'_> {
+    /// Charge a distinct, equally sized slot to the original Host scope.
+    pub fn additional_slot(&self) -> std::result::Result<Self, VNextError> {
+        Ok(Self {
+            host: self.host,
+            backing: ReusableBacking::new(
+                self.host,
+                NonZeroUsize::new(self.logical_bytes()).expect("nonempty streaming slot"),
+            )?,
+            workers: self.workers.clone(),
+        })
+    }
+
     pub fn logical_bytes(&self) -> usize {
         self.backing.logical_bytes()
     }
@@ -246,9 +266,8 @@ impl PreparedDenseArchiveComponent<'_> {
     }
 
     /// Convert disjoint, element-aligned portions of each sufficiently large
-    /// contiguous source part. Every started worker is joined before returning
-    /// success or failure; only complete success freezes the original slot.
-    /// No second payload, global thread pool, or upload overlap is introduced.
+    /// contiguous source part. A private pool is shared by the installation.
+    /// All tasks finish before return. Only success freezes the original slot.
     pub fn materialize_range_with_policy(
         &self,
         slot: &ManagedDenseArchiveStreamingSlot<'_>,
@@ -288,6 +307,7 @@ impl PreparedDenseArchiveComponent<'_> {
                         .copy_from_slice(&part.bytes()[start - part_start..stop - part_start]);
                 } else {
                     convert_part_with(
+                        &slot.workers,
                         &part.bytes()[start - part_start..stop - part_start],
                         &mut destination.as_mut()[written..written + bytes],
                         policy,
@@ -315,6 +335,7 @@ impl PreparedDenseArchiveComponent<'_> {
 // failed launch while using real scoped workers and the original Host slot.
 // Production always uses the unchanged converter and an infallible prelaunch.
 pub(super) fn convert_part_with(
+    pool: &ConversionWorkers,
     input: &[u8],
     output: &mut [u8],
     policy: Bf16F16ConversionPolicy,
@@ -334,48 +355,64 @@ pub(super) fn convert_part_with(
         .unwrap_or_else(|_| Err(invalid("serial conversion panicked")));
     }
     let chunk_bytes = (input.len() / 2).div_ceil(workers) * 2;
-    // Even a panic in launch/bookkeeping waits for the scope's workers before
-    // becoming an ordinary error. It cannot unwind through the slot's mutex
-    // guard and poison an otherwise recoverable CPU conversion allocation.
+    // Only create a private pool if a large enough part is actually reached.
+    // Hold its guard outside the unwind boundary so a failing converter does
+    // not poison a reusable installation. Scoped tasks cannot outlive the lease.
+    let mut pool = pool
+        .0
+        .lock()
+        .map_err(|_| invalid("conversion pool poisoned"))?;
+    // One conversion lane runs on the caller. No worker is needed for that
+    // lane, and the other tasks can still fill their slices concurrently.
+    let limit = policy.maximum_workers().get() - 1;
+    if pool
+        .as_ref()
+        .is_none_or(|p| p.current_num_threads() != limit)
+    {
+        drop(pool.take());
+        *pool = Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(limit)
+                .thread_name(|i| format!("bf16-f16-range-{i}"))
+                .build()
+                .map_err(|cause| invalid(format!("cannot start conversion workers: {cause}")))?,
+        );
+    }
+    // Report the first failing range in source order, even if another task
+    // reaches its error sooner. The policy bounds this array to 16 entries.
+    let errors: [_; Bf16F16ConversionPolicy::MAXIMUM_WORKERS] =
+        std::array::from_fn(|_| OnceLock::new());
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            let mut error = None;
+        pool.as_ref().unwrap().in_place_scope(|scope| {
             for (worker, (source, destination)) in input
                 .chunks(chunk_bytes)
                 .zip(output.chunks_mut(chunk_bytes))
                 .enumerate()
             {
                 let convert = &convert;
-                let launched = before_spawn(worker).and_then(|()| {
-                    std::thread::Builder::new()
-                        .name(format!("bf16-f16-range-{worker}"))
-                        .spawn_scoped(scope, move || convert(worker, source, destination))
-                });
-                match launched {
-                    Ok(handle) => handles.push((worker, handle)),
-                    Err(cause) => {
-                        error = Some(invalid(format!(
-                            "conversion worker {worker} could not start: {cause}"
-                        )));
-                        break;
+                let error = &errors[worker];
+                if let Err(cause) = before_spawn(worker) {
+                    let _ = error.set(invalid(format!(
+                        "conversion worker {worker} could not start: {cause}"
+                    )));
+                    break;
+                }
+                let mut run = move || {
+                    if let Err(cause) = convert(worker, source, destination) {
+                        let _ = error.set(invalid(format!("conversion worker {worker}: {cause}")));
                     }
-                }
-            }
-            // Do not use early-return `?`: all successful launches must join
-            // even if another worker failed conversion or panicked.
-            for (worker, handle) in handles {
-                let failure = match handle.join() {
-                    Ok(Ok(())) => None,
-                    Ok(Err(cause)) => Some(invalid(format!("conversion worker {worker}: {cause}"))),
-                    Err(_) => Some(invalid(format!("conversion worker {worker} panicked"))),
                 };
-                if error.is_none() {
-                    error = failure;
+                if worker + 1 == workers {
+                    run();
+                } else {
+                    scope.spawn(move |_| run());
                 }
             }
-            error.map_or(Ok(()), Err)
-        })
+        });
+        errors
+            .into_iter()
+            .find_map(OnceLock::into_inner)
+            .map_or(Ok(()), Err)
     }));
     result.unwrap_or_else(|_| Err(invalid("conversion scope panicked after worker retirement")))
 }

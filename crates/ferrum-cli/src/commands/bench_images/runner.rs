@@ -88,6 +88,12 @@ pub(super) async fn run_benchmark_with_control(
                 if let Some(window) = resource_window {
                     run.resources = Some(window.finish().await);
                 }
+                run.delivery = ferrum_bench_core::images::image_delivery_diagnostics(
+                    &config.arrival,
+                    &dataset,
+                    &requests,
+                    &scheduled,
+                )?;
                 if phase == ImageRequestPhase::Measured {
                     measured_seconds += run.metrics.elapsed_seconds;
                 }
@@ -282,6 +288,8 @@ async fn run_round(
                 // First release slots whose complete body/validation/capture is
                 // already ready. Never wait for a busy slot past a due arrival.
                 biased;
+                // Wake immediately on cancellation even across long idle gaps.
+                _ = control.stopped() => continue,
                 completed = active.next(), if !active.is_empty() => completed,
                 _ = tokio::time::sleep_until(due.into()) => {
                     let elapsed = start.elapsed();
@@ -370,6 +378,7 @@ async fn run_round(
             phase,
             repetition,
             metrics,
+            delivery: None,
             http_completion_span_seconds: http_span,
             successful_images_per_http_completion_second: rate,
             resources: None,
@@ -460,7 +469,7 @@ async fn run_request(
     } else {
         let received = tokio::select! {
             biased;
-            _ = control.stopped() => Err((ImageFailureKind::ClientTask, "benchmark cancelled")),
+            _ = control.stopped() => Err((ImageFailureKind::ClientCancelled, "benchmark cancelled")),
             received = receive(
                 client,
                 endpoint,

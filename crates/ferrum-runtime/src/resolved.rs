@@ -669,6 +669,49 @@ pub struct ResolvedModelSources {
 }
 
 impl ResolvedModelSources {
+    /// Check one source's metadata under the same contract as plan resolution.
+    /// This does not read artifacts or authenticate their contents.
+    pub fn validate_role(
+        &self,
+        originals: &OriginalModelSources,
+        role: ModelArtifactSourceRole,
+    ) -> Result<(), VNextError> {
+        let original = originals.for_role(role);
+        let resolved = self.for_role(role);
+        if original.location.trim().is_empty()
+            || matches!(
+                original.requested_revision.as_deref(),
+                Some(revision) if revision.trim().is_empty()
+            )
+            || resolved.canonical_location.trim().is_empty()
+            || resolved.resolved_revision.trim().is_empty()
+        {
+            return Err(invalid_plan(
+                format!("{}_source", role.as_str()),
+                "source locations and revisions must be non-empty",
+            ));
+        }
+        if resolved.files.is_empty() {
+            return Err(invalid_plan(
+                format!("resolved_sources.{}.files", role.as_str()),
+                "at least one fingerprinted file is required",
+            ));
+        }
+        let mut paths = BTreeSet::new();
+        if resolved.files.iter().any(|file| {
+            !validate_source_path(&file.relative_path)
+                || file.size_bytes == 0
+                || !is_canonical_sha256(&file.sha256)
+                || !paths.insert(&file.relative_path)
+        }) {
+            return Err(invalid_plan(
+                format!("resolved_sources.{}.files", role.as_str()),
+                "file paths, sizes, and canonical hashes must be valid and unique",
+            ));
+        }
+        Ok(())
+    }
+
     pub const fn for_role(&self, role: ModelArtifactSourceRole) -> &ResolvedModelSource {
         match role {
             ModelArtifactSourceRole::Semantic => &self.semantic,
@@ -3448,39 +3491,9 @@ impl ResolvedModelPlan {
             }
         }
         for role in ModelArtifactSourceRole::ALL {
-            let original = parts.original_sources.for_role(role);
-            let resolved = parts.resolved_sources.for_role(role);
-            if original.location.trim().is_empty()
-                || matches!(
-                    original.requested_revision.as_deref(),
-                    Some(revision) if revision.trim().is_empty()
-                )
-                || resolved.canonical_location.trim().is_empty()
-                || resolved.resolved_revision.trim().is_empty()
-            {
-                return Err(invalid_plan(
-                    format!("{}_source", role.as_str()),
-                    "source locations and revisions must be non-empty",
-                ));
-            }
-            if resolved.files.is_empty() {
-                return Err(invalid_plan(
-                    format!("resolved_sources.{}.files", role.as_str()),
-                    "at least one fingerprinted file is required",
-                ));
-            }
-            let mut paths = BTreeSet::new();
-            if resolved.files.iter().any(|file| {
-                !validate_source_path(&file.relative_path)
-                    || file.size_bytes == 0
-                    || !is_canonical_sha256(&file.sha256)
-                    || !paths.insert(file.relative_path.clone())
-            }) {
-                return Err(invalid_plan(
-                    format!("resolved_sources.{}.files", role.as_str()),
-                    "file paths, sizes, and canonical hashes must be valid and unique",
-                ));
-            }
+            parts
+                .resolved_sources
+                .validate_role(&parts.original_sources, role)?;
         }
         let family = &parts.prepared_family;
         let program_fingerprint = family.program().fingerprint()?;

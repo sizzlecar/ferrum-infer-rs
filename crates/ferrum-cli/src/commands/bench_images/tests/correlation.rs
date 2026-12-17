@@ -152,7 +152,7 @@ async fn image_correlation_bench_cancel_retains_dispatched_attempt_and_leaves_un
     assert_eq!(sent.client_attempt_id, *state.attempt.lock().unwrap());
     assert!(sent.client_attempt_id.is_some());
     assert_eq!(sent.server_request_id, None);
-    assert_eq!(sent.failure, Some(ImageFailureKind::ClientTask));
+    assert_eq!(sent.failure, Some(ImageFailureKind::ClientCancelled));
     let unsent = records.iter().find(|r| r.sample_index == 1).unwrap();
     assert_eq!(unsent.client_attempt_id, None);
     assert_eq!(unsent.failure, Some(ImageFailureKind::ClientStopped));

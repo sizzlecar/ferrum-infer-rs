@@ -6,13 +6,16 @@ use crate::image_generation::p_h3::{
     expansion::{ConfiguredTextExpansion, MergedExpansionFixture},
     PH3ImagePipelineOptions,
 };
-use crate::image_generation::{service::ImagePreparationResources, ImagePipelineConfig};
+use crate::image_generation::{
+    service::ImagePreparationResources, ImagePipelineConfig, ImageResidencyPolicy,
+};
 use ferrum_kernels::backend::cpu::{
     vnext_ops::CpuVNextComposition, vnext_runtime::CpuDeviceRuntime,
 };
 use std::task::Poll;
 
 mod deferred;
+mod residency;
 
 type Pipeline = PH3ImagePipeline<CpuDeviceRuntime>;
 fn pipeline() -> (Pipeline, MergedExpansionFixture) {
@@ -21,16 +24,27 @@ fn pipeline() -> (Pipeline, MergedExpansionFixture) {
 fn pipeline_with_main_vision_reuse(
     reuse: crate::image_generation::p_h3::PH3ImageMainVisionReuse,
 ) -> (Pipeline, MergedExpansionFixture) {
-    let fixture = MergedExpansionFixture::new();
+    pipeline_with_policies(reuse, Default::default(), Default::default())
+}
+fn pipeline_with_policies(
+    reuse: crate::image_generation::p_h3::PH3ImageMainVisionReuse,
+    residency: ImageResidencyPolicy,
+    expansion_residency: PH3ImagePromptExpansionWeightResidency,
+) -> (Pipeline, MergedExpansionFixture) {
+    let mut fixture = MergedExpansionFixture::new();
     let complete = crate::image_generation::p_h3::tests::fixture::CompleteFixture::new().unwrap();
     let mut assets = complete.assets().unwrap();
     assets.main_vision_reuse = reuse;
     let mut engine = ferrum_types::EngineConfig::default();
     engine.backend.device = ferrum_types::Device::CPU;
     assets.expansion = Some(ConfiguredTextExpansion {
-        assets: fixture.expansion.clone(),
+        assets: fixture.expansion,
         options: MergedExpansionFixture::native_options(engine),
     });
+    let assets = assets
+        .with_prompt_expansion_weight_residency(expansion_residency)
+        .unwrap();
+    fixture.expansion = assets.expansion.as_ref().unwrap().assets.clone();
     let (runtime, registry, materializers, _, catalog) = CpuVNextComposition::create(
         DeviceId::new("fixture.h3.product.cohort.cpu").unwrap(),
         16 << 20,
@@ -62,7 +76,7 @@ fn pipeline_with_main_vision_reuse(
         decoder_batch_policy: Default::default(),
         edit_prefix_policy: Default::default(),
         plan_cache: Default::default(),
-        residency: Default::default(),
+        residency,
         dynamic_residency: Default::default(),
         static_initialization: StaticInitializationPolicy::new(64 << 10, 8).unwrap(),
         executor: Default::default(),

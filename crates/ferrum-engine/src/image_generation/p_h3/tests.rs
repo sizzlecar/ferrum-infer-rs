@@ -37,6 +37,49 @@ fn config() -> ImagePipelineConfig {
 }
 
 #[test]
+fn prompt_expansion_cohort_selection_guards_asset_reconfiguration() -> anyhow::Result<()> {
+    use expansion::MergedExpansionFixture;
+    use PH3ImagePromptExpansionCohortSelection as Selection;
+    use PH3ImagePromptExpansionWeightResidency as Residency;
+
+    let expansion = MergedExpansionFixture::new();
+    let complete = fixture::CompleteFixture::new()?;
+    let mut engine = ferrum_types::EngineConfig::default();
+    engine.backend.device = ferrum_types::Device::CUDA(0);
+    let options = MergedExpansionFixture::native_options(engine);
+    let assets = || expansion.attach_cuda(complete.assets()?, options.clone());
+    let staged = || {
+        assets()?
+            .with_prompt_expansion_weight_residency(Residency::Adaptive)?
+            .with_prompt_expansion_cohort_selection(Selection::BeforePrefill)
+    };
+
+    let visual = assets()?.with_prompt_expansion_cohort_selection(Selection::AfterVision)?;
+    let native = &visual.expansion.as_ref().unwrap().assets;
+    assert!(native.selects_after_vision());
+    assert!(!native.selects_before_prefill());
+    assert!(visual
+        .with_prompt_expansion_cohort_selection(Selection::BeforePrefill)
+        .is_err());
+    let prefill = staged()?;
+    let native = &prefill.expansion.as_ref().unwrap().assets;
+    assert!(native.selects_after_vision());
+    assert!(native.selects_before_prefill());
+    assert!(prefill
+        .with_prompt_expansion_weight_residency(Residency::Private)
+        .is_err());
+    assert!(staged()?
+        .with_prompt_expansion_mtp(PH3ImagePromptExpansionMtp::OneDraft)
+        .is_err());
+    assert!(staged()?
+        .with_prompt_expansion_vision_reuse(
+            PH3ImagePromptExpansionVisionReuse::ExactImageWithinCohort
+        )
+        .is_err());
+    Ok(())
+}
+
+#[test]
 fn decoder_tile_batch_keeps_one_image_and_queries_every_real_group_without_host_grants(
 ) -> anyhow::Result<()> {
     use ferrum_models::p_h3_image_vae::PH3ImageVaeTileBatch;

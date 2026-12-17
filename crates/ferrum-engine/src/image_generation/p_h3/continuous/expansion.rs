@@ -2,10 +2,12 @@
 //! downstream recipes are built only from a validated, retired expansion.
 use super::super::expansion::{
     phase::ExpansionPhaseProgress, product::ProductExpansionPhase, ExpansionHostRequirements,
-    NativeTextExpansion, PreparedTextExpansion,
+    ExpansionPlanRef, NativeTextExpansion, PreparedTextExpansion,
 };
 use super::*;
 use crate::image_generation::p_h3::vision::reuse::DeferredMainVisionReuse;
+use crate::image_generation::p_h3::PH3ImagePromptExpansionWeightResidency;
+use crate::image_generation::residency::{AuxiliaryPeak, ResidentProgram};
 use crate::image_generation::{
     service::{
         preparation_error, ImageBatchError, ImageBatchPreparation, ImageDenoisingRequest,
@@ -35,6 +37,7 @@ pub(super) enum PreparedInitialization<R: DeviceRuntime> {
     Expansion(PreparedExpansion<R>),
 }
 pub(super) struct PreparedExpansion<R: DeviceRuntime> {
+    staged: Option<Box<cohort::PreparedCohort<R>>>,
     correlation: Option<ferrum_types::ImageRequestCorrelation>,
     pipeline: Arc<()>,
     identity: IngressIdentity,
@@ -58,6 +61,16 @@ struct Initialization<R: DeviceRuntime> {
     receipts: Vec<ImageStageReceipt>,
     state: InitializationState<R>,
 }
+/// A peer preparing behind a blocked FIFO head has no batch, but also
+/// has no authority to submit work or change the installed weights.
+pub(super) enum InitializationBoundary<'a, 'r, R: DeviceRuntime> {
+    MetadataOnly,
+    Idle,
+    Paused(
+        &'a mut ContinuousBatch<R>,
+        &'a [&'r mut ContinuousRequest<R>],
+    ),
+}
 enum InitializationState<R: DeviceRuntime> {
     Vision(VisionInitialization<R>),
     Expansion(ProductExpansionPhase<R>),
@@ -74,6 +87,14 @@ enum InitializationState<R: DeviceRuntime> {
         prepared: PreparedContinuousRequest<R>,
     },
     Done,
+}
+impl<R: DeviceRuntime> InitializationState<R> {
+    fn can_advance_metadata(&self) -> bool {
+        matches!(
+            self,
+            Self::PrepareDownstream { .. } | Self::PreparingDownstream { .. }
+        )
+    }
 }
 
 struct ExpansionCleanupFailure {
@@ -174,6 +195,35 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             }
         }
     }
+    fn program_slot(&mut self, assets: &NativeTextExpansion) -> Option<&mut ResidentProgram<R>> {
+        (assets.weight_residency == PH3ImagePromptExpansionWeightResidency::Adaptive
+            && self.execution.residency_policy()
+                == crate::image_generation::ImageResidencyPolicy::Adaptive)
+            .then_some(&mut self.execution.resident_stages.auxiliary)
+    }
+
+    fn compatible_program(
+        &self,
+        assets: &NativeTextExpansion,
+        plan: ExpansionPlanRef<'_>,
+        requirements: &ExpansionHostRequirements,
+    ) -> InitResult<bool> {
+        let Some(weights) = self.execution.resident_stages.auxiliary.ready() else {
+            return Ok(false);
+        };
+        if let Some(compatible) = requirements.checked_attachment(weights) {
+            return Ok(compatible);
+        }
+        assets
+            .can_attach(
+                &self.expansion_composition(),
+                plan,
+                &self.execution.host,
+                weights,
+            )
+            .map_err(|error| preparation_error(error.into()))
+    }
+
     fn expansion_composition(&self) -> RuntimeComposition<R> {
         RuntimeComposition::from_shared(
             self.execution.runtime.clone(),
@@ -243,10 +293,11 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                     (prepared, Some(visual))
                 }
             };
-            let causal = configured.assets.host_requirements(
+            let causal = configured.assets.program_requirements(
                 &composition,
-                &prepared,
+                ExpansionPlanRef::Single(&prepared),
                 &self.execution.host,
+                self.execution.resident_stages.auxiliary.ready(),
             )?;
             let visual_requirements = visual
                 .as_ref()
@@ -263,7 +314,17 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 ImageRequestRef::Edit(request) => request.encoded_backing_bytes(),
                 ImageRequestRef::Generate(_) => 0,
             };
-            let mut peak = requirements.claims().to_vec();
+            // Check the lower bound during metadata preparation. The actual
+            // installation can change before the later reservation, which
+            // checks the selected cold or attached budget in full.
+            let mut peak = requirements
+                .claims(
+                    configured.assets.weight_residency
+                        == PH3ImagePromptExpansionWeightResidency::Adaptive
+                        && self.execution.residency_policy()
+                            == crate::image_generation::ImageResidencyPolicy::Adaptive,
+                )
+                .to_vec();
             peak.push((HostMemoryClass::InputPreprocess, ingress_backing_bytes));
             self.execution
                 .check_scope_capacity_with_retained_diagnostics(&peak)?;
@@ -277,6 +338,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             .ok_or_else(|| ImageBatchError::Rejected("H3 request identity exhausted".into()))?;
         Ok(ImageBatchPreparation::new(
             PreparedInitialization::<R>::Expansion(PreparedExpansion {
+                staged: None,
                 correlation: None,
                 pipeline: self.execution.service_preparation_identity.clone(),
                 identity: IngressIdentity::new(input),
@@ -314,10 +376,16 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 if prepared.phase.is_some() {
                     return Ok(true);
                 }
+                let compatible = self.compatible_program(
+                    &prepared.assets,
+                    ExpansionPlanRef::Single(&prepared.prepared),
+                    &prepared.requirements.causal,
+                )?;
                 let ready = self
                     .execution
-                    .admit_auxiliary_peak(
-                        prepared.requirements.startup_device_bytes,
+                    .admit_program_peak(
+                        prepared.requirements.peak,
+                        compatible,
                         &mut prepared.receipts,
                     )
                     .map_err(|failure| self.h3_step_error(failure))?;
@@ -336,7 +404,9 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         prepared: &mut PreparedExpansion<R>,
         output_credit: usize,
     ) -> InitResult<bool> {
-        let claims = prepared.requirements.claims();
+        let claims = prepared
+            .requirements
+            .claims(self.execution.resident_stages.auxiliary.ready().is_some());
         let mut peak = claims.to_vec();
         peak.push((HostMemoryClass::Output, output_credit));
         peak.push((
@@ -395,8 +465,9 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         }
         let ready = self
             .execution
-            .admit_auxiliary_peak(
-                expansion.requirements.startup_device_bytes,
+            .admit_program_peak(
+                expansion.requirements.peak,
+                self.execution.resident_stages.auxiliary.ready().is_some(),
                 &mut expansion.receipts,
             )
             .map_err(|failure| self.suspension_error(failure))?;
@@ -425,6 +496,20 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             })
     }
 
+    pub(super) fn starts_downstream_stage(&self, pending: &ImageRequestInitialization) -> bool {
+        pending.get::<Initialization<R>>().is_ok_and(|init| {
+            Arc::ptr_eq(&init.pipeline, &self.execution.service_preparation_identity)
+                && matches!(init.state, InitializationState::Downstream { .. })
+        })
+    }
+
+    fn asynchronous_preparation(&self) -> bool {
+        self.main_text_diagnostics.is_none()
+            && self.main_vision_diagnostics.is_none()
+            && self.final_latent_diagnostics.is_none()
+            && self.dit_input_diagnostics.is_none()
+    }
+
     pub(super) fn can_prepare_downstream_metadata(
         &self,
         waiter: &ImageRequestInitialization,
@@ -443,11 +528,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             &self.execution.service_preparation_identity,
         ) && Arc::ptr_eq(&first.pipeline, &next.pipeline)
             && matches!(first.state, InitializationState::Downstream { .. })
-            && matches!(
-                next.state,
-                InitializationState::PrepareDownstream { .. }
-                    | InitializationState::PreparingDownstream { .. }
-            )
+            && next.state.can_advance_metadata()
     }
 
     pub(super) fn suspension_error(
@@ -541,7 +622,13 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         cancelled: bool,
         wake: &Waker,
     ) -> InitResult<ImageInitializationProgress> {
-        self.advance_initialization_at_boundary(opaque, input, cancelled, wake, None)
+        self.advance_initialization_at_boundary(
+            opaque,
+            input,
+            cancelled,
+            wake,
+            InitializationBoundary::Idle,
+        )
     }
 
     pub(super) fn advance_initialization_at_boundary(
@@ -550,9 +637,18 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         input: ImageRequestRef<'_>,
         cancelled: bool,
         wake: &Waker,
-        membership: Option<(&mut ContinuousBatch<R>, &[&mut ContinuousRequest<R>])>,
+        boundary: InitializationBoundary<'_, '_, R>,
     ) -> InitResult<ImageInitializationProgress> {
         let initialization = opaque.get_mut::<Initialization<R>>()?;
+        if matches!(boundary, InitializationBoundary::MetadataOnly)
+            && !initialization.state.can_advance_metadata()
+        {
+            return Err(ImageBatchError::Fatal(Box::new(
+                ferrum_types::FerrumError::internal(
+                    "metadata advance requires an unadmitted downstream recipe",
+                ),
+            )));
+        }
         if !Arc::ptr_eq(
             &initialization.pipeline,
             &self.execution.service_preparation_identity,
@@ -656,11 +752,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 }
                 // Diagnostic callbacks stay on their original synchronous path.
                 // A cohort may prepare one request while existing lanes execute.
-                if self.main_text_diagnostics.is_none()
-                    && self.main_vision_diagnostics.is_none()
-                    && self.final_latent_diagnostics.is_none()
-                    && self.dit_input_diagnostics.is_none()
-                {
+                if self.asynchronous_preparation() {
                     let Some(permit) = downstream::PreparationPermit::try_acquire(
                         &self.downstream_preparation,
                         Some(wake),
@@ -689,6 +781,11 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                         .map_err(preparation_error)?;
                     initialization.state =
                         InitializationState::PreparingDownstream { task, main_vision };
+                    // Only the device owner may advance the next installation.
+                    // Never delay a live denoising wave to speculate on a join.
+                    if matches!(boundary, InitializationBoundary::Idle) {
+                        self.overlap_denoiser_installation(initialization)?;
+                    }
                     return Ok(ImageInitializationProgress::Pending {
                         made_progress: true,
                     });
@@ -748,11 +845,9 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                     }
                 };
                 if !admitted {
-                    return Ok(ImageInitializationProgress::Pending {
-                        made_progress: false,
-                    });
+                    return Ok(opaque.pending_host_capacity(self.host_account()));
                 }
-                if let Some((batch, members)) = membership {
+                if let InitializationBoundary::Paused(batch, members) = boundary {
                     batch.prepare_join(self, members, prepared.geometry());
                 }
                 let InitializationState::Downstream {
@@ -785,6 +880,78 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 "image initialization is terminal".into(),
             )),
         }
+    }
+
+    /// The pipeline can already have an exact, geometry-independent install
+    /// plan from a previous request. Once expansion is retired and the two
+    /// owners provably cannot coexist, overlap this mandatory swap with the
+    /// CPU build. No request-specific graph or KV is run speculatively.
+    fn overlap_denoiser_installation(&mut self, init: &mut Initialization<R>) -> InitResult<()> {
+        use crate::image_generation::{ImageStage, PreparedImageStage};
+        let execution = &self.execution;
+        let resident = &execution.resident_stages;
+        if resident.auxiliary.ready().is_none()
+            || resident.has_weights(ImageStage::Denoiser)
+            || execution.execution_host.is_some()
+        {
+            return Ok(());
+        }
+        // Until a native operation starts this is only an optimization.
+        // Request admission owns any rejection, including a hard Host limit.
+        let prepare = || -> Result<Option<_>> {
+            let Some(install) =
+                PreparedImageStage::cached_weight_installation(ImageStage::Denoiser, execution)?
+            else {
+                return Ok(None);
+            };
+            if !execution.requires_auxiliary_retirement(&install)? {
+                return Ok(None);
+            }
+            let (weights, backing) = self.source_backing_budget(&[&install])?;
+            let budget = ExecutionHostBudget {
+                weights,
+                staging: self.static_staging_budget(&[&install])?,
+                ..Default::default()
+            };
+            let work = execution.host.reserve_scope(&budget.claims())?;
+            Ok(Some((install, work, backing)))
+        };
+        let (install, work, backing) = match prepare() {
+            Ok(Some(grant)) => grant,
+            Ok(None) => return Ok(()),
+            Err(reason) => {
+                tracing::debug!(target: "ferrum.image.capacity", %reason,
+                    "deferring denoiser installation to request admission");
+                return Ok(());
+            }
+        };
+        self.execution
+            .resident_stages
+            .auxiliary
+            .retire()
+            .map_err(|failure| self.h3_step_error(failure))?;
+        self.execution.execution_host = Some(work.account());
+        let result = match self
+            .execution
+            .start_stage(install, init.job, &mut init.receipts)
+        {
+            Ok(active) => self.execution.finish_stage(active, &mut init.receipts),
+            Err(failure) => defer_unsubmitted_installation(failure),
+        };
+        self.execution.execution_host = None;
+        result.map_err(|source| {
+            self.h3_initialization_error(crate::image_generation::ImageGenerationError {
+                failure: ImageGenerationFailure::Pipeline {
+                    source: Box::new(source),
+                    stages: Vec::new(),
+                    weights: Vec::new(),
+                    host_scopes: vec![work],
+                    host_backing: backing,
+                },
+                completed_stages: std::mem::take(&mut init.receipts),
+                completed_steps: Vec::new(),
+            })
+        })
     }
 
     fn prepare_downstream_on_owner(
@@ -834,6 +1001,21 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             prepared,
         };
         Ok(())
+    }
+}
+
+/// Only stage start can fall back. Failed retirement and indeterminate uploads
+/// retain their original owners and go through fatal initialization cleanup.
+fn defer_unsubmitted_installation<R: DeviceRuntime>(
+    failure: ImageGenerationFailure<R>,
+) -> std::result::Result<(), ImageGenerationFailure<R>> {
+    match failure {
+        ImageGenerationFailure::Preflight(reason) => {
+            tracing::debug!(target: "ferrum.image.capacity", %reason,
+                "deferring unsubmitted installation to request admission");
+            Ok(())
+        }
+        other => clean_capacity_failure(other),
     }
 }
 

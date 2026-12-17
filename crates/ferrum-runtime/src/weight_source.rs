@@ -624,9 +624,9 @@ pub trait WeightComponentSource: Send + Sync {
 
     /// Produce precisely the requested range using the installation's original
     /// accounted Host owner. Core waits the previous range's terminal fence
-    /// before calling again. Implementations must still require unique mutable
-    /// ownership before reusing backing; terminal completion alone is not an
-    /// alias proof.
+    /// before reusing its slot. Only explicitly double-buffered sources may
+    /// receive a request for the other slot during that wait. Implementations
+    /// must still prove unique mutable ownership before writing each slot.
     fn component_range(
         &self,
         _request: &WeightComponentRangeRequest,

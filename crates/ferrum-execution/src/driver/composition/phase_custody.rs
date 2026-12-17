@@ -20,6 +20,14 @@ impl<P: Send + 'static> PhaseCustody<P> {
         &self.native_started
     }
 
+    /// Static publication has closed its original, never-executed plan.
+    /// No request or device operation can still borrow the caller's grant.
+    pub(super) fn after_plan_close(mut self, _: ferrum_runtime::PlanRuntimeCloseReceipt) -> P {
+        self.resource
+            .take()
+            .expect("closed plan returns the original phase")
+    }
+
     pub(super) fn handoff(mut self, observer: &ExecutorShutdownObserver) {
         observer.retain_until_retired(self.resource.take().expect("phase custody hands off once"));
     }

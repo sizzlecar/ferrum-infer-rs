@@ -68,7 +68,7 @@ pub(crate) fn retire_exits<R: ServiceRequest, O: Send + 'static>(
                         .retire_request(&mut r.state)
                         .map_err(BatchError::Fatal)?;
                 }
-                for r in running.drain(..) {
+                for mut r in running.drain(..) {
                     if r.job.cancelled.load(Ordering::Acquire) {
                         worker
                             .denoising_generator()
@@ -80,6 +80,7 @@ pub(crate) fn retire_exits<R: ServiceRequest, O: Send + 'static>(
                             .denoising_generator()
                             .unwrap()
                             .record_request_exit(&r.state, DenoisingExitReason::Completed);
+                        r.job.transition("denoising_completed", None);
                         finishing.push_back(r);
                     } else {
                         worker
@@ -106,7 +107,7 @@ pub(crate) fn retire_exits<R: ServiceRequest, O: Send + 'static>(
             .unwrap()
             .retire_request(&mut running[index].state)
             .map_err(BatchError::Fatal)?;
-        let r = running.remove(index);
+        let mut r = running.remove(index);
         if r.job.cancelled.load(Ordering::Acquire) {
             worker
                 .denoising_generator()
@@ -119,6 +120,7 @@ pub(crate) fn retire_exits<R: ServiceRequest, O: Send + 'static>(
                 .denoising_generator()
                 .unwrap()
                 .record_request_exit(&r.state, DenoisingExitReason::Completed);
+            r.job.transition("denoising_completed", None);
             finishing.push_back(r);
         }
     }
@@ -134,6 +136,7 @@ pub(crate) fn drain_finished<R: ServiceRequest, O: Send + 'static>(
     batch: &mut Option<DenoisingBatch>,
     running: &mut [Running<R, O>],
     finishing: &mut VecDeque<Running<R, O>>,
+    pending: &mut VecDeque<Pending<R, O>>,
     initializing: bool,
 ) -> Result<bool, BatchError> {
     if finishing.is_empty() {
@@ -165,12 +168,24 @@ pub(crate) fn drain_finished<R: ServiceRequest, O: Send + 'static>(
             tracing::Level::DEBUG
         )
         .then(std::time::Instant::now);
-        let output = worker.denoising_generator().unwrap().try_finish_request(
-            &mut request.state,
-            batch
-                .as_mut()
-                .expect("completed lane retains its fenced work owner"),
-        );
+        request.state.host_wait = None;
+        let output = restore_output(
+            worker,
+            &mut request.job,
+            shared,
+            &mut request.output_subscription,
+        )
+        .and_then(|admitted| {
+            if !admitted {
+                return Ok(None);
+            }
+            worker.denoising_generator().unwrap().try_finish_request(
+                &mut request.state,
+                batch
+                    .as_mut()
+                    .expect("completed lane retains its fenced work owner"),
+            )
+        });
         let finish_us = finish_started.map(|started| started.elapsed().as_micros());
         match output {
             Ok(Some(output)) => {
@@ -197,7 +212,33 @@ pub(crate) fn drain_finished<R: ServiceRequest, O: Send + 'static>(
                     );
                 }
             }
-            Ok(None) => return Ok(false),
+            Ok(None) => {
+                if running.is_empty()
+                    && request
+                        .state
+                        .host_wait
+                        .as_ref()
+                        .zip(shared.host.as_ref())
+                        .is_some_and(|(blocked, host)| blocked.same_parent(host))
+                {
+                    // Successors have reached their retirement fence. They
+                    // cannot decode ahead of this FIFO waiter or refund their
+                    // response credit by making further solver progress.
+                    let mut refunded = false;
+                    for successor in finishing.iter_mut().skip(1) {
+                        refunded |= release_host_output(&mut successor.job, shared);
+                    }
+                    for successor in pending.iter_mut() {
+                        if successor.state.is_some() {
+                            refunded |= successor.release_idle_output(shared);
+                        }
+                    }
+                    if refunded {
+                        continue;
+                    }
+                }
+                return Ok(false);
+            }
             Err(BatchError::AwaitDenoisingProgress {
                 stage: _,
                 diagnostic,

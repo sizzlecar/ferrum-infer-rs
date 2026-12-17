@@ -9,6 +9,10 @@ use ferrum_runtime::{ExecutablePlanView, HostBackingPreparation};
 
 pub(crate) struct ExpansionHostRequirements {
     pub(crate) budget: ExecutionHostBudget,
+    pub(crate) static_bytes: u64,
+    // A proof about one physical installation, never a lease that would
+    // prevent the active pipeline from reclaiming it while we are queued.
+    attachment: Option<(ferrum_runtime::SharedComponentWeightsEvidence, bool)>,
     // Preserve materializer assumptions through actual initialization.
     _materializer: ExpansionBacking,
     pub(crate) startup_device_bytes: u64,
@@ -18,6 +22,24 @@ enum ExpansionBacking {
     Mtp(super::mtp_cohort::initialization::MtpHostRequirements),
 }
 impl ExpansionHostRequirements {
+    pub(crate) fn checked_attachment<R: DeviceRuntime>(
+        &self,
+        weights: &ferrum_execution::driver::SharedProgramWeights<R>,
+    ) -> Option<bool> {
+        self.attachment.as_ref().and_then(|(snapshot, compatible)| {
+            (snapshot == weights.evidence()).then_some(*compatible)
+        })
+    }
+
+    pub(crate) fn attached_budget(&self) -> ExecutionHostBudget {
+        // The visual producers still need their own conversion space. Only
+        // the already installed causal program skips static Host staging.
+        ExecutionHostBudget {
+            weights: 0,
+            staging: 0,
+            ..self.budget
+        }
+    }
     /// Original backing assumptions retained across sequential stages. The
     /// remaining WeightBacking budget is that stage's conversion peak.
     pub(crate) fn materializer_additional_bytes(&self) -> usize {
@@ -34,36 +56,59 @@ impl ExpansionHostRequirements {
 }
 
 impl NativeTextExpansion {
+    pub(crate) fn can_attach<R: DeviceRuntime>(
+        &self,
+        composition: &RuntimeComposition<R>,
+        plan: ExpansionPlanRef<'_>,
+        host: &HostMemoryAccount,
+        weights: &ferrum_execution::driver::SharedProgramWeights<R>,
+    ) -> Result<bool> {
+        let (first, engine) = match plan {
+            ExpansionPlanRef::Single(request) => (request, &request.engine),
+            ExpansionPlanRef::Cohort(cohort) => (&cohort.requests[0], &cohort.engine),
+        };
+        let source = self.selected_model(first)?.weight_source(host);
+        let compiled = self.compile_with_engine(composition, &source, first, engine)?;
+        match compiled.validate_shared_weights(weights) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                tracing::debug!(target: "ferrum.image.capacity", %error, "auxiliary program incompatible");
+                Ok(false)
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn host_requirements<R: DeviceRuntime>(
         &self,
         composition: &RuntimeComposition<R>,
         prepared: &PreparedTextExpansion,
         host: &HostMemoryAccount,
     ) -> Result<ExpansionHostRequirements> {
-        self.execution_host_requirements(
-            composition,
-            std::slice::from_ref(prepared),
-            &prepared.engine,
-            host,
-        )
+        self.program_requirements(composition, ExpansionPlanRef::Single(prepared), host, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn cohort_host_requirements<R: DeviceRuntime>(
         &self,
         composition: &RuntimeComposition<R>,
         prepared: &super::cohort::PreparedExpansionCohort,
         host: &HostMemoryAccount,
     ) -> Result<ExpansionHostRequirements> {
-        self.execution_host_requirements(composition, &prepared.requests, &prepared.engine, host)
+        self.program_requirements(composition, ExpansionPlanRef::Cohort(prepared), host, None)
     }
 
-    fn execution_host_requirements<R: DeviceRuntime>(
+    pub(crate) fn program_requirements<R: DeviceRuntime>(
         &self,
         composition: &RuntimeComposition<R>,
-        requests: &[PreparedTextExpansion],
-        engine: &EngineConfig,
+        prepared: ExpansionPlanRef<'_>,
         host: &HostMemoryAccount,
+        resident: Option<&ferrum_execution::driver::SharedProgramWeights<R>>,
     ) -> Result<ExpansionHostRequirements> {
+        let (requests, engine) = match prepared {
+            ExpansionPlanRef::Single(request) => (std::slice::from_ref(request), &request.engine),
+            ExpansionPlanRef::Cohort(cohort) => (cohort.requests.as_slice(), &cohort.engine),
+        };
         if self.mtp == PH3ImagePromptExpansionMtp::OneDraft {
             let assets = super::mtp_assets::MtpExpansionAssets::from_native(self)?;
             let mut engine = engine.clone();
@@ -83,6 +128,8 @@ impl NativeTextExpansion {
             )?;
             return Ok(ExpansionHostRequirements {
                 budget: requirements.budget(),
+                static_bytes: 0,
+                attachment: None,
                 startup_device_bytes: requirements.startup_device_bytes(),
                 _materializer: ExpansionBacking::Mtp(requirements),
             });
@@ -96,6 +143,12 @@ impl NativeTextExpansion {
         let source = self.selected_model(prepared)?.weight_source(host);
         let compiled = self.compile_with_engine(composition, &source, prepared, engine)?;
         let plan = compiled.compilation().executable().execution_plan();
+        let attachment = resident.map(|weights| {
+            (
+                weights.evidence().clone(),
+                compiled.validate_shared_weights(weights).is_ok(),
+            )
+        });
         self.validate_static_source_policy(&source, plan)?;
         let materializer = compiled.prepare_static_host_backing()?;
         let conversion = source
@@ -201,6 +254,8 @@ impl NativeTextExpansion {
         };
         Ok(ExpansionHostRequirements {
             budget,
+            attachment,
+            static_bytes: plan.payload().memory().static_bytes(),
             _materializer: ExpansionBacking::Ordinary(materializer),
             startup_device_bytes,
         })

@@ -20,6 +20,7 @@ use super::{
 use ferrum_runtime::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 mod cache;
 /// Attention arithmetic for the complete DiT, including text refinement.
 /// Vendor SDPA retains BF16 external tensors but owns its internal rounding.
@@ -90,11 +91,18 @@ impl PH3ImageDiTLimits {
         }
     }
 }
+#[derive(Debug)]
+struct CachedComposition {
+    config: PH3ImageDiTConfig,
+    value: Arc<program::Composed>,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct PH3ImageDiTFamily {
     id: ModelFamilyId,
     metadata: ExternalModelMetadataId,
     limits: PH3ImageDiTLimits,
+    composition: Arc<Mutex<Option<CachedComposition>>>,
 }
 impl PH3ImageDiTFamily {
     pub const FAMILY_ID: &'static str = "family.p_h3_image.dit_forward";
@@ -119,7 +127,28 @@ impl PH3ImageDiTFamily {
             id: ModelFamilyId::new(Self::FAMILY_ID)?,
             metadata: ExternalModelMetadataId::new("metadata.p_h3_image.dit_forward.comfy_mixed")?,
             limits,
+            composition: Arc::default(),
         })
+    }
+
+    // Options, metadata checks and typed registration ask for projections of
+    // the same validated composition. Retain one entry on this provider only.
+    // Its limits are fixed at construction. Geometry, phase, storage and
+    // attention arithmetic all participate in the full typed comparison.
+    fn compose(&self, config: &PH3ImageDiTConfig) -> Result<Arc<program::Composed>, VNextError> {
+        let mut slot = self
+            .composition
+            .lock()
+            .map_err(|_| invalid("composition lock poisoned"))?;
+        if let Some(cached) = slot.as_ref().filter(|cached| &cached.config == config) {
+            return Ok(Arc::clone(&cached.value));
+        }
+        let value = Arc::new(program::compose(config, self.limits)?);
+        *slot = Some(CachedComposition {
+            config: config.clone(),
+            value: Arc::clone(&value),
+        });
+        Ok(value)
     }
     pub fn cuda_profile_id(config: &PH3ImageDiTConfig) -> &'static str {
         if config.attention_policy == PH3ImageDenoiserAttentionPolicy::CudnnSdpaExperimentalV1 {
@@ -145,7 +174,7 @@ impl PH3ImageDiTFamily {
         &self,
         c: &PH3ImageDiTConfig,
     ) -> Result<ProgramPlanCompileOptions, VNextError> {
-        Ok(program::compose(c, self.limits)?.options)
+        Ok(self.compose(c)?.options.clone())
     }
 }
 impl ModelFamilyProvider for PH3ImageDiTFamily {
@@ -169,7 +198,7 @@ impl ModelFamilyProvider for PH3ImageDiTFamily {
         if serde_json::to_value(c).map_err(|e| invalid(e.to_string()))? != *r {
             return Err(invalid("configuration must be canonical"));
         }
-        program::compose(c, self.limits)?;
+        self.compose(c)?;
         Ok(())
     }
     fn validated_external_metadata_id(
@@ -181,15 +210,13 @@ impl ModelFamilyProvider for PH3ImageDiTFamily {
         Ok(self.metadata.clone())
     }
     fn weights(&self, c: &Self::Config) -> Result<ModelWeights, VNextError> {
-        Ok(ModelWeights::Stored(
-            program::compose(c, self.limits)?.schema,
-        ))
+        Ok(ModelWeights::Stored(self.compose(c)?.schema.clone()))
     }
     fn numerical_profiles(&self, c: &Self::Config) -> Result<FamilyNumericalProfiles, VNextError> {
         FamilyNumericalProfiles::new(
             &self.id,
             ContractVersion::new(1, 0),
-            vec![program::compose(c, self.limits)?.profile],
+            vec![self.compose(c)?.profile.clone()],
             vec![NumericalProfileId::new(Self::cuda_profile_id(c)).map_err(invalid)?],
         )
     }
@@ -198,11 +225,11 @@ impl ModelFamilyProvider for PH3ImageDiTFamily {
         c: &Self::Config,
         p: &NumericalExecutionProfile,
     ) -> Result<ModelProgram, VNextError> {
-        let b = program::compose(c, self.limits)?;
+        let b = self.compose(c)?;
         if &b.profile != p {
             return Err(invalid("numerical profile differs"));
         }
-        Ok(b.program)
+        Ok(b.program.clone())
     }
     fn semantic_metadata(&self, _: &Self::Config) -> Result<ModelSemanticMetadata, VNextError> {
         Ok(ModelSemanticMetadata::TensorComponent)

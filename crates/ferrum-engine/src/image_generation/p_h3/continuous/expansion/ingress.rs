@@ -3,6 +3,7 @@ use super::*;
 /// The generation metadata hash is separate from the physical ingress owner. Equal
 /// PNG bytes in a different allocation cannot inherit an admitted phase's
 /// backing assumptions or replace the image between visual and causal work.
+#[derive(Clone)]
 pub(super) struct IngressIdentity {
     fingerprint: [u8; 32],
     images: Vec<ManagedHostBytes>,

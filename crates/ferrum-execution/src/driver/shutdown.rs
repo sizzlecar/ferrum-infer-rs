@@ -54,6 +54,27 @@ pub(super) fn begin<R: DeviceRuntime>(
     begin_owned(owner, None)
 }
 
+/// A freshly published static plan never admits work. Keep the ordinary
+/// retirement owner even if a driver unexpectedly defers that first close.
+pub(super) fn close_publication<R: DeviceRuntime>(
+    resources: Arc<PlanRuntimeResources<R>>,
+) -> crate::ExecutorBuildResult<ferrum_runtime::PlanRuntimeCloseReceipt> {
+    let (owner, cause) = match PlanRuntimeResources::close(resources) {
+        Ok(PlanRuntimeCloseOutcome::Closed(receipt)) => return Ok(receipt),
+        Ok(PlanRuntimeCloseOutcome::Referenced { resources, .. }) => (
+            Owner::Resources(Some(resources)),
+            FerrumError::internal("unexecuted publication still has live references"),
+        ),
+        Err(failure) => {
+            let cause =
+                FerrumError::backend(format!("publication plan close: {:?}", failure.failure()));
+            (Owner::CloseFailure(Some(failure)), cause)
+        }
+    };
+    let cleanup = begin_owned(owner, Some(cause.clone()));
+    Err(crate::ExecutorBuildError::with_cleanup(cause, cleanup))
+}
+
 pub(super) fn initialization_error<R: DeviceRuntime>(
     mut failure: ferrum_runtime::StaticInitializationFailure<VNextDriver<R>>,
     cause: FerrumError,

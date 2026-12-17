@@ -2,8 +2,10 @@
 //! remain separate; loading never downloads a model or executes source code.
 use anyhow::{ensure, Context, Result};
 use ferrum_engine::image_generation::p_h3::{
+    PH3ImagePromptExpansionCohortSelection, PH3ImagePromptExpansionMtp,
     PH3ImagePromptExpansionOptions, PH3ImagePromptExpansionScheduling,
     PH3ImagePromptExpansionSourceBacking, PH3ImagePromptExpansionVisionReuse,
+    PH3ImagePromptExpansionWeightResidency,
 };
 use ferrum_models::{
     p_h3_image::PH3ImagePromptExpansionLimits,
@@ -71,8 +73,13 @@ pub struct PH3ImagePromptExpansionEnabledConfig {
     pub vision_reuse: PH3ImagePromptExpansionVisionReuse,
     #[serde(default)]
     pub scheduling: PH3ImagePromptExpansionScheduling,
+    /// When automatic serving takes its final snapshot of ready expansion requests.
     #[serde(default)]
-    pub mtp: ferrum_engine::image_generation::p_h3::PH3ImagePromptExpansionMtp,
+    pub cohort_selection: PH3ImagePromptExpansionCohortSelection,
+    #[serde(default)]
+    pub weight_residency: PH3ImagePromptExpansionWeightResidency,
+    #[serde(default)]
+    pub mtp: PH3ImagePromptExpansionMtp,
     #[serde(default = "default_context")]
     pub max_context_tokens: usize,
     #[serde(default = "default_output")]
@@ -89,7 +96,7 @@ pub struct PH3ImagePromptExpansionEnabledConfig {
     #[serde(default)]
     pub source_backing: PH3ImagePromptExpansionSourceBacking,
     /// Maximum workers converting one bounded source range. Values above one
-    /// require bounded_streaming; all workers share its existing Host slot.
+    /// require bounded_streaming or double_buffered_streaming.
     #[serde(default = "default_source_conversion_workers")]
     pub source_conversion_workers: std::num::NonZeroUsize,
     /// Target allocation size for causal weight arenas; larger tensors remain
@@ -119,6 +126,8 @@ impl Default for PH3ImagePromptExpansionEnabledConfig {
             vision_limits: Default::default(),
             vision_reuse: Default::default(),
             scheduling: Default::default(),
+            cohort_selection: Default::default(),
+            weight_residency: Default::default(),
             mtp: Default::default(),
             max_context_tokens: default_context(),
             max_new_tokens: default_output(),
@@ -202,6 +211,10 @@ impl PH3ImageCausalModuleConfig {
         };
         if let Some(replay) = self.decode_replay {
             options.engine.backend.enable_reusable_execution = true;
+            // Reuse the binding recipe while each CUDA decode segment keeps
+            // its identity. Cold segments and prefill retain full preparation.
+            options.engine.runtime.invocation_preparation_strategy =
+                ferrum_types::InvocationPreparationStrategy::DecodeSegment;
             options.engine.backend.reusable_execution_capture.scope =
                 ferrum_types::ReusableExecutionCaptureScope::DecodeOnly;
             options
@@ -266,13 +279,25 @@ impl PH3ImagePromptExpansionConfig {
     pub(super) fn validate(&self) -> Result<()> {
         self.validate_paths()?;
         if let Self::Enabled(config) = self {
+            if config.cohort_selection != PH3ImagePromptExpansionCohortSelection::AtAdmission {
+                ensure!(
+                    config.mtp == PH3ImagePromptExpansionMtp::Off
+                        && config.vision_reuse == PH3ImagePromptExpansionVisionReuse::Off,
+                    "deferred prompt_expansion.cohort_selection requires prompt_expansion.mtp=off and prompt_expansion.vision_reuse=off"
+                );
+            }
+            if config.cohort_selection == PH3ImagePromptExpansionCohortSelection::BeforePrefill {
+                ensure!(
+                    config.weight_residency == PH3ImagePromptExpansionWeightResidency::Adaptive,
+                    "prompt_expansion.cohort_selection=before_prefill requires prompt_expansion.weight_residency=adaptive"
+                );
+            }
             config.weight_cache.validate()?;
             ferrum_quantization::Bf16F16ConversionPolicy::new(config.source_conversion_workers)?;
             ensure!(
                 config.source_conversion_workers.get() == 1
-                    || config.source_backing
-                        == PH3ImagePromptExpansionSourceBacking::BoundedStreaming,
-                "parallel source conversion requires bounded_streaming backing"
+                    || config.source_backing.supports_parallel_conversion(),
+                "parallel source conversion requires bounded_streaming or double_buffered_streaming"
             );
             ensure!(
                 config.source_backing == PH3ImagePromptExpansionSourceBacking::Fresh
@@ -350,7 +375,9 @@ impl PH3ImagePromptExpansionConfig {
                 )?
                 .with_prompt_expansion_vision_reuse(config.vision_reuse)?
                 .with_prompt_expansion_scheduling(config.scheduling)?
-                .with_prompt_expansion_mtp(config.mtp),
+                .with_prompt_expansion_weight_residency(config.weight_residency)?
+                .with_prompt_expansion_mtp(config.mtp)?
+                .with_prompt_expansion_cohort_selection(config.cohort_selection),
             Self::Disabled => Ok(assets),
         }
     }
