@@ -641,16 +641,20 @@ fn read_limits_and_spatial_policy_are_checked_typed_configuration() {
     );
 }
 
+fn automatic_serving() -> Value {
+    json!({
+        "batching":"auto","maximum_pending":4,"maximum_prompt_bytes":4096,
+        "max_num_seqs":2,"request_batch_max_wait_ms":0,"default_width":512,
+        "default_height":512,"default_seed":7,"rgba_scratch_bytes":16384,"output":{}
+    })
+}
+
 #[test]
 fn serving_uses_the_same_explicit_host_and_pipeline_limits() {
     let root = tempfile::tempdir().unwrap();
     let mut wire = document();
     wire["backend"]["pipeline"]["maximum_batch_size"] = json!(2);
-    wire["serving"] = json!({
-        "batching":"auto","maximum_pending":4,"maximum_prompt_bytes":4096,
-        "max_num_seqs":2,"request_batch_max_wait_ms":0,"default_width":512,
-        "default_height":512,"default_seed":7,"rgba_scratch_bytes":16384,"output":{}
-    });
+    wire["serving"] = automatic_serving();
     let loaded = load(root.path(), &wire).unwrap();
     let serving = loaded.serving.unwrap();
     assert_eq!(serving.max_num_seqs, 2);
@@ -750,6 +754,26 @@ fn prompt_expansion_vision_reuse_is_explicit_and_shared_configuration_preserves_
 }
 
 #[test]
+fn prompt_expansion_weight_residency_has_a_private_fallback() {
+    use ferrum_engine::image_generation::p_h3::PH3ImagePromptExpansionWeightResidency as Policy;
+    let root = tempfile::tempdir().unwrap();
+    let mut wire = enabled_document();
+    let policy = |wire: &Value| {
+        let PH3ImagePromptExpansionConfig::Enabled(config) =
+            load(root.path(), wire).unwrap().prompt_expansion
+        else {
+            panic!("enabled fixture")
+        };
+        config.weight_residency
+    };
+    assert_eq!(policy(&wire), Policy::Private);
+    wire["prompt_expansion"]["weight_residency"] = json!("adaptive");
+    assert_eq!(policy(&wire), Policy::Adaptive);
+    wire["prompt_expansion"]["weight_residency"] = json!("always");
+    assert!(load(root.path(), &wire).is_err());
+}
+
+#[test]
 fn prompt_expansion_scheduling_is_opt_in_and_rejects_invalid_modes() {
     use ferrum_engine::image_generation::p_h3::PH3ImagePromptExpansionScheduling as Policy;
     let root = tempfile::tempdir().unwrap();
@@ -770,6 +794,89 @@ fn prompt_expansion_scheduling_is_opt_in_and_rejects_invalid_modes() {
     let mut disabled = document();
     disabled["prompt_expansion"]["scheduling"] = json!("drain_before_swap");
     assert!(load(root.path(), &disabled).is_err());
+}
+
+#[test]
+fn prompt_expansion_cohort_selection_preserves_admission_and_main_vision_defaults() {
+    use ferrum_engine::image_generation::p_h3::PH3ImagePromptExpansionCohortSelection as Selection;
+    let root = tempfile::tempdir().unwrap();
+    let selection = |wire: &Value| {
+        let PH3ImagePromptExpansionConfig::Enabled(config) =
+            load(root.path(), wire).unwrap().prompt_expansion
+        else {
+            panic!("enabled fixture")
+        };
+        config.cohort_selection
+    };
+    let mut wire = enabled_document();
+    assert_eq!(selection(&wire), Selection::AtAdmission);
+    wire["backend"]["pipeline"]["maximum_batch_size"] = json!(2);
+    wire["serving"] = automatic_serving();
+    assert_eq!(selection(&wire), Selection::AtAdmission);
+    wire["prompt_expansion"]["cohort_selection"] = json!("after_vision");
+    wire["prompt_expansion"]["scheduling"] = json!("drain_before_swap");
+    wire["prompt_expansion"]["weight_residency"] = json!("adaptive");
+    wire["main_vision_reuse"] = json!("exact_image_within_cohort");
+    assert_eq!(selection(&wire), Selection::AfterVision);
+    assert_eq!(
+        load(root.path(), &wire).unwrap().main_vision_reuse,
+        PH3ImageMainVisionReuse::ExactImageWithinCohort
+    );
+    for (field, value) in [
+        ("mtp", "one_draft"),
+        ("vision_reuse", "exact_image_within_cohort"),
+    ] {
+        let mut incompatible = wire.clone();
+        incompatible["prompt_expansion"][field] = json!(value);
+        assert!(load(root.path(), &incompatible).is_err());
+        incompatible["prompt_expansion"]["cohort_selection"] = json!("at_admission");
+        assert_eq!(selection(&incompatible), Selection::AtAdmission);
+    }
+    wire["prompt_expansion"]["cohort_selection"] = json!("unknown");
+    assert!(load(root.path(), &wire).is_err());
+    let mut disabled = document();
+    disabled["prompt_expansion"]["cohort_selection"] = json!("after_vision");
+    assert!(load(root.path(), &disabled).is_err());
+}
+
+#[test]
+fn prompt_expansion_cohort_selection_before_prefill_requires_adaptive_residency() {
+    use ferrum_engine::image_generation::p_h3::PH3ImagePromptExpansionCohortSelection as Selection;
+    let root = tempfile::tempdir().unwrap();
+    let mut wire = enabled_document();
+    wire["prompt_expansion"]["cohort_selection"] = json!("before_prefill");
+    wire["backend"]["pipeline"]["residency"] = json!("adaptive");
+    let err = load(root.path(), &wire).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("prompt_expansion.weight_residency"));
+    wire["prompt_expansion"]["weight_residency"] = json!("adaptive");
+    for residency in ["cold", "all_stages"] {
+        let mut incompatible = wire.clone();
+        incompatible["backend"]["pipeline"]["residency"] = json!(residency);
+        let err = load(root.path(), &incompatible).unwrap_err();
+        assert!(err.to_string().contains("backend.pipeline.residency"));
+    }
+    for (field, value) in [
+        ("mtp", "one_draft"),
+        ("vision_reuse", "exact_image_within_cohort"),
+    ] {
+        let mut incompatible = wire.clone();
+        incompatible["prompt_expansion"][field] = json!(value);
+        assert!(load(root.path(), &incompatible).is_err());
+    }
+    for serving in [None, Some(automatic_serving())] {
+        if let Some(serving) = serving {
+            wire["backend"]["pipeline"]["maximum_batch_size"] = json!(2);
+            wire["serving"] = serving;
+        }
+        let PH3ImagePromptExpansionConfig::Enabled(config) =
+            load(root.path(), &wire).unwrap().prompt_expansion
+        else {
+            panic!("enabled fixture")
+        };
+        assert_eq!(config.cohort_selection, Selection::BeforePrefill);
+    }
 }
 
 #[test]

@@ -5,9 +5,11 @@ use anyhow::{ensure, Context, Result};
 use ferrum_engine::image_generation::{
     p_h3::{
         PH3ImageArchivePaths, PH3ImageAssetLimits, PH3ImageAssets, PH3ImageInitialNoisePolicy,
-        PH3ImageMainVisionReuse, PH3ImagePromptExpansionDiagnosticPolicy,
+        PH3ImageMainVisionReuse, PH3ImagePromptExpansionCohortSelection,
+        PH3ImagePromptExpansionDiagnosticPolicy,
     },
-    ImageDecoderBatchPolicy, ImageEditPrefixPolicy, ImageStreamLimit, ImageStreamRequirements,
+    ImageDecoderBatchPolicy, ImageEditPrefixPolicy, ImageResidencyPolicy, ImageStreamLimit,
+    ImageStreamRequirements,
 };
 use ferrum_models::{
     p_h3_image_vae::{PH3ImageVaeSpatialPolicy, PH3ImageVaeTileBatch},
@@ -139,6 +141,10 @@ pub struct PH3ImageCudaBackendConfig {
     #[serde(default)]
     pub pinned_weight_upload:
         Option<ferrum_engine::image_generation::p_h3::PH3ImagePinnedWeightUpload>,
+    /// Stage eligible mapped weights in two pinned slots under the existing
+    /// transfer budget. Other uploads keep their ordinary source path.
+    #[serde(default)]
+    pub double_buffered_mapped_upload: bool,
     pub maximum_in_flight_per_stream: usize,
     pub maximum_commands_per_submission: usize,
     pub opaque_memory_profile: String,
@@ -239,6 +245,11 @@ impl PH3ImageProductConfig {
         if let (PH3ImagePromptExpansionConfig::Enabled(expansion), Some(causal)) =
             (&self.prompt_expansion, &backend.prompt_expansion_causal)
         {
+            ensure!(
+                expansion.cohort_selection != PH3ImagePromptExpansionCohortSelection::BeforePrefill
+                    || backend.pipeline.residency == ImageResidencyPolicy::Adaptive,
+                "prompt_expansion.cohort_selection=before_prefill requires backend.pipeline.residency=adaptive"
+            );
             ensure!(
                 causal.precision != ferrum_models::vnext::qwen35::Qwen35DensePrecision::Bf16
                     || expansion.mtp
@@ -388,6 +399,22 @@ impl PH3ImageCudaBackendConfig {
     }
     fn validate_and_opaque_bytes(&self) -> Result<u64> {
         let limits = self.pipeline.resolved_limits()?;
+        if self.double_buffered_mapped_upload {
+            let policy = self
+                .pinned_weight_upload
+                .context("double_buffered_mapped_upload requires pinned_weight_upload")?;
+            let staging = limits
+                .static_initialization
+                .with_double_buffered_mapped_upload();
+            // Reject impossible budgets before loading any sources. CUDA
+            // validates the exact slot size against the native page alignment.
+            ensure!(
+                staging.mapped_upload_slot_backing_bytes(1).is_some()
+                    && policy.maximum_registered_bytes.get()
+                        >= policy.minimum_allocation_bytes.saturating_mul(2),
+                "mapped upload must admit both slots under the staging and registration limits"
+            );
+        }
         if let Some(policy) = self.pinned_weight_upload {
             policy.validate()?;
         }
@@ -555,6 +582,12 @@ impl PH3ImageCudaBackendConfig {
         )?;
         options.vae_spatial_policy = spatial_policy;
         options.vae_decoder_tile_batch = decoder_tile_batch;
+        let mut pipeline = self.pipeline.resolved_limits()?;
+        if self.double_buffered_mapped_upload {
+            pipeline.static_initialization = pipeline
+                .static_initialization
+                .with_double_buffered_mapped_upload();
+        }
         let config = PH3ImageCudaConfig {
             ordinal: self.ordinal,
             memory: ImageCudaMemoryPolicy::ExplicitTotal(
@@ -596,7 +629,7 @@ impl PH3ImageCudaBackendConfig {
             f32_attention_policy: self.f32_attention_policy,
             convrot_output_policy: self.convrot_output_policy,
             host: self.host.limits()?,
-            pipeline: self.pipeline.resolved_limits()?,
+            pipeline,
             options,
         };
         config.validate()?;

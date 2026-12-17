@@ -13,7 +13,7 @@ use ferrum_quantization::{comfy_convrot::ComfyCanonicalWeightSource, TensorArchi
 use half::bf16;
 use std::sync::Arc;
 
-fn processor(min: u64, max: u64) -> Qwen3VLVisionHfProcessor {
+pub(super) fn processor(min: u64, max: u64) -> Qwen3VLVisionHfProcessor {
     let raw = serde_json::json!({"processor_class":"Qwen3VLProcessor","image_processor":{"image_processor_type":"Qwen2VLImageProcessor","do_convert_rgb":true,"do_normalize":true,"do_rescale":true,"do_resize":true,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"patch_size":2,"merge_size":2,"temporal_patch_size":2,"rescale_factor":1./255.,"resample":3,"size":{"shortest_edge":min,"longest_edge":max}}});
     Qwen3VLVisionHfProcessor::from_source_bytes(
         &serde_json::to_vec(&raw).unwrap(),
@@ -70,7 +70,7 @@ where
 {
     T::try_from(name.into()).unwrap()
 }
-fn config(p: &Qwen3VLVisionHfProcessor, h: u64, w: u64) -> Qwen3VLVisionHfConfig {
+pub(super) fn config(p: &Qwen3VLVisionHfProcessor, h: u64, w: u64) -> Qwen3VLVisionHfConfig {
     Qwen3VLVisionHfConfig::new(
         fixture::qwen35_config(h, w).architecture().clone(),
         Qwen3VLVisionGrid::new(1, h, w).unwrap(),
@@ -292,7 +292,7 @@ fn hf_positions_retain_f32_products_and_refund_atomic_input_failure() {
     assert_eq!(h.usage().unwrap().committed_bytes(), 0);
 }
 
-fn compile(
+pub(super) fn compile(
     c: &Qwen3VLVisionHfConfig,
     r: &ReferenceVNextComposition,
 ) -> CompiledTensorComponent<ferrum_kernels::backend::reference::ReferenceDeviceRuntime> {

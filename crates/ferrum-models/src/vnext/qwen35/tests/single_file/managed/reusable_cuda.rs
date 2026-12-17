@@ -382,6 +382,98 @@ fn committed<D: ResourceTransactionDriver<Runtime = CudaDeviceRuntime>>(
 }
 
 #[test]
+#[ignore = "requires exclusive CUDA and pinned native operator-set lock; verifies double-buffered bytes on device"]
+fn double_buffered_cuda_upload_matches_original_components() {
+    let fixture = distinct_fixture();
+    let prepared = prepare(fixture.open().unwrap());
+    let model = prepared.managed_safetensors().unwrap();
+    let (composition, runtime) = composition();
+    let plan = compile(&composition, &prepared);
+    let parent = host(1 << 18);
+    let fresh = model.weight_source(&parent);
+    let expected = prepared
+        .family()
+        .stored_weight_schema()
+        .unwrap()
+        .components
+        .iter()
+        .map(|c| (c.id.clone(), fresh.component(c).unwrap().bytes().to_vec()))
+        .collect::<BTreeMap<_, _>>();
+    let placed = placements(&plan, &expected);
+    let chunk = parent.backing_bytes(CHUNK_BYTES as usize).unwrap();
+    let ceiling = 2 * chunk + 1;
+    let serial = model.weight_source(&parent);
+    serial
+        .prepare_bounded_streaming_static_backing(&plan, ceiling)
+        .unwrap();
+    let peak = serial.maximum_group_backing_bytes(&plan).unwrap();
+    let output_peak = placed
+        .iter()
+        .map(|p| parent.backing_bytes(p.bytes.len()).unwrap())
+        .max()
+        .unwrap();
+    let scope = parent
+        .reserve_scope(&[
+            (HostMemoryClass::WeightBacking, peak),
+            (HostMemoryClass::TransferStaging, chunk),
+            (HostMemoryClass::Output, output_peak),
+        ])
+        .unwrap();
+    let account = scope.account();
+    let source = model.weight_source(&account);
+    source
+        .prepare_double_buffered_static_backing_with_policy(
+            &plan,
+            ceiling,
+            ferrum_quantization::Bf16F16ConversionPolicy::default(),
+        )
+        .unwrap();
+    assert!(source.maximum_group_backing_bytes(&plan).unwrap() <= peak);
+    let verified = Arc::new(Mutex::new(Vec::new()));
+    let initialized = committed(
+        &plan,
+        ReadbackDriver {
+            inner: RuntimeResourceDriver::new(runtime).unwrap(),
+            host: account.clone(),
+            expected: placed.clone(),
+            verified: verified.clone(),
+        },
+    )
+    .initialize_static_managed(
+        prepared.family(),
+        &plan,
+        &source,
+        &account,
+        StaticInitializationPolicy::new(CHUNK_BYTES, 2).unwrap(),
+    )
+    .unwrap();
+    assert!(initialized.receipt().upload_command_count() > placed.len());
+    assert_eq!(
+        account
+            .usage()
+            .unwrap()
+            .class_allocated_bytes(HostMemoryClass::WeightBacking),
+        2 * chunk
+    );
+    drop(source);
+    assert_eq!(account.usage().unwrap().allocated_bytes(), 0);
+    // ReadbackDriver compares all real device regions after both slots retire.
+    let resources = initialized.into_plan_runtime().unwrap();
+    assert!(matches!(
+        PlanRuntimeResources::close(resources),
+        Ok(PlanRuntimeCloseOutcome::Closed(_))
+    ));
+    let mut actual = verified.lock().unwrap().clone();
+    actual.sort();
+    assert_eq!(
+        actual,
+        placed.into_iter().map(|p| p.component).collect::<Vec<_>>()
+    );
+    scope.close().unwrap();
+    assert_eq!(parent.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
 #[ignore = "requires exclusive CUDA and pinned native operator-set lock; real multi-component direct-source static copies"]
 fn reusable_cuda_static_source_copies_distinct_components_and_retires_original_owners() {
     let fixture = distinct_fixture();

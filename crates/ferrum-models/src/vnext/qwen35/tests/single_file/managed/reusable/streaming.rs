@@ -109,6 +109,74 @@ fn bounded_source_metadata_counts_slot_plus_simultaneous_fallback_peak() {
 }
 
 #[test]
+fn double_buffered_streaming_splits_the_original_backing_including_alignment_and_fallback() {
+    let fixture = Fixture::new();
+    let prepared = prepare(fixture.open().unwrap());
+    let model = prepared.managed_safetensors().unwrap();
+    let (_runtime, plan) = compile(&prepared);
+    let parent = host(1 << 18);
+    // At 64-byte alignment each slot needs at least one page plus padding.
+    let ceiling = 2 * parent.backing_bytes(64).unwrap() + 1;
+    let too_small = model.weight_source(&parent);
+    assert!(too_small
+        .prepare_double_buffered_static_backing_with_policy(
+            &plan,
+            ceiling - 2,
+            ferrum_quantization::Bf16F16ConversionPolicy::default()
+        )
+        .is_err());
+    assert!(too_small.maximum_group_backing_bytes(&plan).is_err());
+    let serial = model.weight_source(&parent);
+    serial
+        .prepare_bounded_streaming_static_backing(&plan, ceiling)
+        .unwrap();
+    let source = model.weight_source(&parent);
+    source
+        .prepare_double_buffered_static_backing_with_policy(
+            &plan,
+            ceiling,
+            ferrum_quantization::Bf16F16ConversionPolicy::default(),
+        )
+        .unwrap();
+    let mut full_peak = 0;
+    let mut slot = 0;
+    for component in &prepared.family().stored_weight_schema().unwrap().components {
+        if let Some(spec) = source.streaming_component(component).unwrap() {
+            assert!(spec.is_double_buffered());
+            let previous = serial.streaming_component(component).unwrap().unwrap();
+            assert!(!previous.is_double_buffered());
+            assert_eq!(spec.component(), previous.component());
+            assert_eq!(spec.source_files(), previous.source_files());
+            let backing = parent.backing_bytes(spec.maximum_range_bytes()).unwrap();
+            assert!(
+                2 * backing
+                    <= parent
+                        .backing_bytes(previous.maximum_range_bytes())
+                        .unwrap()
+            );
+            slot = slot.max(backing);
+        } else {
+            assert!(serial.streaming_component(component).unwrap().is_none());
+            let bytes = source.component_backing_bytes(component).unwrap() as usize;
+            if bytes > 0 {
+                full_peak = full_peak.max(parent.backing_bytes(bytes).unwrap());
+            }
+        }
+    }
+    assert!(slot > 0 && full_peak > 0);
+    assert_eq!(
+        source.maximum_group_backing_bytes(&plan).unwrap(),
+        2 * slot + full_peak
+    );
+    assert!(
+        source.maximum_group_backing_bytes(&plan).unwrap()
+            <= serial.maximum_group_backing_bytes(&plan).unwrap()
+    );
+    assert!(source.prepare_reusable_static_backing(&plan).is_err());
+    assert_eq!(parent.usage().unwrap().allocated_bytes(), 0);
+}
+
+#[test]
 fn bounded_source_failed_preparation_and_prior_fresh_use_never_change_routes() {
     let fixture = Fixture::new();
     let prepared = prepare(fixture.open().unwrap());

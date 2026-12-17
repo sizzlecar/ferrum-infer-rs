@@ -58,6 +58,7 @@ impl Drop for PhaseDrop {
 }
 const PHASE_CLASS_BYTES: usize = 4096;
 const PHASE_BYTES: usize = PHASE_CLASS_BYTES * 4;
+const ATTACHED_PHASE_BYTES: usize = PHASE_CLASS_BYTES * 2;
 fn managed_host() -> HostMemoryAccount {
     HostMemoryAccount::new(
         HostMemoryLimits::new(
@@ -72,11 +73,15 @@ fn managed_host() -> HostMemoryAccount {
         .unwrap(),
     )
 }
-fn managed_phase(host: &HostMemoryAccount, backing: usize) -> (HostMemoryScope, Arc<AtomicBool>) {
+fn managed_phase(
+    host: &HostMemoryAccount,
+    backing: usize,
+    staging: usize,
+) -> (HostMemoryScope, Arc<AtomicBool>) {
     (
         host.reserve_scope(&[
             (HostMemoryClass::InputPreprocess, PHASE_CLASS_BYTES),
-            (HostMemoryClass::TransferStaging, PHASE_CLASS_BYTES),
+            (HostMemoryClass::TransferStaging, staging),
             (HostMemoryClass::Output, PHASE_CLASS_BYTES),
             (HostMemoryClass::WeightBacking, backing),
         ])
@@ -89,6 +94,8 @@ fn managed_phase(host: &HostMemoryAccount, backing: usize) -> (HostMemoryScope, 
 // shared tests. No new registry, fake resolved plan, or fabricated Host grant.
 fn managed_pair(
     check_failures: bool,
+    publisher_slots: usize,
+    consumer_slots: usize,
 ) -> (
     tempfile::TempDir,
     Arc<CpuDeviceRuntime>,
@@ -104,7 +111,7 @@ fn managed_pair(
         SamplingReadbackMode::Uniform,
         Device::CPU,
         FixtureOptions::default(),
-        |_| {},
+        |engine| engine.scheduler.max_running_requests = publisher_slots,
         |prepared, info, engine, registry, definition| {
             let original = prepared.execution_input().unwrap();
             let mut config =
@@ -133,7 +140,7 @@ fn managed_pair(
                 // Actual managed source allocation exceeds this original
                 // phase by one byte, after static native acquisition began.
                 let demand = host.backing_bytes(32).unwrap();
-                let (phase, dropped) = managed_phase(&host, demand - 1);
+                let (phase, dropped) = managed_phase(&host, demand - 1, PHASE_CLASS_BYTES);
                 let scoped = phase.account();
                 let source = ManagedSource {
                     original: original.weights(),
@@ -174,7 +181,7 @@ fn managed_pair(
                 assert_eq!(host.usage().unwrap().committed_bytes(), 0);
                 assert_eq!(runtime.resident_bytes(), 0);
             }
-            let (phase, first_dropped) = managed_phase(&host, PHASE_CLASS_BYTES);
+            let (phase, first_dropped) = managed_phase(&host, PHASE_CLASS_BYTES, PHASE_CLASS_BYTES);
             let scoped = phase.account();
             let source = ManagedSource {
                 original: original.weights(),
@@ -198,7 +205,11 @@ fn managed_pair(
                     WeightMaterializerSelection::exact(id(IDENTITY_WEIGHT_MATERIALIZER_ID)),
                 )
             };
-            let (first, weights) = compile()?.initialize_shared_weights_with_managed_io_retained(
+            let publisher = compile()?;
+            publisher.validate_shared_publication()?;
+            assert_eq!(source.reads.load(Ordering::SeqCst), 0);
+            assert_eq!(runtime.resident_bytes(), 0);
+            let (first, weights) = publisher.initialize_shared_weights_with_managed_io_retained(
                 &scoped,
                 ManagedCausalIoProfile::ManagedGreedyF32V1,
                 (phase, PhaseDrop(first_dropped.clone())),
@@ -214,7 +225,7 @@ fn managed_pair(
             assert!(reads > 0);
             source.reject.store(true, Ordering::SeqCst);
             if check_failures {
-                let (phase, dropped) = managed_phase(&host, PHASE_CLASS_BYTES);
+                let (phase, dropped) = managed_phase(&host, 0, 0);
                 let scoped = phase.account();
                 let result = compile()?.initialize_with_shared_weights_and_managed_io_retained(
                     &weights,
@@ -235,9 +246,27 @@ fn managed_pair(
                     weights.evidence().physical_bytes()
                 );
             }
-            let (phase, second_dropped) = managed_phase(&host, PHASE_CLASS_BYTES);
+            // Explicit zero ceilings forbid fallback to the parent account
+            // for both weight materialization and static upload staging.
+            let (phase, second_dropped) = managed_phase(&host, 0, 0);
             let scoped = phase.account();
-            let second = compile()?.initialize_with_shared_weights_and_managed_io_retained(
+            let mut consumer_engine = engine.clone();
+            consumer_engine.scheduler.max_running_requests = consumer_slots;
+            let mut consumer_config = ProgramExecutorConfig::from_engine_config(
+                &consumer_engine,
+                &info,
+                runtime.as_ref(),
+            )?;
+            consumer_config.static_initialization = config.static_initialization;
+            let consumer = composition.compile_model(
+                input,
+                info.clone(),
+                &consumer_engine,
+                consumer_config,
+                WeightMaterializerSelection::exact(id(IDENTITY_WEIGHT_MATERIALIZER_ID)),
+            )?;
+            consumer.validate_shared_weights(&weights)?;
+            let second = consumer.initialize_with_shared_weights_and_managed_io_retained(
                 &weights,
                 &scoped,
                 ManagedCausalIoProfile::ManagedGreedyF32V1,
@@ -251,7 +280,10 @@ fn managed_pair(
                 "attachment has no second static allocation"
             );
             assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
-            assert_eq!(host.usage().unwrap().committed_bytes(), 2 * PHASE_BYTES);
+            assert_eq!(
+                host.usage().unwrap().committed_bytes(),
+                PHASE_BYTES + ATTACHED_PHASE_BYTES
+            );
             let b = second
                 .scope()
                 .unwrap()
@@ -333,8 +365,77 @@ async fn managed_close(owner: &ExecutorOwner) {
 }
 
 #[tokio::test]
+async fn shared_token_weights_preserve_each_consumers_sequence_admission() {
+    for (publisher_slots, consumer_slots) in [(1, 2), (2, 1)] {
+        let (_directory, runtime, host, first, second, weights, phases) =
+            managed_pair(false, publisher_slots, consumer_slots);
+        for (owner, limit) in [(&first, publisher_slots), (&second, consumer_slots)] {
+            let executor = owner.scope().unwrap();
+            let mut admitted = Vec::new();
+            for _ in 0..limit {
+                admitted.push(managed_admit(executor.as_ref(), 3).await);
+            }
+            let request = RequestId::new();
+            let tokens = [TokenId::new(3)];
+            let overflow = executor
+                .admit_tokens(ExecutionAdmission {
+                    context: ferrum_execution::ExecutorPrefillAdmission::for_diagnostic(
+                        &request, &tokens, 16,
+                    ),
+                    adapter: None,
+                })
+                .await
+                .unwrap();
+            let TokenAdmissionOutcome::Deferred(deferred) = overflow else {
+                panic!("admission beyond this plan's limit must wait: {overflow:?}");
+            };
+            assert_eq!(
+                deferred.available().maximum_active_sequences() as usize,
+                limit
+            );
+            assert_eq!(deferred.available().active_sequences() as usize, limit);
+            assert!(deferred
+                .blockers()
+                .iter()
+                .any(|blocker| blocker.kind() == CapacityShortfallKind::ActiveSequenceCeiling));
+            for frontier in admitted {
+                let _output = managed_step(
+                    executor.as_ref(),
+                    &frontier,
+                    TokenWork::Prefill(PrefillChunk::new(0, 1, 1).unwrap()),
+                    1,
+                )
+                .await;
+                assert!(matches!(
+                    executor
+                        .cancel_tokens(frontier.sequence())
+                        .unwrap()
+                        .disposition,
+                    ExecutionCloseDisposition::Ended(_)
+                ));
+            }
+            drop(executor);
+            managed_close(owner).await;
+            assert_eq!(
+                runtime.resident_bytes(),
+                weights.evidence().physical_bytes()
+            );
+        }
+        assert!(phases.iter().all(|phase| phase.load(Ordering::SeqCst)));
+        assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+        assert!(matches!(
+            weights
+                .close()
+                .unwrap_or_else(|e| panic!("close {:?}", e.failure())),
+            SharedProgramWeightsCloseOutcome::Closed(_)
+        ));
+        assert_eq!(runtime.resident_bytes(), 0);
+    }
+}
+
+#[tokio::test]
 async fn managed_retained_shared_installation_keeps_one_physical_owner_and_isolates_cancellation() {
-    let (directory, runtime, host, first, second, weights, phases) = managed_pair(false);
+    let (directory, runtime, host, first, second, weights, phases) = managed_pair(false, 1, 1);
     let left = first.scope().unwrap();
     let right = second.scope().unwrap();
     let a = managed_admit(left.as_ref(), 0).await;
@@ -354,7 +455,10 @@ async fn managed_retained_shared_installation_keeps_one_physical_owner_and_isola
     managed_close(&first).await;
     assert!(phases[0].load(Ordering::SeqCst));
     assert!(!phases[1].load(Ordering::SeqCst));
-    assert_eq!(host.usage().unwrap().committed_bytes(), PHASE_BYTES);
+    assert_eq!(
+        host.usage().unwrap().committed_bytes(),
+        ATTACHED_PHASE_BYTES
+    );
     let decoded = managed_step(
         right.as_ref(),
         output.next_frontier(),
@@ -401,7 +505,7 @@ async fn managed_retained_shared_installation_keeps_one_physical_owner_and_isola
 #[tokio::test]
 async fn managed_retained_shared_build_failures_refund_failed_phase_without_poisoning_installation()
 {
-    let (directory, runtime, host, first, second, weights, phases) = managed_pair(true);
+    let (directory, runtime, host, first, second, weights, phases) = managed_pair(true, 3, 3);
     let scope = second.scope().unwrap();
     let frontier = managed_admit(scope.as_ref(), 1).await;
     let output = managed_step(
@@ -656,6 +760,43 @@ fn shared_token_installation_rejects_foreign_layout_and_runtime_before_allocatio
             source.reject_reads.store(true, Ordering::SeqCst);
             let reads = source.reads.load(Ordering::SeqCst);
             let before = runtime.resident_bytes();
+            let mut missing = original.resolved_sources().clone();
+            missing.weights.files.clear();
+            let bad = composition.compile_model(
+                PreparedExecutionInput::new(
+                    original.family(),
+                    &source,
+                    *original.facts(),
+                    original.original_sources(),
+                    &missing,
+                )?,
+                info.clone(),
+                engine,
+                config.clone(),
+                WeightMaterializerSelection::exact(id(IDENTITY_WEIGHT_MATERIALIZER_ID)),
+            )?;
+            assert!(bad.validate_shared_publication().is_err());
+            assert!(bad.validate_shared_weights(&weights).is_err());
+
+            // A different cohort size must never override the original
+            // physical device budget, even when both individual plans fit.
+            let mut limited = engine.clone();
+            limited.scheduler.max_running_requests = 1;
+            let memory = first.resolved_plan().execution_plan().payload().memory();
+            limited.memory.usable_capacity_bytes =
+                Some(memory.usable_capacity_bytes() as usize - 1);
+            let bad = composition.compile_model(
+                input,
+                info.clone(),
+                &limited,
+                ProgramExecutorConfig::from_engine_config(&limited, &info, runtime.as_ref())?,
+                WeightMaterializerSelection::exact(id(IDENTITY_WEIGHT_MATERIALIZER_ID)),
+            )?;
+            assert!(bad.validate_shared_weights(&weights).is_err());
+            assert!(bad
+                .initialize_with_shared_weights(&weights, &resolve)
+                .is_err());
+
             let mut repacked = config.clone();
             repacked.weight_arena_packing = WeightArenaPacking::Bounded {
                 target_bytes: std::num::NonZeroU64::new(32).unwrap(),
@@ -667,6 +808,7 @@ fn shared_token_installation_rejects_foreign_layout_and_runtime_before_allocatio
                 repacked,
                 WeightMaterializerSelection::exact(id(IDENTITY_WEIGHT_MATERIALIZER_ID)),
             )?;
+            assert!(bad.validate_shared_weights(&weights).is_err());
             assert!(bad
                 .initialize_with_shared_weights(&weights, &resolve)
                 .is_err());
@@ -692,6 +834,7 @@ fn shared_token_installation_rejects_foreign_layout_and_runtime_before_allocatio
                         config.clone(),
                         WeightMaterializerSelection::exact(id(IDENTITY_WEIGHT_MATERIALIZER_ID)),
                     )?;
+                    assert!(bad.validate_shared_weights(&weights).is_err());
                     assert_eq!(
                         bad.compilation()
                             .executable()
@@ -740,6 +883,7 @@ fn shared_token_installation_rejects_foreign_layout_and_runtime_before_allocatio
                 config,
                 WeightMaterializerSelection::exact(id(IDENTITY_WEIGHT_MATERIALIZER_ID)),
             )?;
+            assert!(bad.validate_shared_weights(&weights).is_err());
             assert!(bad
                 .initialize_with_shared_weights(&weights, &resolve)
                 .is_err());

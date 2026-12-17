@@ -5,53 +5,62 @@ use super::*;
 use crate::image_generation::p_h3::expansion::vision::ExpansionVisionHostRequirements;
 
 pub(super) struct VisualRequirements {
-    pub report: ExpansionVisionHostRequirements,
+    pub report: Option<ExpansionVisionHostRequirements>,
     pub decoded_rgba: usize,
     pub persistent_input: usize,
 }
+impl VisualRequirements {
+    fn host_demand(&self) -> (ExecutionHostBudget, usize, usize, usize) {
+        match &self.report {
+            Some(report) => (
+                report.budget,
+                report.materializer_additional_bytes(),
+                self.decoded_rgba,
+                self.persistent_input,
+            ),
+            None => (ExecutionHostBudget::default(), 0, 0, self.persistent_input),
+        }
+    }
+}
 pub(super) struct CohortRequirements {
     pub budget: ExecutionHostBudget,
-    pub startup_device_bytes: u64,
-    _causal: ExpansionHostRequirements,
+    attached: ExecutionHostBudget,
+    pub peak: AuxiliaryPeak,
+    pub causal: ExpansionHostRequirements,
     _visual: Vec<ExpansionVisionHostRequirements>,
 }
 impl CohortRequirements {
-    pub fn new(
-        causal: ExpansionHostRequirements,
-        visual: Vec<Option<VisualRequirements>>,
-    ) -> Result<Self> {
+    pub fn new(causal: ExpansionHostRequirements, visual: Vec<VisualRequirements>) -> Result<Self> {
+        let producers = || visual.iter().map(VisualRequirements::host_demand);
         let budget = sequential_budget(
             causal.budget,
             causal.materializer_additional_bytes(),
-            visual.iter().flatten().map(|member| {
-                (
-                    member.report.budget,
-                    member.report.materializer_additional_bytes(),
-                    member.decoded_rgba,
-                    member.persistent_input,
-                )
-            }),
+            producers(),
         )?;
-        let startup_device_bytes = visual
-            .iter()
-            .flatten()
-            .fold(causal.startup_device_bytes, |peak, member| {
-                peak.max(member.report.startup_device_bytes)
-            });
+        let attached = sequential_budget(causal.attached_budget(), 0, producers())?;
         let leases = visual
             .into_iter()
-            .flatten()
-            .map(|member| member.report)
-            .collect();
+            .filter_map(|member| member.report)
+            .collect::<Vec<_>>();
+        let peak = AuxiliaryPeak {
+            program: causal.startup_device_bytes,
+            program_static: causal.static_bytes,
+            producer: leases
+                .iter()
+                .map(|report| report.startup_device_bytes)
+                .max()
+                .unwrap_or(0),
+        };
         Ok(Self {
             budget,
-            startup_device_bytes,
-            _causal: causal,
+            attached,
+            peak,
+            causal,
             _visual: leases,
         })
     }
-    pub fn claims(&self) -> [(HostMemoryClass, usize); 4] {
-        self.budget.claims()
+    pub fn claims(&self, reuse: bool) -> [(HostMemoryClass, usize); 4] {
+        if reuse { self.attached } else { self.budget }.claims()
     }
 }
 

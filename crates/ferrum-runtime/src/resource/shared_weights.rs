@@ -216,11 +216,24 @@ impl<R: DeviceRuntime> SharedComponentWeights<R> {
             .lease
             .as_ref()
             .expect("live shared weights own their lease");
-        let memory = plan.payload().memory();
+        let payload = plan.payload();
+        let memory = payload.memory();
+        // Sequence slots belong to each token plan's own logical admission
+        // coordinator. No slot, KV or workspace lives in this static lease.
+        // Keep the fixed-tensor contract unchanged.
+        let separate_token_limits =
+            !original.admission.work_limits().is_tensor() && !payload.work_limits().is_tensor();
         if !Arc::ptr_eq(runtime, lease.runtime())
+            || original.admission.device_id() != payload.device_id()
+            || original
+                .admission
+                .device_runtime_implementation_fingerprint()
+                != payload.device_runtime_implementation_fingerprint()
             || original.admission.device_capacity_bytes() != memory.device_capacity_bytes()
             || original.admission.usable_capacity_bytes() != memory.usable_capacity_bytes()
-            || original.admission.maximum_active_sequences() != memory.maximum_active_sequences()
+            || (!separate_token_limits
+                && original.admission.maximum_active_sequences()
+                    != memory.maximum_active_sequences())
             || !self
                 .inner
                 .contract

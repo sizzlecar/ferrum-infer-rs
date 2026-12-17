@@ -21,6 +21,7 @@ use ferrum_runtime::{
 };
 use half::{bf16, f16};
 
+#[derive(Clone)]
 pub(super) struct VisualExpansionInputs {
     tokens: PH3ImagePromptExpansionImageTokens,
     hidden: usize,

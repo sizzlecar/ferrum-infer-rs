@@ -43,6 +43,17 @@ pub(super) async fn run<R: DeviceRuntime>(
     cases: &[VisualCase],
     cancel_after_four: Option<usize>,
 ) -> (Vec<Vec<u32>>, serde_json::Value) {
+    run_with_slot(fixture, composition, device, cases, cancel_after_four, None).await
+}
+
+pub(super) async fn run_with_slot<R: DeviceRuntime>(
+    fixture: &VisualFixture,
+    composition: &RuntimeComposition<R>,
+    device: ferrum_types::Device,
+    cases: &[VisualCase],
+    cancel_after_four: Option<usize>,
+    slot: Option<&mut ResidentProgram<R>>,
+) -> (Vec<Vec<u32>>, serde_json::Value) {
     let mut prepared = cohort(
         fixture,
         cases
@@ -56,18 +67,19 @@ pub(super) async fn run<R: DeviceRuntime>(
             })
             .collect(),
     );
-    let host = host();
-    let requirements = fixture
-        .assets
-        .cohort_host_requirements(composition, &prepared, &host)
-        .unwrap();
-    let phase = host.reserve_scope(&requirements.claims()).unwrap();
+    let (host, phase) = residency::reserve(fixture, composition, &prepared, slot.as_deref());
     for (request, &case) in prepared.requests.iter_mut().zip(cases) {
         bind_varying_positions(request, &phase.account(), case);
     }
     let owner = fixture
         .assets
-        .initialize_owned_with_engine(composition, &prepared.requests[0], &prepared.engine, phase)
+        .initialize_owned_with_engine(
+            composition,
+            &prepared.requests[0],
+            &prepared.engine,
+            phase,
+            slot,
+        )
         .unwrap();
     let scope = owner.scope().unwrap();
     assert!(scope.status().is_ready);

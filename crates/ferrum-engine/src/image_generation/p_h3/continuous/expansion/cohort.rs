@@ -16,6 +16,7 @@ use std::time::Instant;
 use uuid::Uuid;
 mod admission;
 mod requirements;
+mod selection;
 mod state;
 pub(super) mod synchronous;
 #[cfg(test)]
@@ -32,7 +33,7 @@ struct Member {
     ingress_backing_bytes: usize,
     prompt_trace: Option<u64>,
 }
-struct PreparedCohort<R: DeviceRuntime> {
+pub(super) struct PreparedCohort<R: DeviceRuntime> {
     pipeline: Arc<()>,
     assets: Arc<NativeTextExpansion>,
     prepared: Option<PreparedExpansionCohort>,
@@ -68,6 +69,52 @@ fn requires_denoiser_release(
         .is_some_and(|remaining| pinned_denoiser.is_some_and(|bytes| bytes > remaining))
 }
 
+impl<R: DeviceRuntime> PH3ImagePipeline<R> {
+    fn plan_cohort<'a>(
+        &self,
+        assets: &NativeTextExpansion,
+        preparations: Vec<PreparedTextExpansion>,
+        visuals: impl Iterator<Item = Option<&'a PreparedVisual<R>>>,
+    ) -> InitResult<(PreparedExpansionCohort, CohortRequirements)> {
+        let mut prepared = assets
+            .prepare_cohort(preparations)
+            .map_err(|e| preparation_error(e.into()))?;
+        let composition = self.expansion_composition();
+        let host = &self.execution.host;
+        let causal = assets
+            .program_requirements(
+                &composition,
+                ExpansionPlanRef::Cohort(&prepared),
+                host,
+                self.execution.resident_stages.auxiliary.ready(),
+            )
+            .map_err(|e| preparation_error(e.into()))?;
+        let visual_requirements = prepared
+            .requests_mut()
+            .iter()
+            .zip(visuals)
+            .map(|(request, producer)| -> Result<_> {
+                // A bound head still owns its exact causal input even though
+                // its visual producer has closed. Text-only inputs cost zero.
+                Ok(VisualRequirements {
+                    report: producer
+                        .map(|visual| visual.requirements(host))
+                        .transpose()?,
+                    decoded_rgba: producer
+                        .map(|visual| visual.decoded_backing_bytes(host))
+                        .transpose()?
+                        .unwrap_or(0),
+                    persistent_input: request.retained_visual_input_bytes(host)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()
+            .map_err(preparation_error)?;
+        let requirements =
+            CohortRequirements::new(causal, visual_requirements).map_err(preparation_error)?;
+        Ok((prepared, requirements))
+    }
+}
+
 impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R> {
     fn maximum_initialization_cohort_members(
         &mut self,
@@ -91,7 +138,7 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
             && requires_denoiser_release(
                 self.execution.config.device_capacity_bytes,
                 self.execution.device_opaque_allowance_bytes,
-                first.requirements.startup_device_bytes,
+                first.requirements.peak.cold(),
                 self.execution
                     .resident_stages
                     .pinned_static_bytes(ImageStage::Denoiser),
@@ -121,6 +168,25 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
             .cohort_compatible(&first.prepared, &next.prepared)
             .map_err(|e| preparation_error(e.into()))
     }
+    fn stage_before_cohort_selection(&mut self, prepared: &mut ImageBatchPreparation) -> bool {
+        matches!(cohort_preparation::<R>(prepared), Ok(Some(head)) if head.can_stage_visual())
+    }
+    fn stage_initialization_candidate(
+        &mut self,
+        prepared: &mut ImageBatchPreparation,
+        resources: crate::image_generation::service::ImagePreparationResources,
+    ) -> InitResult<bool> {
+        self.stage_visual_candidate(prepared, resources)
+    }
+
+    fn prepare_staged_cohort(
+        &mut self,
+        first: &mut ImageInitializationCohortMember,
+        additional: &mut [ImageInitializationCohortMember],
+    ) -> InitResult<(ImageBatchPreparation, usize)> {
+        self.finalize_visual_candidates(first, additional)
+    }
+
     fn prepare_initialization_cohort(
         &mut self,
         members: Vec<ImageInitializationCohortMember>,
@@ -133,6 +199,7 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
         let mut metadata = Vec::with_capacity(members.len());
         let mut preparations = Vec::with_capacity(members.len());
         let mut visuals = Vec::with_capacity(members.len());
+        let mut receipts = Vec::new();
         let mut assets = None::<Arc<NativeTextExpansion>>;
         for member in members {
             let PreparedInitialization::Expansion(expansion) = member
@@ -161,6 +228,7 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
                 ));
             }
             assets.get_or_insert_with(|| expansion.assets.clone());
+            receipts.extend(expansion.receipts);
             preparations.push(expansion.prepared);
             visuals.push(expansion.visual);
             metadata.push(Member {
@@ -174,34 +242,8 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
             });
         }
         let assets = assets.expect("nonempty validated cohort");
-        let mut prepared = assets
-            .prepare_cohort(preparations)
-            .map_err(|e| preparation_error(e.into()))?;
-        let composition = self.expansion_composition();
-        let host = &self.execution.host;
-        let causal = assets
-            .cohort_host_requirements(&composition, &prepared, host)
-            .map_err(|e| preparation_error(e.into()))?;
-        let visual_requirements = prepared
-            .requests_mut()
-            .iter()
-            .zip(&visuals)
-            .map(|(request, visual)| -> Result<_> {
-                visual
-                    .as_ref()
-                    .map(|visual| {
-                        Ok(VisualRequirements {
-                            report: visual.requirements(host)?,
-                            decoded_rgba: visual.decoded_backing_bytes(host)?,
-                            persistent_input: request.retained_visual_input_bytes(host)?,
-                        })
-                    })
-                    .transpose()
-            })
-            .collect::<Result<Vec<_>>>()
-            .map_err(preparation_error)?;
-        let requirements =
-            CohortRequirements::new(causal, visual_requirements).map_err(preparation_error)?;
+        let (prepared, requirements) =
+            self.plan_cohort(&assets, preparations, visuals.iter().map(Option::as_ref))?;
         Ok(ImageBatchPreparation::new(PreparedCohort {
             pipeline: self.execution.service_preparation_identity.clone(),
             assets,
@@ -210,7 +252,7 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
             requirements,
             phase: None,
             members: metadata,
-            receipts: vec![],
+            receipts,
         }))
     }
     fn try_admit_initialization_cohort_at_boundary(

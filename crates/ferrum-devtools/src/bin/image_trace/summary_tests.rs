@@ -49,8 +49,10 @@ fn trace(truncated: bool) -> Vec<u8> {
         json!({"kind":"request_dequeued","request_id":REQUEST}),
         json!({"kind":"request_requeued","request_id":REQUEST}),
         json!({"kind":"request_dequeued","request_id":REQUEST}),
-        json!({"kind":"phase_started","request_id":REQUEST,"phase":"prompt_expansion"}),
+        json!({"kind":"phase_started","request_id":REQUEST,"phase":"prompt_expansion_weight_installation"}),
         json!({"kind":"phase_finished","start_sequence":6,"outcome":"completed"}),
+        json!({"kind":"phase_started","request_id":REQUEST,"phase":"prompt_expansion"}),
+        json!({"kind":"phase_finished","start_sequence":8,"outcome":"completed"}),
         json!({"kind":"prompt_expansion_observed","job":2,"request_id":REQUEST,
             "policy":{"mode":"capture_effective_prompt","maximum_utf8_bytes":4096},
             "prompt_tokens":9,"protocol_eos_token_id":42,"executor_retired":true,"outcome":"expanded",
@@ -60,7 +62,7 @@ fn trace(truncated: bool) -> Vec<u8> {
             "effective_prompt_sha256":ferrum_bench_core::images::sha256(text.as_bytes()),
             "capture":{"status":"captured","text":text}}),
         json!({"kind":"phase_started","request_id":REQUEST,"phase":"text_encoder"}),
-        json!({"kind":"phase_finished","start_sequence":9,"outcome":"failed"}),
+        json!({"kind":"phase_finished","start_sequence":11,"outcome":"failed"}),
         json!({"kind":"request_service_finished","request_id":REQUEST,"outcome":"failed"}),
     ];
     let mut bytes = Vec::new();
@@ -111,7 +113,11 @@ fn request_local_reuse_and_unjoined_timings_show_their_scope() {
     assert!(main.contains("ferrum.h3.main_vision") && !main.contains("hits="));
     assert!(text.contains("entire trace") && text.contains("warmup"));
     // This request was requeued, completed expansion and then failed in the encoder.
-    for name in ["queue_per_request", "prompt_expansion"] {
+    for name in [
+        "queue_per_request",
+        "prompt_expansion_weight_installation",
+        "prompt_expansion",
+    ] {
         let row = text
             .lines()
             .find(|line| line.split_whitespace().next() == Some(name))
@@ -128,8 +134,8 @@ fn shared_steps_are_sampled_per_wave_even_with_multiple_members() {
     let mut analysis =
         analyze_image_continuous_trace_bytes(&trace(false), &Default::default()).unwrap();
     analysis.timing.steps.push(ImageTraceStepTiming {
-        start_sequence: 12,
-        commit_sequence: 13,
+        start_sequence: 14,
+        commit_sequence: 15,
         cohort_job: 1,
         interval: interval(12, 19),
         members: ["private first", "private second"]

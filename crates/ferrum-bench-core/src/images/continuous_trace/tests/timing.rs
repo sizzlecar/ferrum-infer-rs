@@ -173,8 +173,12 @@ fn schema_two_uses_actual_queue_and_committed_step_endpoints_and_schema_one_has_
 }
 
 #[test]
-fn distinct_visual_phases_preserve_intervals_outcomes_and_strict_names() {
-    for phase in ["conditioning_vision", "prompt_expansion_vision"] {
+fn expansion_and_vision_phases_preserve_intervals_outcomes_and_strict_names() {
+    for phase in [
+        "conditioning_vision",
+        "prompt_expansion_vision",
+        "prompt_expansion_weight_installation",
+    ] {
         for outcome in ["completed", "failed"] {
             let mut events = history();
             let start = events

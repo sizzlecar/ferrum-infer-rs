@@ -3,6 +3,8 @@
 use super::*;
 use std::collections::BTreeSet;
 
+mod staging;
+
 pub struct InitializationCohortMember {
     pub request_id: Uuid,
     pub preparation: BatchPreparation,
@@ -61,6 +63,33 @@ pub(crate) trait InitializationCohortGenerator: Send {
         first: &mut BatchPreparation,
         next: &mut BatchPreparation,
     ) -> Result<bool, BatchError>;
+    /// Opt in to admitting the idle Auto head alone before inspecting even
+    /// already queued peers. The producer's completion is the only cutoff.
+    /// A declined stage falls back to ordinary admission of just the head.
+    fn stage_before_cohort_selection(&mut self, _prepared: &mut BatchPreparation) -> bool {
+        false
+    }
+    /// Optionally finish independent work on the idle Auto head before
+    /// sealing. True keeps its original preparation and singleton grant.
+    /// False leaves it untouched. Fatal recovery stays with the preparation
+    /// or the returned error. No native work may be left in flight on success.
+    fn stage_initialization_candidate(
+        &mut self,
+        _prepared: &mut BatchPreparation,
+        _resources: PreparationResources,
+    ) -> Result<bool, BatchError> {
+        Ok(false)
+    }
+    /// Finish a staged head even when no additional candidate fits. Consume
+    /// only the accepted FIFO prefix and return its length excluding first.
+    /// Leave others unchanged. A failed extension must preserve the singleton.
+    fn prepare_staged_cohort(
+        &mut self,
+        _first: &mut InitializationCohortMember,
+        _additional: &mut [InitializationCohortMember],
+    ) -> Result<(BatchPreparation, usize), BatchError> {
+        Err(protocol("staged candidate lacks cohort preparation"))
+    }
     /// No device submission or hidden admission. Validate all members before
     /// consuming their preparations; preserve exact ingress/source identities.
     fn prepare_initialization_cohort(
@@ -106,6 +135,8 @@ pub(crate) trait InitializationCohortGenerator: Send {
 
 struct Member<R: ServiceRequest, O> {
     pending: Pending<R, O>,
+    resources: PreparationResources,
+    acquired_output: bool,
     cancelled: bool,
     completion: Option<InitializationCohortOutcome>,
 }
@@ -116,6 +147,18 @@ pub(crate) struct Cohort<R: ServiceRequest, O> {
     members: Vec<Member<R, O>>,
     // Returned Ready owners also survive a malformed protocol response.
     unvalidated: Vec<InitializationCohortCompletion>,
+}
+impl<R: ServiceRequest, O> Cohort<R, O> {
+    fn first_id(&self) -> Uuid {
+        self.members[0].pending.job.id()
+    }
+
+    fn transition(&mut self, decision: &'static str) {
+        let group = (self.first_id(), self.members.len());
+        for member in &mut self.members {
+            member.pending.job.transition(decision, Some(group));
+        }
+    }
 }
 
 fn protocol(message: &'static str) -> BatchError {
@@ -142,6 +185,7 @@ pub(crate) fn prepare_member<R: ServiceRequest, O: Send + 'static>(
     if candidate.prepared.is_some() {
         return Ok(());
     }
+    candidate.job.transition("metadata_started", None);
     let started = Instant::now();
     let span = candidate
         .job
@@ -182,14 +226,21 @@ fn pull_next<R: ServiceRequest, O: Send + 'static>(
     worker: &dyn BatchWorker<Request = R, Output = O>,
     shared: &Shared<R, O>,
     first: &Queued<R, O>,
+    cutoff: Option<Instant>,
 ) -> Option<Pending<R, O>> {
     let mut state = shared.lock();
     if state.closing {
         return None;
     }
-    prune_cancelled(&mut state.queue);
-    let next = state.queue.front()?;
+    if cutoff.is_none() {
+        prune_cancelled(&mut state.queue);
+    }
+    let next = state.queue.front_mut()?;
+    if cutoff.is_some_and(|at| next.submitted > at) {
+        return None;
+    }
     if !super::super::scheduler::compatible_queued(worker, first, next) {
+        next.waiting(Wait::PrefixIncompatible, Some(first.id()));
         return None;
     }
     let job = state.queue.pop_front().unwrap();
@@ -250,34 +301,94 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
         {
             // Suppress singleton admission too. Keep only the prepared head,
             // with no new output credit, and retry after the next real step.
+            first
+                .job
+                .waiting(Wait::DeferForDenoising, Some(running[0].job.id()));
             return Ok(true);
         }
     }
-    if running.is_empty() && maximum >= 2 && shared.config.batching == BatchPolicy::Auto {
+    let idle_auto =
+        running.is_empty() && maximum >= 2 && shared.config.batching == BatchPolicy::Auto;
+    let stage_first = idle_auto
+        && generator(worker)?.stage_before_cohort_selection(first.prepared.as_mut().unwrap());
+    if idle_auto && !stage_first {
         wait_for_prefix(worker, shared, pending, maximum);
     }
-    let mut members = Vec::<Member<R, O>>::new();
+    // A speculative peer must not acquire Output before the head has its
+    // own executable grant. Both existing and later arrivals are inspected
+    // together after the producer, within the same finite attempt budget.
+    let mut remaining = if stage_first { 1 } else { maximum };
+    let mut members = Vec::new();
+    let withdrew = inspect_prefix(worker, shared, pending, &mut members, &mut remaining, None)?;
+    if members.is_empty() {
+        return Ok(withdrew);
+    }
+    if stage_first {
+        remaining = maximum - 1;
+    }
+    let can_stage =
+        idle_auto && members.len() == 1 && !withdrew && (stage_first || pending.is_empty());
+    // Install worker custody before invoking any generator-owned group API,
+    // including optional work on the first original preparation.
+    *cohort = Some(Cohort {
+        owner: None,
+        prepared: None,
+        members,
+        unvalidated: Vec::new(),
+    });
+    if can_stage && staging::try_seal(worker, shared, pending, cohort, remaining)? {
+        return Ok(true);
+    }
+    let group = cohort.as_mut().unwrap();
+    let generator = generator(worker)?;
+    let inputs = take_inputs(&mut group.members)?;
+    match generator.prepare_initialization_cohort(inputs) {
+        Ok(prepared) => {
+            group.prepared = Some(prepared);
+            group.transition("cohort_sealed");
+        }
+        Err(error @ BatchError::Fatal(_)) => return Err(error),
+        Err(error) => {
+            let (kind, message) = rejection(error)?;
+            reject_before_begin(worker, shared, cohort, kind, &message)?;
+        }
+    }
+    Ok(true)
+}
+
+/// The initial pass and the optional post-stage pass share the same attempt
+/// budget. A cutoff prevents arrivals during the second inspection from
+/// extending this turn. No additional timer or queue wait is introduced.
+fn inspect_prefix<R: ServiceRequest, O: Send + 'static>(
+    worker: &mut dyn BatchWorker<Request = R, Output = O>,
+    shared: &Shared<R, O>,
+    pending: &mut VecDeque<Pending<R, O>>,
+    members: &mut Vec<Member<R, O>>,
+    remaining: &mut usize,
+    cutoff: Option<Instant>,
+) -> Result<bool, BatchError> {
     let mut withdrew_member = false;
     // Withdrawals also consume this finite turn's inspection budget.
-    for _ in 0..maximum {
+    while *remaining > 0 {
         let candidate = pending.pop_front().or_else(|| {
             members
                 .first()
-                .and_then(|first| pull_next(worker, shared, &first.pending.job))
+                .and_then(|first| pull_next(worker, shared, &first.pending.job, cutoff))
         });
         let Some(mut candidate) = candidate else {
             break;
         };
-        if candidate.state.is_some()
-            || candidate.initialization.is_some()
-            || members.first().is_some_and(|first| {
-                !super::super::scheduler::compatible_queued(
-                    worker,
-                    &first.pending.job,
-                    &candidate.job,
-                )
-            })
-        {
+        *remaining -= 1;
+        if candidate.state.is_some() || candidate.initialization.is_some() {
+            pending.push_front(candidate);
+            break;
+        }
+        if let Some(first) = members.first().filter(|first| {
+            !super::super::scheduler::compatible_queued(worker, &first.pending.job, &candidate.job)
+        }) {
+            candidate
+                .job
+                .waiting(Wait::PrefixIncompatible, Some(first.pending.job.id()));
             pending.push_front(candidate);
             break;
         }
@@ -297,6 +408,11 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
             );
             continue;
         }
+        let needs_output = candidate
+            .job
+            .output
+            .as_ref()
+            .is_some_and(|output| output.lease.is_none());
         let inspect = (|| {
             prepare_member(worker, &mut candidate)?;
             if let Some(first) = members.first_mut() {
@@ -304,30 +420,50 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
                     first.pending.prepared.as_mut().unwrap(),
                     candidate.prepared.as_mut().unwrap(),
                 )? {
-                    return Ok(false);
+                    candidate
+                        .job
+                        .waiting(Wait::PreparationIncompatible, Some(first.pending.job.id()));
+                    return Ok(None);
                 }
             }
-            try_output(worker, &mut candidate.job, shared)
+            if !try_output(worker, &mut candidate.job, shared)? {
+                return Ok(None);
+            }
+            Ok(Some(PreparationResources {
+                output_credit_bytes: output_credit(shared, &candidate.job)?,
+            }))
         })();
         match inspect {
-            Ok(true) => members.push(Member {
+            Ok(Some(resources)) => members.push(Member {
                 pending: candidate,
+                resources,
+                acquired_output: needs_output,
                 cancelled: false,
                 completion: None,
             }),
-            Ok(false) => {
+            Ok(None) => {
                 pending.push_front(candidate);
                 break;
             }
-            Err(error @ BatchError::Fatal(_)) => {
+            Err(BatchError::AwaitHostCapacity { account, pressure })
+                if cutoff.is_some()
+                    && pressure.is_temporary_capacity()
+                    && shared
+                        .host
+                        .as_ref()
+                        .is_some_and(|host| host.same_parent(&account)) =>
+            {
+                // The producer may hold the very credit this optional member
+                // needs. Its original Host subscription will wake the retry.
+                candidate.job.waiting(Wait::HostCapacity, None);
                 pending.push_front(candidate);
-                for member in members.into_iter().rev() {
-                    pending.push_front(member.pending);
-                }
-                return Err(error);
+                break;
             }
             Err(error) => {
-                let classification = rejection(error);
+                let classification = match error {
+                    fatal @ BatchError::Fatal(_) => Err(fatal),
+                    other => rejection(other),
+                };
                 match classification {
                     Ok((kind, message)) => {
                         withdrew_member = true;
@@ -335,8 +471,12 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
                     }
                     Err(error) => {
                         pending.push_front(candidate);
-                        for member in members.into_iter().rev() {
-                            pending.push_front(member.pending);
+                        // A staged group already has fatal custody. An
+                        // ordinary metadata prefix still belongs to pending.
+                        if cutoff.is_none() {
+                            for member in members.drain(..).rev() {
+                                pending.push_front(member.pending);
+                            }
                         }
                         return Err(error);
                     }
@@ -344,47 +484,29 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
             }
         }
     }
-    if members.is_empty() {
-        return Ok(withdrew_member);
-    }
-    // Install worker custody before invoking any generator-owned group API.
-    *cohort = Some(Cohort {
-        owner: None,
-        prepared: None,
-        members,
-        unvalidated: Vec::new(),
-    });
-    let group = cohort.as_mut().unwrap();
+    Ok(withdrew_member)
+}
+
+fn take_inputs<R: ServiceRequest, O>(
+    members: &mut [Member<R, O>],
+) -> Result<Vec<InitializationCohortMember>, BatchError> {
+    // Complete all fallible validation before moving any staged grant.
     let mut ids = BTreeSet::new();
-    let inputs = group
-        .members
-        .iter_mut()
-        .map(|member| {
-            let request_id = member.pending.job.trace.correlation.request_id;
-            if !ids.insert(request_id) {
-                return Err(protocol(
-                    "initialization cohort contains duplicate original job identities",
-                ));
-            }
-            let resources = PreparationResources {
-                output_credit_bytes: output_credit(shared, &member.pending.job)?,
-            };
-            Ok(InitializationCohortMember {
-                request_id,
-                resources,
-                preparation: member.pending.prepared.take().unwrap(),
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    match generator(worker)?.prepare_initialization_cohort(inputs) {
-        Ok(prepared) => group.prepared = Some(prepared),
-        Err(error @ BatchError::Fatal(_)) => return Err(error),
-        Err(error) => {
-            let (kind, message) = rejection(error)?;
-            reject_before_begin(worker, shared, cohort, kind, &message)?;
+    for member in members.iter() {
+        if !ids.insert(member.pending.job.id()) {
+            return Err(protocol(
+                "initialization cohort contains duplicate original job identities",
+            ));
         }
     }
-    Ok(true)
+    Ok(members
+        .iter_mut()
+        .map(|member| InitializationCohortMember {
+            request_id: member.pending.job.id(),
+            resources: member.resources,
+            preparation: member.pending.prepared.take().unwrap(),
+        })
+        .collect())
 }
 
 /// Auto's ordinary image scheduler intentionally does not wait. A generator
@@ -394,17 +516,17 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
 fn wait_for_prefix<R: ServiceRequest, O: Send + 'static>(
     worker: &dyn BatchWorker<Request = R, Output = O>,
     shared: &Shared<R, O>,
-    pending: &VecDeque<Pending<R, O>>,
+    pending: &mut VecDeque<Pending<R, O>>,
     maximum: usize,
 ) {
-    let first = &pending.front().expect("eligible first member").job;
-    let Some(deadline) = first.submitted.checked_add(Duration::from_millis(
+    let Some(deadline) = pending[0].job.submitted.checked_add(Duration::from_millis(
         shared.config.request_batch_max_wait_ms,
     )) else {
         return;
     };
     let mut state = shared.lock();
     loop {
+        let first = &pending[0].job;
         if state.closing || first.cancelled.load(Ordering::Acquire) {
             return;
         }
@@ -432,6 +554,7 @@ fn wait_for_prefix<R: ServiceRequest, O: Send + 'static>(
         if remaining.is_zero() {
             return;
         }
+        pending[0].job.waiting(Wait::PrefixCollection, None);
         state = shared
             .changed
             .wait_timeout(state, remaining)
@@ -523,28 +646,12 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
             batch.as_mut(),
             &mut running.iter_mut().map(|r| &mut r.state).collect::<Vec<_>>(),
         );
-        match admission {
-            Ok(true) => (),
-            Ok(false) => {
-                return Ok((
-                    initialization::Tick {
-                        advanced: true,
-                        made_progress: false,
-                    },
-                    false,
-                ))
-            }
-            Err(
-                BatchError::Capacity { .. }
-                | BatchError::InitializationAwaitDenoisingProgress { .. },
-            ) if !running.is_empty() => {
-                return Ok((
-                    initialization::Tick {
-                        advanced: true,
-                        made_progress: false,
-                    },
-                    false,
-                ))
+        let wait = match admission {
+            Ok(true) => None,
+            Ok(false) => Some(Wait::CohortAdmission),
+            Err(BatchError::Capacity { .. }) if !running.is_empty() => Some(Wait::DeviceCapacity),
+            Err(BatchError::InitializationAwaitDenoisingProgress { .. }) if !running.is_empty() => {
+                Some(Wait::AwaitDenoisingProgress)
             }
             Err(error @ BatchError::Fatal(_)) => return Err(error),
             Err(error) => {
@@ -558,6 +665,25 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
                     false,
                 ));
             }
+        };
+        if let Some(reason) = wait {
+            // A bare false may be an external wait. It does not implicate
+            // the runnable batch or establish any particular capacity cause.
+            let blocker = match reason {
+                Wait::CohortAdmission => None,
+                _ => running.first().map(|r| r.job.id()),
+            };
+            for member in &mut group.members {
+                member.pending.job.waiting(reason, blocker);
+            }
+            admission::waiting_head(shared, pending, Wait::CohortAdmission, group.first_id());
+            return Ok((
+                initialization::Tick {
+                    advanced: true,
+                    made_progress: false,
+                },
+                false,
+            ));
         }
         for member in &mut group.members {
             member.pending.job.trace.initialization_started();
@@ -599,6 +725,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
             false,
         ));
     }
+    admission::waiting_head(shared, pending, Wait::CohortActive, group.first_id());
     if !running.is_empty() {
         pause(worker, batch, running)?;
     }
@@ -676,6 +803,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
     // finished is the explicit quiescent ownership boundary, not member EOS.
     drop(group.owner.take());
     drop(group.prepared.take());
+    group.transition("cohort_retired");
     let mut ready = VecDeque::new();
     for mut member in group.members {
         let outcome = member.completion.take().unwrap();
@@ -700,6 +828,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
         match outcome {
             InitializationCohortOutcome::Pending(initialization) => {
                 member.pending.initialization = Some(initialization);
+                member.pending.handoff_output = initialization::HandoffOutput::Releasable;
                 // Even if cancelled concurrently, the independent continuation
                 // must itself observe cancellation and prove safe retirement.
                 ready.push_back(member.pending);

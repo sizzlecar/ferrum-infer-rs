@@ -1,13 +1,61 @@
-//! Exact bit conversion for normal/zero BF16 blocks. No float scratch, extra
-//! payload or new rounding boundary is introduced. Exceptional blocks delegate
-//! to the existing scalar converter, including its finite-overflow rejection.
+//! Direct BF16 conversion into the final F16 buffer. Exceptional blocks use
+//! the original scalar converter to preserve error order and NaN handling.
 use super::diagnostics::Bf16ToF16BlockCounts;
 use ferrum_runtime::ElementType;
 
 const BLOCK_BYTES: usize = 16;
 
 pub(super) fn convert(input: &[u8], output: &mut [u8]) -> Result<(), &'static str> {
+    // The diagnostic route still reports the original SSE2 block counters,
+    // including low-magnitude scalar fallbacks. Dispatch once per normal call.
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    if input.len() >= BLOCK_BYTES && has_avx2_f16c() {
+        // SAFETY: both CPU features are checked before entering this function.
+        return unsafe { convert_avx2_f16c(input, output) };
+    }
     convert_counted::<false>(input, output, &mut Bf16ToF16BlockCounts::default())
+}
+
+fn validate_lengths(input: &[u8], output: &[u8]) -> Result<(), &'static str> {
+    if input.len() != output.len() || !input.len().is_multiple_of(2) {
+        return Err("source and target floating element counts differ");
+    }
+    Ok(())
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+fn has_avx2_f16c() -> bool {
+    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c")
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn convert_avx2_f16c(input: &[u8], output: &mut [u8]) -> Result<(), &'static str> {
+    use std::arch::x86_64::*;
+    validate_lengths(input, output)?;
+    let complete = input.len() / BLOCK_BYTES * BLOCK_BYTES;
+    for (source, destination) in input[..complete]
+        .chunks_exact(BLOCK_BYTES)
+        .zip(output[..complete].chunks_exact_mut(BLOCK_BYTES))
+    {
+        // SAFETY: the chunks each cover exactly 16 bytes. The load and store
+        // accept unaligned pointers, and the destination is exclusively held.
+        let words = unsafe { _mm_loadu_si128(source.as_ptr().cast()) };
+        let magnitude = _mm_and_si128(words, _mm_set1_epi16(0x7fff));
+        if _mm_movemask_epi8(_mm_cmpgt_epi16(magnitude, _mm_set1_epi16(0x477f))) != 0 {
+            // The next BF16 magnitude is 65536. Let scalar write through
+            // the first finite overflow only, or preserve nonfinite payloads.
+            scalar(source, destination)?;
+            continue;
+        }
+        // BF16 occupies exactly the upper 16 bits of F32. Normal F16 values
+        // are exact and tiny magnitudes round once, nearest-even, including
+        // gradual underflow and signed zero. No MXCSR rounding-mode selection.
+        let bits = _mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(words));
+        let result = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_castsi256_ps(bits));
+        unsafe { _mm_storeu_si128(destination.as_mut_ptr().cast(), result) };
+    }
+    scalar(&input[complete..], &mut output[complete..])
 }
 
 pub(super) fn convert_counted<const COUNT: bool>(
@@ -15,9 +63,7 @@ pub(super) fn convert_counted<const COUNT: bool>(
     output: &mut [u8],
     counts: &mut Bf16ToF16BlockCounts,
 ) -> Result<(), &'static str> {
-    if input.len() != output.len() || !input.len().is_multiple_of(2) {
-        return Err("source and target floating element counts differ");
-    }
+    validate_lengths(input, output)?;
     #[cfg(all(
         target_endian = "little",
         any(target_arch = "x86_64", target_arch = "aarch64")

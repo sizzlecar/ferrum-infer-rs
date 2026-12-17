@@ -74,6 +74,7 @@ fn ready_fifo_waiter_allows_original_native_blocker_to_retire_and_restore_real_f
         job: queued(0),
         state: survivor,
         complete: false,
+        output_subscription: None,
     }];
     let mut ready_waiter = Pending::new(queued(2));
     ready_waiter.state = Some(ready);

@@ -2,9 +2,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 mod checkpoint;
+#[cfg(test)]
+mod fingerprint_tests;
 mod program_index;
 pub use checkpoint::{
     CheckpointInputDependency, ProgramCheckpointInputs, StateCheckpointCapability,
@@ -2589,17 +2591,60 @@ impl ModelFamilyDefinition {
 pub const MAX_PREPARED_MODEL_FAMILY_WIRE_BYTES: usize = 16 * 1024 * 1024;
 pub const PREPARED_MODEL_FAMILY_WIRE_VERSION: u32 = 4;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+type FamilyDigest = sha2::digest::Output<Sha256>;
+
+#[derive(Debug, Clone, Serialize)]
 pub struct PreparedModelFamily {
     wire_version: u32,
     family_id: ModelFamilyId,
     external_metadata_id: ExternalModelMetadataId,
     canonical_config: serde_json::Value,
-    config_fingerprint: String,
+    config_fingerprint: Box<str>,
     numerical_profile: NumericalExecutionProfile,
     weights: ModelWeights,
     program: ModelProgram,
     metadata: ModelSemanticMetadata,
+    // Only exact clones share this immutable family's digest. Untrusted wire
+    // packages must rebuild the family through the provider with a fresh cell.
+    #[serde(skip)]
+    fingerprint: Arc<Mutex<Option<FamilyDigest>>>,
+}
+
+impl PartialEq for PreparedModelFamily {
+    fn eq(&self, other: &Self) -> bool {
+        self.wire_version == other.wire_version
+            && self.family_id == other.family_id
+            && self.external_metadata_id == other.external_metadata_id
+            && self.canonical_config == other.canonical_config
+            && self.config_fingerprint == other.config_fingerprint
+            && self.numerical_profile == other.numerical_profile
+            && self.weights == other.weights
+            && self.program == other.program
+            && self.metadata == other.metadata
+    }
+}
+
+impl Eq for PreparedModelFamily {}
+
+// A failed serialization leaves the cell empty. A concurrent clone can retry
+// without racing another full serialization or retaining an error payload.
+fn prepared_family_digest(
+    cache: &Mutex<Option<FamilyDigest>>,
+    serialize: impl FnOnce() -> serde_json::Result<Vec<u8>>,
+) -> Result<FamilyDigest, VNextError> {
+    let mut cached = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(digest) = *cached {
+        return Ok(digest);
+    }
+    let bytes = serialize().map_err(|error| VNextError::Serialization {
+        context: "serialize prepared model family",
+        message: error.to_string(),
+    })?;
+    let digest = Sha256::digest(bytes);
+    *cached = Some(digest);
+    Ok(digest)
 }
 
 /// Serialized prepared packages are evidence, not trusted runtime objects.
@@ -2725,7 +2770,7 @@ impl UnvalidatedPreparedModelFamily {
             && rebuilt.family_id == self.family_id
             && rebuilt.external_metadata_id == self.external_metadata_id
             && rebuilt.canonical_config == self.canonical_config
-            && rebuilt.config_fingerprint == self.config_fingerprint
+            && rebuilt.config_fingerprint() == self.config_fingerprint
             && rebuilt.weights == self.weights
             && rebuilt.program == self.program
             && rebuilt.metadata == self.metadata;
@@ -2786,11 +2831,12 @@ impl PreparedModelFamily {
             family_id,
             external_metadata_id,
             canonical_config,
-            config_fingerprint,
+            config_fingerprint: config_fingerprint.into_boxed_str(),
             numerical_profile,
             weights,
             program,
             metadata,
+            fingerprint: Arc::default(),
         })
     }
 
@@ -2862,11 +2908,8 @@ impl PreparedModelFamily {
     }
 
     pub fn fingerprint(&self) -> Result<String, VNextError> {
-        let bytes = serde_json::to_vec(self).map_err(|error| VNextError::Serialization {
-            context: "serialize prepared model family",
-            message: error.to_string(),
-        })?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        let digest = prepared_family_digest(&self.fingerprint, || serde_json::to_vec(self))?;
+        Ok(format!("{digest:x}"))
     }
 
     pub fn decode_untrusted(bytes: &[u8]) -> Result<UnvalidatedPreparedModelFamily, VNextError> {

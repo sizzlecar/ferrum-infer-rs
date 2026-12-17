@@ -6,7 +6,10 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         if prepared.phase.is_some() {
             return Ok(true);
         }
-        let mut peak = prepared.requirements.claims().to_vec();
+        let claims = prepared
+            .requirements
+            .claims(self.execution.resident_stages.auxiliary.ready().is_some());
+        let mut peak = claims.to_vec();
         let outputs = prepared.members.iter().try_fold(0usize, |sum, member| {
             sum.checked_add(member.output_credit).ok_or_else(|| {
                 ImageBatchError::Rejected("H3 cohort output credit overflows".into())
@@ -23,11 +26,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         self.execution
             .check_scope_capacity_with_retained_diagnostics(&peak)
             .map_err(|e| preparation_error(e.into()))?;
-        match self
-            .execution
-            .host
-            .reserve_scope(&prepared.requirements.claims())
-        {
+        match self.execution.host.reserve_scope(&claims) {
             Ok(phase) => {
                 prepared.phase = Some(phase);
                 Ok(true)
@@ -56,10 +55,16 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         if prepared.phase.is_some() {
             return Ok(true);
         }
+        let compatible = self.compatible_program(
+            &prepared.assets,
+            ExpansionPlanRef::Cohort(prepared.prepared.as_ref().expect("checked above")),
+            &prepared.requirements.causal,
+        )?;
         let ready = self
             .execution
-            .admit_auxiliary_peak(
-                prepared.requirements.startup_device_bytes,
+            .admit_program_peak(
+                prepared.requirements.peak,
+                compatible,
                 &mut prepared.receipts,
             )
             .map_err(|failure| self.h3_step_error(failure))?;
@@ -87,8 +92,9 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         }
         let ready = self
             .execution
-            .admit_auxiliary_peak(
-                prepared.requirements.startup_device_bytes,
+            .admit_program_peak(
+                prepared.requirements.peak,
+                compatible,
                 &mut prepared.receipts,
             )
             .map_err(|failure| self.suspension_error(failure))?;

@@ -7,7 +7,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fmt};
 
+mod arrival;
+pub use arrival::{ImageArrivalPolicy, ImageArrivalRecord, ImageTaskPlan};
 pub mod continuous_trace;
+mod delivery;
+pub use delivery::{
+    image_delivery_diagnostics, ImageDeadlineMetrics, ImageDeliveryDiagnostics, ImageTaskReceipt,
+};
 mod png_response;
 pub use png_response::{
     validate_ferrum_reference_png, validate_image_response, validate_image_response_with_png,
@@ -244,6 +250,9 @@ pub enum ImageFailureKind {
     ResponseLimit,
     InvalidResponse,
     ClientTask,
+    /// A benchmark stop interrupted an already dispatched operation. This
+    /// does not imply the gateway reported HTTP 499 or the server retired it.
+    ClientCancelled,
     /// A scheduled arrival exceeded the client's declared in-flight bound.
     /// No HTTP request was sent; this is never a server rejection.
     ClientCapacity,

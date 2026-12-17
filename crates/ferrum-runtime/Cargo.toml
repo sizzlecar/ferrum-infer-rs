@@ -10,6 +10,7 @@ readme = "../../README.md"
 
 [dependencies]
 ferrum-types = { workspace = true }
+rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"

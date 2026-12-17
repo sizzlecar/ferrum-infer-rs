@@ -444,7 +444,8 @@ fn parallel_overflow_publishes_nothing_and_original_slot_can_be_rewritten() {
 
 #[test]
 fn failed_launch_and_panics_join_started_workers_before_slot_reuse() {
-    use super::super::streaming::convert_part_with;
+    use super::super::streaming::{convert_part_with, ConversionWorkers};
+    let pool = ConversionWorkers::default();
     use std::sync::atomic::{AtomicUsize, Ordering};
     let bytes = 2 * Bf16F16ConversionPolicy::MINIMUM_BYTES_PER_WORKER;
     let input = valid_bf16_bytes(bytes);
@@ -463,6 +464,7 @@ fn failed_launch_and_panics_join_started_workers_before_slot_reuse() {
             let mut destination = BackingLease::allocate(&owner, bytes, Some(&backing))
                 .map_err(|reason| VNextError::InvalidExecutionPlan { reason })?;
             convert_part_with(
+                &pool,
                 &input,
                 destination.as_mut(),
                 policy,
@@ -499,6 +501,7 @@ fn failed_launch_and_panics_join_started_workers_before_slot_reuse() {
         );
         let mut destination = BackingLease::allocate(&owner, bytes, Some(&backing)).unwrap();
         convert_part_with(
+            &pool,
             &input,
             destination.as_mut(),
             policy,

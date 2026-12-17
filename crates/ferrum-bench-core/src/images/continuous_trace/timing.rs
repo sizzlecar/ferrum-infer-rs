@@ -669,6 +669,7 @@ fn valid_phase(value: &str) -> bool {
         "initialization_advance",
         "prompt_expansion",
         "prompt_expansion_vision",
+        "prompt_expansion_weight_installation",
         "conditioning",
         "conditioning_vision",
         "reference_encoder",

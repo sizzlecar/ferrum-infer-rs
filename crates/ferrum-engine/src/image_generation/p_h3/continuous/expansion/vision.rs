@@ -64,8 +64,8 @@ impl<R: DeviceRuntime> PreparedVisual<R> {
             static_policy: config.static_initialization,
             executor: config.executor,
         };
-        // Compile once for adjacent live requests. Each input still owns its PNG
-        // and obtains fresh Host requirements, grants and execution sessions.
+        // Adjacent live pictures may share compilation. Each request keeps
+        // its own PNGs, Host grant and execution sessions.
         let reuse = config.plan_cache != ImagePlanCachePolicy::Disabled;
         let producer = match active.upgrade().filter(|plan| {
             reuse && plan.matches_compilation(visual, composition.runtime(), dimensions, &options)
@@ -239,11 +239,12 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             }),
         };
         ProductExpansionPhase::initialize_with_diagnostics(
-            assets,
+            assets.clone(),
             self.expansion_composition(),
             prepared,
             phase,
             diagnostics,
+            self.program_slot(&assets),
         )
         .map_err(|error| {
             if error.cleanup().is_some() {
@@ -365,51 +366,49 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 },
             );
         }
-        // Strict decode is before any native acquisition. Bad CRC/chunks or
-        // a changed geometry rejects just this request and returns its grant.
-        let mut phase = phase;
-        let mut outputs = Vec::with_capacity(visual.images().count());
-        for (index, visual) in visual.images().enumerate() {
-            let decoded = match ManagedRgba8Image::decode_png(&host, &visual.encoded, visual.limits)
-            {
-                Ok(decoded) if (decoded.width(), decoded.height()) == visual.dimensions => decoded,
-                Ok(_) => {
-                    return Ok(VisualInputBinding::Rejected {
-                        phase,
-                        diagnostic: "visual PNG differs from prepared dimensions".into(),
-                    });
-                }
-                Err(error) => {
-                    return Ok(VisualInputBinding::Rejected {
-                        phase,
-                        diagnostic: format!("visual PNG decode: {error:#}"),
-                    });
-                }
-            };
-            let suffix = if index == 0 {
+        let Some(actor) = self.execution.serial_actor.as_mut() else {
+            return Ok(VisualInputBinding::Rejected {
+                phase,
+                diagnostic: "image serial actor is closed".into(),
+            });
+        };
+        let request = RequestIdentity::new(format!("request.image.h3.{job}"))
+            .map_err(|e| preparation_error(e.into()))?;
+        let suffix = |index| {
+            if index == 0 {
                 String::new()
             } else {
                 format!(".picture{}", index + 1)
-            };
-            let run = RunId::new(format!("run.image.h3.{job}.prompt_vision{suffix}"))
-                .map_err(|e| preparation_error(e.into()))?;
-            let request = RequestIdentity::new(format!("request.image.h3.{job}"))
-                .map_err(|e| preparation_error(e.into()))?;
-            let transaction =
-                TransactionId::new(format!("transaction.image.h3.{job}.prompt_vision{suffix}"))
-                    .map_err(|e| preparation_error(e.into()))?;
-            let Some(actor) = self.execution.serial_actor.as_mut() else {
-                return Ok(VisualInputBinding::Rejected {
-                    phase,
-                    diagnostic: "image serial actor is closed".into(),
-                });
-            };
-            let completed = match visual.producer.execute_on_actor(
+            }
+        };
+        // Use the exact same compiled producer only within this request.
+        // Preserve picture order, including when a different plan intervenes.
+        let pictures = visual.images().enumerate().collect::<Vec<_>>();
+        let mut phase = phase;
+        let mut outputs = Vec::with_capacity(pictures.len());
+        for group in pictures.chunk_by(|(_, a), (_, b)| Arc::ptr_eq(&a.producer, &b.producer)) {
+            let (start, first) = group[0];
+            let transaction = TransactionId::new(format!(
+                "transaction.image.h3.{job}.prompt_vision{}",
+                suffix(start)
+            ))
+            .map_err(|e| preparation_error(e.into()))?;
+            let decoded = group.iter().map(|&(index, picture)| {
+                let decoded =
+                    ManagedRgba8Image::decode_png(&host, &picture.encoded, picture.limits)
+                        .context("visual PNG decode")?;
+                ensure!(
+                    (decoded.width(), decoded.height()) == picture.dimensions,
+                    "visual PNG differs from prepared dimensions"
+                );
+                let run = RunId::new(format!("run.image.h3.{job}.prompt_vision{}", suffix(index)))?;
+                Ok((run, decoded))
+            });
+            let completed = match first.producer.execute_on_actor(
                 phase,
-                &decoded,
+                decoded,
                 actor,
-                run,
-                request,
+                request.clone(),
                 transaction,
             ) {
                 Ok(completed) => completed,
@@ -424,12 +423,11 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                     return Err(ImageBatchError::Fatal(Box::new(failure)));
                 }
             };
-            drop(decoded);
             // The completed value can only exist after original session.close()
             // acknowledges Closed. Its exact same phase is used for the bridge.
-            let (output, returned_phase, _close) = completed.into_parts();
+            let (group_outputs, returned_phase, _close) = completed.into_parts();
             phase = returned_phase;
-            outputs.push(output);
+            outputs.extend(group_outputs);
         }
         if let Err(error) = assets.bind_image_outputs(prepared, &host, &outputs) {
             return Ok(VisualInputBinding::Rejected {

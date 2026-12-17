@@ -68,7 +68,7 @@ pub(super) fn write(
     )?;
     writeln!(
         out,
-        "{:<24} {:>6} {:>11} {:>11} {:>11} {:>11} {:>11}",
+        "{:<36} {:>6} {:>11} {:>11} {:>11} {:>11} {:>11}",
         "Stage", "n", "p50", "p95", "max", "covered", "span"
     )?;
     let mut queue = Samples::default();
@@ -82,6 +82,7 @@ pub(super) fn write(
     for name in [
         "prompt_expansion",
         "prompt_expansion_vision",
+        "prompt_expansion_weight_installation",
         "reference_encoder",
         "conditioning",
         "conditioning_vision",
@@ -154,7 +155,7 @@ pub(super) fn write(
     )?;
     writeln!(
         out,
-        "Prompt expansion percentiles count each participant with a completed phase. Each packed step counts once."
+        "Prompt expansion percentiles count each participant with a completed phase. Each cold weight installation and packed step counts once."
     )?;
     writeln!(
         out,
@@ -228,12 +229,12 @@ impl<'a> Samples<'a> {
 
     fn row(mut self, out: &mut dyn Write, name: &str) -> io::Result<()> {
         let Some((covered, span)) = self.coverage() else {
-            return writeln!(out, "{name:<24} {:>6}", "n/a");
+            return writeln!(out, "{name:<36} {:>6}", "n/a");
         };
         self.durations.sort_unstable();
         let n = self.durations.len();
         let rank = |percent: usize| self.durations[(n * percent).div_ceil(100) - 1];
-        write!(out, "{name:<24} {n:>6}")?;
+        write!(out, "{name:<36} {n:>6}")?;
         for ns in [rank(50), rank(95), rank(100), covered, span] {
             if (1..1000).contains(&ns) {
                 write!(out, " {:>11}", "<0.001")?;

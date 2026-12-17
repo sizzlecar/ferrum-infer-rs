@@ -86,18 +86,18 @@ impl ExpansionVisionHostRequirements {
     }
 }
 
-/// The only successful output is main F32. The same original phase grant is
-/// returned for the causal handoff, and the receipt proves device retirement.
+/// Each picture produces an independent main F32 output. The same original
+/// phase grant and the close receipt cover the entire consecutive group.
 pub(crate) struct CompletedExpansionVision {
-    output: TensorExecutionOutput,
+    outputs: Vec<TensorExecutionOutput>,
     phase: HostMemoryScope,
     close: PlanRuntimeCloseReceipt,
     _request: RequestIdentity,
 }
 impl CompletedExpansionVision {
     #[cfg(test)]
-    pub(crate) fn output(&self) -> &TensorExecutionOutput {
-        &self.output
+    pub(crate) fn outputs(&self) -> &[TensorExecutionOutput] {
+        &self.outputs
     }
     #[cfg(test)]
     pub(crate) fn request(&self) -> &RequestIdentity {
@@ -106,11 +106,11 @@ impl CompletedExpansionVision {
     pub(crate) fn into_parts(
         self,
     ) -> (
-        TensorExecutionOutput,
+        Vec<TensorExecutionOutput>,
         HostMemoryScope,
         PlanRuntimeCloseReceipt,
     ) {
-        (self.output, self.phase, self.close)
+        (self.outputs, self.phase, self.close)
     }
 }
 
@@ -137,7 +137,7 @@ pub(crate) enum ExpansionVisionFailure<R: DeviceRuntime> {
     },
     Close {
         source: RetainedComponentCloseError<R, ExpansionVisionOwnedPhase>,
-        _output: TensorExecutionOutput,
+        _outputs: Vec<TensorExecutionOutput>,
     },
 }
 impl<R: DeviceRuntime> fmt::Display for ExpansionVisionFailure<R> {
@@ -312,34 +312,74 @@ impl<R: DeviceRuntime> PreparedExpansionVision<R> {
             additional: Vec::new(),
         })
     }
-    /// The caller supplies its existing actor and transfers its actual phase
-    /// grant. Success returns that grant only after the original session closes.
+    fn inputs(
+        &self,
+        host: &HostMemoryAccount,
+        original: &ManagedRgba8Image,
+    ) -> Result<Vec<ManagedHostTensor>> {
+        let patches = self.plan.managed_patches(host, original)?;
+        let table = TensorArchive::tensor(
+            self.assets.weights().source().archive(),
+            Qwen3VLVisionFamily::POSITION_EXTERNAL_NAME,
+        )?;
+        let positions = self.plan.config().managed_position_inputs(host, &table)?;
+        let mut inputs = vec![patches];
+        inputs.extend(positions);
+        Ok(inputs)
+    }
+
+    fn validate_output(
+        &self,
+        host: &HostMemoryAccount,
+        outputs: &[TensorExecutionOutput],
+    ) -> Result<()> {
+        let [output] = outputs else {
+            anyhow::bail!("HF visual execution requires exactly one output")
+        };
+        let expected = &self
+            .component
+            .executable()
+            .execution_plan()
+            .payload()
+            .tensor_ports()
+            .context("HF visual output contract disappeared")?
+            .outputs()[0];
+        ensure!(
+            output.value_id() == expected.value_id()
+                && output.tensor() == expected.tensor()
+                && host.owns(output.bytes())
+                && output.bytes().class() == HostMemoryClass::Output,
+            "actual HF main output differs from the submitted program or original Host authority"
+        );
+        Ok(())
+    }
+
+    /// Pull each picture only after the preceding forward has completed.
+    /// The single-plan input and device peaks stay unchanged. Only the ordered
+    /// readbacks coexist, as accounted for by ExpansionVisionHostRequirements.
     pub(crate) fn execute_on_actor(
         &self,
         phase: HostMemoryScope,
-        original: &ManagedRgba8Image,
+        pictures: impl Iterator<Item = Result<(RunId, ManagedRgba8Image)>>,
         actor: &mut TensorSerialActor<R>,
-        run_id: RunId,
         request_id: RequestIdentity,
         transaction_id: TransactionId,
     ) -> std::result::Result<CompletedExpansionVision, ExpansionVisionFailure<R>> {
         let host = phase.account();
-        let inputs = (|| -> Result<Vec<ManagedHostTensor>> {
-            let patches = self.plan.managed_patches(&host, original)?;
-            let table = TensorArchive::tensor(
-                self.assets.weights().source().archive(),
-                Qwen3VLVisionFamily::POSITION_EXTERNAL_NAME,
-            )?;
-            let positions = self.plan.config().managed_position_inputs(&host, &table)?;
-            let mut inputs = vec![patches];
-            inputs.extend(positions);
-            Ok(inputs)
-        })();
-        let inputs = match inputs {
-            Ok(inputs) => inputs,
+        let mut prepared = pictures.map(|picture| {
+            let (run, original) = picture?;
+            Ok((run, self.inputs(&host, &original)?))
+        });
+        // Invalid first inputs must never acquire a native session.
+        let (run_id, inputs) = match prepared
+            .next()
+            .context("empty visual group")
+            .and_then(|p| p)
+        {
+            Ok(first) => first,
             Err(source) => return Err(ExpansionVisionFailure::Preflight { source, phase }),
         };
-        let source = self.assets.weights().weight_source(&host);
+        let source = self.assets.weights().installation_source(&host);
         let backing = match self
             .component
             .executable()
@@ -367,15 +407,31 @@ impl<R: DeviceRuntime> PreparedExpansionVision<R> {
             },
             (phase, backing),
         );
+        // Release the conversion slot before any forward or failure recovery.
+        // Pending native owners retain their own charge until quiescence.
+        drop(source);
         let mut session = match initialized {
             Ok(session) => session,
             Err(source) => return Err(ExpansionVisionFailure::Initialization { source }),
         };
-        let mut outputs =
-            match session
-                .session_mut()
-                .execute_on_actor(actor, run_id, request_id.clone(), inputs)
-            {
+        let mut outputs = Vec::new();
+        let mut rejected = None;
+        for picture in std::iter::once(Ok((run_id, inputs))).chain(prepared) {
+            let (run_id, inputs) = match picture {
+                Ok(inputs) => inputs,
+                Err(source) => {
+                    // A malformed later PNG is recoverable only after the
+                    // original native session confirms retirement below.
+                    rejected = Some(source);
+                    break;
+                }
+            };
+            let picture_outputs = match session.session_mut().execute_on_actor(
+                actor,
+                run_id,
+                request_id.clone(),
+                inputs,
+            ) {
                 Ok(outputs) => outputs,
                 Err(source) => {
                     return Err(ExpansionVisionFailure::Execution {
@@ -384,41 +440,28 @@ impl<R: DeviceRuntime> PreparedExpansionVision<R> {
                     })
                 }
             };
-        let checked = (|| -> Result<()> {
-            ensure!(
-                outputs.len() == 1,
-                "HF visual execution returned multiple outputs"
-            );
-            let output = &outputs[0];
-            let expected = &self
-                .component
-                .executable()
-                .execution_plan()
-                .payload()
-                .tensor_ports()
-                .context("HF visual output contract disappeared")?
-                .outputs()[0];
-            ensure!(output.value_id()==expected.value_id() && output.tensor()==expected.tensor() && host.owns(output.bytes()) && output.bytes().class()==HostMemoryClass::Output,"actual HF main output differs from the submitted program or original Host authority");
-            Ok(())
-        })();
-        if let Err(source) = checked {
-            return Err(ExpansionVisionFailure::Output {
-                source,
-                _session: session,
-                _outputs: outputs,
-            });
+            if let Err(source) = self.validate_output(&host, &picture_outputs) {
+                return Err(ExpansionVisionFailure::Output {
+                    source,
+                    _session: session,
+                    _outputs: picture_outputs,
+                });
+            }
+            outputs.extend(picture_outputs);
         }
-        let output = outputs.pop().unwrap();
         match session.close() {
-            Ok(((phase, _backing), close)) => Ok(CompletedExpansionVision {
-                output,
-                phase,
-                close,
-                _request: request_id,
-            }),
+            Ok(((phase, _backing), close)) => match rejected {
+                Some(source) => Err(ExpansionVisionFailure::Preflight { source, phase }),
+                None => Ok(CompletedExpansionVision {
+                    outputs,
+                    phase,
+                    close,
+                    _request: request_id,
+                }),
+            },
             Err(source) => Err(ExpansionVisionFailure::Close {
                 source,
-                _output: output,
+                _outputs: outputs,
             }),
         }
     }

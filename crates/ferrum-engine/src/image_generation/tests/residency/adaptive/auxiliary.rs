@@ -100,6 +100,45 @@ fn auxiliary_trims_only_the_needed_idle_dynamic_pool_before_any_static_owner() {
 }
 
 #[test]
+fn program_prefers_the_sufficient_cheaper_owner_and_keeps_the_older_encoder() {
+    let (mut pipeline, _directory) = pipeline();
+    pipeline.execution.config.dynamic_residency = ImageDynamicResidencyPolicy::Release;
+    let mut receipts = Vec::new();
+    let text = execute(&mut pipeline, ImageStage::TextEncoder, 1, 0, &mut receipts);
+    let decoder = execute(&mut pipeline, ImageStage::Decoder, 1, 1, &mut receipts);
+    let auxiliary = stage(&pipeline, ImageStage::VisionEncoder, 1);
+    let program = auxiliary.plan.static_bytes + demand(&auxiliary);
+    let execution = &mut pipeline.execution;
+    execution
+        .resident_stages
+        .set_weight_reload_timing(ImageStage::TextEncoder, 90);
+    execution
+        .resident_stages
+        .set_weight_reload_timing(ImageStage::Decoder, 10);
+    execution.config.device_capacity_bytes =
+        program + text.plan.static_bytes.max(decoder.plan.static_bytes);
+    let allowed = execution
+        .admit_program_peak(
+            crate::image_generation::residency::AuxiliaryPeak {
+                program,
+                producer: 0,
+                program_static: auxiliary.plan.static_bytes,
+            },
+            false,
+            &mut receipts,
+        )
+        .unwrap_or_else(|failure| panic!("program admission: {failure}"));
+    assert!(allowed);
+    assert!(execution
+        .resident_stages
+        .has_weights(ImageStage::TextEncoder));
+    assert!(!execution.resident_stages.has_weights(ImageStage::Decoder));
+    let reused = execute(&mut pipeline, ImageStage::TextEncoder, 1, 2, &mut receipts);
+    assert!(reused.weights_reused && reused.session_reused);
+    close(&mut pipeline);
+}
+
+#[test]
 fn auxiliary_static_reclamation_is_lru_without_decoder_or_text_target_preference() {
     for first in [ImageStage::Decoder, ImageStage::TextEncoder] {
         let (mut pipeline, _directory) = pipeline();

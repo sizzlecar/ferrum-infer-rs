@@ -20,6 +20,10 @@ pub(crate) fn submission_rejected(
     correlation: RequestCorrelation,
     kind: ServiceErrorKind,
 ) {
+    tracing::debug!(target: admission::TARGET,
+        request_id = %correlation.request_id,
+        client_attempt_id = correlation.client_attempt_id.map(tracing::field::display),
+        decision = "submission_rejected", ?kind, "iterative admission");
     if let Some(handle) = handle {
         handle.record_at(
             Instant::now(),
@@ -34,21 +38,28 @@ pub(crate) fn submission_rejected(
 pub(crate) struct RequestTrace {
     pub correlation: RequestCorrelation,
     handle: Option<LifecycleObserverHandle>,
+    pub(super) last_wait: Option<(admission::Wait, Option<Uuid>)>,
 }
 impl RequestTrace {
     pub fn new(correlation: RequestCorrelation, handle: Option<LifecycleObserverHandle>) -> Self {
         Self {
             correlation,
             handle,
+            last_wait: None,
         }
     }
     #[cfg(test)]
     pub fn unobserved() -> Self {
         Self::new(RequestCorrelation::new(None), None)
     }
-    pub fn queued(&self, at: Instant) {
+    pub fn queued(&self, at: Instant, predecessor: Option<Uuid>) {
         tracing::debug!(target: "ferrum_engine::iterative_service::timing",
             job_id = %self.correlation.request_id, "request queued");
+        tracing::debug!(target: admission::TARGET,
+            request_id = %self.correlation.request_id,
+            client_attempt_id = self.correlation.client_attempt_id.map(tracing::field::display),
+            queue_predecessor_id = predecessor.map(tracing::field::display),
+            decision = "queued", "iterative admission");
         if let Some(handle) = &self.handle {
             handle.record_at(
                 at,
@@ -111,6 +122,9 @@ impl RequestTrace {
         }
     }
     pub fn finished(&self, outcome: RequestOutcome) {
+        tracing::debug!(target: admission::TARGET,
+            request_id = %self.correlation.request_id,
+            decision = "finished", ?outcome, "iterative admission");
         if let Some(handle) = &self.handle {
             handle.record_at(
                 Instant::now(),

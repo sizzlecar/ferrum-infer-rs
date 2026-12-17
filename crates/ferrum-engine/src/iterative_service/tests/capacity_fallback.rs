@@ -3,6 +3,7 @@
 use super::*;
 use ferrum_runtime::{HostMemoryClassLimits, HostMemoryLimits};
 use std::sync::atomic::AtomicUsize;
+mod admission;
 
 #[derive(Clone, Copy, PartialEq)]
 enum HostPressureStage {
@@ -10,6 +11,7 @@ enum HostPressureStage {
     BatchPreparation,
 }
 enum Refusal {
+    Drain,
     Plan,
     RolledBackDynamic,
     Fatal,
@@ -76,6 +78,22 @@ impl BatchWorker for CapacityWorker {
 impl DenoisingGenerator for CapacityWorker {
     type Request = TimelineRequest;
     type Output = TimelineOutput;
+    fn initialization_cohort_generator(
+        &mut self,
+    ) -> Option<&mut dyn InitializationCohortGenerator<Request = Self::Request>> {
+        if matches!(self.refusal, Refusal::Drain) {
+            Some(self)
+        } else {
+            None
+        }
+    }
+    fn initialization_uses_auxiliary_model(&mut self) -> bool {
+        matches!(self.refusal, Refusal::Drain)
+    }
+    fn remaining_denoising_steps(&mut self, request: &DenoisingRequest) -> Option<usize> {
+        let lane = request.get::<Lane>().ok()?;
+        Some(lane.transitions - lane.cursor)
+    }
     fn retire_request(&mut self, _: &mut DenoisingRequest) -> Result<(), GeneratorError> {
         if matches!(self.refusal, Refusal::RetirementFence) {
             return Err(Box::new(OriginalFailure));
@@ -139,7 +157,7 @@ impl DenoisingGenerator for CapacityWorker {
                 }
                 Refusal::RolledBackDynamic => Ok(None),
                 Refusal::Fatal => Err(BatchError::Fatal(Box::new(OriginalFailure))),
-                Refusal::Host { .. } | Refusal::RetirementFence => unreachable!(),
+                Refusal::Host { .. } | Refusal::RetirementFence | Refusal::Drain => unreachable!(),
             };
         }
         self.timeline.try_prepare_batch(r, previous)

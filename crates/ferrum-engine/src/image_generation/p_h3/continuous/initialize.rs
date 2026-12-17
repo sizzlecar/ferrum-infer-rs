@@ -477,6 +477,8 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         ImageGenerationFailure<R>,
     > {
         let request = generation(input);
+        self.execution
+            .prepare_for_required_stage(&prepared.denoising.install)?;
         if self
             .execution
             .resident_stages

@@ -1,4 +1,5 @@
 use super::*;
+#[derive(Debug)]
 pub(super) struct Composed {
     pub schema: WeightSchema,
     pub program: ModelProgram,

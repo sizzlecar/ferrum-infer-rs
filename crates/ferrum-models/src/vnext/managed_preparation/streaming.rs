@@ -38,13 +38,37 @@ struct Recipe<'archive> {
     conversion_policy: Bf16F16ConversionPolicy,
     components: BTreeMap<WeightId, Component<'archive>>,
     logical_capacity: Option<NonZeroUsize>,
+    double_buffered: bool,
     maximum_backing_bytes: usize,
 }
 
 pub(super) struct StaticStreaming<'archive> {
     state: AtomicU8,
     recipe: OnceLock<Recipe<'archive>>,
-    slot: OnceLock<ManagedDenseArchiveStreamingSlot<'archive>>,
+    slots: OnceLock<Vec<ManagedDenseArchiveStreamingSlot<'archive>>>,
+}
+
+impl ManagedProductionWeightSource<'_> {
+    /// Overlap conversion with a single outstanding FencedCopy upload.
+    /// Both slots together fit the original physical ceiling, including each
+    /// allocation's own padding. Full-path components keep their original peak.
+    pub fn prepare_double_buffered_static_backing_with_policy(
+        &self,
+        plan: &ExecutionPlan,
+        maximum_physical_bytes: usize,
+        conversion_policy: Bf16F16ConversionPolicy,
+    ) -> Result<(), VNextError> {
+        self.backing_selection
+            .prepare(SourceBackingPolicy::Streaming, || {
+                self.static_streaming.prepare_slots(
+                    self,
+                    plan,
+                    maximum_physical_bytes,
+                    conversion_policy,
+                    true,
+                )
+            })
+    }
 }
 
 impl<'archive> StaticStreaming<'archive> {
@@ -52,7 +76,7 @@ impl<'archive> StaticStreaming<'archive> {
         Self {
             state: AtomicU8::new(UNPREPARED),
             recipe: OnceLock::new(),
-            slot: OnceLock::new(),
+            slots: OnceLock::new(),
         }
     }
 
@@ -62,6 +86,23 @@ impl<'archive> StaticStreaming<'archive> {
         plan: &ExecutionPlan,
         maximum_physical_bytes: usize,
         conversion_policy: Bf16F16ConversionPolicy,
+    ) -> Result<(), VNextError> {
+        self.prepare_slots(
+            source,
+            plan,
+            maximum_physical_bytes,
+            conversion_policy,
+            false,
+        )
+    }
+
+    fn prepare_slots(
+        &self,
+        source: &ManagedProductionWeightSource<'archive>,
+        plan: &ExecutionPlan,
+        maximum_physical_bytes: usize,
+        conversion_policy: Bf16F16ConversionPolicy,
+        double_buffered: bool,
     ) -> Result<(), VNextError> {
         self.state
             .compare_exchange(UNPREPARED, PREPARING, Ordering::AcqRel, Ordering::Acquire)
@@ -107,22 +148,30 @@ impl<'archive> StaticStreaming<'archive> {
                 }
                 fallback_peak = fallback_peak.max(fallback_group);
             }
-            let logical_capacity = if maximum_full_stream_bytes == 0 {
-                None
+            let (capacity, slot_backing) = if maximum_full_stream_bytes == 0 {
+                (None, 0)
             } else {
-                Some(logical_capacity(
+                let single = logical_capacity(
                     source.host,
                     maximum_full_stream_bytes,
                     maximum_physical_bytes,
-                )?)
+                )?;
+                let backing = |n: NonZeroUsize| {
+                    source
+                        .host
+                        .backing_bytes(n.get())
+                        .map_err(|error| invalid(error.to_string()))
+                };
+                let original = backing(single)?;
+                if double_buffered {
+                    let half =
+                        logical_capacity(source.host, maximum_full_stream_bytes, original / 2)?;
+                    (Some(half), 2 * backing(half)?)
+                } else {
+                    (Some(single), original)
+                }
             };
-            // The single persistent slot remains charged while a full-path
-            // affine/tiny group is converted. Count both, including padding.
-            let slot_backing = logical_capacity
-                .map(|n| source.host.backing_bytes(n.get()))
-                .transpose()
-                .map_err(|error| invalid(error.to_string()))?
-                .unwrap_or(0);
+            // All persistent slots stay charged during full-path conversion.
             let maximum_backing_bytes = slot_backing
                 .checked_add(fallback_peak)
                 .ok_or_else(|| invalid("streaming plus fallback backing overflows"))?;
@@ -132,7 +181,8 @@ impl<'archive> StaticStreaming<'archive> {
                     family_fingerprint: plan.payload().prepared_family_fingerprint().to_owned(),
                     conversion_policy,
                     components,
-                    logical_capacity,
+                    logical_capacity: capacity,
+                    double_buffered,
                     maximum_backing_bytes,
                 })
                 .map_err(|_| invalid("streaming recipe is already bound"))?;
@@ -202,10 +252,13 @@ impl<'archive> StaticStreaming<'archive> {
                 let actual = declared.get().min(runtime_maximum);
                 let actual = NonZeroUsize::new(actual - actual % 2)
                     .ok_or_else(|| invalid("streaming upload bound cannot hold one F16 element"))?;
-                let slot = source.source.bounded_streaming_slot(actual)?;
-                self.slot
-                    .set(slot)
-                    .map_err(|_| invalid("streaming slot is already installed"))?;
+                let mut slots = vec![source.source.bounded_streaming_slot(actual)?];
+                if recipe.double_buffered {
+                    slots.push(slots[0].additional_slot()?);
+                }
+                self.slots
+                    .set(slots)
+                    .map_err(|_| invalid("streaming slots are already installed"))?;
             }
             Ok(())
         })();
@@ -251,8 +304,9 @@ impl<'archive> StaticStreaming<'archive> {
                 ));
             }
             let slot = self
-                .slot
+                .slots
                 .get()
+                .and_then(|slots| slots.get(request.slot()))
                 .ok_or_else(|| invalid("streaming slot is not installed"))?;
             let bytes = prepared.materialize_range_with_policy(
                 slot,
@@ -297,14 +351,19 @@ fn stream_spec(
     recipe: &Recipe<'_>,
     component: &PreparedDenseArchiveComponent<'_>,
 ) -> Result<WeightComponentStreamSpec, VNextError> {
-    WeightComponentStreamSpec::new(
+    let spec = WeightComponentStreamSpec::new(
         component.component(),
         component.source_files().to_vec(),
         recipe
             .logical_capacity
             .ok_or_else(|| invalid("streaming recipe has no slot capacity"))?
             .get(),
-    )
+    )?;
+    Ok(if recipe.double_buffered {
+        spec.with_double_buffering()
+    } else {
+        spec
+    })
 }
 
 fn logical_capacity(

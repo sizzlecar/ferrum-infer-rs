@@ -131,46 +131,43 @@ fn actual_stored_hf_producer_uses_one_actor_returns_original_phase_after_close_a
     let completed = prepared
         .execute_on_actor(
             phase,
-            &original,
+            std::iter::once(Ok((id("run.upsampler.visual.actual"), original))),
             &mut actor,
-            id("run.upsampler.visual.actual"),
             request.clone(),
             id("transaction.upsampler.visual.actual"),
         )
         .unwrap();
     assert_eq!(completed.request(), &request);
-    assert_eq!(completed.output().tensor().element_type(), ElementType::F32);
-    assert_eq!(completed.output().tensor().dimensions(), [2, 2]);
-    assert_eq!(completed.output().bytes().class(), HostMemoryClass::Output);
-    assert!(completed
-        .output()
+    let [output] = completed.outputs() else {
+        panic!("one picture must produce exactly one output")
+    };
+    assert_eq!(output.tensor().element_type(), ElementType::F32);
+    assert_eq!(output.tensor().dimensions(), [2, 2]);
+    assert_eq!(output.bytes().class(), HostMemoryClass::Output);
+    assert!(output
         .bytes()
         .bytes()
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
         .all(f32::is_finite));
-    assert!(completed
-        .output()
+    assert!(output
         .bytes()
         .bytes()
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
         .any(|value| value.abs() > 1e-6));
     assert!(!actor.is_failed());
-    // Forward may leave source pixels borrowed; the product handoff drops them
-    // before allocating F16 feature/table Input from the returned same phase.
-    drop(original);
-    let (output, phase, receipt) = completed.into_parts();
+    let (outputs, phase, receipt) = completed.into_parts();
     assert!(receipt.released_static_resources() > 0);
     assert_eq!(runtime.snapshot().live_allocations, 0);
-    assert!(account.owns(output.bytes()));
-    let retained = output.bytes().backing_bytes();
+    assert!(account.owns(outputs[0].bytes()));
+    let retained = outputs[0].bytes().backing_bytes();
     phase.close().unwrap();
     assert_eq!(host.usage().unwrap().committed_bytes(), retained);
     assert!(account
         .allocate_zeroed(HostMemoryClass::InputPreprocess, 1)
         .is_err());
-    drop(output);
+    drop(outputs);
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
     drop(requirements);
     drop(prepared);
@@ -199,9 +196,8 @@ fn original_image_mismatch_rejects_before_native_and_returns_the_same_phase() {
     let failed = prepared
         .execute_on_actor(
             phase,
-            &wrong,
+            std::iter::once(Ok((id("run.visual.wrong"), wrong))),
             &mut actor,
-            id("run.visual.wrong"),
             id("request.visual.wrong"),
             id("transaction.visual.wrong"),
         )
@@ -214,7 +210,6 @@ fn original_image_mismatch_rejects_before_native_and_returns_the_same_phase() {
     assert_eq!(runtime.snapshot().allocations, before.allocations);
     assert_eq!(runtime.snapshot().submissions, before.submissions);
     assert!(!actor.is_failed());
-    drop(wrong);
     phase.close().unwrap();
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }

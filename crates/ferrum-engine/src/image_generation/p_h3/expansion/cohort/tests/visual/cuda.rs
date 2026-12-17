@@ -254,6 +254,23 @@ async fn check(replay: bool) -> Vec<Vec<u32>> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires exclusive actual CUDA and pinned native operators"]
+async fn cuda_visual_resident_weights_isolate_positions_and_kv_across_widths() {
+    let (composition, runtime) = composition(false);
+    let original_runtime = Arc::downgrade(&runtime);
+    // CUDA retains its provider/context allocation until composition teardown.
+    for backing in [
+        PH3ImagePromptExpansionSourceBacking::BoundedStreaming,
+        PH3ImagePromptExpansionSourceBacking::DoubleBufferedStreaming,
+    ] {
+        residency::check(&composition, ferrum_types::Device::CUDA(0), backing, |_| {}).await;
+    }
+    drop(composition);
+    drop(runtime);
+    assert!(original_runtime.upgrade().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires exclusive actual CUDA and pinned native operators; nonzero synthetic visual causal correctness, not official image/performance qualification"]
 async fn cuda_visual_cohort_nonzero_attention_isolates_features_rope_kv_and_cancellation() {
     let eager = check(false).await;

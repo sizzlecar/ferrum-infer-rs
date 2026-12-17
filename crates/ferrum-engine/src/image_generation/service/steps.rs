@@ -116,6 +116,25 @@ pub trait ImageDenoisingGenerator: Send {
     ) -> bool {
         false
     }
+    /// Advance an explicitly selected peer behind the FIFO head. A generator
+    /// that preloads weights on ordinary empty batches must override this
+    /// hook to keep these turns free of device work and residency changes.
+    fn advance_image_initialization_metadata(
+        &mut self,
+        initialization: &mut ImageRequestInitialization,
+        request: ImageRequestRef<'_>,
+        cancelled: bool,
+        wake: &std::task::Waker,
+    ) -> Result<ImageInitializationProgress, ImageBatchError> {
+        self.advance_image_initialization_at_boundary(
+            initialization,
+            request,
+            cancelled,
+            wake,
+            None,
+            &mut [],
+        )
+    }
     /// Restore at an actual auxiliary retirement boundary, without advancing
     /// any solver. Errors must preserve the suspended batch and request owners.
     fn restore_suspended_batch(
@@ -418,6 +437,36 @@ pub trait ImageInitializationCohortGenerator: Send {
         first: &mut ImageBatchPreparation,
         next: &mut ImageBatchPreparation,
     ) -> Result<bool, ImageBatchError>;
+    /// Opt in to admitting the idle Auto head before inspecting any peers,
+    /// including requests already queued. Select the affordable FIFO prefix
+    /// once the producer finishes. A declined stage runs the head alone.
+    fn stage_before_cohort_selection(&mut self, _prepared: &mut ImageBatchPreparation) -> bool {
+        false
+    }
+    /// Optionally finish independent work on the idle Auto head before
+    /// sealing. True keeps its original preparation and singleton grant.
+    /// False leaves it untouched. Fatal recovery stays with the preparation
+    /// or the returned error. No native work may be left in flight on success.
+    fn stage_initialization_candidate(
+        &mut self,
+        _prepared: &mut ImageBatchPreparation,
+        _resources: ImagePreparationResources,
+    ) -> Result<bool, ImageBatchError> {
+        Ok(false)
+    }
+    /// Finish a staged head even when no additional candidate fits. Consume
+    /// only the accepted FIFO prefix and return its length excluding first.
+    /// Leave others unchanged. A failed extension must preserve the singleton.
+    fn prepare_staged_cohort(
+        &mut self,
+        _first: &mut ImageInitializationCohortMember,
+        _additional: &mut [ImageInitializationCohortMember],
+    ) -> Result<(ImageBatchPreparation, usize), ImageBatchError> {
+        Err(ImageBatchError::Fatal(Box::new(service_error(
+            ImageServiceErrorKind::Generation,
+            "staged candidate lacks cohort preparation",
+        ))))
+    }
     /// No device submission or hidden admission. Validate all members before
     /// consuming their preparations; preserve exact ingress/source identities.
     fn prepare_initialization_cohort(

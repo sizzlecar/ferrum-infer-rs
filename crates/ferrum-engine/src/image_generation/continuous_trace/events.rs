@@ -32,6 +32,10 @@ pub enum ImageTracePhase {
     /// acknowledged close and causal-input bridge. Prior compilation and
     /// subsequent causal initialization/generation are excluded.
     PromptExpansionVision,
+    /// Cold static weight preparation, upload and provisioning close before
+    /// prefill. Recorded once for the triggering request, excluding compilation,
+    /// visual binding, executor startup and token generation.
+    PromptExpansionWeightInstallation,
     Conditioning,
     /// Main conditioning visual preprocess, install/execute/readback, text
     /// input bridge and stage retirement. Prior compilation/outer resize,

@@ -16,9 +16,42 @@ pub enum PH3ImagePromptExpansionSourceBacking {
     /// Convert and upload exact BF16 source ranges through one installation
     /// slot with at most 64 MiB of physical Host backing, including padding.
     BoundedStreaming,
+    /// Two conversion slots alternate under the same 64 MiB physical limit.
+    /// A single pending copy may overlap conversion of the following range.
+    DoubleBufferedStreaming,
 }
 
 const STREAMING_PHYSICAL_BYTES: usize = 64 << 20;
+
+impl PH3ImagePromptExpansionSourceBacking {
+    pub fn supports_parallel_conversion(self) -> bool {
+        matches!(self, Self::BoundedStreaming | Self::DoubleBufferedStreaming)
+    }
+
+    pub(super) fn prepare_installation(
+        self,
+        source: &ManagedProductionWeightSource<'_>,
+        plan: &ExecutionPlan,
+        conversion: ferrum_quantization::Bf16F16ConversionPolicy,
+    ) -> Result<()> {
+        match self {
+            Self::Fresh => return Ok(()),
+            Self::ReusableSingleSlot => source.prepare_reusable_static_backing(plan),
+            Self::BoundedStreaming => source.prepare_bounded_streaming_static_backing_with_policy(
+                plan,
+                STREAMING_PHYSICAL_BYTES,
+                conversion,
+            ),
+            Self::DoubleBufferedStreaming => source
+                .prepare_double_buffered_static_backing_with_policy(
+                    plan,
+                    STREAMING_PHYSICAL_BYTES,
+                    conversion,
+                ),
+        }
+        .map_err(model_error)
+    }
+}
 
 impl NativeTextExpansion {
     pub(crate) fn configure_source_backing(
@@ -26,10 +59,10 @@ impl NativeTextExpansion {
         policy: PH3ImagePromptExpansionSourceBacking,
     ) -> Result<()> {
         if self.source_conversion_policy.maximum_workers().get() > 1
-            && policy != PH3ImagePromptExpansionSourceBacking::BoundedStreaming
+            && !policy.supports_parallel_conversion()
         {
             return Err(FerrumError::config(
-                "parallel source conversion requires bounded_streaming backing",
+                "parallel source conversion requires bounded_streaming or double_buffered_streaming",
             ));
         }
         if policy != PH3ImagePromptExpansionSourceBacking::Fresh
@@ -48,11 +81,11 @@ impl NativeTextExpansion {
         policy: ferrum_quantization::Bf16F16ConversionPolicy,
     ) -> Result<()> {
         if policy.maximum_workers().get() > 1
-            && (self.source_backing != PH3ImagePromptExpansionSourceBacking::BoundedStreaming
+            && (!self.source_backing.supports_parallel_conversion()
                 || self.model.process_mapped_weights_enabled())
         {
             return Err(FerrumError::config(
-                "parallel source conversion requires bounded_streaming backing without process-mapped weights",
+                "parallel source conversion requires bounded_streaming or double_buffered_streaming without process-mapped weights",
             ));
         }
         self.source_conversion_policy = policy;
@@ -66,19 +99,8 @@ impl NativeTextExpansion {
         source: &ManagedProductionWeightSource<'_>,
         plan: &ExecutionPlan,
     ) -> Result<()> {
-        match self.source_backing {
-            PH3ImagePromptExpansionSourceBacking::Fresh => Ok(()),
-            PH3ImagePromptExpansionSourceBacking::ReusableSingleSlot => source
-                .prepare_reusable_static_backing(plan)
-                .map_err(model_error),
-            PH3ImagePromptExpansionSourceBacking::BoundedStreaming => source
-                .prepare_bounded_streaming_static_backing_with_policy(
-                    plan,
-                    STREAMING_PHYSICAL_BYTES,
-                    self.source_conversion_policy,
-                )
-                .map_err(model_error),
-        }
+        self.source_backing
+            .prepare_installation(source, plan, self.source_conversion_policy)
     }
 
     pub(super) fn prepare_static_source(
@@ -90,10 +112,7 @@ impl NativeTextExpansion {
             PH3ImagePromptExpansionSourceBacking::Fresh => {
                 source.prepare_process_mapped_weights().map_err(model_error)
             }
-            PH3ImagePromptExpansionSourceBacking::ReusableSingleSlot
-            | PH3ImagePromptExpansionSourceBacking::BoundedStreaming => {
-                self.validate_static_source_policy(source, plan)
-            }
+            _ => self.validate_static_source_policy(source, plan),
         }
     }
 }

@@ -4,6 +4,7 @@ use super::*;
 use ferrum_runtime::{HostMemoryScope, ManagedHostBuffer};
 use std::task::Waker;
 mod ready_capacity;
+mod staging;
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -24,6 +25,7 @@ enum Mode {
     BlockedDownstream,
     WaitingForCredit,
     ReadyCapacity,
+    Staging(staging::Behavior),
 }
 struct PendingRecipe(u64);
 struct FormatterPanic;
@@ -40,12 +42,14 @@ impl fmt::Debug for FormatterPanic {
 impl Error for FormatterPanic {}
 #[derive(Default)]
 struct State {
+    staging: staging::Observations,
     metadata_entered: bool,
     maximum_probed: bool,
     prefix_cancel_wait: Option<(Arc<ResourceSignal>, u64)>,
     prefix_cancel_entered: bool,
     deferred_ready_join: bool,
     downstream_waited: bool,
+    metadata_turns: Vec<u64>,
     recipe_ready: bool,
     pressure: Option<ManagedHostBuffer>,
     capacity_subscription: Option<ImageOutputLease>,
@@ -232,7 +236,9 @@ impl ImageDenoisingGenerator for Cohorted {
         &mut self,
         r: &ImageGenerationRequest,
     ) -> Result<ImageBatchPreparation, ImageBatchError> {
-        if r.seed == 1 {
+        if let Mode::Staging(behavior) = self.mode {
+            self.inspect_metadata(behavior, r.seed)?;
+        } else if r.seed == 1 {
             let mut s = self.control.state.lock().unwrap();
             s.metadata_entered = true;
             self.control.changed.notify_one();
@@ -263,6 +269,17 @@ impl ImageDenoisingGenerator for Cohorted {
     ) -> bool {
         waiter.get::<u64>().is_ok() && candidate.get::<PendingRecipe>().is_ok()
     }
+    fn advance_image_initialization_metadata(
+        &mut self,
+        owner: &mut ImageRequestInitialization,
+        request: ImageRequestRef<'_>,
+        cancelled: bool,
+        wake: &Waker,
+    ) -> Result<ImageInitializationProgress, ImageBatchError> {
+        let seed = owner.get::<PendingRecipe>()?.0;
+        self.control.state.lock().unwrap().metadata_turns.push(seed);
+        self.advance_image_initialization(owner, request, cancelled, wake)
+    }
     fn advance_image_initialization(
         &mut self,
         owner: &mut ImageRequestInitialization,
@@ -288,6 +305,22 @@ impl ImageDenoisingGenerator for Cohorted {
             unreachable!()
         };
         assert_eq!(seed, request.seed);
+        if seed == 1
+            && matches!(
+                self.mode,
+                Mode::Staging(staging::Behavior::IndependentWait { decoder: false })
+            )
+        {
+            let mut state = self.control.state.lock().unwrap();
+            if !state.recipe_ready {
+                state.downstream_waited = true;
+                state.wake = Some(wake.clone());
+                self.control.changed.notify_one();
+                return Ok(ImageInitializationProgress::Pending {
+                    made_progress: false,
+                });
+            }
+        }
         if recipe.is_some() {
             let mut state = self.control.state.lock().unwrap();
             assert!(!state.live);
@@ -311,7 +344,13 @@ impl ImageDenoisingGenerator for Cohorted {
         }
         if matches!(
             (self.mode, seed),
-            (Mode::BlockedDownstream, 2) | (Mode::WaitingForCredit, 1)
+            (Mode::BlockedDownstream, 2)
+                | (Mode::WaitingForCredit, 1)
+                | (Mode::Staging(staging::Behavior::ReadyAfterRejection), 1)
+                | (
+                    Mode::Staging(staging::Behavior::OutputPressure { decoder: false, .. }),
+                    1
+                )
         ) {
             match self
                 .host_account()
@@ -326,11 +365,17 @@ impl ImageDenoisingGenerator for Cohorted {
                     state.capacity_subscription = Some(subscription);
                     drop(state);
                     self.control.changed.notify_one();
-                    return Ok(ImageInitializationProgress::Pending {
-                        made_progress: false,
-                    });
+                    return Ok(owner.pending_host_capacity(self.host_account()));
                 }
                 Err(error) => return Err(ImageBatchError::Rejected(error.to_string())),
+            }
+            if matches!(
+                self.mode,
+                Mode::Staging(staging::Behavior::ReadyAfterRejection)
+            ) {
+                return Ok(ImageInitializationProgress::Rejected {
+                    diagnostic: "invalid head after Host admission".into(),
+                });
             }
         }
         let ready = self
@@ -424,6 +469,43 @@ impl ImageDenoisingGenerator for Cohorted {
         }
         self.inner.finish_request(r, b)
     }
+    fn try_finish_request(
+        &mut self,
+        r: &mut ImageDenoisingRequest,
+        b: &mut ImageDenoisingBatch,
+    ) -> Result<Option<ImageGenerationOutput>, ImageBatchError> {
+        if matches!(
+            self.mode,
+            Mode::Staging(staging::Behavior::IndependentWait { decoder: true })
+        ) && r.get::<ContinuousRequest<Runtime>>()?.fixture_snapshot().0 == 1
+        {
+            let mut state = self.control.state.lock().unwrap();
+            if !state.recipe_ready {
+                state.downstream_waited = true;
+                self.control.changed.notify_one();
+                return Ok(None);
+            }
+        }
+        if matches!(
+            self.mode,
+            Mode::Staging(staging::Behavior::OutputPressure { decoder: true, .. })
+        ) && r.get::<ContinuousRequest<Runtime>>()?.fixture_snapshot().0 == 1
+        {
+            match self
+                .host_account()
+                .allocate_zeroed(HostMemoryClass::Output, 128 * 1024)
+            {
+                Ok(bytes) => drop(bytes),
+                Err(error) if error.is_temporary_capacity() => {
+                    self.control.state.lock().unwrap().downstream_waited = true;
+                    r.mark_host_wait(self.host_account());
+                    return Ok(None);
+                }
+                Err(error) => return Err(ImageBatchError::Rejected(error.to_string())),
+            }
+        }
+        self.finish_request(r, b).map(Some)
+    }
 }
 impl ImageInitializationCohortGenerator for Cohorted {
     fn maximum_initialization_cohort_members(
@@ -434,7 +516,10 @@ impl ImageInitializationCohortGenerator for Cohorted {
         self.control.changed.notify_one();
         Ok(if *p.get_mut::<u64>()? == 0 {
             0
-        } else if matches!(self.mode, Mode::ReadyCapacity | Mode::WaitingForCredit) {
+        } else if matches!(
+            self.mode,
+            Mode::ReadyCapacity | Mode::WaitingForCredit | Mode::Staging(_)
+        ) {
             self.inner.pipeline.execution.config.maximum_batch_size
         } else {
             2
@@ -451,7 +536,31 @@ impl ImageInitializationCohortGenerator for Cohorted {
         a: &mut ImageBatchPreparation,
         b: &mut ImageBatchPreparation,
     ) -> Result<bool, ImageBatchError> {
+        if let Ok(staged) = a.get_mut::<staging::Staged>() {
+            return Ok(staged.seed > 0 && *b.get_mut::<u64>()? > 0);
+        }
         Ok(*a.get_mut::<u64>()? > 0 && *b.get_mut::<u64>()? > 0)
+    }
+    fn stage_before_cohort_selection(&mut self, prepared: &mut ImageBatchPreparation) -> bool {
+        matches!(self.mode, Mode::Staging(staging::Behavior::SelectQueued))
+            && prepared.get_mut::<u64>().is_ok_and(|seed| *seed == 1)
+    }
+    fn stage_initialization_candidate(
+        &mut self,
+        prepared: &mut ImageBatchPreparation,
+        resources: ImagePreparationResources,
+    ) -> Result<bool, ImageBatchError> {
+        match self.mode {
+            Mode::Staging(behavior) => self.stage_head(behavior, prepared, resources),
+            _ => Ok(false),
+        }
+    }
+    fn prepare_staged_cohort(
+        &mut self,
+        first: &mut ImageInitializationCohortMember,
+        additional: &mut [ImageInitializationCohortMember],
+    ) -> Result<(ImageBatchPreparation, usize), ImageBatchError> {
+        self.finish_staged(first, additional)
     }
     fn prepare_initialization_cohort(
         &mut self,
@@ -623,6 +732,11 @@ impl ImageInitializationCohortGenerator for Cohorted {
                     | Mode::BlockedDownstream
                     | Mode::WaitingForCredit
                     | Mode::ReadyCapacity
+                    | Mode::Staging(staging::Behavior::IndependentWait { decoder: false })
+                    | Mode::Staging(staging::Behavior::OutputPressure { decoder: false, .. })
+            ) || matches!(
+                (self.mode, request.seed),
+                (Mode::Staging(staging::Behavior::ReadyAfterRejection), 1)
             ) {
                 ImageInitializationCohortOutcome::Pending(ImageRequestInitialization::new(
                     request.seed,
@@ -1469,6 +1583,11 @@ async fn recipe_behind_waiter_releases_output_credit_without_bypassing_fifo() {
             let state = control.state.lock().unwrap();
             assert!(state.initialized.is_empty());
             assert_eq!(state.events.contains(&"recipe prepared"), valid_peer);
+            // All advances have an empty batch. Only the two peers behind
+            // the blocked head must receive the metadata-only boundary.
+            assert!(state.metadata_turns.contains(&2));
+            assert_eq!(state.metadata_turns.contains(&3), valid_peer);
+            assert!(!state.metadata_turns.contains(&1));
         }
         assert!(trace.lock().unwrap().is_empty());
         if cancel {

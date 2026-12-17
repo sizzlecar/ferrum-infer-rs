@@ -40,6 +40,13 @@ pub(super) struct Cohort<R: DeviceRuntime> {
 }
 impl<R: DeviceRuntime> Cohort<R> {
     pub fn new(mut prepared: PreparedCohort<R>) -> Self {
+        // Visual producers that completed before selection have already
+        // bound their exact causal inputs and transferred the original grant.
+        let next_visual = prepared
+            .visuals
+            .iter()
+            .position(Option::is_some)
+            .unwrap_or(prepared.visuals.len());
         let stage = if prepared.visuals.iter().any(Option::is_some) {
             CohortPhase::Visuals
         } else {
@@ -62,7 +69,7 @@ impl<R: DeviceRuntime> Cohort<R> {
                 .map(Some)
                 .collect(),
             visuals: prepared.visuals,
-            next_visual: 0,
+            next_visual,
             retained_visual: None,
             native: None,
             active_indices: vec![],
@@ -208,12 +215,13 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 policy=>self.execution.continuous_trace.as_ref().map(|trace|crate::image_generation::p_h3::expansion::DiagnosticContext{policy,trace:trace.handle(),job:member.job,request_id:member.correlation.map(|c|c.request_id)}),
             }
         }).collect();
-        match ProductExpansionCohort::initialize_with_diagnostics(
+        match ProductExpansionCohort::initialize_in_pipeline(
             cohort.assets.clone(),
             self.expansion_composition(),
             prepared,
             phase,
             diagnostics,
+            self.program_slot(&cohort.assets),
         ) {
             Ok(native) => {
                 cohort.native = Some(native);

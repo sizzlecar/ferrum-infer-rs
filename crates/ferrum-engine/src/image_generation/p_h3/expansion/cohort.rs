@@ -2,6 +2,9 @@
 //! Every admitted participant contributes to one original native token wave;
 //! independent admissions, histories and terminal proofs share its installation.
 use super::*;
+use crate::image_generation::continuous_trace::{
+    ImageContinuousTraceEvent, ImageContinuousTraceHandle, ImageTracePhase, ImageTracePhaseOutcome,
+};
 use ferrum_execution::{
     executor_lifecycle::{
         ExecutorOwner, ExecutorScope, ExecutorShutdownObserver, ExecutorShutdownPhase,
@@ -25,6 +28,75 @@ mod preparation;
 pub(crate) use preparation::PreparedExpansionCohort;
 #[cfg(test)]
 mod tests;
+
+impl NativeTextExpansion {
+    /// Install the singleton's static contract while its queue is still
+    /// open. No participant or KV state exists until the final commit.
+    pub(in crate::image_generation::p_h3) fn publish_before_prefill<R: DeviceRuntime>(
+        &self,
+        composition: &RuntimeComposition<R>,
+        prepared: &PreparedExpansionCohort,
+        phase: HostMemoryScope,
+        slot: &mut ResidentProgram<R>,
+        trace: Option<(ImageContinuousTraceHandle, uuid::Uuid)>,
+    ) -> ExecutorBuildResult<HostMemoryScope> {
+        if !matches!(slot, ResidentProgram::Empty) || prepared.len() != 1 {
+            return Err(FerrumError::internal("expected a cold singleton installation").into());
+        }
+        let start = Instant::now();
+        let request = &prepared.requests[0];
+        self.validate_bound_inputs(request)?;
+        let host = phase.account();
+        let source = self.selected_model(request)?.weight_source(&host);
+        let compiled = self.compile_with_engine(composition, &source, request, &prepared.engine)?;
+        if let Err(error) = compiled.validate_shared_publication() {
+            tracing::debug!(target: "ferrum.image.capacity", %error, "installation deferred to private executor");
+            return Ok(phase);
+        }
+        let installation = trace.map(|(handle, id)| (handle, id, Instant::now()));
+        let result = (|| {
+            let backing = compiled.prepare_static_host_backing()?;
+            self.prepare_static_source(
+                &source,
+                compiled.compilation().executable().execution_plan(),
+            )?;
+            compiled.publish_weights_retained(&host, (phase, backing), |policy, catalog, plan| {
+                self.resolve_with_engine(request, &prepared.engine, policy, catalog, plan)
+            })
+        })();
+        // Preserve the full cold reload cost for residency. Serialize both
+        // installation boundaries afterwards to exclude recorder contention.
+        let finished = Instant::now();
+        let reload_us =
+            u64::try_from(finished.duration_since(start).as_micros()).unwrap_or(u64::MAX);
+        if let Some((handle, request_id, began)) = installation {
+            let event = ImageContinuousTraceEvent::PhaseStarted {
+                request_id: Some(request_id),
+                request: None,
+                phase: ImageTracePhase::PromptExpansionWeightInstallation,
+            };
+            if let Some(start_sequence) = handle.record_at(began, &event) {
+                handle.record_at(
+                    finished,
+                    &ImageContinuousTraceEvent::PhaseFinished {
+                        start_sequence,
+                        outcome: if result.is_ok() {
+                            ImageTracePhaseOutcome::Completed
+                        } else {
+                            ImageTracePhaseOutcome::Failed
+                        },
+                    },
+                );
+            }
+        }
+        let (weights, (phase, _backing)) = result?;
+        tracing::debug!(target: "ferrum.image.capacity",
+            static_bytes = weights.evidence().physical_bytes(), reload_us,
+            "auxiliary weights installed before selection");
+        *slot = ResidentProgram::Ready { weights, reload_us };
+        Ok(phase)
+    }
+}
 
 type RetirementWait = Pin<Box<dyn Future<Output = ExecutorShutdownReport> + Send>>;
 type CloseWait = Pin<Box<dyn Future<Output = Result<ExecutionTerminalOutcome>> + Send>>;
@@ -97,9 +169,10 @@ impl NativeExpansionCohort {
         phase: HostMemoryScope,
     ) -> ExecutorBuildResult<Self> {
         let diagnostics = (0..prepared.len()).map(|_| None).collect();
-        Self::initialize_prepared(assets, composition, prepared, phase, diagnostics)
+        Self::initialize_prepared(assets, composition, prepared, phase, diagnostics, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn initialize_with_diagnostics<R: DeviceRuntime>(
         assets: Arc<NativeTextExpansion>,
         composition: &RuntimeComposition<R>,
@@ -107,7 +180,7 @@ impl NativeExpansionCohort {
         phase: HostMemoryScope,
         diagnostics: Vec<Option<super::DiagnosticContext>>,
     ) -> ExecutorBuildResult<Self> {
-        Self::initialize_prepared(assets, composition, prepared, phase, diagnostics)
+        Self::initialize_prepared(assets, composition, prepared, phase, diagnostics, None)
     }
 
     #[cfg(test)]
@@ -124,15 +197,17 @@ impl NativeExpansionCohort {
             PreparedExpansionCohort::single(prepared),
             phase,
             vec![diagnostics],
+            None,
         )
     }
 
-    fn initialize_prepared<R: DeviceRuntime>(
+    pub(super) fn initialize_prepared<R: DeviceRuntime>(
         assets: Arc<NativeTextExpansion>,
         composition: &RuntimeComposition<R>,
         prepared: PreparedExpansionCohort,
         phase: HostMemoryScope,
         diagnostics: Vec<Option<super::DiagnosticContext>>,
+        slot: Option<&mut ResidentProgram<R>>,
     ) -> ExecutorBuildResult<Self> {
         if diagnostics.len() != prepared.len() {
             return Err(FerrumError::request_validation(
@@ -161,6 +236,7 @@ impl NativeExpansionCohort {
             &prepared.requests[0],
             &prepared.engine,
             phase,
+            slot,
         )?;
         let scope = owner.scope().map_err(|error| {
             ferrum_execution::ExecutorBuildError::with_cleanup(error, owner.begin_shutdown())

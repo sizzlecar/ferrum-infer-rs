@@ -799,7 +799,13 @@ impl<R: ServiceRequest, O: Send + 'static> ServiceCore<R, O> {
             let cancelled = Arc::new(AtomicBool::new(false));
             let trace = trace::RequestTrace::new(correlation, self.shared.trace.clone());
             let submitted = Instant::now();
-            trace.queued(submitted);
+            trace.queued(
+                submitted,
+                state
+                    .queue
+                    .back()
+                    .map(|job| job.trace.correlation.request_id),
+            );
             state.queue.push_back(Queued {
                 trace,
                 request,
@@ -913,6 +919,7 @@ pub(crate) fn reject_pending<R: ServiceRequest, O>(
 pub(crate) mod output_gate;
 pub use output_gate::{OutputGate, OutputGateError, OutputLease};
 pub(crate) use output_gate::{QueuedOutput, ResourceSignal};
+mod admission;
 pub(crate) mod scheduler;
 pub(crate) mod trace;
 pub(crate) use scheduler::retire_worker;

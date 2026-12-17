@@ -29,6 +29,7 @@ struct Report {
     independence_status: &'static str,
     model_assumption: &'static str,
     quality_capacity_and_g3_status: &'static str,
+    throughput_scope: &'static str,
     workloads: Vec<WorkloadReport>,
 }
 
@@ -105,7 +106,7 @@ fn analyze(plan: input::Plan, plan_sha256: String, root: &std::path::Path, limit
         };
         if !eligible && complete {
             analysis.status = fieller::Status::Insufficient;
-            analysis.reason = Some("request/capture failures or measured latency SLO not met; all observations retained".into());
+            analysis.reason = Some("Incomplete run, failed request or capture, or missed latency SLO. All observations retained.".into());
         }
         workloads.push(WorkloadReport {
             id: workload.id.clone(),
@@ -118,7 +119,9 @@ fn analyze(plan: input::Plan, plan_sha256: String, root: &std::path::Path, limit
     Report { schema_version: 1, plan_sha256, plan,
         independence_status: "operator_declared_external_evidence_requires_manual_review; report IDs and restarts do not prove independence",
         model_assumption: "independent identically distributed paired whole-run throughputs; bivariate normal model; n counts pairs, not requests or in-process repetitions",
-        quality_capacity_and_g3_status: "not_evaluated", workloads }
+        quality_capacity_and_g3_status: "not_evaluated",
+        throughput_scope: "The paired analysis counts successful HTTP attempts per wall second. Offset replay reports deduplicated decoded tasks and deadline diagnostics separately per measured round.",
+        workloads }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

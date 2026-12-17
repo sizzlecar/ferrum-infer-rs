@@ -104,6 +104,16 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             config.edit_prefix_policy == ImageEditPrefixPolicy::Recompute,
             "H3 bidirectional denoising does not declare a causal edit-prefix cache"
         );
+        if assets
+            .expansion
+            .as_ref()
+            .is_some_and(|a| a.assets.selects_before_prefill())
+        {
+            ensure!(
+                config.residency == crate::image_generation::ImageResidencyPolicy::Adaptive,
+                "before_prefill needs adaptive image residency"
+            );
+        }
         let execution = ImagePipelineExecution::new(
             runtime,
             host,
