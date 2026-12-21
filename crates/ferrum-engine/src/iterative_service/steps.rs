@@ -291,17 +291,23 @@ pub(crate) trait DenoisingGenerator: Send {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ForwardSample {
+    width: usize,
+    elapsed: Duration,
+}
+
 pub(crate) struct Running<R: ServiceRequest, O> {
     pub(crate) job: Queued<R, O>,
-    pub(crate) solo_cohort: Option<Duration>,
-    pub(crate) solo_step: Option<Duration>,
+    pub(crate) auxiliary_elapsed: Option<Duration>,
+    pub(crate) last_forward: Option<ForwardSample>,
     pub(crate) state: DenoisingRequest,
     pub(crate) complete: bool,
     pub(crate) output_subscription: Option<OutputLease>,
 }
 pub(crate) struct Pending<R: ServiceRequest, O> {
     pub(super) admission_recorded: bool,
-    solo_cohort: Option<Duration>,
+    auxiliary_elapsed: Option<Duration>,
     pub(crate) job: Queued<R, O>,
     pub(crate) prepared: Option<BatchPreparation>,
     pub(crate) state: Option<DenoisingRequest>,
@@ -313,7 +319,7 @@ impl<R: ServiceRequest, O> Pending<R, O> {
     pub(crate) fn new(job: Queued<R, O>) -> Self {
         Self {
             admission_recorded: false,
-            solo_cohort: None,
+            auxiliary_elapsed: None,
             job,
             prepared: None,
             state: None,
@@ -1070,8 +1076,8 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                             .transition("denoising_admitted", Some((first, running.len() + 1)));
                         running.push(Running {
                             job: candidate.job,
-                            solo_cohort: candidate.solo_cohort,
-                            solo_step: None,
+                            auxiliary_elapsed: candidate.auxiliary_elapsed,
+                            last_forward: None,
                             state: candidate.state.take().unwrap(),
                             complete: false,
                             output_subscription: None,
@@ -1257,7 +1263,9 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                     tracing::debug!(target: "ferrum_engine::request_retirement", job_id = %r.job.trace.correlation.request_id, "denoising step entered");
                 }
             }
-            let solo_start = matches!(running.as_slice(), [lane] if lane.solo_cohort.is_some())
+            let step_start = running
+                .iter()
+                .all(|lane| lane.auxiliary_elapsed.is_some())
                 .then(Instant::now);
             let result = worker.denoising_generator().unwrap().advance_batch(
                 batch.as_mut().unwrap(),
@@ -1265,7 +1273,10 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
             );
             match result {
                 Ok(flags) if flags.len() == running.len() => {
-                    let solo_step = solo_start.map(|start| start.elapsed());
+                    let last_forward = step_start.map(|start| ForwardSample {
+                        width: running.len(),
+                        elapsed: start.elapsed(),
+                    });
                     if tracing::enabled!(target: "ferrum_engine::request_retirement", tracing::Level::DEBUG)
                     {
                         for r in &running {
@@ -1276,7 +1287,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                     auxiliary_survivor_forward_due = false;
                     for (r, complete) in running.iter_mut().zip(flags) {
                         r.complete = complete;
-                        r.solo_step = solo_step;
+                        r.last_forward = last_forward;
                     }
                     let mut s = shared.lock();
                     s.executed_batches = s.executed_batches.saturating_add(1);
