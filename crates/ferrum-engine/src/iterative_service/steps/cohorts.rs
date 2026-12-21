@@ -147,7 +147,7 @@ struct Member<R: ServiceRequest, O> {
     completion: Option<InitializationCohortOutcome>,
 }
 pub(crate) struct Cohort<R: ServiceRequest, O> {
-    solo_started: Option<Instant>,
+    started_at: Option<Instant>,
     // Field order retires native state before releasing the preparation/jobs.
     owner: Option<RequestInitialization>,
     prepared: Option<BatchPreparation>,
@@ -274,7 +274,6 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
     {
         return Ok(false);
     }
-    let only_pending = pending.len() == 1;
     let first = pending.front_mut().unwrap();
     if first.state.is_some() || first.initialization.is_some() {
         return Ok(false);
@@ -296,25 +295,9 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
         return Ok(false);
     }
     if shared.config.batching == BatchPolicy::Auto && !running.is_empty() {
-        if let Some((reason, blocker)) = scheduling::blocker(
-            worker,
-            running,
-            first.prepared.as_mut().unwrap(),
-            |worker| {
-                if maximum < 2 || !only_pending || first.job.cancelled.load(Ordering::Acquire) {
-                    return false;
-                }
-                let state = shared.lock();
-                !state.closing
-                    && state
-                        .queue
-                        .iter()
-                        .find(|next| !next.cancelled.load(Ordering::Acquire))
-                        .is_none_or(|next| {
-                            !super::super::scheduler::compatible_queued(worker, &first.job, next)
-                        })
-            },
-        )? {
+        if let Some((reason, blocker)) =
+            scheduling::blocker(worker, running, first.prepared.as_mut().unwrap())?
+        {
             // Keep only the prepared FIFO head. Recompute after a real step,
             // including after a cancellation or a membership change.
             first.job.waiting(reason, Some(blocker));
@@ -345,7 +328,7 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
     // Install worker custody before invoking any generator-owned group API,
     // including optional work on the first original preparation.
     *cohort = Some(Cohort {
-        solo_started: None,
+        started_at: None,
         owner: None,
         prepared: None,
         members,
@@ -719,8 +702,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
         } = group;
         let now = Instant::now();
         let size = members.len();
-        group.solo_started =
-            (size == 1 && shared.config.batching == BatchPolicy::Auto).then_some(now);
+        group.started_at = (shared.config.batching == BatchPolicy::Auto).then_some(now);
         let views = snapshot(members, closing, |index, pending| {
             pending.record_first_admission(now, index, size)
         });
@@ -821,7 +803,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
     drop(group.owner.take());
     drop(group.prepared.take());
     group.transition("cohort_retired");
-    let solo_cohort = group.solo_started.map(|start| start.elapsed());
+    let auxiliary_elapsed = group.started_at.map(|start| start.elapsed());
     let mut ready = VecDeque::new();
     for mut member in group.members {
         let outcome = member.completion.take().unwrap();
@@ -843,9 +825,9 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
                 .trace
                 .phase_finished(member.pending.initialization_trace.take(), trace_outcome);
         }
+        member.pending.auxiliary_elapsed = auxiliary_elapsed;
         match outcome {
             InitializationCohortOutcome::Pending(initialization) => {
-                member.pending.solo_cohort = solo_cohort;
                 member.pending.initialization = Some(initialization);
                 member.pending.handoff_output = initialization::HandoffOutput::Releasable;
                 // Even if cancelled concurrently, the independent continuation

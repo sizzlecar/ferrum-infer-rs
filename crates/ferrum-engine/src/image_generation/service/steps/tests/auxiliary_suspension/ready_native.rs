@@ -72,8 +72,8 @@ fn ready_fifo_waiter_allows_original_native_blocker_to_retire_and_restore_real_f
 
     let mut running = vec![Running {
         job: queued(0),
-        solo_cohort: None,
-        solo_step: None,
+        auxiliary_elapsed: None,
+        last_forward: None,
         state: survivor,
         complete: false,
         output_subscription: None,
