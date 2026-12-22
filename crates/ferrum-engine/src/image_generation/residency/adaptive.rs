@@ -223,6 +223,18 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
         compatible: bool,
         receipts: &mut Vec<ImageStageReceipt>,
     ) -> Result<bool, ImageGenerationFailure<R>> {
+        if !self.admit_sequential_program(peak, compatible, receipts)? {
+            return Ok(false);
+        }
+        self.admit_producer_overlap(peak)
+    }
+
+    fn admit_sequential_program(
+        &mut self,
+        peak: AuxiliaryPeak,
+        compatible: bool,
+        receipts: &mut Vec<ImageStageReceipt>,
+    ) -> Result<bool, ImageGenerationFailure<R>> {
         let required_peak = peak.cold();
         let preflight = ImageGenerationFailure::Preflight;
         let cold = required_peak
@@ -292,7 +304,7 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
         // the full shortfall once, before LRU would discard several small
         // encoders and only then the one unavoidable large installation.
         // Bare peaks have no program identity and keep the original order.
-        if peak.program_static != 0 && self.reclaim_for_program(demand, receipts)? {
+        if peak.program_static != 0 && self.reclaim_for_program(demand, receipts, true)? {
             return Ok(true);
         }
         for stage in order {
@@ -321,30 +333,133 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
         receipts: &mut Vec<ImageStageReceipt>,
     ) -> Result<bool, ImageGenerationFailure<R>> {
         let preflight = ImageGenerationFailure::Preflight;
-        if self.resident_stages.auxiliary.ready().is_none() {
-            return self.auxiliary_peak_fits(peak.cold()).map_err(preflight);
-        }
-        if !compatible {
+        if self.resident_stages.auxiliary.ready().is_some() {
+            if !compatible {
+                return Ok(false);
+            }
+            let additional = peak
+                .additional()
+                .context("invalid static extent in auxiliary program")
+                .map_err(preflight)?;
+            if !self.auxiliary_peak_fits(additional).map_err(preflight)?
+                && !self.reclaim_for_program(additional, receipts, true)?
+            {
+                return Ok(false);
+            }
+        } else if !self.auxiliary_peak_fits(peak.cold()).map_err(preflight)? {
             return Ok(false);
         }
-        let additional = peak
-            .additional()
-            .context("invalid static extent in auxiliary program")
-            .map_err(preflight)?;
-        if self.auxiliary_peak_fits(additional).map_err(preflight)? {
+        self.admit_producer_overlap(peak)
+    }
+
+    /// The producer's static memory is part of its own peak. An incompatible
+    /// producer always retires that owner before acquiring a replacement.
+    fn admit_producer_overlap(
+        &mut self,
+        peak: AuxiliaryPeak,
+    ) -> Result<bool, ImageGenerationFailure<R>> {
+        let held = self.resident_stages.producer.bytes();
+        if held == 0 {
             return Ok(true);
         }
-        self.reclaim_for_program(additional, receipts)
+        let program = self.program_demand(peak)?;
+        let needed = peak.producer.saturating_sub(held).max(program);
+        if self
+            .probe_auxiliary_peak(needed, false)
+            .map_err(ImageGenerationFailure::Preflight)?
+        {
+            return Ok(true);
+        }
+        self.resident_stages.producer.retire()?;
+        self.auxiliary_peak_fits(peak.producer.max(program))
+            .map_err(ImageGenerationFailure::Preflight)
+    }
+
+    /// A speculative seat cannot evict anything.
+    pub(in crate::image_generation) fn program_reservation_fits(
+        &self,
+        peak: AuxiliaryPeak,
+    ) -> Result<bool, ImageGenerationFailure<R>> {
+        self.probe_auxiliary_peak(self.program_demand(peak)?, false)
+            .map_err(ImageGenerationFailure::Preflight)
+    }
+
+    /// Only a real arrival with a separate Host grant can reclaim idle
+    /// image owners. Both existing installations and the running program's
+    /// full dynamic extent stay charged throughout the producer.
+    pub(in crate::image_generation) fn admit_live_producer(
+        &mut self,
+        peak: AuxiliaryPeak,
+        producer_peak: u64,
+        receipts: &mut Vec<ImageStageReceipt>,
+    ) -> Result<bool, ImageGenerationFailure<R>> {
+        if self.resident_stages.auxiliary.ready().is_none() {
+            return Ok(false);
+        }
+        // An incompatible producer retires before replacement. Its installed
+        // bytes are already included in the resident total by the probe.
+        let Some(required) =
+            peak.live_additional(producer_peak, self.resident_stages.producer.bytes())
+        else {
+            return Ok(false);
+        };
+        if self
+            .probe_auxiliary_peak(required, false)
+            .map_err(ImageGenerationFailure::Preflight)?
+        {
+            return Ok(true);
+        }
+        self.reclaim_for_program(required, receipts, false)
+    }
+
+    fn program_demand(&self, peak: AuxiliaryPeak) -> Result<u64, ImageGenerationFailure<R>> {
+        if self.resident_stages.auxiliary.ready().is_some() {
+            peak.program
+                .checked_sub(peak.program_static)
+                .context("program static bytes exceed its peak")
+                .map_err(ImageGenerationFailure::Preflight)
+        } else {
+            Ok(peak.program)
+        }
+    }
+
+    /// The producer sessions have now closed and may have published a new
+    /// static owner. It may overlap program startup only out of spare capacity.
+    pub(in crate::image_generation) fn trim_producer_for_program(
+        &mut self,
+        peak: AuxiliaryPeak,
+    ) -> Result<bool, ImageGenerationFailure<R>> {
+        if self.resident_stages.producer.bytes() == 0 {
+            return Ok(true);
+        }
+        let demand = self.program_demand(peak)?;
+        if self
+            .probe_auxiliary_peak(demand, false)
+            .map_err(ImageGenerationFailure::Preflight)?
+        {
+            return Ok(true);
+        }
+        self.resident_stages.producer.retire()?;
+        // Physical availability may have fallen since the original admission.
+        // Retirement alone does not prove that the serial program still fits.
+        self.auxiliary_peak_fits(demand)
+            .map_err(ImageGenerationFailure::Preflight)
     }
 
     fn reclaim_for_program(
         &mut self,
         demand: u64,
         receipts: &mut Vec<ImageStageReceipt>,
+        reclaim_producer: bool,
     ) -> Result<bool, ImageGenerationFailure<R>> {
         let preflight = ImageGenerationFailure::Preflight;
+        let producer = self.resident_stages.producer.bytes();
+        let held = if reclaim_producer { 0 } else { producer };
         let logical = self
             .auxiliary_required_bytes(demand)
+            .map_err(preflight)?
+            .checked_add(held)
+            .context("retained producer exceeds device accounting")
             .map_err(preflight)?
             .saturating_sub(self.config.device_capacity_bytes);
         let physical = self
@@ -353,8 +468,7 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
             .map_err(|e| preflight(e.into()))?
             .map_or(0, |memory| {
                 demand.saturating_sub(
-                    memory
-                        .available_bytes()
+                    available_after_retirement(memory, producer - held)
                         .saturating_sub(self.device_opaque_allowance_bytes),
                 )
             });
@@ -370,12 +484,18 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
                     continue;
                 };
                 if self.reclaim_idle_weights(stage, receipts)?
-                    && self.auxiliary_peak_fits(demand).map_err(preflight)?
+                    && self
+                        .probe_auxiliary_peak(demand, reclaim_producer)
+                        .map_err(preflight)?
                 {
                     return Ok(true);
                 }
             }
-            if deficit == 0 && self.auxiliary_peak_fits(demand).map_err(preflight)? {
+            if deficit == 0
+                && self
+                    .probe_auxiliary_peak(demand, reclaim_producer)
+                    .map_err(preflight)?
+            {
                 return Ok(true);
             }
         }
@@ -403,8 +523,25 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
         Ok(required)
     }
 
+    // Choose image evictions for the original serial peak. Keeping an
+    // optional installation must never displace another image weight.
     fn auxiliary_peak_fits(&self, required_peak: u64) -> anyhow::Result<bool> {
-        let required = self.auxiliary_required_bytes(required_peak)?;
+        self.probe_auxiliary_peak(required_peak, true)
+    }
+
+    fn probe_auxiliary_peak(
+        &self,
+        required_peak: u64,
+        reclaim_producer: bool,
+    ) -> anyhow::Result<bool> {
+        let producer = self.resident_stages.producer.bytes();
+        let held = if reclaim_producer { 0 } else { producer };
+        let Some(required) = self
+            .auxiliary_required_bytes(required_peak)?
+            .checked_add(held)
+        else {
+            return Ok(false);
+        };
         let cold = required_peak + self.device_opaque_allowance_bytes;
         if required > self.config.device_capacity_bytes {
             tracing::debug!(target: "ferrum.image.capacity",
@@ -422,8 +559,12 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
             return Ok(false);
         }
         let observed = self.runtime.memory_availability()?;
-        let fits =
-            auxiliary_physical_fits(required_peak, self.device_opaque_allowance_bytes, observed);
+        let fits = auxiliary_physical_fits(
+            required_peak,
+            self.device_opaque_allowance_bytes,
+            observed,
+            producer - held,
+        );
         if !fits {
             tracing::debug!(target: "ferrum.image.capacity",
                 reason = "physical_availability",
@@ -476,7 +617,9 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
             .resident_stages
             .auxiliary
             .ready()
-            .map_or(0, |weights| weights.evidence().physical_bytes());
+            .map_or(0, |weights| weights.evidence().physical_bytes())
+            .checked_add(self.resident_stages.producer.bytes())
+            .context("reclaimable auxiliary capacity overflows")?;
         for stage in RETAINABLE_STAGES {
             if self.resident_stages.stage(stage).is_some() {
                 reclaimable = reclaimable
@@ -527,7 +670,7 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
         if reclaimed {
             return Ok(true);
         }
-        if self.resident_stages.auxiliary.retire()? {
+        if self.resident_stages.producer.retire()? || self.resident_stages.auxiliary.retire()? {
             return Ok(true);
         }
         for stage in order {
@@ -574,6 +717,7 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
         let mut bytes = self
             .device_opaque_allowance_bytes
             .checked_add(self.resident_stages.auxiliary.bytes())
+            .and_then(|n| n.checked_add(self.resident_stages.producer.bytes()))
             .context("adaptive program capacity overflows")?;
         for weights in self.resident_stages.weights.values().flatten() {
             bytes = bytes
@@ -688,6 +832,11 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
             }
         }
 
+        if self.resident_stages.producer.bytes() != 0
+            && !self.adaptive_stage_fits(prepared).map_err(preflight)?
+        {
+            self.resident_stages.producer.retire()?;
+        }
         let logical_deficit = self
             .adaptive_required_bytes(prepared)
             .map_err(preflight)?
@@ -876,13 +1025,22 @@ fn requires_swap(report: ImageDeviceCapacityReport, retained: u64) -> bool {
             .is_some_and(|available| retained > available)
 }
 
+fn available_after_retirement(memory: DeviceMemoryAvailability, bytes: u64) -> u64 {
+    memory
+        .available_bytes()
+        .saturating_add(bytes)
+        .min(memory.total_bytes)
+}
+
 fn auxiliary_physical_fits(
     required_peak: u64,
     opaque_allowance: u64,
     observed: Option<DeviceMemoryAvailability>,
+    reclaimable: u64,
 ) -> bool {
     observed.is_none_or(|memory| {
-        required_peak <= memory.available_bytes().saturating_sub(opaque_allowance)
+        required_peak
+            <= available_after_retirement(memory, reclaimable).saturating_sub(opaque_allowance)
     })
 }
 

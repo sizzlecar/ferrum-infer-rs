@@ -920,6 +920,7 @@ pub(crate) mod output_gate;
 pub use output_gate::{OutputGate, OutputGateError, OutputLease};
 pub(crate) use output_gate::{QueuedOutput, ResourceSignal};
 mod admission;
+mod progress;
 pub(crate) mod scheduler;
 pub(crate) mod trace;
 pub(crate) use scheduler::retire_worker;

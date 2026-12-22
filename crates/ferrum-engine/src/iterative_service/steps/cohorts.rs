@@ -2,6 +2,7 @@
 //! response/Output owners; exactly one opaque initialization owns shared work.
 use super::*;
 use std::collections::BTreeSet;
+use std::ops::{Bound, RangeBounds};
 
 mod scheduling;
 mod staging;
@@ -43,8 +44,8 @@ pub struct InitializationCohortProgress {
 
 /// Finite, sealed initialization is explicit generator behavior. The default
 /// denoising-generator method returns None and preserves its singleton path.
-/// Each cohort owns one original Host phase and native/recovery owner. No join
-/// or member replacement is permitted after preparation.
+/// Each cohort keeps its original Host phase and native/recovery owner.
+/// Only an explicit singleton extension can add one member after preparation.
 pub(crate) trait InitializationCohortGenerator: Send {
     type Request: ServiceRequest;
     /// Zero selects the original singleton protocol for this preparation.
@@ -120,6 +121,21 @@ pub(crate) trait InitializationCohortGenerator: Send {
         prepared: &mut BatchPreparation,
         members: &[InitializationCohortRequest<'_, Self::Request>],
     ) -> Result<RequestInitialization, BatchError>;
+    /// Metadata only. The current owner may accept one late FIFO candidate
+    /// at this boundary without waiting or replacing an original member.
+    fn accepts_late_member(&mut self, _initialization: &RequestInitialization) -> bool {
+        false
+    }
+    /// Check compatibility and authorize the extension against the live owner.
+    /// True consumes the candidate. False or nonfatal failure preserves both
+    /// inputs for immediate independent progress. Fatal retains both owners.
+    fn try_append_late_member(
+        &mut self,
+        _initialization: &mut RequestInitialization,
+        _input: &mut InitializationCohortMember,
+    ) -> Result<bool, BatchError> {
+        Ok(false)
+    }
     /// At most one actual execution/maintenance/close wave per call. A false
     /// made_progress registers wake on the original external wait. Completions
     /// may arrive over multiple calls but are withheld until finished. Pending
@@ -143,11 +159,25 @@ struct Member<R: ServiceRequest, O> {
     pending: Pending<R, O>,
     resources: PreparationResources,
     acquired_output: bool,
+    joined_late: bool,
     cancelled: bool,
     completion: Option<InitializationCohortOutcome>,
 }
+impl<R: ServiceRequest, O> Member<R, O> {
+    fn start_trace(&mut self) {
+        self.pending.job.trace.initialization_started();
+        self.pending.initialization_trace = self
+            .pending
+            .job
+            .trace
+            .phase_started(observations::LifecyclePhase::Initialization);
+    }
+}
 pub(crate) struct Cohort<R: ServiceRequest, O> {
     started_at: Option<Instant>,
+    late_open: bool,
+    // Staging excludes its cutoff. Ordinary admission includes its start.
+    late_after: Bound<Instant>,
     // Field order retires native state before releasing the preparation/jobs.
     owner: Option<RequestInitialization>,
     prepared: Option<BatchPreparation>,
@@ -246,6 +276,15 @@ fn pull_next<R: ServiceRequest, O: Send + 'static>(
     if cutoff.is_some_and(|at| next.submitted > at) {
         return None;
     }
+    take_compatible(worker, &mut state, first)
+}
+
+fn take_compatible<R: ServiceRequest, O: Send + 'static>(
+    worker: &dyn BatchWorker<Request = R, Output = O>,
+    state: &mut State<R, O>,
+    first: &Queued<R, O>,
+) -> Option<Pending<R, O>> {
+    let next = state.queue.front_mut()?;
     if !super::super::scheduler::compatible_queued(worker, first, next) {
         next.waiting(Wait::PrefixIncompatible, Some(first.id()));
         return None;
@@ -265,6 +304,7 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
     running: &[Running<R, O>],
     pending: &mut VecDeque<Pending<R, O>>,
     cohort: &mut Option<Cohort<R, O>>,
+    history: &mut progress::SingleHistory,
 ) -> Result<bool, BatchError> {
     if cohort.is_some()
         || !worker
@@ -294,9 +334,10 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
     if maximum == 0 {
         return Ok(false);
     }
-    if shared.config.batching == BatchPolicy::Auto && !running.is_empty() {
+    let auto = shared.config.batching == BatchPolicy::Auto;
+    if auto {
         if let Some((reason, blocker)) =
-            scheduling::blocker(worker, running, first.prepared.as_mut().unwrap())?
+            scheduling::blocker(worker, running, first, maximum, history)?
         {
             // Keep only the prepared FIFO head. Recompute after a real step,
             // including after a cancellation or a membership change.
@@ -304,8 +345,8 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
             return Ok(true);
         }
     }
-    let idle_auto =
-        running.is_empty() && maximum >= 2 && shared.config.batching == BatchPolicy::Auto;
+    let head = first.job.id();
+    let idle_auto = running.is_empty() && maximum >= 2 && auto;
     let stage_first = idle_auto
         && generator(worker)?.stage_before_cohort_selection(first.prepared.as_mut().unwrap());
     if idle_auto && !stage_first {
@@ -314,9 +355,23 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
     // A speculative peer must not acquire Output before the head has its
     // own executable grant. Both existing and later arrivals are inspected
     // together after the producer, within the same finite attempt budget.
-    let mut remaining = if stage_first { 1 } else { maximum };
+    let initial_limit = if stage_first { 1 } else { maximum };
+    let mut remaining = initial_limit;
     let mut members = Vec::new();
     let withdrew = inspect_prefix(worker, shared, pending, &mut members, &mut remaining, None)?;
+    if auto && (!stage_first || members.is_empty()) {
+        scheduling::trace_prefix(
+            head,
+            if stage_first {
+                "stage_head"
+            } else {
+                "ordinary"
+            },
+            maximum,
+            initial_limit - remaining,
+            members.len(),
+        );
+    }
     if members.is_empty() {
         return Ok(withdrew);
     }
@@ -329,6 +384,8 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
     // including optional work on the first original preparation.
     *cohort = Some(Cohort {
         started_at: None,
+        late_open: idle_auto && members.len() == 1 && !withdrew && pending.is_empty(),
+        late_after: Bound::Unbounded,
         owner: None,
         prepared: None,
         members,
@@ -436,6 +493,7 @@ fn inspect_prefix<R: ServiceRequest, O: Send + 'static>(
                 pending: candidate,
                 resources,
                 acquired_output: needs_output,
+                joined_late: false,
                 cancelled: false,
                 completion: None,
             }),
@@ -634,8 +692,17 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
             ));
         }
         if !running.is_empty() {
+            let started = progress::start();
             pause(worker, batch, running)?;
+            progress::record(
+                &running[0].job,
+                "pause_before_cohort",
+                running.len(),
+                started,
+                "completed",
+            );
         }
+        let started = progress::start();
         let admission = generator(worker)?.try_admit_initialization_cohort_at_boundary(
             group
                 .prepared
@@ -643,6 +710,17 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
                 .ok_or_else(|| protocol("cohort preparation was not retained"))?,
             batch.as_mut(),
             &mut running.iter_mut().map(|r| &mut r.state).collect::<Vec<_>>(),
+        );
+        progress::record(
+            &group.members[0].pending.job,
+            "cohort_admission",
+            group.members.len(),
+            started,
+            match &admission {
+                Ok(true) => "admitted",
+                Ok(false) => "pending",
+                Err(error) => progress::refusal(error),
+            },
         );
         let wait = match admission {
             Ok(true) => None,
@@ -684,12 +762,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
             ));
         }
         for member in &mut group.members {
-            member.pending.job.trace.initialization_started();
-            member.pending.initialization_trace = member
-                .pending
-                .job
-                .trace
-                .phase_started(observations::LifecyclePhase::Initialization);
+            member.start_trace();
         }
         // Disjoint field borrows keep views of all ORIGINAL jobs, without
         // copying prompt/PNG buffers or borrowing a job after it is delivered.
@@ -703,6 +776,9 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
         let now = Instant::now();
         let size = members.len();
         group.started_at = (shared.config.batching == BatchPolicy::Auto).then_some(now);
+        if group.late_open && group.late_after == Bound::Unbounded {
+            group.late_after = Bound::Included(now);
+        }
         let views = snapshot(members, closing, |index, pending| {
             pending.record_first_admission(now, index, size)
         });
@@ -728,7 +804,34 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
     if !running.is_empty() {
         pause(worker, batch, running)?;
     }
-    let closing = shared.lock().closing;
+    let (mut closing, offer) = {
+        let state = shared.lock();
+        let offer = match group.members.as_slice() {
+            [head]
+                if group.late_open
+                    && running.is_empty()
+                    && pending.is_empty()
+                    && !state.closing
+                    && !head.cancelled
+                    && head.completion.is_none()
+                    && !head.pending.job.cancelled.load(Ordering::Acquire) =>
+            {
+                state
+                    .queue
+                    .front()
+                    .filter(|next| (group.late_after, Bound::Unbounded).contains(&next.submitted))
+                    .map(Queued::id)
+            }
+            _ => None,
+        };
+        (state.closing, offer)
+    };
+    if let Some(id) = offer {
+        if generator(worker)?.accepts_late_member(group.owner.as_ref().unwrap()) {
+            staging::try_append(worker, shared, pending, group, id)?;
+            closing = shared.lock().closing;
+        }
+    }
     let spans = group
         .members
         .iter()
@@ -825,7 +928,10 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
                 .trace
                 .phase_finished(member.pending.initialization_trace.take(), trace_outcome);
         }
-        member.pending.auxiliary_elapsed = auxiliary_elapsed;
+        // A late member did not observe the full auxiliary interruption.
+        if !member.joined_late {
+            member.pending.auxiliary_elapsed = auxiliary_elapsed;
+        }
         match outcome {
             InitializationCohortOutcome::Pending(initialization) => {
                 member.pending.initialization = Some(initialization);
@@ -835,7 +941,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
                 ready.push_back(member.pending);
             }
             InitializationCohortOutcome::Ready(request) => {
-                member.pending.state = Some(request);
+                member.pending.set_ready(request);
                 if cancelled {
                     publish_pending_rejection(
                         worker,

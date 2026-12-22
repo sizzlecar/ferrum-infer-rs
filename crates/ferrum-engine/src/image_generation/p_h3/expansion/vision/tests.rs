@@ -135,6 +135,7 @@ fn actual_stored_hf_producer_uses_one_actor_returns_original_phase_after_close_a
             &mut actor,
             request.clone(),
             id("transaction.upsampler.visual.actual"),
+            None,
         )
         .unwrap();
     assert_eq!(completed.request(), &request);
@@ -200,6 +201,7 @@ fn original_image_mismatch_rejects_before_native_and_returns_the_same_phase() {
             &mut actor,
             id("request.visual.wrong"),
             id("transaction.visual.wrong"),
+            None,
         )
         .err()
         .expect("mismatched original dimensions must reject");

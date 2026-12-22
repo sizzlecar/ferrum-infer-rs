@@ -17,7 +17,11 @@ impl Visit for Fields {
 struct Capture(Arc<Mutex<Vec<Fields>>>);
 impl tracing::Subscriber for Capture {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target() == crate::iterative_service::admission::TARGET
+        matches!(
+            metadata.target(),
+            crate::iterative_service::admission::TARGET
+                | crate::iterative_service::progress::TARGET
+        )
     }
     fn new_span(&self, _: &Attributes<'_>) -> Id {
         Id::from_u64(1)
@@ -35,7 +39,7 @@ impl tracing::Subscriber for Capture {
 
 /// Drive the production step loop on the subscriber's thread with the same
 /// owners and output delivery used by the finite run entrypoint.
-fn decisions(mode: Refusal, incompatible: bool) -> Vec<String> {
+fn decisions(mode: Refusal, incompatible: bool) -> (Vec<String>, Vec<Fields>) {
     let (_, released) = mpsc::channel();
     let worker = worker(mode, None, released);
     let service = ServiceCore::unstarted(
@@ -71,18 +75,26 @@ fn decisions(mode: Refusal, incompatible: bool) -> Vec<String> {
     let subject = second.correlation.request_id.to_string();
     assert_eq!(first.completed().unwrap().id, 1);
     assert_eq!(second.completed().unwrap().id, 2);
-    let events = capture.0.lock().unwrap();
+    let events = std::mem::take(&mut *capture.0.lock().unwrap());
     let mut previous = 0;
-    events
-        .iter()
-        .filter(|f| f.0["request_id"] == subject)
-        .map(|f| {
+    let mut evaluations = Vec::new();
+    let transitions = events
+        .into_iter()
+        .filter(|f| f.0["request_id"] == subject && f.0.contains_key("decision"))
+        .filter_map(|f| {
             if let Some(elapsed) = f.0.get("since_enqueue_us") {
                 let elapsed = elapsed.parse::<u64>().unwrap();
                 assert!(elapsed >= previous);
                 previous = elapsed;
             }
-            match f.0["decision"].as_str() {
+            Some(match f.0["decision"].as_str() {
+                "cohort_decision" | "cohort_prefix" => {
+                    if let Some(id) = f.0.get("blocker_request_id") {
+                        assert_eq!(*id, blocker);
+                    }
+                    evaluations.push(f);
+                    return None;
+                }
                 "waiting" => {
                     assert_eq!(f.0["blocker_request_id"], blocker);
                     f.0["reason"].clone()
@@ -92,9 +104,73 @@ fn decisions(mode: Refusal, incompatible: bool) -> Vec<String> {
                     "queued".into()
                 }
                 other => other.to_owned(),
-            }
+            })
         })
-        .collect()
+        .collect();
+    (transitions, evaluations)
+}
+
+#[test]
+fn ready_survives_refused_membership_without_reporting_a_wider_forward() {
+    let (_, release) = mpsc::channel();
+    let worker = worker(Refusal::Plan, None, release);
+    let service = ServiceCore::unstarted(&worker, config(), None);
+    let capture = Capture::default();
+    let _guard = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let (first, second) = tracing::subscriber::with_default(capture.clone(), || {
+        let first = service.try_submit(request(1)).unwrap();
+        let second = service.try_submit(request(2)).unwrap();
+        assert!(service
+            .run_to_completion(Box::new(worker))
+            .failure
+            .is_none());
+        (first, second)
+    });
+    let subject = second.correlation.request_id.to_string();
+    assert_eq!(first.completed().unwrap().id, 1);
+    assert_eq!(second.completed().unwrap().id, 2);
+    let events = capture.0.lock().unwrap();
+    let mut ready = false;
+    let mut refused = false;
+    let mut admitted = false;
+    let mut wait_closed = false;
+    let mut advanced = false;
+    for Fields(event) in events.iter().filter(|f| f.0["request_id"] == subject) {
+        match event.get("phase").map(String::as_str) {
+            Some("denoising_ready") => {
+                assert!(!ready);
+                ready = true;
+            }
+            Some("denoising_admission") => {
+                assert!(ready && !admitted);
+                if event["outcome"] == "device_capacity" {
+                    assert_eq!(event["width"], "2");
+                    refused = true;
+                } else {
+                    assert!(refused);
+                    assert_eq!(event["outcome"], "admitted");
+                    assert_eq!(event["width"], "1");
+                    admitted = true;
+                }
+            }
+            Some("observed_wait") if event["reason"] == "device_capacity" => {
+                assert!(refused && !wait_closed);
+                assert_eq!(event["boundary"], "denoising_admitted");
+                wait_closed = true;
+            }
+            Some("denoising_forward") => {
+                assert!(admitted && wait_closed);
+                assert_eq!(event["width"], "1");
+                assert!(
+                    event["elapsed_us"].parse::<u64>().unwrap()
+                        <= event["since_enqueue_us"].parse::<u64>().unwrap()
+                );
+                advanced = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(advanced);
 }
 
 #[test]
@@ -108,7 +184,8 @@ fn wait_reasons_keep_original_job_ids_and_distinguish_proved_from_opaque_refusal
         ),
         (Refusal::Plan, true, "running_incompatible"),
     ] {
-        let decisions = decisions(mode, incompatible);
+        let (decisions, evaluations) = decisions(mode, incompatible);
+        assert!(evaluations.is_empty());
         let waited = decisions.iter().position(|event| event == reason).unwrap();
         assert_eq!(
             decisions.iter().filter(|event| **event == reason).count(),
@@ -123,7 +200,7 @@ fn wait_reasons_keep_original_job_ids_and_distinguish_proved_from_opaque_refusal
 
 #[test]
 fn sealed_owner_then_policy_deferral_then_tail_have_distinct_boundaries() {
-    let trace = decisions(Refusal::Drain, false);
+    let (trace, evaluations) = decisions(Refusal::Drain, false);
     assert_eq!(
         trace,
         [
@@ -132,6 +209,7 @@ fn sealed_owner_then_policy_deferral_then_tail_have_distinct_boundaries() {
             "metadata_started",
             "defer_cohort_for_denoising",
             "final_step_before_auxiliary",
+            "completion_pending",
             "cohort_sealed",
             "initialization_admitted",
             "cohort_retired",
@@ -140,6 +218,31 @@ fn sealed_owner_then_policy_deferral_then_tail_have_distinct_boundaries() {
             "finished",
         ]
     );
+    // The wait transition is deduplicated. Each remaining eligible boundary
+    // still observes the original head once, without inspecting any peers.
+    let mut events = evaluations.into_iter().map(|f| f.0);
+    for remaining in [4, 3, 2] {
+        let fields = events.next().unwrap();
+        assert_eq!(fields["decision"], "cohort_decision");
+        assert_eq!(fields["action"], "defer");
+        assert_eq!(fields["reason"], "defer_cohort_for_denoising");
+        assert_eq!(fields["sample_status"], "resident_release");
+        assert_eq!(fields["running_width"], "1");
+        assert_eq!(fields["min_remaining_steps"], remaining.to_string());
+        assert_eq!(fields["max_remaining_steps"], remaining.to_string());
+        assert!(!fields.contains_key("forward_us"));
+    }
+    let idle = events.next().unwrap();
+    assert_eq!(idle["action"], "attempt");
+    assert_eq!(idle["reason"], "idle");
+    assert_eq!(idle["running_width"], "0");
+    let prefix = events.next().unwrap();
+    assert_eq!(prefix["decision"], "cohort_prefix");
+    assert_eq!(prefix["selection"], "ordinary");
+    assert_eq!(prefix["prefix_limit"], "1");
+    assert_eq!(prefix["inspected"], "1");
+    assert_eq!(prefix["candidates"], "1");
+    assert!(events.next().is_none());
 }
 
 /// A single-lane auxiliary owner guarantees the second job must wait for

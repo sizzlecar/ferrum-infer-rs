@@ -813,12 +813,29 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                             });
                         }
                         let main_vision = main_vision.take();
-                        Ok(downstream_progress(self.finish_downstream_preparation(
+                        let result = self.finish_downstream_preparation(
                             initialization,
                             effective,
                             prepared,
                             main_vision,
-                        )))
+                        );
+                        // The worker yields a real forward between publication
+                        // and device admission. Only speculate on metadata if
+                        // that forward will preserve the proposed membership.
+                        if let (
+                            InitializationBoundary::Paused(batch, members),
+                            InitializationState::Downstream { prepared, .. },
+                        ) = (boundary, &initialization.state)
+                        {
+                            let total = self.execution.sources.assets.schedule.steps().len();
+                            if super::continuation::keeps_members_after_forward(
+                                members.iter().map(|request| request.step_index()),
+                                total,
+                            ) {
+                                batch.prepare_join(self, members, prepared.geometry());
+                            }
+                        }
+                        Ok(downstream_progress(result))
                     }
                     std::task::Poll::Ready(Err(error)) => {
                         initialization.state = InitializationState::Done;
@@ -873,7 +890,22 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                     .stages
                     .splice(0..0, std::mem::take(&mut initialization.receipts));
                 Ok(ImageInitializationProgress::Ready(
-                    ImageDenoisingRequest::new(request),
+                    ImageDenoisingRequest::with_single_work(request, |request| {
+                        let geometry = &request.geometry;
+                        let shape = std::iter::once(&geometry.target)
+                            .chain(&geometry.references)
+                            .flat_map(|image| [image.latent_height(), image.latent_width()])
+                            .collect();
+                        let mut members = request.single.recipe.request_row_runs();
+                        let runs = members.next()?;
+                        if members.next().is_some() {
+                            return None;
+                        }
+                        let rows = runs
+                            .iter()
+                            .try_fold(0_u64, |n, run| n.checked_add(run.length()))?;
+                        Some((shape, rows))
+                    }),
                 ))
             }
             InitializationState::Done => Err(ImageBatchError::Rejected(

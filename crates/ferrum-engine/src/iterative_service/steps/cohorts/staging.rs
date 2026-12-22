@@ -38,6 +38,147 @@ fn withdrawn<R: ServiceRequest, O>(
     }
 }
 
+/// One FIFO offer at a live singleton boundary. A declined offer rejoins
+/// pending ahead of any newer arrivals. The caller always advances this turn.
+pub(super) fn try_append<R: ServiceRequest, O: Send + 'static>(
+    worker: &mut dyn BatchWorker<Request = R, Output = O>,
+    shared: &Shared<R, O>,
+    pending: &mut VecDeque<Pending<R, O>>,
+    group: &mut Cohort<R, O>,
+    offered: Uuid,
+) -> Result<(), BatchError> {
+    group.late_open = false;
+    let candidate = {
+        let mut state = shared.lock();
+        let Some(next) = state.queue.front() else {
+            return Ok(());
+        };
+        if state.closing
+            || next.id() != offered
+            || group.members[0]
+                .pending
+                .job
+                .cancelled
+                .load(Ordering::Acquire)
+            || next.cancelled.load(Ordering::Acquire)
+            || !worker
+                .denoising_generator()
+                .unwrap()
+                .supports_request(&next.request)
+        {
+            return Ok(());
+        }
+        let Some(candidate) = take_compatible(worker, &mut state, &group.members[0].pending.job)
+        else {
+            return Ok(());
+        };
+        candidate
+    };
+    let acquired_output = candidate
+        .job
+        .output
+        .as_ref()
+        .is_some_and(|o| o.lease.is_none());
+    // Establish fatal custody before preparing any metadata or borrowing
+    // the live owner. Even a failed append may have native recovery work.
+    group.members.push(Member {
+        pending: candidate,
+        resources: PreparationResources {
+            output_credit_bytes: 0,
+        },
+        acquired_output,
+        joined_late: true,
+        cancelled: false,
+        completion: None,
+    });
+    if group.members[1].pending.job.id() == group.first_id() {
+        return Err(protocol("late member duplicates the original request"));
+    }
+    // An invalid request has no preparation to restore. Publish its own
+    // rejection now, while the original owner continues independently.
+    match prepare_member(worker, &mut group.members[1].pending) {
+        Ok(()) => {}
+        Err(error @ BatchError::Fatal(_)) => return Err(error),
+        Err(BatchError::AwaitHostCapacity { account, pressure })
+            if pressure.is_temporary_capacity()
+                && shared
+                    .host
+                    .as_ref()
+                    .is_some_and(|host| host.same_parent(&account)) =>
+        {
+            group.members[1]
+                .pending
+                .job
+                .waiting(Wait::HostCapacity, None);
+            restore_suffix(group, pending, 1);
+            return Ok(());
+        }
+        Err(error) => {
+            let (kind, message) = rejection(error)?;
+            let late = group.members.pop().unwrap().pending;
+            let kind = if shared.lock().closing {
+                ServiceErrorKind::Shutdown
+            } else if late.job.cancelled.load(Ordering::Acquire) {
+                ServiceErrorKind::Cancelled
+            } else {
+                kind
+            };
+            publish_pending_rejection(worker, late, shared, kind, &message);
+            return Ok(());
+        }
+    }
+    let (head, suffix) = group.members.split_first_mut().unwrap();
+    let late = &mut suffix[0];
+    let withdrawn = |job: &Queued<R, O>| {
+        shared.lock().closing
+            || head.pending.job.cancelled.load(Ordering::Acquire)
+            || job.cancelled.load(Ordering::Acquire)
+    };
+    let result = (|| {
+        if withdrawn(&late.pending.job)
+            || generator(worker)?
+                .maximum_initialization_cohort_members(late.pending.prepared.as_mut().unwrap())?
+                < 2
+            || !try_output(worker, &mut late.pending.job, shared)?
+            || withdrawn(&late.pending.job)
+        {
+            return Ok(false);
+        }
+        late.resources.output_credit_bytes = output_credit(shared, &late.pending.job)?;
+        let generator = generator(worker)?;
+        let mut input = InitializationCohortMember {
+            request_id: late.pending.job.id(),
+            preparation: late.pending.prepared.take().unwrap(),
+            resources: late.resources,
+        };
+        let started = Instant::now();
+        let result = generator.try_append_late_member(group.owner.as_mut().unwrap(), &mut input);
+        late.pending.prepared = Some(input.preparation);
+        late.pending.job.preparation_duration = late
+            .pending
+            .job
+            .preparation_duration
+            .saturating_add(started.elapsed());
+        result
+    })();
+    match result {
+        Ok(true) => {
+            drop(late.pending.prepared.take());
+            late.start_trace();
+            late.pending.record_first_admission(Instant::now(), 1, 2);
+            group.transition("cohort_extended");
+        }
+        Err(error @ BatchError::Fatal(_)) => return Err(error),
+        Ok(false) | Err(_) => {
+            late.pending
+                .job
+                .transition("late_member_declined", Some((head.pending.job.id(), 1)));
+            restore_suffix(group, pending, 1);
+        }
+    }
+    Ok(())
+}
+
 /// False selects ordinary preparation. True either sealed the final prefix
 /// or retired the original head. Fatal errors leave the group in worker custody.
 pub(super) fn try_seal<R: ServiceRequest, O: Send + 'static>(
@@ -90,6 +231,7 @@ pub(super) fn try_seal<R: ServiceRequest, O: Send + 'static>(
         }
         Ok(true) => {}
     }
+    let maximum = group.members.len() + remaining;
     if withdrawn(group, shared).is_none() {
         inspect_prefix(
             worker,
@@ -129,6 +271,13 @@ pub(super) fn try_seal<R: ServiceRequest, O: Send + 'static>(
     {
         restore_suffix(group, pending, index);
     }
+    scheduling::trace_prefix(
+        group.first_id(),
+        "staged",
+        maximum,
+        maximum - remaining,
+        group.members.len(),
+    );
     let generator = generator(worker)?;
     let mut inputs = take_inputs(&mut group.members)?;
     let (first, additional) = inputs.split_first_mut().unwrap();
@@ -155,6 +304,9 @@ pub(super) fn try_seal<R: ServiceRequest, O: Send + 'static>(
             for member in &mut group.members {
                 drop(member.pending.prepared.take());
             }
+            // Arrivals during selection and admission missed the original
+            // prefix just as surely as arrivals during a later native wave.
+            group.late_after = Bound::Excluded(cutoff);
             group.transition("cohort_sealed");
         }
         Err(error @ BatchError::Fatal(_)) => return Err(error),

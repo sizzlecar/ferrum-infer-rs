@@ -227,6 +227,12 @@ pub enum ImageGenerationFailure<R: DeviceRuntime> {
     ProgramWeightsReferenced {
         weights: ferrum_execution::driver::SharedProgramWeights<R>,
     },
+    ProducerWeightsReferenced {
+        weights: SharedComponentWeights<R>,
+    },
+    ProducerWeightsClose {
+        source: SharedComponentWeightsCloseFailure<R>,
+    },
     ProgramWeightsClose {
         source: SharedComponentWeightsCloseFailure<R>,
     },
@@ -331,6 +337,12 @@ impl<R: DeviceRuntime> fmt::Display for ImageGenerationFailure<R> {
             }
             ImageGenerationFailure::ProgramWeightsReferenced { .. } => {
                 write!(f, "auxiliary program still has live owners")
+            }
+            ImageGenerationFailure::ProducerWeightsReferenced { .. } => {
+                write!(f, "auxiliary producer still has live owners")
+            }
+            ImageGenerationFailure::ProducerWeightsClose { source } => {
+                write!(f, "auxiliary producer retirement: {:?}", source.failure())
             }
             ImageGenerationFailure::ProgramWeightsClose { source } => {
                 write!(f, "auxiliary program retirement: {:?}", source.failure())

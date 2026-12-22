@@ -22,6 +22,37 @@ enum ExpansionBacking {
     Mtp(super::mtp_cohort::initialization::MtpHostRequirements),
 }
 impl ExpansionHostRequirements {
+    /// Keep the original materializer lease when staging the same visual head.
+    /// Admission still checks the live installation and grants the actual scope.
+    pub(in crate::image_generation::p_h3) fn for_staged_head(
+        &self,
+        cohort: &super::cohort::PreparedExpansionCohort,
+    ) -> Option<Self> {
+        let [request] = cohort.requests.as_slice() else {
+            return None;
+        };
+        let ExpansionBacking::Ordinary(backing) = &self._materializer else {
+            return None;
+        };
+        // prepare_cohort clones this request's engine and rewrites these fields.
+        let single = &request.engine;
+        let group = &cohort.engine;
+        if request.visual.is_none()
+            || single.runtime.max_model_len != group.runtime.max_model_len
+            || single.scheduler.max_running_requests != group.scheduler.max_running_requests
+            || single.scheduler.max_waiting_requests != group.scheduler.max_waiting_requests
+            || single.batching.max_num_batched_tokens != group.batching.max_num_batched_tokens
+            || single.sampling.default_params.max_tokens != group.sampling.default_params.max_tokens
+        {
+            return None;
+        }
+        Some(Self {
+            attachment: self.attachment.clone(),
+            _materializer: ExpansionBacking::Ordinary(backing.clone()),
+            ..*self
+        })
+    }
+
     pub(crate) fn checked_attachment<R: DeviceRuntime>(
         &self,
         weights: &ferrum_execution::driver::SharedProgramWeights<R>,

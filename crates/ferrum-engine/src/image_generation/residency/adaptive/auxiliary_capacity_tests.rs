@@ -29,19 +29,22 @@ fn auxiliary_physical_availability_counts_only_the_new_peak_and_native_margin() 
     };
     // Existing owner allocations already reduced physical free. Requiring
     // them a second time would reject the exact available boundary.
-    assert!(auxiliary_physical_fits(640, 128, Some(memory)));
-    assert!(!auxiliary_physical_fits(641, 128, Some(memory)));
-    assert!(!auxiliary_physical_fits(1, 769, Some(memory)));
-    assert!(auxiliary_physical_fits(0, 769, Some(memory)));
+    assert!(auxiliary_physical_fits(640, 128, Some(memory), 0));
+    assert!(!auxiliary_physical_fits(641, 128, Some(memory), 0));
+    assert!(!auxiliary_physical_fits(1, 769, Some(memory), 0));
+    assert!(auxiliary_physical_fits(0, 769, Some(memory), 0));
+    assert!(auxiliary_physical_fits(768, 128, Some(memory), 128));
+    assert!(!auxiliary_physical_fits(769, 128, Some(memory), 128));
+    assert!(!auxiliary_physical_fits(4097, 0, Some(memory), u64::MAX));
 }
 
 #[test]
 fn auxiliary_missing_physical_observation_is_not_an_invented_zero() {
-    assert!(auxiliary_physical_fits(1024, 0, None));
+    assert!(auxiliary_physical_fits(1024, 0, None, 0));
     let exhausted = DeviceMemoryAvailability {
         total_bytes: 4096,
         free_bytes: 0,
         reusable_pool_bytes: 0,
     };
-    assert!(!auxiliary_physical_fits(1024, 0, Some(exhausted)));
+    assert!(!auxiliary_physical_fits(1024, 0, Some(exhausted), 0));
 }

@@ -280,3 +280,133 @@ async fn cuda_visual_cohort_nonzero_attention_isolates_features_rope_kv_and_canc
         "every current visual/KV decode product must match eager"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires exclusive actual CUDA and pinned native operators"]
+async fn cuda_visual_late_join_after_decode_cancels_either_live_sequence() {
+    use crate::image_generation::p_h3::expansion::{
+        PH3ImagePromptExpansionCohortSelection, PH3ImagePromptExpansionWeightResidency,
+    };
+
+    let mut fixture = VisualFixture::with_decode_tail(true);
+    let assets = Arc::get_mut(&mut fixture.assets).unwrap();
+    assets.cohort_selection = PH3ImagePromptExpansionCohortSelection::BeforePrefillWithLateJoin;
+    assets.weight_residency = PH3ImagePromptExpansionWeightResidency::Adaptive;
+    assets
+        .configure_source_backing(PH3ImagePromptExpansionSourceBacking::BoundedStreaming)
+        .unwrap();
+    let (composition, runtime) = composition(false);
+    let original_runtime = Arc::downgrade(&runtime);
+    // One prefill each. The shared wave consumes all of the late visual
+    // rows while the head decodes its second token after prefill.
+    let prepare = |case: VisualCase| {
+        fixture.prepare_with_limit(
+            VisualCase { chunk: 64, ..case },
+            ferrum_types::Device::CUDA(0),
+            4,
+        )
+    };
+    let at = |p: &ExpansionParticipant, n| matches!(&p.state, Some(ParticipantState::Tokens(c)) if c.frontier_tokens() == n);
+    for cancelled in [[true, false], [false, true]] {
+        let mut slot = ResidentProgram::default();
+        let first = prepare(OTHER);
+        let prompt = first.tokens.len();
+        let mut sizing = cohort(
+            &fixture,
+            vec![
+                first.candidate_metadata().unwrap(),
+                first.candidate_metadata().unwrap(),
+            ],
+        );
+        sizing.reserve_late_member(64).unwrap();
+        let mut head = cohort(&fixture, vec![first]);
+        let (host, phase) = residency::reserve(&fixture, &composition, &head, None);
+        bind(&mut head.requests[0], &phase.account(), OTHER);
+        let phase = fixture
+            .assets
+            .publish_before_prefill(&composition, &head, phase, &mut slot, None)
+            .unwrap();
+        assert!(slot.bytes() > 0);
+        // The original input stays charged across the exchange. Neither
+        // copy of the sizing input belongs in the new wave grant.
+        let requirements = fixture
+            .assets
+            .cohort_host_requirements(&composition, &sizing, &host)
+            .unwrap();
+        let mut grant = requirements.attached_budget();
+        let original_input = head.requests[0].retained_visual_input_bytes(&host).unwrap();
+        grant.input = grant.input.checked_sub(2 * original_input).unwrap();
+        let phase = host.exchange_scope(phase, &grant.claims()).unwrap();
+        sizing.try_reserve_head(&mut head).unwrap();
+        let mut owner = NativeExpansionCohort::initialize_prepared(
+            fixture.assets.clone(),
+            &composition,
+            head,
+            phase,
+            vec![None],
+            Some(&mut slot),
+        )
+        .unwrap();
+        advance_until_observed(&mut owner, &[false], |c| at(&c.participants[0], prompt + 1)).await;
+        let mut peer = prepare(MIXED);
+        let late_prompt = peer.tokens.len();
+        assert!(owner.can_append_late_member(&peer));
+        let late_input = peer.retained_visual_input_bytes(&host).unwrap();
+        let extra = host
+            .reserve_scope(&[(HostMemoryClass::InputPreprocess, late_input)])
+            .unwrap();
+        bind(&mut peer, &extra.account(), MIXED);
+        extra.close().unwrap();
+        owner.append_late_member(peer, None).unwrap();
+        assert!(at(&owner.participants[0], prompt + 1));
+        assert_ne!(owner.participants[0].request, owner.participants[1].request);
+        advance_until_observed(&mut owner, &[false, false], |c| {
+            at(&c.participants[0], prompt + 2) && at(&c.participants[1], late_prompt)
+        })
+        .await;
+        let lost = usize::from(cancelled[1]);
+        let survivor = 1 - lost;
+        advance_until_observed(&mut owner, &cancelled, |c| {
+            c.participants[lost].ended.is_some()
+        })
+        .await;
+        assert!(matches!(
+            owner.participants[lost].result,
+            Some(ExpansionParticipantResult::Cancelled)
+        ));
+        assert!(at(
+            &owner.participants[survivor],
+            [prompt + 2, late_prompt][survivor]
+        ));
+        advance_until_observed(&mut owner, &cancelled, |c| {
+            matches!(c.state, Some(CohortState::Retiring { .. }))
+        })
+        .await;
+        let done = owner.participants[survivor].completed.as_ref().unwrap();
+        let answer = [ANSWER_ID, SECOND_ANSWER_ID][survivor];
+        assert_eq!(
+            done.history.ids(),
+            &[answer, WRITE_VALUE, WRITE_VALUE + 1, EOS_ID]
+        );
+        let results = complete(&mut owner, &cancelled).await.unwrap();
+        assert!(matches!(
+            results[lost],
+            ExpansionParticipantResult::Cancelled
+        ));
+        let expected = format!("{} Keep details.", [POSITIVE_TEXT, NEGATIVE_TEXT][survivor]);
+        assert!(
+            matches!(&results[survivor], ExpansionParticipantResult::Expanded(text) if text == &expected)
+        );
+        assert_eq!(
+            owner.cleanup().snapshot().phase(),
+            ExecutorShutdownPhase::Retired
+        );
+        drop((owner, requirements));
+        assert!(matches!(slot.retire(), Ok(true)));
+        assert_eq!(slot.bytes(), 0);
+        assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
+        assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    }
+    drop((composition, runtime));
+    assert!(original_runtime.upgrade().is_none());
+}

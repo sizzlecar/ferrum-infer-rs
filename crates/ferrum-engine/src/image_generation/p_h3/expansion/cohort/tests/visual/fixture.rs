@@ -61,6 +61,10 @@ pub(super) struct VisualFixture {
 
 impl VisualFixture {
     pub fn new() -> Self {
+        Self::with_decode_tail(false)
+    }
+
+    pub(super) fn with_decode_tail(tail: bool) -> Self {
         let mut files = Fixture::new_two_answers();
         drop(files.take_expansion());
         let config_path = files.directory.join("config.json");
@@ -69,8 +73,9 @@ impl VisualFixture {
         config["vision_start_token_id"] = 4.into();
         config["image_token_id"] = 5.into();
         config["vision_end_token_id"] = 6.into();
-        config["vocab_size"] = (WRITE_VALUE + 1).into();
-        config["text_config"]["vocab_size"] = (WRITE_VALUE + 1).into();
+        let vocab_size = WRITE_VALUE + 1 + u32::from(tail);
+        config["vocab_size"] = vocab_size.into();
+        config["text_config"]["vocab_size"] = vocab_size.into();
         config["text_config"]["rope_parameters"] = serde_json::json!({
             "rope_type": "default", "rope_theta": 10000.,
             "partial_rotary_factor": 1., "mrope_interleaved": true,
@@ -91,15 +96,18 @@ impl VisualFixture {
                     "model.embed_tokens.weight" | "model.lm_head.weight"
                 ) {
                     assert_eq!(shape, [WRITE_VALUE as usize, 2]);
-                    shape[0] += 1;
+                    shape[0] = vocab_size as usize;
                 }
                 let mut values = vec![0f32; shape.iter().product()];
                 match name.as_str() {
                     "model.embed_tokens.weight" => {
                         for (id, row) in values.chunks_exact_mut(2).enumerate() {
-                            // The two answer embeddings force a real EOS on
-                            // the next decode, even with nonzero cached values.
+                            // The optional tail adds two greedy tokens before EOS.
+                            // Both possible answers retain their original IDs.
                             row.copy_from_slice(match id as u32 {
+                                ANSWER_ID | SECOND_ANSWER_ID if tail => &[-128., 128.],
+                                WRITE_VALUE if tail => &[-128., -128.],
+                                id if tail && id == WRITE_VALUE + 1 => &[-128., 0.],
                                 ANSWER_ID | SECOND_ANSWER_ID => &[-100., 0.],
                                 WRITE_VALUE => &[0., 1.],
                                 _ => &[1., 0.],
@@ -110,6 +118,12 @@ impl VisualFixture {
                         values[ANSWER_ID as usize * 2 + 1] = 1.;
                         values[SECOND_ANSWER_ID as usize * 2 + 1] = -1.;
                         values[EOS_ID as usize * 2] = -2.;
+                        if tail {
+                            // The prompt has positive x. Only the negative-x
+                            // decode embeddings select these two extra rows.
+                            values[WRITE_VALUE as usize * 2..]
+                                .copy_from_slice(&[-1.5, 0.875, -1.5, -0.875]);
+                        }
                     }
                     "model.layers.1.self_attn.q_proj.weight"
                     | "model.layers.1.self_attn.k_proj.weight" => {
@@ -151,7 +165,12 @@ impl VisualFixture {
         });
         vocab.insert(format!("</think> {POSITIVE_TEXT}"), ANSWER_ID.into());
         vocab.insert(format!("</think> {NEGATIVE_TEXT}"), SECOND_ANSWER_ID.into());
-        vocab.insert("teacher_only".to_owned(), WRITE_VALUE.into());
+        if tail {
+            vocab.insert("Keep".to_owned(), WRITE_VALUE.into());
+            vocab.insert("details.".to_owned(), (WRITE_VALUE + 1).into());
+        } else {
+            vocab.insert("teacher_only".to_owned(), WRITE_VALUE.into());
+        }
         std::fs::write(tokenizer_path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
         let sources = Arc::new(
             ProductionModelSourceBundle::open_colocated_safetensors(&files.directory).unwrap(),

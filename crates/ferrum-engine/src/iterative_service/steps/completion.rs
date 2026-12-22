@@ -23,6 +23,7 @@ pub(crate) fn retire_exits<R: ServiceRequest, O: Send + 'static>(
         .map(|r| r.complete || r.job.cancelled.load(Ordering::Acquire))
         .collect::<Vec<_>>();
     if exits.iter().any(|exit| !*exit) {
+        let started = progress::start();
         let next = worker.denoising_generator().unwrap().try_prepare_batch(
             &mut running
                 .iter_mut()
@@ -32,6 +33,21 @@ pub(crate) fn retire_exits<R: ServiceRequest, O: Send + 'static>(
                 .collect::<Vec<_>>(),
             batch.as_mut(),
         );
+        if started.is_some() {
+            let mut survivors = running.iter().zip(&exits).filter(|(_, exit)| !**exit);
+            let (first, _) = survivors.next().expect("nonempty survivor set");
+            progress::record(
+                &first.job,
+                "survivor_admission",
+                1 + survivors.count(),
+                started,
+                match &next {
+                    Ok(Some(_)) => "admitted",
+                    Ok(None) => "unavailable",
+                    Err(error) => progress::refusal(error),
+                },
+            );
+        }
         match next {
             Ok(Some(next)) => {
                 *batch = Some(next);
@@ -163,6 +179,7 @@ pub(crate) fn drain_finished<R: ServiceRequest, O: Send + 'static>(
             cancel(shared, finishing.pop_front().unwrap());
             continue;
         }
+        admission::waiting_head(shared, pending, Wait::Completing, request.job.id());
         let finish_started = tracing::enabled!(
             target: "ferrum_engine::image_generation::timing",
             tracing::Level::DEBUG

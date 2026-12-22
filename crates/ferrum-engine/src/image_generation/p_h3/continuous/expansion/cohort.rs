@@ -69,26 +69,48 @@ fn requires_denoiser_release(
         .is_some_and(|remaining| pinned_denoiser.is_some_and(|bytes| bytes > remaining))
 }
 
+// Only the unbound, original head can carry its own preflight into staging.
+// A different prefix always computes a fresh aggregate causal budget.
+enum CohortInputs<'a, R: DeviceRuntime> {
+    VisualHead(&'a PreparedExpansion<R>),
+    Group(&'a NativeTextExpansion, Vec<PreparedTextExpansion>),
+}
+
 impl<R: DeviceRuntime> PH3ImagePipeline<R> {
     fn plan_cohort<'a>(
         &self,
-        assets: &NativeTextExpansion,
-        preparations: Vec<PreparedTextExpansion>,
+        inputs: CohortInputs<'_, R>,
         visuals: impl Iterator<Item = Option<&'a PreparedVisual<R>>>,
     ) -> InitResult<(PreparedExpansionCohort, CohortRequirements)> {
+        let (assets, preparations, original) = match inputs {
+            CohortInputs::VisualHead(head) => {
+                let candidate = head
+                    .prepared
+                    .candidate_metadata()
+                    .map_err(|e| preparation_error(e.into()))?;
+                (
+                    head.assets.as_ref(),
+                    vec![candidate],
+                    Some(&head.requirements.causal),
+                )
+            }
+            CohortInputs::Group(assets, preparations) => (assets, preparations, None),
+        };
         let mut prepared = assets
             .prepare_cohort(preparations)
             .map_err(|e| preparation_error(e.into()))?;
-        let composition = self.expansion_composition();
         let host = &self.execution.host;
-        let causal = assets
-            .program_requirements(
-                &composition,
-                ExpansionPlanRef::Cohort(&prepared),
-                host,
-                self.execution.resident_stages.auxiliary.ready(),
-            )
-            .map_err(|e| preparation_error(e.into()))?;
+        let causal = match original.and_then(|budget| budget.for_staged_head(&prepared)) {
+            Some(budget) => budget,
+            None => assets
+                .program_requirements(
+                    &self.expansion_composition(),
+                    ExpansionPlanRef::Cohort(&prepared),
+                    host,
+                    self.execution.resident_stages.auxiliary.ready(),
+                )
+                .map_err(|e| preparation_error(e.into()))?,
+        };
         let visual_requirements = prepared
             .requests_mut()
             .iter()
@@ -255,8 +277,10 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
             });
         }
         let assets = assets.expect("nonempty validated cohort");
-        let (prepared, requirements) =
-            self.plan_cohort(&assets, preparations, visuals.iter().map(Option::as_ref))?;
+        let (prepared, requirements) = self.plan_cohort(
+            CohortInputs::Group(&assets, preparations),
+            visuals.iter().map(Option::as_ref),
+        )?;
         Ok(ImageBatchPreparation::new(PreparedCohort {
             pipeline: self.execution.service_preparation_identity.clone(),
             assets,
@@ -323,6 +347,21 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
         }
         Ok(ImageRequestInitialization::new(cohort))
     }
+    fn accepts_late_member(&mut self, initialization: &ImageRequestInitialization) -> bool {
+        initialization
+            .get::<Cohort<R>>()
+            .is_ok_and(|cohort| self.late_member_allowed(cohort))
+    }
+
+    fn try_append_late_member(
+        &mut self,
+        initialization: &mut ImageRequestInitialization,
+        input: &mut ImageInitializationCohortMember,
+    ) -> InitResult<bool> {
+        let cohort = initialization.get_mut::<Cohort<R>>()?;
+        self.append_visual_member(cohort, input)
+    }
+
     fn advance_initialization_cohort(
         &mut self,
         opaque: &mut ImageRequestInitialization,

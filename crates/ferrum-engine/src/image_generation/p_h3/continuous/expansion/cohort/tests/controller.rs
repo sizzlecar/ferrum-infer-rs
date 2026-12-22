@@ -1,6 +1,5 @@
-//! Real CPU causal installation through the product cohort interface. This
-//! backend deliberately has no H3 F32 vision/DiT union: downstream rejection
-//! is isolated only after the actual causal owner has retired.
+//! Real causal installation through the product cohort interface. CPU covers
+//! text-only cohorts. CUDA also exercises the H3 vision and causal union.
 use super::*;
 use crate::image_generation::p_h3::{
     expansion::{ConfiguredTextExpansion, MergedExpansionFixture},
@@ -143,8 +142,8 @@ fn views<'a>(
         )
         .collect()
 }
-async fn advance(
-    pipeline: &mut Pipeline,
+async fn advance<R: DeviceRuntime>(
+    pipeline: &mut PH3ImagePipeline<R>,
     owner: &mut ImageRequestInitialization,
     requests: &[ImageInitializationCohortRequest<'_>],
 ) -> ImageInitializationCohortProgress {
@@ -168,6 +167,108 @@ async fn advance(
     .await
     .expect("actual native retirement must wake its original waiter")
 }
+
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires CUDA visual and causal operators, pinned native set and explicit cuDNN9 paths"]
+async fn cuda_visual_late_join_retries_same_edit_after_wrong_id() -> anyhow::Result<()> {
+    use crate::image_generation::p_h3::{
+        tests::{cuda_pipeline, fixture::CompleteFixture},
+        PH3ImagePromptExpansionCohortSelection::BeforePrefillWithLateJoin,
+    };
+    use ferrum_kernels::backend::cuda::CudaDenseF16CausalProfile;
+    use ferrum_types::{Device, EngineConfig, ImageRequestCorrelation};
+
+    let fixture = CompleteFixture::new()?;
+    let expansion = MergedExpansionFixture::new();
+    let mut engine = EngineConfig::default();
+    engine.backend.device = Device::CUDA(0);
+    engine.runtime.max_model_len = Some(64);
+    let assets = fixture
+        .assets_with_cuda_prompt_expansion(
+            &expansion,
+            MergedExpansionFixture::native_options(engine),
+        )?
+        .with_prompt_expansion_weight_residency(PH3ImagePromptExpansionWeightResidency::Adaptive)?
+        .with_prompt_expansion_cohort_selection(BeforePrefillWithLateJoin)?;
+    let mut config = cuda_pipeline::config()?;
+    config.pipeline.maximum_batch_size = 2;
+    config.pipeline.residency = ImageResidencyPolicy::Adaptive;
+    config.prompt_expansion_causal = Some(
+        CudaDenseF16CausalProfile::new(64 << 20, "unqualified-tiny-h3-visual-causal-modules-v1")
+            .map_err(anyhow::Error::msg)?
+            .with_visual_prompt_v1(),
+    );
+    let (mut pipeline, _) = config.create_pipeline_with_receipt(assets)?;
+    let host = pipeline.host_account().clone();
+    let edits = [
+        cuda_pipeline::edit(&host, 42)?,
+        cuda_pipeline::edit(&host, 43)?,
+    ];
+    let [mut first, mut late] = edits.each_ref().map(|edit| {
+        let correlation = ImageRequestCorrelation::new(None);
+        let mut preparation = pipeline
+            .prepare_initialization(ImageRequestRef::Edit(edit))
+            .unwrap();
+        pipeline.bind_initialization_correlation(&mut preparation, correlation);
+        ImageInitializationCohortMember {
+            request_id: correlation.request_id,
+            preparation,
+            resources: ImagePreparationResources::default(),
+        }
+    });
+    let ids = [first.request_id, late.request_id];
+    assert_ne!(ids[0], ids[1]);
+    let views = [0, 1].map(|index| ImageInitializationCohortRequest {
+        request_id: ids[index],
+        request: ImageRequestRef::Edit(&edits[index]),
+        cancelled: false,
+    });
+    assert!(pipeline.stage_before_cohort_selection(&mut first.preparation));
+    assert!(pipeline
+        .stage_initialization_candidate(&mut first.preparation, first.resources)
+        .unwrap());
+    let resident = &pipeline.execution.resident_stages;
+    assert!(resident.auxiliary.ready().is_some());
+    assert!(resident.producer.evidence().is_some());
+    let (mut prepared, additional) = pipeline.prepare_staged_cohort(&mut first, &mut []).unwrap();
+    assert_eq!(additional, 0);
+    let mut owner = pipeline
+        .begin_initialization_cohort(&mut prepared, &views[..1])
+        .unwrap();
+    assert!(pipeline.accepts_late_member(&owner));
+
+    // A duplicate ID and a fresh ID unrelated to the prepared edit must both
+    // leave the real candidate and the owner's original reservation intact.
+    for wrong_id in [ids[0], Uuid::new_v4()] {
+        late.request_id = wrong_id;
+        assert!(!pipeline
+            .try_append_late_member(&mut owner, &mut late)
+            .unwrap());
+        assert!(pipeline.accepts_late_member(&owner));
+    }
+    late.request_id = ids[1];
+    assert!(pipeline
+        .try_append_late_member(&mut owner, &mut late)
+        .unwrap());
+    assert!(!pipeline.accepts_late_member(&owner));
+
+    let result = advance(&mut pipeline, &mut owner, &views).await;
+    assert_eq!(result.completed.len(), 2);
+    for (completion, id) in result.completed.iter().zip(ids) {
+        assert_eq!(completion.request_id, id);
+        assert!(matches!(
+            completion.outcome,
+            ImageInitializationCohortOutcome::Pending(_)
+        ));
+    }
+    drop((result, owner, prepared, first, late, edits));
+    pipeline.shutdown().unwrap();
+    drop(pipeline);
+    assert_eq!(host.usage()?.committed_bytes(), 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn product_cohort_cancelled_members_keep_original_ids_and_zero_one_many_native_survivors() {
     for cancelled in [[true, true], [true, false], [false, true], [false, false]] {

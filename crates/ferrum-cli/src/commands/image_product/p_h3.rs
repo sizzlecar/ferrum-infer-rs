@@ -5,8 +5,7 @@ use anyhow::{ensure, Context, Result};
 use ferrum_engine::image_generation::{
     p_h3::{
         PH3ImageArchivePaths, PH3ImageAssetLimits, PH3ImageAssets, PH3ImageInitialNoisePolicy,
-        PH3ImageMainVisionReuse, PH3ImagePromptExpansionCohortSelection,
-        PH3ImagePromptExpansionDiagnosticPolicy,
+        PH3ImageMainVisionReuse, PH3ImagePromptExpansionDiagnosticPolicy,
     },
     ImageDecoderBatchPolicy, ImageEditPrefixPolicy, ImageResidencyPolicy, ImageStreamLimit,
     ImageStreamRequirements,
@@ -246,9 +245,9 @@ impl PH3ImageProductConfig {
             (&self.prompt_expansion, &backend.prompt_expansion_causal)
         {
             ensure!(
-                expansion.cohort_selection != PH3ImagePromptExpansionCohortSelection::BeforePrefill
+                !expansion.cohort_selection.requires_adaptive_residency()
                     || backend.pipeline.residency == ImageResidencyPolicy::Adaptive,
-                "prompt_expansion.cohort_selection=before_prefill requires backend.pipeline.residency=adaptive"
+                "selection before prefill requires backend.pipeline.residency=adaptive"
             );
             ensure!(
                 causal.precision != ferrum_models::vnext::qwen35::Qwen35DensePrecision::Bf16
