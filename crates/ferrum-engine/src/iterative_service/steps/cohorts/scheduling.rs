@@ -70,10 +70,14 @@ pub(super) fn blocker<R: ServiceRequest, O: Send + 'static>(
         [lane],
         Some(evaluation),
         Constraint::BlockingHandoff(join),
-        Err(Unavailable::Width(_)),
+        Ok(Costs {
+            shrunk_from: Some(_),
+            auxiliary,
+            ..
+        }),
     ) = (running, evaluation, constraint, costs)
     {
-        if let (Some(work), Some(auxiliary)) = (&lane.state.workload, lane.auxiliary_elapsed) {
+        if let Some(work) = &lane.state.workload {
             history.preview(
                 head.id(),
                 lane.job.id(),
@@ -107,6 +111,7 @@ pub(super) fn blocker<R: ServiceRequest, O: Send + 'static>(
         },
         sample_status = match costs {
             Ok(costs) if costs.step.is_zero() => "zero_duration",
+            Ok(costs) if costs.shrunk_from.is_some() => "width_changed",
             Ok(_) => "available",
             Err(Unavailable::ResidentRelease) => "resident_release",
             Err(Unavailable::Forward) => "missing_forward",
@@ -115,7 +120,7 @@ pub(super) fn blocker<R: ServiceRequest, O: Send + 'static>(
         },
         sampled_width = match costs {
             Err(Unavailable::Width(width)) => Some(width),
-            Ok(_) => Some(running.len()),
+            Ok(costs) => Some(costs.shrunk_from.unwrap_or(running.len())),
             _ => None,
         },
         forward_us = costs.ok().map(|c| c.step.as_micros() as u64),
@@ -126,9 +131,11 @@ pub(super) fn blocker<R: ServiceRequest, O: Send + 'static>(
 
 // A forward advances every member together. Charge it once, and compare
 // against the shortest observed auxiliary phase among the survivors. A
-// departure invalidates the old width; a new member has no sample yet.
+// departure retains the full packed cost for one decision. A new member
+// has no sample yet.
 #[derive(Clone, Copy)]
 struct Costs {
+    shrunk_from: Option<usize>,
     step: Duration,
     auxiliary: Duration,
 }
@@ -145,31 +152,36 @@ fn measured_costs(
     width: usize,
     samples: impl Iterator<Item = (Option<ForwardSample>, Option<Duration>)>,
 ) -> Result<Costs, Unavailable> {
-    let mut costs = None;
+    let mut costs: Option<Costs> = None;
     for (forward, auxiliary) in samples {
         let forward = forward.ok_or(Unavailable::Forward)?;
-        if forward.width != width {
+        let shrunk_from = (forward.width > width).then_some(forward.width);
+        if forward.width < width || costs.is_some_and(|c| c.shrunk_from != shrunk_from) {
             return Err(Unavailable::Width(forward.width));
         }
         let auxiliary = auxiliary.ok_or(Unavailable::Auxiliary)?;
         costs = Some(Costs {
+            shrunk_from,
             step: forward.elapsed,
-            auxiliary: costs.map_or(auxiliary, |prior: Costs| prior.auxiliary.min(auxiliary)),
+            auxiliary: costs.map_or(auxiliary, |prior| prior.auxiliary.min(auxiliary)),
         });
     }
     costs.ok_or(Unavailable::Forward)
 }
 
-fn shorter_than_interruption(join: usize, n: usize, costs: Option<Costs>) -> bool {
-    let Some(Costs { step, auxiliary }) = costs else {
-        return false;
-    };
-    n > join
-        && !step.is_zero()
-        && u32::try_from(n)
-            .ok()
-            .and_then(|n| step.checked_mul(n))
-            .is_some_and(|work| work < auxiliary)
+impl Costs {
+    fn deferral(self, remaining: usize) -> Option<Wait> {
+        // After a departure, require that even at the previous width
+        // the entire tail (including the exit step) was cheaper. Buy
+        // only one forward, then measure again at the actual new width.
+        let (steps, reason) = if self.shrunk_from.is_some() {
+            (remaining.checked_add(1)?, Wait::MeasureSurvivor)
+        } else {
+            (remaining, Wait::ShorterThanInterruption)
+        };
+        let work = self.step.checked_mul(u32::try_from(steps).ok()?)?;
+        (!work.is_zero() && work < self.auxiliary).then_some(reason)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -210,10 +222,11 @@ impl Constraint {
         let (until_exit, index) = earliest?;
         let wait = match self {
             Self::ReleaseResidentBatch => Some((Wait::DeferForDenoising, 0)),
-            // Prefer completing the whole group only with positive, known
-            // remaining counts. Re-evaluate after one real forward.
-            Self::BlockingHandoff(join) if shorter_than_interruption(join, longest, costs) => {
-                Some((Wait::ShorterThanInterruption, last))
+            // After the handoff the device stage still has to start.
+            // Auto runs the final forward first if *all* survivors are
+            // on their last step. No shared forward is then reachable.
+            Self::BlockingHandoff(join) if longest.saturating_sub(join) <= 1 => {
+                Some((Wait::CompletionBeforeJoin, index))
             }
             // The final-step guard may retire the whole surviving group
             // just before an exclusive device handoff. Keep a second step
@@ -226,7 +239,9 @@ impl Constraint {
             {
                 Some((Wait::CompletionBeforeJoin, index))
             }
-            Self::BlockingHandoff(_) => None,
+            Self::BlockingHandoff(_) => costs
+                .and_then(|c| c.deferral(longest))
+                .map(|reason| (reason, last)),
         };
         Some(Evaluation {
             shortest: until_exit,
@@ -243,24 +258,22 @@ mod tests {
     #[test]
     fn interruption_estimate_requires_measured_strict_savings() {
         let plan = |n, step| {
-            shorter_than_interruption(
-                2,
-                n,
-                Some(Costs {
-                    step,
-                    auxiliary: Duration::from_millis(100),
-                }),
-            )
+            Costs {
+                step,
+                auxiliary: Duration::from_millis(100),
+                shrunk_from: None,
+            }
+            .deferral(n)
+            .is_some()
         };
         let step = Duration::from_millis(20);
         assert!(plan(4, step));
         assert!(!plan(5, step));
         assert!(!plan(6, step));
-        assert!(!plan(2, step));
+        assert!(!plan(0, step));
         assert!(!plan(4, Duration::ZERO));
         assert!(!plan(4, Duration::MAX));
         assert!(!plan(usize::MAX, step));
-        assert!(!shorter_than_interruption(2, 4, None));
     }
 
     #[test]
@@ -294,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_membership_or_unmeasured_phase_disables_cost_estimation() {
+    fn mixed_widths_or_unmeasured_phases_disable_cost_estimation() {
         let step = Some(ForwardSample {
             width: 2,
             elapsed: Duration::from_millis(20),
@@ -302,8 +315,16 @@ mod tests {
         let phase = Some(Duration::from_millis(100));
         let survivor = (step, phase);
         assert_eq!(
-            measured_costs(1, [survivor].into_iter()).err(),
+            measured_costs(3, [survivor].into_iter()).err(),
             Some(Unavailable::Width(2))
+        );
+        let different = Some(ForwardSample {
+            width: 3,
+            elapsed: Duration::from_millis(20),
+        });
+        assert_eq!(
+            measured_costs(2, [survivor, (different, phase)].into_iter()).err(),
+            Some(Unavailable::Width(3))
         );
         for (missing, cause) in [
             ((None, phase), Unavailable::Forward),
@@ -316,6 +337,57 @@ mod tests {
                 .unwrap()
                 .wait
                 .is_none());
+        }
+    }
+
+    #[test]
+    fn a_shrink_uses_the_full_previous_cost_for_just_one_forward() {
+        let plan = Constraint::BlockingHandoff(3);
+        let decide = |width, ms, phase: u64, remaining: &[usize]| {
+            let step = ForwardSample {
+                width,
+                elapsed: Duration::from_millis(ms),
+            };
+            let samples = remaining
+                .iter()
+                .map(|_| (Some(step), Some(Duration::from_millis(phase))));
+            let costs = measured_costs(remaining.len(), samples).unwrap();
+            plan.evaluate(remaining.iter().copied().map(Some), Some(costs))
+                .unwrap()
+                .wait
+        };
+        assert!(matches!(
+            decide(2, 10, 61, &[5]),
+            Some((Wait::MeasureSurvivor, 0))
+        ));
+        assert!(decide(2, 10, 60, &[5]).is_none());
+        assert!(decide(2, 0, 61, &[5]).is_none());
+        assert!(matches!(
+            decide(3, 10, 71, &[3, 6]),
+            Some((Wait::MeasureSurvivor, 1))
+        ));
+        assert!(decide(3, 10, 70, &[3, 6]).is_none());
+        // The next forward overrides the previously cheap packed step.
+        assert!(decide(2, 15, 71, &[2, 5]).is_none());
+    }
+
+    #[test]
+    fn an_exclusive_handoff_cannot_join_a_group_on_its_final_step() {
+        for join in [2, 3] {
+            let plan = Constraint::BlockingHandoff(join);
+            let decision = |counts: &[usize]| {
+                plan.evaluate(counts.iter().copied().map(Some), None)
+                    .unwrap()
+                    .wait
+            };
+            assert!(matches!(
+                decision(&[join + 1]),
+                Some((Wait::CompletionBeforeJoin, 0))
+            ));
+            assert!(decision(&[join, join + 1]).is_some());
+            // A longer peer keeps the device boundary open for both.
+            assert!(decision(&[join + 1, join + 2]).is_none());
+            assert!(decision(&[join + 2]).is_none());
         }
     }
 
