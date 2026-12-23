@@ -89,8 +89,9 @@ pub enum PH3ImagePromptExpansionScheduling {
     DrainBeforeSwap,
 }
 
-/// Only the ordinary executor can borrow a pipeline-owned installation.
-/// Adaptive image residency still decides whether the installation fits.
+/// With adaptive image residency, keep eligible read-only causal and visual
+/// installations in the pipeline while device capacity permits. This does
+/// not retain any request inputs, image features, or expanded prompts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PH3ImagePromptExpansionWeightResidency {
@@ -99,7 +100,7 @@ pub enum PH3ImagePromptExpansionWeightResidency {
     Adaptive,
 }
 
-/// When the automatic service takes its final snapshot of compatible requests.
+/// When the automatic service selects compatible expansion requests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PH3ImagePromptExpansionCohortSelection {
@@ -108,6 +109,16 @@ pub enum PH3ImagePromptExpansionCohortSelection {
     AfterVision,
     /// Keep selection open through installation of reusable causal weights.
     BeforePrefill,
+    /// Experimental. Auto serving with capacity for at least two requests may
+    /// reserve one sequence for a compatible arrival after prefill starts.
+    BeforePrefillWithLateJoin,
+}
+
+impl PH3ImagePromptExpansionCohortSelection {
+    /// Both prefill policies publish weights before the group starts.
+    pub const fn requires_adaptive_residency(self) -> bool {
+        matches!(self, Self::BeforePrefill | Self::BeforePrefillWithLateJoin)
+    }
 }
 
 /// Greedy speculative expansion with the checkpoint's native MTP head.
@@ -201,18 +212,21 @@ impl PreparedTextExpansion {
 
 impl NativeTextExpansion {
     pub(super) fn selects_after_vision(&self) -> bool {
-        matches!(
-            self.cohort_selection,
-            PH3ImagePromptExpansionCohortSelection::AfterVision
-                | PH3ImagePromptExpansionCohortSelection::BeforePrefill
-        ) && self.mtp == PH3ImagePromptExpansionMtp::Off
+        (self.cohort_selection == PH3ImagePromptExpansionCohortSelection::AfterVision
+            || self.cohort_selection.requires_adaptive_residency())
+            && self.mtp == PH3ImagePromptExpansionMtp::Off
             && self.vision_reuse == PH3ImagePromptExpansionVisionReuse::Off
     }
 
     pub(super) fn selects_before_prefill(&self) -> bool {
-        self.cohort_selection == PH3ImagePromptExpansionCohortSelection::BeforePrefill
+        self.cohort_selection.requires_adaptive_residency()
             && self.weight_residency == PH3ImagePromptExpansionWeightResidency::Adaptive
             && self.selects_after_vision()
+    }
+
+    pub(in crate::image_generation::p_h3) fn reserves_late_member(&self) -> bool {
+        self.cohort_selection == PH3ImagePromptExpansionCohortSelection::BeforePrefillWithLateJoin
+            && self.selects_before_prefill()
     }
 
     pub(crate) fn configure_mtp(&mut self, policy: PH3ImagePromptExpansionMtp) -> Result<()> {

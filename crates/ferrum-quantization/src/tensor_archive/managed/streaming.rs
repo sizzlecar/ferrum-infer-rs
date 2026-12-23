@@ -311,7 +311,7 @@ impl PreparedDenseArchiveComponent<'_> {
                         &part.bytes()[start - part_start..stop - part_start],
                         &mut destination.as_mut()[written..written + bytes],
                         policy,
-                        |_, input, output| bf16_to_f16::convert(input, output),
+                        |_, input, output| bf16_to_f16::convert_streaming(input, output),
                         |_| Ok(()),
                     )?;
                 }
@@ -333,7 +333,7 @@ impl PreparedDenseArchiveComponent<'_> {
 
 // The narrow callbacks let lifecycle tests inject a converter panic or a
 // failed launch while using real scoped workers and the original Host slot.
-// Production always uses the unchanged converter and an infallible prelaunch.
+// Production uses the streaming converter and an infallible prelaunch.
 pub(super) fn convert_part_with(
     pool: &ConversionWorkers,
     input: &[u8],

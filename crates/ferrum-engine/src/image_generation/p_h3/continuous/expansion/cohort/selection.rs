@@ -1,6 +1,6 @@
 //! Optional pre-submit visual stage. The admitted singleton stays executable
 //! until a larger plan has passed both device and atomic Host admission.
-use super::super::vision::VisualInputBinding;
+use super::super::vision::{VisualInputBinding, PROGRAM_CAPACITY_AFTER_VISION};
 use super::*;
 use crate::image_generation::service::ImagePreparationResources;
 
@@ -12,7 +12,7 @@ impl<R: DeviceRuntime> PreparedExpansion<R> {
             && self.correlation.is_some()
     }
 
-    fn member(&self, request_id: Uuid, output_credit: usize) -> Member {
+    pub(super) fn member(&self, request_id: Uuid, output_credit: usize) -> Member {
         Member {
             request_id,
             correlation: self.correlation,
@@ -40,11 +40,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         let visual = head.visual.as_ref().expect("eligible visual producer");
         let correlation = head.correlation.expect("eligible request identity");
         let (prepared, requirements) = self.plan_cohort(
-            &head.assets,
-            vec![head
-                .prepared
-                .candidate_metadata()
-                .map_err(|e| preparation_error(e.into()))?],
+            CohortInputs::VisualHead(head),
             std::iter::once(Some(visual)),
         )?;
         let mut staged = PreparedCohort {
@@ -77,6 +73,15 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 let phase = if head.assets.selects_before_prefill()
                     && self.execution.resident_stages.auxiliary.ready().is_none()
                 {
+                    if !self
+                        .execution
+                        .trim_producer_for_program(staged.requirements.peak)
+                        .map_err(|failure| self.h3_step_error(failure))?
+                    {
+                        return Err(ImageBatchError::Overloaded(
+                            PROGRAM_CAPACITY_AFTER_VISION.into(),
+                        ));
+                    }
                     let composition = self.expansion_composition();
                     let trace = self
                         .execution
@@ -175,11 +180,92 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         }
         let count = candidates.len();
         drop(candidates);
+        if additional.is_empty()
+            && head.assets.reserves_late_member()
+            && self.execution.config.maximum_batch_size >= 2
+        {
+            match self.reserve_late_member(head, &mut staged) {
+                Ok(reserved) => {
+                    tracing::debug!(target: "ferrum.image.capacity", job = head.job, reserved, "late expansion reservation")
+                }
+                Err(error @ ImageBatchError::Fatal(_)) => return Err(error),
+                Err(error) => {
+                    tracing::debug!(target: "ferrum.image.capacity", %error, "late expansion reservation declined")
+                }
+            }
+        }
         drop(std::mem::take(&mut first.preparation));
         for accepted in additional.iter_mut().take(count) {
             drop(std::mem::take(&mut accepted.preparation));
         }
         Ok((ImageBatchPreparation::new(*staged), count))
+    }
+
+    fn reserve_late_member(
+        &mut self,
+        head: &PreparedExpansion<R>,
+        staged: &mut PreparedCohort<R>,
+    ) -> InitResult<bool> {
+        let Some(weights) = self.execution.resident_stages.auxiliary.ready() else {
+            return Ok(false);
+        };
+        let Some(limit) = self
+            .execution
+            .sources
+            .assets
+            .expansion
+            .as_ref()
+            .and_then(|config| config.options.engine.runtime.max_model_len)
+        else {
+            return Ok(false);
+        };
+        let metadata = || {
+            head.prepared
+                .candidate_metadata()
+                .map_err(|e| preparation_error(e.into()))
+        };
+        let mut sizing = head
+            .assets
+            .prepare_cohort(vec![metadata()?, metadata()?])
+            .map_err(|e| preparation_error(e.into()))?;
+        sizing
+            .reserve_late_member(limit)
+            .map_err(|e| preparation_error(e.into()))?;
+        let mut causal = head
+            .assets
+            .program_requirements(
+                &self.expansion_composition(),
+                ExpansionPlanRef::Cohort(&sizing),
+                &self.execution.host,
+                Some(weights),
+            )
+            .map_err(|e| preparation_error(e.into()))?;
+        if causal.checked_attachment(weights) != Some(true) {
+            return Ok(false);
+        }
+        let sizing_input = head
+            .prepared
+            .retained_visual_input_bytes(&self.execution.host)
+            .map_err(|e| preparation_error(e.into()))?;
+        causal.budget =
+            super::super::requirements::late_reservation_budget(causal.budget, sizing_input)
+                .map_err(preparation_error)?;
+        let mut requirements =
+            CohortRequirements::new(causal, vec![]).map_err(preparation_error)?;
+        let free = self.remaining_claims(head, &requirements, true)?;
+        if !self
+            .execution
+            .program_reservation_fits(requirements.peak)
+            .map_err(|failure| self.h3_step_error(failure))?
+        {
+            return Ok(false);
+        }
+        if !self.exchange_head_scope(staged, &free) {
+            return Ok(false);
+        }
+        requirements.late = Some(Box::new(sizing));
+        staged.requirements = requirements;
+        Ok(true)
     }
 
     fn try_select_prefix(
@@ -202,11 +288,40 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         // head's bound input still precedes every one of their Host peaks.
         let visuals =
             std::iter::once(None).chain(candidates.iter().map(|(next, _, _)| next.visual.as_ref()));
-        let (mut prepared, requirements) = self.plan_cohort(&head.assets, inputs, visuals)?;
+        let (mut prepared, requirements) =
+            self.plan_cohort(CohortInputs::Group(&head.assets, inputs), visuals)?;
         let resident = self.execution.resident_stages.auxiliary.ready();
         let compatible = resident
             .is_some_and(|weights| requirements.causal.checked_attachment(weights) == Some(true));
-        let mut free = requirements.claims(resident.is_some());
+        let free = self.remaining_claims(head, &requirements, resident.is_some())?;
+        if !self
+            .execution
+            .admit_program_extension(requirements.peak, compatible, &mut staged.receipts)
+            .map_err(|failure| self.h3_step_error(failure))?
+            || !self.exchange_head_scope(staged, &free)
+        {
+            return Ok(false);
+        }
+        // Commit only now. No operation after this point can reject a member.
+        let original = staged.prepared.take().expect("staged singleton");
+        prepared.requests_mut()[0] = original.into_requests().pop().expect("bound head");
+        staged.prepared = Some(prepared);
+        staged.requirements = requirements;
+        for (candidate, id, output) in candidates {
+            staged.receipts.append(&mut candidate.receipts);
+            staged.members.push(candidate.member(*id, *output));
+            staged.visuals.push(candidate.visual.take());
+        }
+        Ok(true)
+    }
+
+    fn remaining_claims(
+        &self,
+        head: &PreparedExpansion<R>,
+        requirements: &CohortRequirements,
+        attached: bool,
+    ) -> InitResult<[(HostMemoryClass, usize); 4]> {
+        let mut free = requirements.claims(attached);
         // Exchange keeps live input in the old scope's charge. This hard
         // bound includes it once and cannot reject a feasible exchange.
         // Check it before the device admission can evict idle weights.
@@ -228,36 +343,27 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 })?;
             }
         }
-        if !self
-            .execution
-            .admit_program_extension(requirements.peak, compatible, &mut staged.receipts)
-            .map_err(|failure| self.h3_step_error(failure))?
-        {
-            return Ok(false);
-        }
+        Ok(free)
+    }
+
+    fn exchange_head_scope(
+        &self,
+        staged: &mut PreparedCohort<R>,
+        free: &[(HostMemoryClass, usize); 4],
+    ) -> bool {
         let phase = staged
             .phase
             .take()
             .expect("staged head owns its original phase");
-        staged.phase = Some(match self.execution.host.exchange_scope(phase, &free) {
+        staged.phase = Some(match self.execution.host.exchange_scope(phase, free) {
             Ok(replacement) => replacement,
             Err(failure) => {
                 let (error, original) = failure.into_parts();
                 staged.phase = Some(original);
                 tracing::debug!(target: "ferrum.image.capacity", %error, "visual candidate scope unchanged");
-                return Ok(false);
+                return false;
             }
         });
-        // Commit only now. No operation after this point can reject a member.
-        let original = staged.prepared.take().expect("staged singleton");
-        prepared.requests_mut()[0] = original.into_requests().pop().expect("bound head");
-        staged.prepared = Some(prepared);
-        staged.requirements = requirements;
-        for (candidate, id, output) in candidates {
-            staged.receipts.append(&mut candidate.receipts);
-            staged.members.push(candidate.member(*id, *output));
-            staged.visuals.push(candidate.visual.take());
-        }
-        Ok(true)
+        true
     }
 }

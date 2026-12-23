@@ -421,8 +421,8 @@ pub struct ImageInitializationCohortRequest<'a> {
 }
 /// Finite, sealed initialization is explicit generator behavior. The default
 /// denoising-generator method returns None and preserves its singleton path.
-/// Each cohort owns one original Host phase and native/recovery owner. No join
-/// or member replacement is permitted after preparation.
+/// Each cohort keeps its original Host phase and native/recovery owner.
+/// Only an explicit singleton extension can add one member after preparation.
 pub trait ImageInitializationCohortGenerator: Send {
     /// Zero selects the original singleton protocol for this preparation.
     /// The worker additionally bounds this by its existing service lane limit.
@@ -503,6 +503,22 @@ pub trait ImageInitializationCohortGenerator: Send {
         prepared: &mut ImageBatchPreparation,
         members: &[ImageInitializationCohortRequest<'_>],
     ) -> Result<ImageRequestInitialization, ImageBatchError>;
+    /// Inspect only the original owner. Auto can offer one late FIFO candidate
+    /// at this boundary, without waiting or replacing an original member.
+    fn accepts_late_member(&mut self, _initialization: &ImageRequestInitialization) -> bool {
+        false
+    }
+    /// Validate the candidate's source, preparation and resources against
+    /// the live owner. True commits it for the next advance. False or any
+    /// nonfatal error must leave both inputs intact and independently usable.
+    /// Fatal keeps both inputs and the original error in worker custody.
+    fn try_append_late_member(
+        &mut self,
+        _initialization: &mut ImageRequestInitialization,
+        _input: &mut ImageInitializationCohortMember,
+    ) -> Result<bool, ImageBatchError> {
+        Ok(false)
+    }
     /// At most one actual execution/maintenance/close wave per call. A false
     /// made_progress registers wake on the original external wait. Completions
     /// may arrive over multiple calls but are withheld until finished. Pending

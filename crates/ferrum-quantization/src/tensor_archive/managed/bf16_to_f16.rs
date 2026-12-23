@@ -11,9 +11,35 @@ pub(super) fn convert(input: &[u8], output: &mut [u8]) -> Result<(), &'static st
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     if input.len() >= BLOCK_BYTES && has_avx2_f16c() {
         // SAFETY: both CPU features are checked before entering this function.
-        return unsafe { convert_avx2_f16c(input, output) };
+        return unsafe { convert_avx2_f16c::<false>(input, output) };
     }
     convert_counted::<false>(input, output, &mut Bf16ToF16BlockCounts::default())
+}
+
+#[cfg(any(test, all(target_arch = "x86_64", target_endian = "little")))]
+const STREAM_THRESHOLD: usize = super::Bf16F16ConversionPolicy::MINIMUM_BYTES_PER_WORKER;
+
+/// The next consumer of a large converted slot is the transfer engine.
+/// Avoid fetching old slot contents into the CPU cache before overwriting
+/// them. Keep the ordinary converter for small or unaligned worker slices.
+pub(super) fn convert_streaming(input: &[u8], output: &mut [u8]) -> Result<(), &'static str> {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        const LINE: usize = 64;
+        if input.len() >= STREAM_THRESHOLD
+            && output.as_ptr().align_offset(LINE) == 0
+            && has_avx2_f16c()
+        {
+            validate_lengths(input, output)?;
+            let bytes = input.len() / LINE * LINE;
+            let (body, tail) = output.split_at_mut(bytes);
+            // SAFETY: AVX2 and F16C are available, the destination is line
+            // aligned and the two slices span equal, complete cache lines.
+            unsafe { convert_avx2_f16c::<true>(&input[..bytes], body) }?;
+            return convert(&input[bytes..], tail);
+        }
+    }
+    convert(input, output)
 }
 
 fn validate_lengths(input: &[u8], output: &[u8]) -> Result<(), &'static str> {
@@ -30,21 +56,38 @@ fn has_avx2_f16c() -> bool {
 
 #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
 #[target_feature(enable = "avx2,f16c")]
-unsafe fn convert_avx2_f16c(input: &[u8], output: &mut [u8]) -> Result<(), &'static str> {
+unsafe fn convert_avx2_f16c<const STREAM: bool>(
+    input: &[u8],
+    output: &mut [u8],
+) -> Result<(), &'static str> {
     use std::arch::x86_64::*;
     validate_lengths(input, output)?;
+    // Each worker orders its own stores before handing back the buffer,
+    // including on early error and unwind. No other worker touches its slice.
+    struct StoreFence;
+    impl Drop for StoreFence {
+        fn drop(&mut self) {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            unsafe { _mm_sfence() };
+        }
+    }
+    let fence = STREAM.then(|| StoreFence);
     let complete = input.len() / BLOCK_BYTES * BLOCK_BYTES;
     for (source, destination) in input[..complete]
         .chunks_exact(BLOCK_BYTES)
         .zip(output[..complete].chunks_exact_mut(BLOCK_BYTES))
     {
-        // SAFETY: the chunks each cover exactly 16 bytes. The load and store
-        // accept unaligned pointers, and the destination is exclusively held.
+        // SAFETY: every source chunk contains 16 bytes, possibly unaligned.
         let words = unsafe { _mm_loadu_si128(source.as_ptr().cast()) };
         let magnitude = _mm_and_si128(words, _mm_set1_epi16(0x7fff));
         if _mm_movemask_epi8(_mm_cmpgt_epi16(magnitude, _mm_set1_epi16(0x477f))) != 0 {
             // The next BF16 magnitude is 65536. Let scalar write through
             // the first finite overflow only, or preserve nonfinite payloads.
+            if STREAM {
+                // Order any preceding streaming writes before a regular
+                // scalar store, which may share the same cache line.
+                unsafe { _mm_sfence() };
+            }
             scalar(source, destination)?;
             continue;
         }
@@ -53,8 +96,16 @@ unsafe fn convert_avx2_f16c(input: &[u8], output: &mut [u8]) -> Result<(), &'sta
         // gradual underflow and signed zero. No MXCSR rounding-mode selection.
         let bits = _mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(words));
         let result = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_castsi256_ps(bits));
-        unsafe { _mm_storeu_si128(destination.as_mut_ptr().cast(), result) };
+        // SAFETY: each chunk is exclusively writable for 16 bytes. With
+        // STREAM the base is 64-byte aligned, the stride is 16 bytes, and
+        // StoreFence runs before this memory can be read or reused.
+        if STREAM {
+            unsafe { _mm_stream_si128(destination.as_mut_ptr().cast(), result) };
+        } else {
+            unsafe { _mm_storeu_si128(destination.as_mut_ptr().cast(), result) };
+        }
     }
+    drop(fence);
     scalar(&input[complete..], &mut output[complete..])
 }
 

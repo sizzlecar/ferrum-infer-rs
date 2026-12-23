@@ -55,6 +55,7 @@ impl<R: DeviceRuntime> ProductExpansionCohort<R> {
             )
             .map(Self::Ordinary);
         }
+        prepared.validate_late_seat(&assets)?;
         if diagnostics.len() != prepared.len() {
             return Err(
                 FerrumError::request_validation("MTP diagnostic membership differs").into(),
@@ -75,6 +76,30 @@ impl<R: DeviceRuntime> ProductExpansionCohort<R> {
                 .map(|context| context.map(|context| (context, started)))
                 .collect(),
         )))
+    }
+
+    pub(in crate::image_generation::p_h3) fn accepts_late_member(&self) -> bool {
+        matches!(self, Self::Ordinary(owner) if owner.accepts_late_member())
+    }
+
+    pub(in crate::image_generation::p_h3) fn can_append_late_member(
+        &self,
+        prepared: &PreparedTextExpansion,
+    ) -> bool {
+        matches!(self, Self::Ordinary(owner) if owner.can_append_late_member(prepared))
+    }
+
+    pub(in crate::image_generation::p_h3) fn append_late_member(
+        &mut self,
+        prepared: PreparedTextExpansion,
+        diagnostic: Option<DiagnosticContext>,
+    ) -> Result<()> {
+        match self {
+            Self::Ordinary(owner) => owner.append_late_member(prepared, diagnostic),
+            Self::Mtp(_) => Err(FerrumError::unsupported(
+                "late expansion admission requires MTP off",
+            )),
+        }
     }
 
     pub(crate) fn cleanup(&self) -> ExecutorShutdownObserver {

@@ -258,6 +258,140 @@ fn single_image(host: &HostMemoryAccount, pixel: [u8; 4]) -> ImageEditRequest {
 }
 
 #[test]
+fn adaptive_visual_static_survives_independent_grants_and_yields_to_program_capacity() {
+    let adaptive = || {
+        let mut fixture = MergedExpansionFixture::new();
+        Arc::get_mut(&mut fixture.expansion)
+            .unwrap()
+            .weight_residency = PH3ImagePromptExpansionWeightResidency::Adaptive;
+        fixture
+    };
+    let fixture = adaptive();
+    let mut pipeline = pipeline();
+    pipeline.execution.config.residency = crate::image_generation::ImageResidencyPolicy::Adaptive;
+    let host = pipeline.host_account().clone();
+    let runtime = pipeline.runtime().clone();
+    let run = |pipeline: &mut PH3ImagePipeline<_>, fixture: &MergedExpansionFixture, job, pixel| {
+        let request = single_image(&host, pixel);
+        let visual = PreparedVisual::prepare(
+            &fixture.expansion,
+            &pipeline.expansion_composition(),
+            pipeline,
+            &request,
+        )
+        .unwrap();
+        let (mut prepared, report, phase) = prepare_visual_phase(fixture, &visual, &host);
+        let result = pipeline
+            .bind_visual_input(&fixture.expansion, &mut prepared, &visual, phase, job, None)
+            .unwrap();
+        let VisualInputBinding::Bound { phase, output } = result else {
+            panic!("independent visual grant rejected")
+        };
+        assert!(!prepared.vision_binding().unwrap().reused);
+        let features = output[0].bytes().bytes().to_vec();
+        let startup = report.startup_device_bytes;
+        drop((request, visual, report, output, prepared));
+        phase.close().unwrap();
+        (startup, features)
+    };
+    let (producer, _) = run(&mut pipeline, &fixture, 7, [37, 91, 203, 255]);
+    let original = pipeline
+        .execution
+        .resident_stages
+        .producer
+        .evidence()
+        .unwrap()
+        .clone();
+    let first = runtime.snapshot();
+    let peak = AuxiliaryPeak {
+        producer,
+        program: producer + 1,
+        program_static: 1,
+    };
+    let configured = pipeline.execution.config.device_capacity_bytes;
+    let margin = pipeline.execution.device_opaque_allowance_bytes;
+    let exact = margin + peak.program + original.physical_bytes();
+    let admit = |pipeline: &mut PH3ImagePipeline<_>, limit| {
+        pipeline.execution.config.device_capacity_bytes = limit;
+        pipeline
+            .execution
+            .admit_program_peak(peak, false, &mut vec![])
+            .unwrap_or_else(|failure| panic!("program admission: {failure}"))
+    };
+    // An impossible cold request cannot evict the saved installation.
+    assert!(!admit(&mut pipeline, margin + peak.program - 1));
+    // The remaining producer includes the same physical static bytes.
+    // Charging them twice would evict this sole installer on extension.
+    pipeline.execution.config.device_capacity_bytes = margin + producer;
+    assert!(pipeline
+        .execution
+        .admit_program_extension(
+            AuxiliaryPeak {
+                program: producer - original.physical_bytes(),
+                ..peak
+            },
+            false,
+            &mut vec![],
+        )
+        .unwrap_or_else(|failure| panic!("visual extension: {failure}")));
+    assert!(admit(&mut pipeline, exact));
+    assert!(pipeline
+        .execution
+        .trim_producer_for_program(peak)
+        .unwrap_or_else(|failure| panic!("visual handoff: {failure}")));
+    assert_eq!(
+        pipeline.execution.resident_stages.producer.evidence(),
+        Some(&original)
+    );
+    pipeline.execution.config.device_capacity_bytes = configured;
+    let other_pixel = [217, 42, 13, 255];
+    let (_, reused) = run(&mut pipeline, &fixture, 8, other_pixel);
+    let second = runtime.snapshot();
+    assert_eq!(
+        pipeline.execution.resident_stages.producer.evidence(),
+        Some(&original)
+    );
+    assert!(second.uploaded_bytes - first.uploaded_bytes < first.uploaded_bytes);
+    assert_eq!(
+        second.dense_linear_launches - first.dense_linear_launches,
+        first.dense_linear_launches
+    );
+
+    // A different source domain must perform a real installation, even if
+    // its fixture payload happens to be identical.
+    let (_, cold) = run(&mut pipeline, &adaptive(), 9, other_pixel);
+    assert_eq!(reused, cold);
+    assert_ne!(
+        pipeline.execution.resident_stages.producer.evidence(),
+        Some(&original)
+    );
+    assert_eq!(
+        runtime.snapshot().uploaded_bytes - second.uploaded_bytes,
+        first.uploaded_bytes
+    );
+    // One byte short of coexistence, the unchanged serial work still fits.
+    assert!(admit(&mut pipeline, exact - 1));
+    assert_eq!(pipeline.execution.resident_stages.producer.bytes(), 0);
+    assert_eq!(runtime.snapshot().live_allocations, 0);
+    pipeline.execution.config.device_capacity_bytes = configured;
+    // Simulate pressure arising after admission but before the causal install.
+    // Even retiring every producer byte leaves the serial plan one byte short.
+    assert!(admit(&mut pipeline, configured));
+    run(&mut pipeline, &fixture, 10, other_pixel);
+    assert!(pipeline.execution.resident_stages.producer.bytes() > 0);
+    pipeline.execution.config.device_capacity_bytes = margin + peak.program - 1;
+    assert!(!pipeline
+        .execution
+        .trim_producer_for_program(peak)
+        .unwrap_or_else(|failure| panic!("visual handoff: {failure}")));
+    assert_eq!(runtime.snapshot().live_allocations, 0);
+    assert!(!pipeline.is_stopped());
+    assert!(admit(&mut pipeline, configured));
+    pipeline.shutdown().unwrap();
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
 fn corrupt_second_picture_closes_the_live_session_and_returns_the_same_grant() {
     let fixture = MergedExpansionFixture::new();
     let mut pipeline = pipeline();

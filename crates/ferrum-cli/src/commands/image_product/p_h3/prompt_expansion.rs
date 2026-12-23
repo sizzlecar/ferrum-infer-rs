@@ -286,10 +286,10 @@ impl PH3ImagePromptExpansionConfig {
                     "deferred prompt_expansion.cohort_selection requires prompt_expansion.mtp=off and prompt_expansion.vision_reuse=off"
                 );
             }
-            if config.cohort_selection == PH3ImagePromptExpansionCohortSelection::BeforePrefill {
+            if config.cohort_selection.requires_adaptive_residency() {
                 ensure!(
                     config.weight_residency == PH3ImagePromptExpansionWeightResidency::Adaptive,
-                    "prompt_expansion.cohort_selection=before_prefill requires prompt_expansion.weight_residency=adaptive"
+                    "selection before prefill requires prompt_expansion.weight_residency=adaptive"
                 );
             }
             config.weight_cache.validate()?;

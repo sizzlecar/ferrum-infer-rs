@@ -4,11 +4,135 @@ use super::*;
 pub(crate) struct PreparedExpansionCohort {
     pub(in crate::image_generation::p_h3::expansion) requests: Vec<PreparedTextExpansion>,
     pub(in crate::image_generation::p_h3::expansion) engine: EngineConfig,
+    late_seat: LateSeat,
+}
+
+// Sizing metadata alone must never authorize two identical native requests.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LateSeat {
+    Closed,
+    Sizing,
+    Reserved,
 }
 
 impl PreparedExpansionCohort {
     pub(crate) fn len(&self) -> usize {
         self.requests.len()
+    }
+
+    /// Explicit opt-in, before computing the aggregate Host, KV and device
+    /// peaks. The two copies only describe the maximum wave and histories.
+    pub(in crate::image_generation::p_h3) fn reserve_late_member(
+        &mut self,
+        max_context_tokens: usize,
+    ) -> Result<()> {
+        let [first, second] = self.requests.as_slice() else {
+            return Err(FerrumError::request_validation(
+                "late admission requires two sizing requests",
+            ));
+        };
+        if self.late_seat != LateSeat::Closed
+            || first.causal_inputs.is_some()
+            || second.causal_inputs.is_some()
+            || first.vision_binding.is_some()
+            || second.vision_binding.is_some()
+            || !same_visual_head(first, second)?
+            || !self.has_two_seat_geometry(first)
+            || self
+                .engine
+                .runtime
+                .max_model_len
+                .is_none_or(|n| n > max_context_tokens)
+        {
+            return Err(FerrumError::request_validation(
+                "invalid late admission sizing metadata",
+            ));
+        }
+        // Cap the optional prompt at two head-sized inputs, with the same
+        // generation allowance. The configured limit still applies. Larger
+        // arrivals keep their full original contract in the FIFO queue.
+        let head_context = self
+            .engine
+            .runtime
+            .max_model_len
+            .expect("validated head context");
+        self.engine.runtime.max_model_len = Some(
+            head_context
+                .saturating_add(first.tokens.len())
+                .min(max_context_tokens),
+        );
+        self.late_seat = LateSeat::Sizing;
+        Ok(())
+    }
+
+    /// Transfer only the approved two-seat engine. No sizing tokens or
+    /// visual inputs can replace the actual bound head, even on failure.
+    pub(in crate::image_generation::p_h3) fn try_reserve_head(
+        &mut self,
+        head: &mut Self,
+    ) -> Result<()> {
+        let ([first, second], [bound]) = (self.requests.as_slice(), head.requests.as_slice())
+        else {
+            return Err(FerrumError::request_validation(
+                "late admission requires one original head",
+            ));
+        };
+        if self.late_seat != LateSeat::Sizing
+            || head.late_seat != LateSeat::Closed
+            || !self.has_two_seat_geometry(first)
+            || first.causal_inputs.is_some()
+            || second.causal_inputs.is_some()
+            || !matches!((&bound.visual, &bound.causal_inputs),
+                (Some(plan), Some(inputs)) if inputs.schema() == plan.schema()
+                    && inputs.maximum_tokens() == plan.tokens().maximum_tokens())
+            || !same_visual_head(first, second)?
+            || !same_visual_head(first, bound)?
+        {
+            return Err(FerrumError::request_validation(
+                "late admission lost its original visual head",
+            ));
+        }
+        std::mem::swap(&mut self.engine, &mut head.engine);
+        head.late_seat = LateSeat::Reserved;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::image_generation::p_h3) fn has_late_reservation(&self) -> bool {
+        self.late_seat == LateSeat::Reserved
+    }
+
+    fn has_two_seat_geometry(&self, first: &PreparedTextExpansion) -> bool {
+        self.engine.scheduler.max_running_requests == 2
+            && self.engine.scheduler.max_waiting_requests == 2
+            && first.prefill_chunk_tokens.checked_mul(2)
+                == Some(self.engine.batching.max_num_batched_tokens)
+            && self.engine.sampling.default_params.max_tokens
+                == first.generation.max_new_tokens as usize
+            && self.engine.runtime.startup_memory_plan.is_none()
+            && self
+                .engine
+                .runtime
+                .max_model_len
+                .is_some_and(|limit| fits_seat(first, first, limit))
+    }
+
+    pub(in crate::image_generation::p_h3::expansion) fn validate_late_seat(
+        &self,
+        assets: &NativeTextExpansion,
+    ) -> Result<Option<usize>> {
+        match (self.late_seat, self.requests.as_slice()) {
+            (LateSeat::Closed, _) => Ok(None),
+            (LateSeat::Reserved, [first])
+                if assets.reserves_late_member() && self.has_two_seat_geometry(first) =>
+            {
+                assets.validate_cohort_request(first)?;
+                Ok(self.engine.runtime.max_model_len)
+            }
+            _ => Err(FerrumError::request_validation(
+                "late admission requires a committed ordinary visual head",
+            )),
+        }
     }
 
     /// Bind each original visual request after its producer has retired.
@@ -30,6 +154,7 @@ impl PreparedExpansionCohort {
         Self {
             engine: prepared.engine.clone(),
             requests: vec![prepared],
+            late_seat: LateSeat::Closed,
         }
     }
 }
@@ -183,7 +308,11 @@ impl NativeTextExpansion {
             );
         }
         engine.sampling.default_params.max_tokens = output;
-        Ok(PreparedExpansionCohort { requests, engine })
+        Ok(PreparedExpansionCohort {
+            requests,
+            engine,
+            late_seat: LateSeat::Closed,
+        })
     }
 
     fn validate_cohort_request(&self, request: &PreparedTextExpansion) -> Result<()> {
@@ -231,6 +360,29 @@ impl NativeTextExpansion {
         first: &PreparedTextExpansion,
         other: &PreparedTextExpansion,
     ) -> Result<bool> {
+        Ok(
+            first.causal_inputs.is_some() == other.causal_inputs.is_some()
+                && self.same_cohort_policy(first, other)?,
+        )
+    }
+
+    pub(super) fn late_member_fits(
+        &self,
+        first: &PreparedTextExpansion,
+        other: &PreparedTextExpansion,
+        limit: usize,
+    ) -> Result<bool> {
+        self.validate_cohort_request(other)?;
+        Ok(fits_seat(first, other, limit)
+            && !matches!((&first.causal_inputs, &other.causal_inputs), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+            && self.same_cohort_policy(first, other)?)
+    }
+
+    fn same_cohort_policy(
+        &self,
+        first: &PreparedTextExpansion,
+        other: &PreparedTextExpansion,
+    ) -> Result<bool> {
         let schema_matches = match (&first.visual, &other.visual) {
             (None, None) => true,
             (Some(first), Some(other)) => first.schema() == other.schema(),
@@ -240,7 +392,6 @@ impl NativeTextExpansion {
         // bind the family/profile to the original source, not just its name.
         Ok(schema_matches
             && first.device_timing == other.device_timing
-            && first.causal_inputs.is_some() == other.causal_inputs.is_some()
             && std::ptr::eq(
                 self.selected_model(first)?.prepared(),
                 self.selected_model(other)?.prepared(),
@@ -248,6 +399,51 @@ impl NativeTextExpansion {
             && request_independent_policy(&first.engine)?
                 == request_independent_policy(&other.engine)?)
     }
+}
+
+fn fits_seat(first: &PreparedTextExpansion, other: &PreparedTextExpansion, limit: usize) -> bool {
+    other.visual.is_some()
+        && valid_geometry(other)
+        && other.engine.runtime.startup_memory_plan.is_none()
+        && other
+            .engine
+            .runtime
+            .max_model_len
+            .is_some_and(|n| n <= limit)
+        && other.prefill_chunk_tokens <= first.prefill_chunk_tokens
+        && other.engine.batching.max_num_batched_tokens == other.prefill_chunk_tokens
+        && other.generation == first.generation
+        && other.engine.sampling.default_params.max_tokens
+            == other.generation.max_new_tokens as usize
+}
+
+fn same_visual_head(first: &PreparedTextExpansion, other: &PreparedTextExpansion) -> Result<bool> {
+    let (Some(a), Some(b)) = (&first.visual, &other.visual) else {
+        return Ok(false);
+    };
+    Ok(Arc::ptr_eq(&first.domain, &other.domain)
+        && first.prompt == other.prompt
+        && first.width == other.width
+        && first.height == other.height
+        && first.tokens == other.tokens
+        && first.generation == other.generation
+        && first.prefill_chunk_tokens == other.prefill_chunk_tokens
+        && a.schema() == b.schema()
+        && a.tokens().maximum_tokens() == b.tokens().maximum_tokens()
+        && a.tokens().rope_delta() == b.tokens().rope_delta()
+        && a.tokens().source_sha256() == b.tokens().source_sha256()
+        && a.tokens()
+            .image_runs()
+            .iter()
+            .zip(b.tokens().image_runs())
+            .all(|(a, b)| {
+                a.token_start() == b.token_start()
+                    && a.merged_height() == b.merged_height()
+                    && a.merged_width() == b.merged_width()
+            })
+        && a.tokens().image_runs().len() == b.tokens().image_runs().len()
+        && serde_json::to_value(&first.engine).map_err(model_error)?
+            == serde_json::to_value(&other.engine).map_err(model_error)?)
 }
 
 fn valid_geometry(request: &PreparedTextExpansion) -> bool {

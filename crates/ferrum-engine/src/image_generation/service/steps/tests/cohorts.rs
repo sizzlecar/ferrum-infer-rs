@@ -4,6 +4,7 @@ use super::*;
 use ferrum_runtime::{HostMemoryScope, ManagedHostBuffer};
 use std::task::Waker;
 mod handoff;
+mod late;
 mod ready_capacity;
 mod staging;
 
@@ -34,6 +35,7 @@ enum Mode {
     WaitingForCredit,
     ReadyCapacity,
     Staging(staging::Behavior),
+    Late(late::Offer),
 }
 struct PendingRecipe(u64);
 struct FormatterPanic;
@@ -65,6 +67,8 @@ struct State {
     allow_finish: bool,
     groups: Vec<Vec<(Uuid, u64)>>,
     snapshots: Vec<Vec<(Uuid, bool)>>,
+    late_offers: Vec<(usize, usize)>,
+    hold_after_cutoff: bool,
     events: Vec<&'static str>,
     live: bool,
     drops: usize,
@@ -263,7 +267,17 @@ impl ImageDenoisingGenerator for Cohorted {
         &mut self,
         r: &ImageGenerationRequest,
     ) -> Result<ImageBatchPreparation, ImageBatchError> {
-        if let Mode::Staging(behavior) = self.mode {
+        if let Mode::Late(_) = self.mode {
+            let mut s = self.control.state.lock().unwrap();
+            s.metadata_turns.push(r.seed);
+            self.control.changed.notify_one();
+            while r.seed == 2 && !s.release_metadata {
+                s = self.control.gate.wait(s).unwrap();
+            }
+            if r.seed == 2 && matches!(self.mode, Mode::Late(late::Offer::InvalidMetadata)) {
+                return Err(ImageBatchError::InvalidInput("invalid late request".into()));
+            }
+        } else if let Mode::Staging(behavior) = self.mode {
             self.inspect_metadata(behavior, r.seed)?;
         } else if r.seed == 1 {
             let mut s = self.control.state.lock().unwrap();
@@ -609,7 +623,17 @@ impl ImageInitializationCohortGenerator for Cohorted {
         first: &mut ImageInitializationCohortMember,
         additional: &mut [ImageInitializationCohortMember],
     ) -> Result<(ImageBatchPreparation, usize), ImageBatchError> {
-        self.finish_staged(first, additional)
+        let sealed = self.finish_staged(first, additional)?;
+        let mut s = self.control.state.lock().unwrap();
+        if s.hold_after_cutoff {
+            s.release_metadata = false;
+            s.metadata_entered = true;
+            self.control.changed.notify_one();
+            while !s.release_metadata {
+                s = self.control.gate.wait(s).unwrap();
+            }
+        }
+        Ok(sealed)
     }
     fn prepare_initialization_cohort(
         &mut self,
@@ -688,6 +712,39 @@ impl ImageInitializationCohortGenerator for Cohorted {
             bytes: Some(bytes),
             control: self.control.clone(),
         }))
+    }
+    fn accepts_late_member(&mut self, owner: &ImageRequestInitialization) -> bool {
+        self.late_offer().is_some()
+            && owner
+                .get::<Phase>()
+                .is_ok_and(|phase| phase.members[0].1 == 1)
+    }
+    fn try_append_late_member(
+        &mut self,
+        owner: &mut ImageRequestInitialization,
+        input: &mut ImageInitializationCohortMember,
+    ) -> Result<bool, ImageBatchError> {
+        let offer = self.late_offer().expect("late admission was enabled");
+        let mut s = self.control.state.lock().unwrap();
+        let before = s.snapshots.len();
+        s.late_offers
+            .push((before, input.resources.output_credit_bytes));
+        match offer {
+            late::Offer::Accept => {
+                let seed = std::mem::take(&mut input.preparation).into_inner::<u64>()?;
+                owner
+                    .get_mut::<Phase>()?
+                    .members
+                    .push((input.request_id, seed));
+                Ok(true)
+            }
+            late::Offer::Decline => Ok(false),
+            late::Offer::InvalidMetadata => unreachable!("a rejected candidate has no preparation"),
+            late::Offer::Fatal => Err(ImageBatchError::Fatal(Box::new(service_error(
+                ImageServiceErrorKind::Generation,
+                "late preparation retains its original owner",
+            )))),
+        }
     }
     fn advance_initialization_cohort(
         &mut self,

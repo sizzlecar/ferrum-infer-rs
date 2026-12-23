@@ -32,6 +32,8 @@ pub(crate) struct ExpansionVisualSourceIdentity {
 }
 
 pub(crate) struct ExpansionVisualAssets {
+    /// A newly validated source always starts a new installation domain.
+    pub(super) installation_id: Arc<()>,
     processor: Qwen3VLVisionHfProcessor,
     architecture: Qwen3VLVisionArchitecture,
     weights: Arc<Qwen3VLVisionHfWeightAdapter>,
@@ -93,6 +95,7 @@ impl ExpansionVisualAssets {
             Sha256::digest(serde_json::to_vec(&(&identity, &profile))?)
         );
         Ok(Self {
+            installation_id: Arc::new(()),
             processor,
             architecture,
             weights,

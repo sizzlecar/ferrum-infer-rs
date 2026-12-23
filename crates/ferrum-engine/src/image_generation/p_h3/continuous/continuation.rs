@@ -20,6 +20,24 @@ impl<T> PendingMembership<T> {
             && self.geometry.iter().zip(geometry).all(|(a, b)| a == *b)
     }
 
+    /// Once a final forward starts, a proposed join containing every
+    /// current lane can no longer be admitted. This also covers a candidate
+    /// withdrawn outside the initializer. Keep a survivor proposal intact.
+    fn retire_join_before_exit(
+        pending: &mut Option<Self>,
+        mut steps: impl ExactSizeIterator<Item = usize>,
+        total: usize,
+    ) {
+        if let Some(proposal) = pending {
+            if proposal.geometry.len() > steps.len()
+                && steps.any(|step| total.checked_sub(step) == Some(1))
+                && proposal.task.poll().is_ready()
+            {
+                *pending = None;
+            }
+        }
+    }
+
     fn retire_completed_mismatch(pending: &mut Option<Self>, geometry: &[&RequestGeometry]) {
         // A finished survivor proposal may be obsolete before the next join.
         // Poll joins only a published result; Pending must retain its owner
@@ -47,6 +65,23 @@ impl<T> PendingMembership<T> {
     }
 }
 
+pub(super) fn keeps_members_after_forward(
+    steps: impl Iterator<Item = usize>,
+    total: usize,
+) -> bool {
+    // Leave the slot free if a lane will exit or everyone will be on
+    // their final step. Admission may still prepare a join synchronously.
+    let mut beyond_tail = false;
+    for step in steps {
+        match total.saturating_sub(step) {
+            0 | 1 => return false,
+            2 => (),
+            _ => beyond_tail = true,
+        }
+    }
+    beyond_tail
+}
+
 fn survivor_indices(steps: impl Iterator<Item = usize>, total: usize) -> Option<Vec<usize>> {
     let steps = steps.collect::<Vec<_>>();
     let first_finishing_step = *steps.iter().max()?;
@@ -62,7 +97,9 @@ fn survivor_indices(steps: impl Iterator<Item = usize>, total: usize) -> Option<
         .enumerate()
         .filter_map(|(index, step)| (step < first_finishing_step).then_some(index))
         .collect::<Vec<_>>();
-    (!survivors.is_empty()).then_some(survivors)
+    // A singleton uses its own steady plan. Leave the preparation slot
+    // available to the next initializer or a real multi-request join.
+    (survivors.len() > 1).then_some(survivors)
 }
 
 impl<R: DeviceRuntime> ContinuousBatch<R> {
@@ -71,13 +108,20 @@ impl<R: DeviceRuntime> ContinuousBatch<R> {
         pipeline: &PH3ImagePipeline<R>,
         requests: &[&mut ContinuousRequest<R>],
     ) {
-        if self.pending_membership.is_some() || pipeline.dit_input_diagnostics.is_some() {
+        if pipeline.dit_input_diagnostics.is_some() {
             return;
         }
-        let Some(indices) = survivor_indices(
-            requests.iter().map(|request| request.step_index()),
-            pipeline.execution.sources.assets.schedule.steps().len(),
-        ) else {
+        let total = pipeline.execution.sources.assets.schedule.steps().len();
+        let steps = requests.iter().map(|request| request.step_index());
+        PendingMembership::retire_join_before_exit(
+            &mut self.pending_membership,
+            steps.clone(),
+            total,
+        );
+        if self.pending_membership.is_some() {
+            return;
+        }
+        let Some(indices) = survivor_indices(steps, total) else {
             return;
         };
         let geometry: Arc<[RequestGeometry]> = indices

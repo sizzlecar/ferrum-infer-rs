@@ -9,7 +9,8 @@ pub(super) struct InitializationRequirements {
     pub peak: AuxiliaryPeak,
     // Both original warm-backing assumptions survive through initialization.
     pub causal: ExpansionHostRequirements,
-    _visual: Option<ExpansionVisionHostRequirements>,
+    visual: Option<ExpansionVisionHostRequirements>,
+    decoded_rgba: usize,
 }
 impl InitializationRequirements {
     pub fn new(
@@ -37,12 +38,55 @@ impl InitializationRequirements {
             attached,
             peak,
             causal,
-            _visual: visual,
+            visual,
+            decoded_rgba,
         })
     }
     pub fn claims(&self, reuse: bool) -> [(HostMemoryClass, usize); 4] {
         if reuse { self.attached } else { self.budget }.claims()
     }
+
+    /// The running executor already owns both histories and all wave I/O.
+    pub fn late_visual_claims(
+        &self,
+        persistent_input: usize,
+    ) -> Result<[(HostMemoryClass, usize); 4]> {
+        let visual = self.visual.as_ref().context("missing late visual plan")?;
+        ensure!(
+            persistent_input > 0 && persistent_input <= self.causal.budget.input,
+            "late visual input differs from its original causal grant"
+        );
+        Ok(late_visual_budget(visual.budget, self.decoded_rgba, persistent_input)?.claims())
+    }
+}
+
+/// Both sizing copies include a persistent input. Keep the bound head once
+/// for the parent capacity check. The second input has no owner until arrival.
+pub(super) fn late_reservation_budget(
+    aggregate: ExecutionHostBudget,
+    sizing_input: usize,
+) -> Result<ExecutionHostBudget> {
+    let input = aggregate
+        .input
+        .checked_sub(sizing_input)
+        .filter(|&remaining| sizing_input > 0 && remaining >= sizing_input)
+        .context("late reservation lacks both sizing inputs")?;
+    Ok(ExecutionHostBudget { input, ..aggregate })
+}
+
+fn late_visual_budget(
+    visual: ExecutionHostBudget,
+    decoded_rgba: usize,
+    persistent_input: usize,
+) -> Result<ExecutionHostBudget> {
+    sequential_budget(
+        ExecutionHostBudget {
+            input: persistent_input,
+            ..ExecutionHostBudget::default()
+        },
+        visual,
+        decoded_rgba,
+    )
 }
 
 fn sequential_budget(
@@ -51,8 +95,8 @@ fn sequential_budget(
     decoded_rgba: usize,
 ) -> Result<ExecutionHostBudget> {
     // RGBA dies after visual forward. Its F32 output and the causal persistent
-    // F16 inputs overlap during the bridge, in distinct Host classes. Causal
-    // Input already includes that entire persistent bridge plus wave uploads.
+    // F16 inputs overlap during the bridge, in distinct Host classes. The
+    // causal input includes the bridge and any wave uploads charged here.
     Ok(ExecutionHostBudget {
         input: causal.input.max(
             visual
@@ -75,6 +119,88 @@ fn sequential_budget(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_visual_grant_keeps_only_actual_inputs_beside_the_two_seat_wave() {
+        let host = HostMemoryAccount::new(
+            HostMemoryLimits::new(
+                134,
+                HostMemoryClassLimits {
+                    input_preprocess_bytes: 86,
+                    output_bytes: 36,
+                    transfer_staging_bytes: 5,
+                    weight_backing_bytes: 7,
+                },
+            )
+            .unwrap(),
+        );
+        let input = HostMemoryClass::InputPreprocess;
+        let original = host.reserve_scope(&[(input, 24)]).unwrap();
+        let head = original
+            .account()
+            .allocate_zeroed(input, 24)
+            .unwrap()
+            .freeze();
+        let aggregate = ExecutionHostBudget {
+            input: 2 * head.backing_bytes() + 32,
+            output: 24,
+            ..ExecutionHostBudget::default()
+        };
+        let reserved = late_reservation_budget(aggregate, head.backing_bytes()).unwrap();
+        host.check_scope_capacity(&reserved.claims()).unwrap();
+        let free = ExecutionHostBudget {
+            input: reserved.input - head.backing_bytes(),
+            ..reserved
+        };
+        let native = host.exchange_scope(original, &free.claims()).unwrap();
+        assert_eq!(host.usage().unwrap().committed_bytes(), 24 + 32 + 24);
+        let visual = ExecutionHostBudget {
+            input: 10,
+            output: 12,
+            staging: 5,
+            weights: 7,
+        };
+        let late = late_visual_budget(visual, 12, 30).unwrap();
+        assert_eq!(
+            late,
+            ExecutionHostBudget {
+                input: 30,
+                ..visual
+            }
+        );
+        let pressure = host.reserve_scope(&[(input, 1)]).unwrap();
+        assert!(host.reserve_scope(&late.claims()).is_err());
+        drop(pressure);
+        let producer = host.reserve_scope(&late.claims()).unwrap();
+        let peer = producer
+            .account()
+            .allocate_zeroed(input, 30)
+            .unwrap()
+            .freeze();
+        let retained = peer.clone();
+        producer.close().unwrap();
+        drop(peer);
+        assert_eq!(host.usage().unwrap().committed_bytes(), 24 + 32 + 24 + 30);
+        assert!(native.account().owns(&head) && native.account().owns(&retained));
+        let wave = native.account().allocate_zeroed(input, 32).unwrap();
+        assert!(native.account().allocate_zeroed(input, 1).is_err());
+        drop((wave, native, head, retained));
+        assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    }
+
+    #[test]
+    fn late_budget_checks_the_decode_peak_and_both_sizing_inputs() {
+        let budget = ExecutionHostBudget {
+            input: 17,
+            ..ExecutionHostBudget::default()
+        };
+        assert_eq!(late_visual_budget(budget, 12, 20).unwrap().input, 29);
+        assert!(late_visual_budget(budget, usize::MAX, 20).is_err());
+        assert!(late_reservation_budget(budget, 0).is_err());
+        assert!(late_reservation_budget(budget, 9).is_err());
+        assert!(late_reservation_budget(budget, usize::MAX).is_err());
+    }
+
     #[test]
     fn admitted_phase_keeps_ingress_and_output_credit_outside_sequential_work() {
         let geometry = HostMemoryAccount::with_allocation_alignment(

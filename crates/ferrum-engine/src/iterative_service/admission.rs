@@ -5,6 +5,11 @@ use super::*;
 
 pub(super) const TARGET: &str = "ferrum_engine::iterative_service::admission";
 
+fn observe_waits() -> bool {
+    tracing::enabled!(target: TARGET, tracing::Level::DEBUG)
+        || tracing::enabled!(target: progress::TARGET, tracing::Level::DEBUG)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Wait {
     UnsupportedStep,
@@ -31,7 +36,7 @@ pub(super) enum Wait {
     Completing,
 }
 impl Wait {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::UnsupportedStep => "step_unsupported",
             Self::RunningIncompatible => "running_incompatible",
@@ -67,12 +72,21 @@ impl<R: ServiceRequest, O> Queued<R, O> {
     }
 
     pub(super) fn waiting(&mut self, reason: Wait, blocker: Option<Uuid>) {
-        if !tracing::enabled!(target: TARGET, tracing::Level::DEBUG)
-            || self.trace.last_wait == Some((reason, blocker))
+        if !observe_waits()
+            || self
+                .trace
+                .last_wait
+                .as_ref()
+                .is_some_and(|wait| wait.reason == reason && wait.blocker == blocker)
         {
             return;
         }
-        self.trace.last_wait = Some((reason, blocker));
+        self.end_wait("wait_changed");
+        self.trace.last_wait = Some(progress::ObservedWait {
+            reason,
+            blocker,
+            start: Instant::now(),
+        });
         tracing::debug!(target: TARGET,
             request_id = %self.id(), decision = "waiting", reason = reason.name(),
             blocker_request_id = blocker.map(tracing::field::display),
@@ -80,8 +94,14 @@ impl<R: ServiceRequest, O> Queued<R, O> {
             "iterative admission");
     }
 
+    pub(super) fn end_wait(&mut self, boundary: &'static str) {
+        if let Some(wait) = self.trace.last_wait.take() {
+            wait.end(self.id(), boundary);
+        }
+    }
+
     pub(super) fn transition(&mut self, decision: &'static str, group: Option<(Uuid, usize)>) {
-        self.trace.last_wait = None;
+        self.end_wait(decision);
         tracing::debug!(target: TARGET,
             request_id = %self.id(), decision,
             group_first_request_id = group.map(|(id, _)| tracing::field::display(id)),
@@ -99,7 +119,7 @@ pub(super) fn waiting_head<R: ServiceRequest, O>(
     reason: Wait,
     blocker: Uuid,
 ) {
-    if !tracing::enabled!(target: TARGET, tracing::Level::DEBUG) {
+    if !observe_waits() {
         return;
     }
     if let Some(candidate) = pending.iter_mut().find(|p| !p.admission_recorded) {

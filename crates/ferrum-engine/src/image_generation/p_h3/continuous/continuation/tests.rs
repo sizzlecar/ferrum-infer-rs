@@ -37,6 +37,15 @@ fn pending(members: Vec<RequestGeometry>, drops: Arc<AtomicUsize>) -> PendingMem
 }
 
 #[test]
+fn early_join_requires_the_same_members_after_the_next_forward() {
+    assert!(keeps_members_after_forward([2, 6].into_iter(), 8));
+    assert!(!keeps_members_after_forward([6, 6].into_iter(), 8));
+    assert!(!keeps_members_after_forward([7, 3].into_iter(), 8));
+    assert!(!keeps_members_after_forward([2, usize::MAX].into_iter(), 8));
+    assert!(!keeps_members_after_forward([].into_iter(), 8));
+}
+
+#[test]
 fn near_partial_completion_prepares_the_same_survivors_across_two_waves() {
     assert_eq!(
         survivor_indices([7, 3, 7, 0].into_iter(), 8),
@@ -58,6 +67,13 @@ fn near_partial_completion_prepares_the_same_survivors_across_two_waves() {
     assert_eq!(survivor_indices([].into_iter(), 8), None);
     assert_eq!(survivor_indices([8, 3].into_iter(), 8), None);
     assert_eq!(survivor_indices([usize::MAX, 3].into_iter(), 8), None);
+}
+
+#[test]
+fn a_lone_survivor_does_not_need_a_speculative_membership_plan() {
+    assert_eq!(survivor_indices([7, 2].into_iter(), 8), None);
+    assert_eq!(survivor_indices([6, 3, 6].into_iter(), 8), None);
+    assert_eq!(survivor_indices([6, 3, 4].into_iter(), 8), Some(vec![1, 2]));
 }
 
 #[test]
@@ -144,6 +160,46 @@ fn notified_pending(
         awakened,
         slot,
     )
+}
+
+#[test]
+fn last_forward_reclaims_only_a_finished_join_before_preparing_survivors() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let a = geometry("request.finishing");
+    let b = geometry("request.b");
+    let c = geometry("request.c");
+    let joining = geometry("request.withdrawn");
+    let owner = Owner(drops.clone());
+    let (release, blocked) = mpsc::sync_channel(0);
+    let (proposal, awakened, _) =
+        notified_pending(vec![a, b.clone(), c.clone(), joining], move || {
+            blocked.recv().unwrap();
+            Ok(owner)
+        });
+    let mut proposal = Some(proposal);
+    PendingMembership::retire_join_before_exit(&mut proposal, [7, 5, 5].into_iter(), 8);
+    assert!(proposal.is_some());
+    release.send(()).unwrap();
+    awakened
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    PendingMembership::retire_join_before_exit(&mut proposal, [6, 4, 4].into_iter(), 8);
+    assert!(proposal.is_some());
+    PendingMembership::retire_join_before_exit(&mut proposal, [7, 5, 5].into_iter(), 8);
+    assert!(proposal.is_none());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    let owner = Owner(drops.clone());
+    let (survivors, awakened, _) = notified_pending(vec![b.clone(), c.clone()], move || Ok(owner));
+    awakened
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let mut survivors = Some(survivors);
+    PendingMembership::retire_join_before_exit(&mut survivors, [7, 5, 5].into_iter(), 8);
+    let admitted = survivors.unwrap().finish_for(&[&b, &c]).unwrap().unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    drop(admitted);
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
 }
 
 #[test]

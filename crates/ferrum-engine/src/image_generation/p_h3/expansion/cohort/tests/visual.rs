@@ -3,6 +3,7 @@ use super::*;
 #[cfg(feature = "cuda")]
 mod cuda;
 mod fixture;
+mod late;
 mod metadata;
 mod replay;
 mod residency;

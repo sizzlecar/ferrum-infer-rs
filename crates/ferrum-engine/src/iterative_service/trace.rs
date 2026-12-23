@@ -38,7 +38,7 @@ pub(crate) fn submission_rejected(
 pub(crate) struct RequestTrace {
     pub correlation: RequestCorrelation,
     handle: Option<LifecycleObserverHandle>,
-    pub(super) last_wait: Option<(admission::Wait, Option<Uuid>)>,
+    pub(super) last_wait: Option<progress::ObservedWait>,
 }
 impl RequestTrace {
     pub fn new(correlation: RequestCorrelation, handle: Option<LifecycleObserverHandle>) -> Self {
@@ -122,6 +122,9 @@ impl RequestTrace {
         }
     }
     pub fn finished(&self, outcome: RequestOutcome) {
+        if let Some(wait) = &self.last_wait {
+            wait.end(self.correlation.request_id, "finished");
+        }
         tracing::debug!(target: admission::TARGET,
             request_id = %self.correlation.request_id,
             decision = "finished", ?outcome, "iterative admission");

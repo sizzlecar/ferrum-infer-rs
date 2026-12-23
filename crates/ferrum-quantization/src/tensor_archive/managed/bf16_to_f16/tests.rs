@@ -14,6 +14,52 @@ fn oracle(input: &[u8], output: &mut [u8]) -> Result<(), &'static str> {
 }
 
 #[test]
+fn bf16_to_f16_streaming_matches_oracle_through_tails_and_first_overflow() {
+    let full = STREAM_THRESHOLD.next_multiple_of(64) + 128;
+    let len = full + BLOCK_BYTES + 6;
+    let mut source = vec![0; len + 1];
+    let input = &mut source[1..];
+    let lanes = [0x8000u16, 0, 0x3300, 0x33c0, 0x8001, 0x387f, 0x3f80, 0xc77f];
+    for (i, bytes) in input.chunks_exact_mut(2).enumerate() {
+        bytes.copy_from_slice(&lanes[i % lanes.len()].to_le_bytes());
+    }
+    // Leave most cache lines eligible for streaming, with NaNs in one
+    // interior line and in the final partial block.
+    input[74..76].copy_from_slice(&0x7f81u16.to_le_bytes());
+    input[len - 4..len - 2].copy_from_slice(&0xffc1u16.to_le_bytes());
+
+    let mut actual = vec![0xcd; len + 192];
+    let aligned = 64 + actual.as_ptr().align_offset(64);
+    let mut expected = vec![0xcd; len];
+    for overflow in [false, true] {
+        if overflow {
+            let at = full - 128 + 38;
+            input[at..at + 2].copy_from_slice(&0xc780u16.to_le_bytes());
+        }
+        expected.fill(0xcd);
+        let result = oracle(input, &mut expected);
+        assert_eq!(result.is_err(), overflow);
+        for start in [aligned, aligned + 1] {
+            actual.fill(0xcd);
+            let end = start + len;
+            assert_eq!(convert_streaming(input, &mut actual[start..end]), result);
+            assert!(actual[..start]
+                .iter()
+                .chain(&actual[end..])
+                .all(|&b| b == 0xcd));
+            assert_eq!(
+                actual[start..end]
+                    .iter()
+                    .zip(&expected)
+                    .position(|(a, b)| a != b),
+                None,
+                "first mismatched byte, offset={start}, overflow={overflow}"
+            );
+        }
+    }
+}
+
+#[test]
 fn bf16_to_f16_simd_exhaustive_bit_patterns_preserve_scalar_bits_and_errors() {
     for word in 0..=u16::MAX {
         // Repeat a lane to exercise a real SIMD block for every normal value,

@@ -355,7 +355,7 @@ fn advance_one<R: ServiceRequest, O: Send + 'static>(
                 observations::PhaseOutcome::Completed,
             );
             drop(candidate.initialization.take());
-            candidate.state = Some(request);
+            candidate.set_ready(request);
             let withdrawn = cancel_requested
                 || shared.lock().closing
                 || candidate.job.cancelled.load(Ordering::Acquire);

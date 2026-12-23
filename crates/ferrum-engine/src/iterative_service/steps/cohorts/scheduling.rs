@@ -8,22 +8,50 @@ enum Constraint {
     BlockingHandoff(usize),
 }
 
+/// Count only the real inspection. Staged totals include the original head.
+/// Candidates still need a sealed plan and the executor's aggregate admission.
+pub(super) fn trace_prefix(
+    head: Uuid,
+    selection: &'static str,
+    prefix_limit: usize,
+    inspected: usize,
+    candidates: usize,
+) {
+    tracing::debug!(target: admission::TARGET,
+        request_id = %head, decision = "cohort_prefix", selection,
+        prefix_limit, inspected, candidates, "iterative admission");
+}
+
 pub(super) fn blocker<R: ServiceRequest, O: Send + 'static>(
     worker: &mut dyn BatchWorker<Request = R, Output = O>,
     running: &[Running<R, O>],
-    prepared: &mut BatchPreparation,
+    first: &mut Pending<R, O>,
+    prefix_limit: usize,
+    history: &mut progress::SingleHistory,
 ) -> Result<Option<(Wait, Uuid)>, BatchError> {
+    let head = &first.job;
+    let attempt = |reason: &'static str| {
+        tracing::debug!(target: admission::TARGET,
+            request_id = %head.id(), decision = "cohort_decision", action = "attempt", reason,
+            running_width = running.len(), prefix_limit, sample_status = "not_evaluated",
+            since_enqueue_us = head.submitted.elapsed().as_micros() as u64, "iterative admission");
+        Ok(None)
+    };
+    if running.is_empty() {
+        return attempt("idle");
+    }
+    let prepared = first.prepared.as_mut().unwrap();
     let auxiliary = generator(worker)?;
     let constraint = if auxiliary.defer_cohort_for_denoising(prepared) {
         Constraint::ReleaseResidentBatch
     } else if let Some(steps) = auxiliary.blocking_handoff_steps(prepared) {
         Constraint::BlockingHandoff(steps)
     } else {
-        return Ok(None);
+        return attempt("no_handoff_constraint");
     };
     let solver = worker.denoising_generator().unwrap();
     if !solver.initialization_uses_auxiliary_model() {
-        return Ok(None);
+        return attempt("no_auxiliary_model");
     }
     let costs = match constraint {
         Constraint::BlockingHandoff(_) => measured_costs(
@@ -32,14 +60,68 @@ pub(super) fn blocker<R: ServiceRequest, O: Send + 'static>(
                 .iter()
                 .map(|lane| (lane.last_forward, lane.auxiliary_elapsed)),
         ),
-        Constraint::ReleaseResidentBatch => None,
+        Constraint::ReleaseResidentBatch => Err(Unavailable::ResidentRelease),
     };
     let remaining = running
         .iter()
         .map(|lane| solver.remaining_denoising_steps(&lane.state));
-    Ok(constraint
-        .wait(remaining, costs)
-        .map(|(reason, index)| (reason, running[index].job.id())))
+    let evaluation = constraint.evaluate(remaining, costs.ok());
+    if let (
+        [lane],
+        Some(evaluation),
+        Constraint::BlockingHandoff(join),
+        Err(Unavailable::Width(_)),
+    ) = (running, evaluation, constraint, costs)
+    {
+        if let (Some(work), Some(auxiliary)) = (&lane.state.workload, lane.auxiliary_elapsed) {
+            history.preview(
+                head.id(),
+                lane.job.id(),
+                work,
+                evaluation.longest,
+                join,
+                auxiliary,
+            );
+        }
+    }
+    let blocked = evaluation
+        .and_then(|e| e.wait)
+        .map(|(reason, index)| (reason, running[index].job.id()));
+    // A repeated decision is meaningful even if the head's wait reason is unchanged.
+    // "attempt" permits inspection only. It says nothing about physical capacity.
+    tracing::debug!(target: admission::TARGET,
+        request_id = %head.id(), decision = "cohort_decision",
+        action = if blocked.is_some() { "defer" } else { "attempt" },
+        reason = match blocked {
+            Some((reason, _)) => reason.name(),
+            None if evaluation.is_none() => "remaining_steps_unavailable",
+            None => "no_deferral",
+        },
+        blocker_request_id = blocked.map(|(_, id)| tracing::field::display(id)),
+        running_width = running.len(), prefix_limit,
+        min_remaining_steps = evaluation.map(|e| e.shortest),
+        max_remaining_steps = evaluation.map(|e| e.longest),
+        handoff_steps = match constraint {
+            Constraint::BlockingHandoff(steps) => Some(steps),
+            Constraint::ReleaseResidentBatch => None,
+        },
+        sample_status = match costs {
+            Ok(costs) if costs.step.is_zero() => "zero_duration",
+            Ok(_) => "available",
+            Err(Unavailable::ResidentRelease) => "resident_release",
+            Err(Unavailable::Forward) => "missing_forward",
+            Err(Unavailable::Width(_)) => "width_changed",
+            Err(Unavailable::Auxiliary) => "missing_auxiliary",
+        },
+        sampled_width = match costs {
+            Err(Unavailable::Width(width)) => Some(width),
+            Ok(_) => Some(running.len()),
+            _ => None,
+        },
+        forward_us = costs.ok().map(|c| c.step.as_micros() as u64),
+        auxiliary_us = costs.ok().map(|c| c.auxiliary.as_micros() as u64),
+        since_enqueue_us = head.submitted.elapsed().as_micros() as u64, "iterative admission");
+    Ok(blocked)
 }
 
 // A forward advances every member together. Charge it once, and compare
@@ -51,20 +133,31 @@ struct Costs {
     auxiliary: Duration,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Unavailable {
+    ResidentRelease,
+    Forward,
+    Width(usize),
+    Auxiliary,
+}
+
 fn measured_costs(
     width: usize,
     samples: impl Iterator<Item = (Option<ForwardSample>, Option<Duration>)>,
-) -> Option<Costs> {
+) -> Result<Costs, Unavailable> {
     let mut costs = None;
     for (forward, auxiliary) in samples {
-        let forward = forward.filter(|sample| sample.width == width)?;
-        let auxiliary = auxiliary?;
+        let forward = forward.ok_or(Unavailable::Forward)?;
+        if forward.width != width {
+            return Err(Unavailable::Width(forward.width));
+        }
+        let auxiliary = auxiliary.ok_or(Unavailable::Auxiliary)?;
         costs = Some(Costs {
             step: forward.elapsed,
             auxiliary: costs.map_or(auxiliary, |prior: Costs| prior.auxiliary.min(auxiliary)),
         });
     }
-    costs
+    costs.ok_or(Unavailable::Forward)
 }
 
 fn shorter_than_interruption(join: usize, n: usize, costs: Option<Costs>) -> bool {
@@ -79,14 +172,21 @@ fn shorter_than_interruption(join: usize, n: usize, costs: Option<Costs>) -> boo
             .is_some_and(|work| work < auxiliary)
 }
 
+#[derive(Clone, Copy)]
+struct Evaluation {
+    shortest: usize,
+    longest: usize,
+    wait: Option<(Wait, usize)>,
+}
+
 impl Constraint {
     /// If whole-group completion isn't cheaper, protect a short lane only
     /// when every longer lane still has a real opportunity to share work.
-    fn wait(
+    fn evaluate(
         self,
         remaining: impl Iterator<Item = Option<usize>>,
         costs: Option<Costs>,
-    ) -> Option<(Wait, usize)> {
+    ) -> Option<Evaluation> {
         let mut earliest = None;
         let mut join_slack = None;
         let mut longest = 0;
@@ -108,7 +208,7 @@ impl Constraint {
             }
         }
         let (until_exit, index) = earliest?;
-        match self {
+        let wait = match self {
             Self::ReleaseResidentBatch => Some((Wait::DeferForDenoising, 0)),
             // Prefer completing the whole group only with positive, known
             // remaining counts. Re-evaluate after one real forward.
@@ -127,7 +227,12 @@ impl Constraint {
                 Some((Wait::CompletionBeforeJoin, index))
             }
             Self::BlockingHandoff(_) => None,
-        }
+        };
+        Some(Evaluation {
+            shortest: until_exit,
+            longest,
+            wait,
+        })
     }
 }
 
@@ -165,19 +270,25 @@ mod tests {
             elapsed: Duration::from_millis(20),
         });
         let sample = |ms| (step, Some(Duration::from_millis(ms)));
-        let costs = measured_costs(2, [sample(100), sample(200)].into_iter());
-        let wait =
-            |second| Constraint::BlockingHandoff(2).wait([Some(3), second].into_iter(), costs);
+        let costs = measured_costs(2, [sample(100), sample(200)].into_iter()).unwrap();
+        let plan = |second| {
+            Constraint::BlockingHandoff(2).evaluate([Some(3), second].into_iter(), Some(costs))
+        };
+        let measured = plan(Some(4)).unwrap();
+        assert_eq!((measured.shortest, measured.longest), (3, 4));
         assert!(matches!(
-            wait(Some(4)),
+            measured.wait,
             Some((Wait::ShorterThanInterruption, 1))
         ));
-        assert!(wait(Some(5)).is_none());
-        assert!(wait(Some(6)).is_none());
-        assert!(wait(None).is_none());
-        assert!(wait(Some(0)).is_none());
+        assert!(plan(Some(5)).unwrap().wait.is_none());
+        assert!(plan(Some(6)).unwrap().wait.is_none());
+        assert!(plan(None).is_none());
+        assert!(plan(Some(0)).is_none());
         assert!(matches!(
-            Constraint::ReleaseResidentBatch.wait([Some(3), Some(4)].into_iter(), costs),
+            Constraint::ReleaseResidentBatch
+                .evaluate([Some(3), Some(4)].into_iter(), None)
+                .unwrap()
+                .wait,
             Some((Wait::DeferForDenoising, 0))
         ));
     }
@@ -190,12 +301,20 @@ mod tests {
         });
         let phase = Some(Duration::from_millis(100));
         let survivor = (step, phase);
-        assert!(measured_costs(1, [survivor].into_iter()).is_none());
-        for missing in [(None, phase), (step, None)] {
+        assert_eq!(
+            measured_costs(1, [survivor].into_iter()).err(),
+            Some(Unavailable::Width(2))
+        );
+        for (missing, cause) in [
+            ((None, phase), Unavailable::Forward),
+            ((step, None), Unavailable::Auxiliary),
+        ] {
             let costs = measured_costs(2, [survivor, missing].into_iter());
-            assert!(costs.is_none());
+            assert_eq!(costs.err(), Some(cause));
             assert!(Constraint::BlockingHandoff(2)
-                .wait([Some(3), Some(4)].into_iter(), costs)
+                .evaluate([Some(3), Some(4)].into_iter(), costs.ok())
+                .unwrap()
+                .wait
                 .is_none());
         }
     }
@@ -203,7 +322,11 @@ mod tests {
     #[test]
     fn protecting_a_completion_preserves_every_possible_join() {
         let plan = Constraint::BlockingHandoff(2);
-        let wait = |lanes: &[usize]| plan.wait(lanes.iter().copied().map(Some), None);
+        let wait = |lanes: &[usize]| {
+            plan.evaluate(lanes.iter().copied().map(Some), None)
+                .unwrap()
+                .wait
+        };
         assert!(wait(&[2, 4]).is_none());
         assert!(wait(&[1, 3, 9]).is_none());
         assert!(wait(&[4, 5]).is_none());
@@ -226,9 +349,11 @@ mod tests {
             Constraint::BlockingHandoff(2),
         ] {
             for unknown in [None, Some(0)] {
-                assert!(plan.wait([Some(2), unknown].into_iter(), None).is_none());
+                assert!(plan
+                    .evaluate([Some(2), unknown].into_iter(), None)
+                    .is_none());
             }
-            assert!(plan.wait(std::iter::empty(), None).is_none());
+            assert!(plan.evaluate(std::iter::empty(), None).is_none());
         }
     }
 }

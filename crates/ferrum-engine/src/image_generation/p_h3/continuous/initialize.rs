@@ -414,6 +414,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         });
         let parts = ContinuousRequestParts {
             geometry: prepared.prepared.conditioning.recipe.geometry,
+            single: prepared.prepared.denoising.steady,
             image,
             audio,
             cache,

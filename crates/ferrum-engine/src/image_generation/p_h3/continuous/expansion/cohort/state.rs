@@ -1,7 +1,10 @@
 //! One original phase and at most one native owner. Visual outputs are bound
 //! and closed one at a time; the survivor map never replaces sealed job IDs.
-use super::super::vision::{RetainedCohortVisual, VisualInputBinding};
+use super::super::vision::{
+    RetainedCohortVisual, VisualInputBinding, PROGRAM_CAPACITY_AFTER_VISION,
+};
 use super::*;
+mod late;
 
 #[cfg(test)]
 #[path = "state/vision_reuse_tests.rs"]
@@ -36,7 +39,7 @@ pub(super) struct Cohort<R: DeviceRuntime> {
     // into initialization. Its error may own native cleanup before admissions
     // retain these per-request inputs.
     inputs: Vec<Arc<ferrum_execution::CausalRequestInputs>>,
-    _requirements: Option<CohortRequirements>,
+    requirements: Option<CohortRequirements>,
 }
 impl<R: DeviceRuntime> Cohort<R> {
     pub fn new(mut prepared: PreparedCohort<R>) -> Self {
@@ -77,8 +80,18 @@ impl<R: DeviceRuntime> Cohort<R> {
             unvalidated_outcomes: vec![],
             retired_at: None,
             inputs: vec![],
-            _requirements: Some(prepared.requirements),
+            requirements: Some(prepared.requirements),
         }
+    }
+    fn reject_active(&mut self, diagnostic: &str) {
+        // Prior cancellations and failed visual bindings have their own outcomes.
+        for &index in &self.active_indices {
+            self.outcomes[index] = Some(ExpansionParticipantResult::Failed(
+                ferrum_types::FerrumError::request_validation(diagnostic),
+            ));
+        }
+        self.stage = CohortPhase::Done;
+        self.retired_at = Some(Instant::now());
     }
     pub fn failed_marker(pipeline: Arc<()>, assets: Arc<NativeTextExpansion>) -> Self {
         Self {
@@ -98,7 +111,7 @@ impl<R: DeviceRuntime> Cohort<R> {
             unvalidated_outcomes: vec![],
             retired_at: None,
             inputs: vec![],
-            _requirements: None,
+            requirements: None,
         }
     }
 }
@@ -192,6 +205,19 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             cohort.retired_at = Some(Instant::now());
             return Ok(());
         }
+        if let Some(requirements) = &cohort.requirements {
+            if !self
+                .execution
+                .trim_producer_for_program(requirements.peak)
+                .map_err(|failure| self.h3_step_error(failure))?
+            {
+                drop(surviving);
+                cohort.inputs.clear();
+                drop(cohort.phase.take());
+                cohort.reject_active(PROGRAM_CAPACITY_AFTER_VISION);
+                return Ok(());
+            }
+        }
         for request in &mut surviving {
             cohort
                 .assets
@@ -201,20 +227,24 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 )
                 .map_err(|error| preparation_error(error.into()))?;
         }
-        let prepared = cohort
+        let mut prepared = cohort
             .assets
             .prepare_cohort(surviving)
             .map_err(|e| preparation_error(e.into()))?;
+        if let Some(mut sizing) = cohort.requirements.as_mut().and_then(|r| r.late.take()) {
+            // The larger grant covers the original head on a sizing mismatch.
+            if let Err(error) = sizing.try_reserve_head(&mut prepared) {
+                tracing::debug!(target: "ferrum.image.capacity", %error, "late reservation no longer matches head");
+            }
+        }
         let phase = cohort.phase.take().ok_or_else(|| {
             ImageBatchError::Rejected("cohort lost its original phase before installation".into())
         })?;
-        let diagnostics=cohort.active_indices.iter().map(|&index|{
-            let member=&cohort.members[index];
-            match self.prompt_expansion_diagnostics{
-                crate::image_generation::p_h3::PH3ImagePromptExpansionDiagnosticPolicy::Disabled=>None,
-                policy=>self.execution.continuous_trace.as_ref().map(|trace|crate::image_generation::p_h3::expansion::DiagnosticContext{policy,trace:trace.handle(),job:member.job,request_id:member.correlation.map(|c|c.request_id)}),
-            }
-        }).collect();
+        let diagnostics = cohort
+            .active_indices
+            .iter()
+            .map(|&index| self.member_diagnostic(&cohort.members[index]))
+            .collect();
         match ProductExpansionCohort::initialize_in_pipeline(
             cohort.assets.clone(),
             self.expansion_composition(),
@@ -232,14 +262,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             Err(error) => {
                 // No cleanup obligation is the constructor's explicit safe
                 // rejection proof. Preserve earlier member outcomes.
-                let diagnostic = error.to_string();
-                for &index in &cohort.active_indices {
-                    cohort.outcomes[index] = Some(ExpansionParticipantResult::Failed(
-                        ferrum_types::FerrumError::request_validation(diagnostic.clone()),
-                    ))
-                }
-                cohort.stage = CohortPhase::Done;
-                cohort.retired_at = Some(Instant::now());
+                cohort.reject_active(&error.to_string());
                 Ok(())
             }
         }

@@ -210,6 +210,8 @@ async fn cuda_h3_suspended_auxiliary_reinstallation_refines_new_snapshot_and_mat
         .try_replace_continuous_batch(&mut original, &mut [&mut a, &mut b])
         .unwrap_or_else(|e| panic!("new actual mixed cohort: {e}"))
         .unwrap();
+    assert!(Arc::ptr_eq(&original.prepared, &a.single));
+    assert!(!Arc::ptr_eq(&mixed.prepared, &b.single));
     mixed
         .advance(&mut pipeline, &mut [&mut a, &mut b])
         .unwrap_or_else(|e| panic!("real mixed forward: {e}"));
@@ -223,6 +225,7 @@ async fn cuda_h3_suspended_auxiliary_reinstallation_refines_new_snapshot_and_mat
         .try_replace_continuous_batch(&mut mixed, &mut [&mut b])
         .unwrap_or_else(|e| panic!("survivor actual compact: {e}"))
         .unwrap();
+    assert!(Arc::ptr_eq(&last.prepared, &b.single));
     last.advance(&mut pipeline, &mut [&mut b])
         .unwrap_or_else(|e| panic!("last actual B1: {e}"));
     assert_eq!(samples(&b), independent_b[2]);

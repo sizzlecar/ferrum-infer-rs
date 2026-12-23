@@ -8,6 +8,70 @@ fn rejected(fixture: &VisualFixture, first: PreparedTextExpansion, second: Prepa
     assert!(fixture.assets.prepare_cohort(vec![first, second]).is_err());
 }
 
+#[tokio::test]
+async fn staged_visual_head_budget_covers_the_original_causal_execution() {
+    let fixture = VisualFixture::new();
+    let (composition, runtime) = composition();
+    let host = host();
+    let request = fixture.prepare(MIXED);
+    let original = fixture
+        .assets
+        .host_requirements(&composition, &request, &host)
+        .unwrap();
+    let mut prepared = cohort(&fixture, vec![request.candidate_metadata().unwrap()]);
+    let reused = original.for_staged_head(&prepared).unwrap();
+    drop(original);
+    let fresh = fixture
+        .assets
+        .cohort_host_requirements(&composition, &prepared, &host)
+        .unwrap();
+    assert_eq!(reused.budget, fresh.budget);
+    assert_eq!(reused.attached_budget(), fresh.attached_budget());
+    assert_eq!(reused.static_bytes, fresh.static_bytes);
+    assert_eq!(reused.startup_device_bytes, fresh.startup_device_bytes);
+    assert_eq!(
+        reused.materializer_additional_bytes(),
+        fresh.materializer_additional_bytes()
+    );
+    drop(fresh);
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    let phase = host.reserve_scope(&reused.claims()).unwrap();
+    bind(&mut prepared.requests[0], &phase.account(), MIXED);
+    let mut owner =
+        NativeExpansionCohort::initialize(fixture.assets.clone(), &composition, prepared, phase)
+            .unwrap();
+    let outcomes = complete(&mut owner, &[false]).await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [ExpansionParticipantResult::Expanded(text)] if text == NEGATIVE_TEXT)
+    );
+    drop(owner);
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    assert_eq!(runtime.resident_bytes(), 0);
+}
+
+#[test]
+fn staged_visual_head_budget_declines_a_changed_contract_or_larger_prefix() {
+    let fixture = VisualFixture::new();
+    let (composition, _) = composition();
+    let host = host();
+    let request = fixture.prepare(MIXED);
+    let original = fixture
+        .assets
+        .host_requirements(&composition, &request, &host)
+        .unwrap();
+    let mut changed = request.candidate_metadata().unwrap();
+    changed.engine.scheduler.max_running_requests = 2;
+    let prepared = cohort(&fixture, vec![changed]);
+    assert!(original.for_staged_head(&prepared).is_none());
+    let wider = cohort(&fixture, vec![request, fixture.prepare(OTHER)]);
+    assert!(original.for_staged_head(&wider).is_none());
+    let fresh = fixture
+        .assets
+        .cohort_host_requirements(&composition, &wider, &host)
+        .unwrap();
+    assert!(fresh.budget.input > original.budget.input);
+}
+
 #[test]
 fn visual_cohort_metadata_accepts_distinct_geometry_and_preserves_bound_input_owners() {
     let fixture = VisualFixture::new();

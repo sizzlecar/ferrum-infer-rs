@@ -25,12 +25,30 @@ pub enum DenoisingExitReason {
 pub struct DenoisingRequest {
     owner: Box<dyn Any + Send>,
     host_wait: Option<HostMemoryAccount>,
+    pub(super) workload: Option<Arc<progress::SingleWork>>,
 }
 impl DenoisingRequest {
     pub fn new<T: Any + Send>(value: T) -> Self {
         Self {
             owner: Box::new(value),
             host_wait: None,
+            workload: None,
+        }
+    }
+    /// Optional, diagnostics-only description of a single forward. The
+    /// producer supplies comparable dimensions, never input values or IDs.
+    pub(crate) fn with_single_work<T: Any + Send>(
+        value: T,
+        describe: impl FnOnce(&T) -> Option<(Vec<usize>, u64)>,
+    ) -> Self {
+        let workload = if tracing::enabled!(target: progress::TARGET, tracing::Level::DEBUG) {
+            describe(&value).and_then(|(shape, rows)| progress::SingleWork::new(shape, rows))
+        } else {
+            None
+        };
+        Self {
+            workload,
+            ..Self::new(value)
         }
     }
     /// A clean decoder deferral can have many causes. Only mark a real
@@ -293,7 +311,7 @@ pub(crate) trait DenoisingGenerator: Send {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ForwardSample {
-    width: usize,
+    pub(super) width: usize,
     elapsed: Duration,
 }
 
@@ -327,6 +345,14 @@ impl<R: ServiceRequest, O> Pending<R, O> {
             initialization_trace: None,
             handoff_output: initialization::HandoffOutput::Bound,
         }
+    }
+    fn set_ready(&mut self, request: DenoisingRequest) {
+        self.state = Some(request);
+        self.job.end_wait("denoising_ready");
+        tracing::debug!(target: progress::TARGET, request_id = %self.job.id(),
+            phase = "denoising_ready",
+            since_enqueue_us = self.job.submitted.elapsed().as_micros() as u64,
+            "iterative progress");
     }
     fn record_first_admission(&mut self, at: Instant, batch_index: usize, batch_size: usize) {
         // A temporary capacity failure may return this original owner to the pending queue.
@@ -681,6 +707,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
             .map(Pending::new)
             .collect::<VecDeque<_>>();
         let mut running: Vec<Running<R, O>> = Vec::new();
+        let mut history = progress::SingleHistory::default();
         let mut batch = None;
         let mut finishing = VecDeque::new();
         let mut survivor_forward_due = false;
@@ -896,7 +923,14 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                 && finishing.is_empty()
                 && running.len() < shared.config.max_num_seqs
             {
-                match cohorts::collect(worker, shared, &running, &mut pending, &mut cohort) {
+                match cohorts::collect(
+                    worker,
+                    shared,
+                    &running,
+                    &mut pending,
+                    &mut cohort,
+                    &mut history,
+                ) {
                     Ok(collected) => {
                         cohort_collection_handled = collected;
                         initialization_made_progress |= collected;
@@ -1018,7 +1052,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                                     .job
                                     .trace
                                     .phase_finished(span, observations::PhaseOutcome::Completed);
-                                candidate.state = Some(request)
+                                candidate.set_ready(request)
                             }
                             Ok(InitializationOutcome::Pending(initialization)) => {
                                 candidate.initialization_trace = span;
@@ -1048,10 +1082,23 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                         .chain(std::iter::once(candidate.state.as_mut().unwrap()))
                         .collect::<Vec<_>>();
                     attempted_membership = true;
+                    let started = progress::start();
                     let next = worker
                         .denoising_generator()
                         .unwrap()
-                        .try_prepare_batch(&mut members, batch.as_mut())?;
+                        .try_prepare_batch(&mut members, batch.as_mut());
+                    progress::record(
+                        &candidate.job,
+                        "denoising_admission",
+                        members.len(),
+                        started,
+                        match &next {
+                            Ok(Some(_)) => "admitted",
+                            Ok(None) => "pending",
+                            Err(error) => progress::refusal(error),
+                        },
+                    );
+                    let next = next?;
                     if next.is_none() && !running.is_empty() {
                         candidate.job.waiting(
                             Wait::DenoisingAdmission,
@@ -1263,20 +1310,30 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                     tracing::debug!(target: "ferrum_engine::request_retirement", job_id = %r.job.trace.correlation.request_id, "denoising step entered");
                 }
             }
-            let step_start = running
-                .iter()
-                .all(|lane| lane.auxiliary_elapsed.is_some())
-                .then(Instant::now);
+            let measure_cost = running.iter().all(|lane| lane.auxiliary_elapsed.is_some());
+            let step_start = (measure_cost
+                || tracing::enabled!(target: progress::TARGET, tracing::Level::DEBUG))
+            .then(Instant::now);
             let result = worker.denoising_generator().unwrap().advance_batch(
                 batch.as_mut().unwrap(),
                 &mut running.iter_mut().map(|r| &mut r.state).collect::<Vec<_>>(),
             );
             match result {
                 Ok(flags) if flags.len() == running.len() => {
-                    let last_forward = step_start.map(|start| ForwardSample {
-                        width: running.len(),
-                        elapsed: start.elapsed(),
-                    });
+                    let last_forward =
+                        step_start
+                            .filter(|_| measure_cost)
+                            .map(|start| ForwardSample {
+                                width: running.len(),
+                                elapsed: start.elapsed(),
+                            });
+                    progress::record(
+                        &running[0].job,
+                        "denoising_forward",
+                        running.len(),
+                        step_start,
+                        "completed",
+                    );
                     if tracing::enabled!(target: "ferrum_engine::request_retirement", tracing::Level::DEBUG)
                     {
                         for r in &running {
@@ -1285,6 +1342,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                     }
                     survivor_forward_due = false;
                     auxiliary_survivor_forward_due = false;
+                    history.completed(&running, last_forward.map(|sample| sample.elapsed));
                     for (r, complete) in running.iter_mut().zip(flags) {
                         r.complete = complete;
                         r.last_forward = last_forward;
@@ -1357,6 +1415,7 @@ pub(crate) fn restore_at_boundary<R: ServiceRequest, O: Send + 'static>(
     if running.is_empty() {
         return Ok(true);
     }
+    let started = progress::start();
     generator.restore_suspended_batch(
         batch,
         &mut running.iter_mut().map(|r| &mut r.state).collect::<Vec<_>>(),
@@ -1367,5 +1426,12 @@ pub(crate) fn restore_at_boundary<R: ServiceRequest, O: Send + 'static>(
             "denoising restoration returned before leaving the suspended phase",
         ))));
     }
+    progress::record(
+        &running[0].job,
+        "restore_suspended_batch",
+        running.len(),
+        started,
+        "completed",
+    );
     Ok(true)
 }

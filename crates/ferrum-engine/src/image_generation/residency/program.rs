@@ -1,7 +1,50 @@
-//! A serial pipeline can retain one auxiliary program between independent
-//! executor lifetimes. No request, dynamic pool or Host grant lives here.
+//! A serial pipeline can retain one auxiliary program and one producer
+//! installation. No request, dynamic pool or Host grant lives here.
 use super::*;
 use ferrum_execution::driver::{SharedProgramWeights, SharedProgramWeightsCloseOutcome};
+
+/// The serial producer closes each session before the next one starts. Only
+/// its optional, sealed static installation may outlive the current request.
+pub(in crate::image_generation) struct ResidentProducer<R: DeviceRuntime> {
+    pub current: Option<(Arc<()>, SharedComponentWeights<R>)>,
+}
+
+impl<R: DeviceRuntime> Default for ResidentProducer<R> {
+    fn default() -> Self {
+        Self { current: None }
+    }
+}
+
+impl<R: DeviceRuntime> ResidentProducer<R> {
+    pub fn bytes(&self) -> u64 {
+        self.current
+            .as_ref()
+            .map_or(0, |(_, w)| w.evidence().physical_bytes())
+    }
+
+    #[cfg(test)]
+    pub fn evidence(&self) -> Option<&SharedComponentWeightsEvidence> {
+        self.current.as_ref().map(|(_, w)| w.evidence())
+    }
+
+    pub fn retire(&mut self) -> Result<bool, ImageGenerationFailure<R>> {
+        let Some((_, weights)) = self.current.take() else {
+            return Ok(false);
+        };
+        match weights.close() {
+            Ok(SharedComponentWeightsCloseOutcome::Closed(receipt)) => {
+                tracing::debug!(target: "ferrum.image.capacity",
+                    released_bytes = receipt.evidence().physical_bytes(),
+                    "auxiliary producer retired");
+                Ok(true)
+            }
+            Ok(SharedComponentWeightsCloseOutcome::Referenced { weights }) => {
+                Err(ImageGenerationFailure::ProducerWeightsReferenced { weights })
+            }
+            Err(source) => Err(ImageGenerationFailure::ProducerWeightsClose { source }),
+        }
+    }
+}
 
 /// A cold program runs after its producers have closed. With a reused
 /// installation those producers must fit alongside its physical snapshot.
@@ -15,6 +58,14 @@ pub(in crate::image_generation) struct AuxiliaryPeak {
 impl AuxiliaryPeak {
     pub fn cold(self) -> u64 {
         self.producer.max(self.program)
+    }
+
+    /// A visual producer admitted after causal execution began cannot
+    /// borrow the live workspace. The probe counts both static owners.
+    pub fn live_additional(self, producer_peak: u64, held_producer: u64) -> Option<u64> {
+        self.program
+            .checked_sub(self.program_static)?
+            .checked_add(producer_peak.saturating_sub(held_producer))
     }
 
     pub fn additional(self) -> Option<u64> {
@@ -84,6 +135,24 @@ impl<R: DeviceRuntime> ResidentProgram<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_producer_and_causal_workspace_are_simultaneous() {
+        let active = AuxiliaryPeak {
+            producer: 0,
+            program: 19,
+            program_static: 16,
+        };
+        assert_eq!(active.live_additional(9, 0), Some(12));
+        assert_eq!(active.live_additional(9, 6), Some(6));
+        assert_eq!(active.live_additional(9, 10), Some(3));
+        assert_eq!(active.live_additional(u64::MAX, 0), None);
+        let invalid = AuxiliaryPeak {
+            program_static: 20,
+            ..active
+        };
+        assert_eq!(invalid.live_additional(9, 6), None);
+    }
 
     #[test]
     fn retained_program_overlaps_the_producer_but_is_counted_only_once() {

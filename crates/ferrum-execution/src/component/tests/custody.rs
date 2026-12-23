@@ -249,6 +249,116 @@ fn component_retained_actual_close_hands_back_scope_after_referenced_retry() {
     assert_eq!(parent.usage().unwrap().committed_bytes(), 0);
 }
 
+struct FixtureWeights;
+impl WeightComponentSource for FixtureWeights {
+    fn component<'a>(
+        &'a self,
+        component: &WeightComponentSpec,
+    ) -> Result<WeightComponentPayload<'a>, VNextError> {
+        WeightComponentPayload::new(
+            component,
+            "weight.bin",
+            "fixture.safetensors",
+            vec![4],
+            ElementType::F32,
+            &[0u8; 16][..],
+        )
+    }
+}
+
+#[test]
+fn retained_shared_weights_outlive_the_publisher_and_keep_each_phase_independent() {
+    let compiled = compile_for::<Runtime>(&Config {
+        stored: true,
+        persistent: false,
+    });
+    let plan = compiled.executable().execution_plan();
+    let runtime = Runtime::new(plan);
+    let (parent, initial) = phase();
+    let (session, weights) = compiled
+        .initialize_retained_shared_weights(
+            runtime.clone(),
+            initial.account(),
+            ComponentWeightSource::Stored(&FixtureWeights),
+            init_config(),
+            initial,
+        )
+        .unwrap();
+    let allocations = runtime.allocation_calls.load(Ordering::SeqCst);
+    assert!(allocations > 0);
+    let (initial, receipt) = session.close().unwrap();
+    assert_eq!(receipt.released_static_resources(), 0);
+    initial.close().unwrap();
+    assert_eq!(parent.usage().unwrap().committed_bytes(), 0);
+
+    // A different runtime with the same descriptor cannot borrow the lease.
+    let (parent, next) = phase();
+    let error = compiled
+        .initialize_retained_with_shared_weights(
+            Runtime::new(plan),
+            next.account(),
+            &weights,
+            init_config(),
+            next,
+        )
+        .err()
+        .unwrap();
+    let (error, next) = error.try_into_preflight().unwrap();
+    assert!(matches!(error, ComponentInitializationError::Contract(_)));
+    let attached = compiled
+        .initialize_retained_with_shared_weights(
+            runtime.clone(),
+            next.account(),
+            &weights,
+            init_config(),
+            next,
+        )
+        .unwrap();
+    assert_eq!(runtime.allocation_calls.load(Ordering::SeqCst), allocations);
+    assert!(matches!(
+        attached.session().initialization_receipt(),
+        ComponentInitializationReceipt::SharedWeights { evidence } if evidence == weights.evidence()
+    ));
+    let alias = attached.session().resources.as_ref().unwrap().clone();
+    let pending = attached.close().err().unwrap();
+    assert_eq!(parent.usage().unwrap().committed_bytes(), 512);
+    drop(alias);
+    let (next, _) = pending.retry().unwrap();
+    next.close().unwrap();
+    assert_eq!(parent.usage().unwrap().committed_bytes(), 0);
+    assert!(matches!(
+        weights.close(),
+        Ok(SharedComponentWeightsCloseOutcome::Closed(_))
+    ));
+}
+
+#[test]
+fn retained_shared_publication_rejects_mutable_static_before_source_access() {
+    let compiled = compile_for::<Runtime>(&Config {
+        stored: true,
+        persistent: true,
+    });
+    let runtime = Runtime::new(compiled.executable().execution_plan());
+    let source = UnreadSource(AtomicUsize::new(0));
+    let (parent, phase) = phase();
+    let error = compiled
+        .initialize_retained_shared_weights(
+            runtime.clone(),
+            phase.account(),
+            ComponentWeightSource::Stored(&source),
+            init_config(),
+            phase,
+        )
+        .err()
+        .unwrap();
+    let (error, phase) = error.try_into_preflight().unwrap();
+    assert!(matches!(error, ComponentInitializationError::Contract(_)));
+    assert_eq!(source.0.load(Ordering::Relaxed), 0);
+    assert_eq!(runtime.allocation_calls.load(Ordering::SeqCst), 0);
+    phase.close().unwrap();
+    assert_eq!(parent.usage().unwrap().committed_bytes(), 0);
+}
+
 struct SourceFailure {
     panic: bool,
 }

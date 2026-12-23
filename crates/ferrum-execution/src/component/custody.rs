@@ -90,24 +90,136 @@ impl<R: DeviceRuntime> CompiledTensorComponent<R> {
         pools: ColdPoolInitializationPolicy,
     ) -> Result<RetainedTensorComponentSession<R, P>, RetainedComponentInitializationError<R, P>>
     {
-        let mut custody = Custody::new(owned_phase);
+        self.initialize_retained_installation(
+            runtime,
+            host,
+            source,
+            config,
+            owned_phase,
+            pools,
+            false,
+        )
+        .map(|(session, _)| session)
+    }
+
+    /// Publish the immutable installation while retaining this session's
+    /// caller phase until its own runtime root has closed.
+    pub fn initialize_retained_shared_weights<P: Send + 'static>(
+        &self,
+        runtime: Arc<R>,
+        host: HostMemoryAccount,
+        source: ComponentWeightSource<'_>,
+        config: ComponentInitializationConfig,
+        owned_phase: P,
+    ) -> Result<
+        (
+            RetainedTensorComponentSession<R, P>,
+            SharedComponentWeights<R>,
+        ),
+        RetainedComponentInitializationError<R, P>,
+    > {
+        let (session, weights) = self.initialize_retained_installation(
+            runtime,
+            host,
+            source,
+            config,
+            owned_phase,
+            ColdPoolInitializationPolicy::default(),
+            true,
+        )?;
+        Ok((
+            session,
+            weights.expect("shared initialization returns its sealed owner"),
+        ))
+    }
+
+    /// Attach an existing installation to an independent execution root.
+    /// Validation precedes phase binding and no checkpoint source is required.
+    pub fn initialize_retained_with_shared_weights<P: Send + 'static>(
+        &self,
+        runtime: Arc<R>,
+        host: HostMemoryAccount,
+        weights: &SharedComponentWeights<R>,
+        config: ComponentInitializationConfig,
+        owned_phase: P,
+    ) -> Result<RetainedTensorComponentSession<R, P>, RetainedComponentInitializationError<R, P>>
+    {
+        let custody = Custody::new(owned_phase);
+        let resources =
+            match weights.bind_plan(self.executable.execution_plan(), runtime, config.request_id) {
+                Ok(resources) => resources,
+                Err(error) => {
+                    return Err(RetainedComponentInitializationError {
+                        error: error.into(),
+                        custody,
+                    })
+                }
+            };
+        let receipt = ComponentInitializationReceipt::SharedWeights {
+            evidence: weights.evidence().clone(),
+        };
+        self.create_retained_session(resources, receipt, host, config.executor, custody)
+    }
+
+    fn initialize_retained_installation<P: Send + 'static>(
+        &self,
+        runtime: Arc<R>,
+        host: HostMemoryAccount,
+        source: ComponentWeightSource<'_>,
+        config: ComponentInitializationConfig,
+        owned_phase: P,
+        pools: ColdPoolInitializationPolicy,
+        share_weights: bool,
+    ) -> Result<
+        (
+            RetainedTensorComponentSession<R, P>,
+            Option<SharedComponentWeights<R>>,
+        ),
+        RetainedComponentInitializationError<R, P>,
+    > {
+        let custody = Custody::new(owned_phase);
+        let plan = self.executable.execution_plan();
+        if share_weights {
+            if let Err(error) = SharedComponentWeights::<R>::validate_plan(plan) {
+                return Err(RetainedComponentInitializationError {
+                    error: error.into(),
+                    custody,
+                });
+            }
+        }
         let initialized = initialize_resources(
             runtime,
             &self.family,
-            self.executable.execution_plan(),
+            plan,
             source,
             &host,
             &config,
             pools,
-            false,
+            share_weights,
             Some(&custody.native_started),
         );
-        let (resources, receipt, _) = match initialized {
+        let (resources, receipt, weights) = match initialized {
             Ok(initialized) => initialized,
             Err(error) => return Err(RetainedComponentInitializationError { error, custody }),
         };
+        self.create_retained_session(resources, receipt, host, config.executor, custody)
+            .map(|session| (session, weights))
+    }
+
+    fn create_retained_session<P: Send + 'static>(
+        &self,
+        resources: Arc<PlanRuntimeResources<R>>,
+        receipt: ComponentInitializationReceipt,
+        host: HostMemoryAccount,
+        executor: TensorExecutorConfig,
+        mut custody: Custody<P>,
+    ) -> Result<RetainedTensorComponentSession<R, P>, RetainedComponentInitializationError<R, P>>
+    {
+        // An attachment skips cold provisioning but has its own root now.
+        // Executor failures must keep that root's phase out of preflight.
+        custody.native_started.store(true, Ordering::Release);
         custody.bind(resources.as_ref());
-        match self.create_session(resources, receipt, host, config.executor) {
+        match self.create_session(resources, receipt, host, executor) {
             Ok(session) => Ok(RetainedTensorComponentSession { session, custody }),
             Err(error) => Err(RetainedComponentInitializationError { error, custody }),
         }

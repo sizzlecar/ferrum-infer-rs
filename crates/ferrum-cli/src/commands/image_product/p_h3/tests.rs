@@ -1,4 +1,5 @@
 use super::*;
+use ferrum_engine::image_generation::p_h3::PH3ImagePromptExpansionCohortSelection as Selection;
 use serde_json::{json, Value};
 
 #[path = "tests/diagnostics.rs"]
@@ -798,7 +799,6 @@ fn prompt_expansion_scheduling_is_opt_in_and_rejects_invalid_modes() {
 
 #[test]
 fn prompt_expansion_cohort_selection_preserves_admission_and_main_vision_defaults() {
-    use ferrum_engine::image_generation::p_h3::PH3ImagePromptExpansionCohortSelection as Selection;
     let root = tempfile::tempdir().unwrap();
     let selection = |wire: &Value| {
         let PH3ImagePromptExpansionConfig::Enabled(config) =
@@ -841,10 +841,17 @@ fn prompt_expansion_cohort_selection_preserves_admission_and_main_vision_default
 
 #[test]
 fn prompt_expansion_cohort_selection_before_prefill_requires_adaptive_residency() {
-    use ferrum_engine::image_generation::p_h3::PH3ImagePromptExpansionCohortSelection as Selection;
+    check_prefill_selection("before_prefill", Selection::BeforePrefill);
+    check_prefill_selection(
+        "before_prefill_with_late_join",
+        Selection::BeforePrefillWithLateJoin,
+    );
+}
+
+fn check_prefill_selection(name: &str, expected: Selection) {
     let root = tempfile::tempdir().unwrap();
     let mut wire = enabled_document();
-    wire["prompt_expansion"]["cohort_selection"] = json!("before_prefill");
+    wire["prompt_expansion"]["cohort_selection"] = json!(name);
     wire["backend"]["pipeline"]["residency"] = json!("adaptive");
     let err = load(root.path(), &wire).unwrap_err();
     assert!(err
@@ -875,7 +882,7 @@ fn prompt_expansion_cohort_selection_before_prefill_requires_adaptive_residency(
         else {
             panic!("enabled fixture")
         };
-        assert_eq!(config.cohort_selection, Selection::BeforePrefill);
+        assert_eq!(config.cohort_selection, expected);
     }
 }
 

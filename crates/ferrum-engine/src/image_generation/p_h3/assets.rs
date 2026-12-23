@@ -573,8 +573,8 @@ fn validate_cohort_selection(assets: &super::expansion::NativeTextExpansion) -> 
         "deferred cohort selection requires prompt expansion MTP and vision reuse off"
     );
     ensure!(
-        assets.cohort_selection != Selection::BeforePrefill || assets.selects_before_prefill(),
-        "before_prefill requires adaptive prompt expansion weight residency"
+        !assets.cohort_selection.requires_adaptive_residency() || assets.selects_before_prefill(),
+        "selection before prefill requires adaptive prompt expansion weight residency"
     );
     Ok(())
 }

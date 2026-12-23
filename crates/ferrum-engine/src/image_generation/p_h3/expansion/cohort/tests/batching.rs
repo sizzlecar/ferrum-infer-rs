@@ -7,6 +7,125 @@ use crate::image_generation::p_h3::expansion::{
 };
 
 #[tokio::test]
+async fn reserved_second_admission_can_prefill_while_the_first_decodes() {
+    let mut fixture = Fixture::new_two_answers();
+    let assets = fixture.take_expansion();
+    let (composition, runtime) = composition();
+    let host = host();
+    let start = |inputs| {
+        let prepared = assets.prepare_text_cohort(inputs).unwrap();
+        let requirements = assets
+            .cohort_host_requirements(&composition, &prepared, &host)
+            .unwrap();
+        let phase = host.reserve_scope(&requirements.claims()).unwrap();
+        NativeExpansionCohort::initialize(assets.clone(), &composition, prepared, phase).unwrap()
+    };
+    let retiring =
+        |c: &NativeExpansionCohort| matches!(c.state, Some(CohortState::Retiring { .. }));
+    let mut independent = Vec::new();
+    for input in requests(&assets, 2) {
+        let mut single = start(vec![input]);
+        advance_until(&mut single, &[false], retiring);
+        let done = single.participants[0].completed.as_ref().unwrap();
+        let history = done.history.ids().to_vec();
+        let ExpansionParticipantResult::Expanded(text) =
+            complete(&mut single, &[false]).await.unwrap().remove(0)
+        else {
+            panic!("independent expansion failed")
+        };
+        independent.push((history, text));
+    }
+    assert_ne!(independent[0], independent[1]);
+
+    for cancel_second in [false, true] {
+        // Both requests and their aggregate grant are frozen from the start.
+        // Only this test bypasses the admission barrier for the first prefill.
+        let mut cohort = start(requests(&assets, 2));
+        let active = [false, false];
+        advance_until(&mut cohort, &active, |c| {
+            matches!(c.participants[0].state, Some(ParticipantState::Tokens(_)))
+        });
+        let head = &cohort.participants[0].prepared;
+        let prompt_len = head.tokens.len();
+        for _ in 0..prompt_len.div_ceil(head.prefill_chunk_tokens) {
+            cohort.advance_tokens();
+        }
+        assert!(matches!(
+            &cohort.participants[0].state,
+            Some(ParticipantState::Tokens(cursor)) if cursor.frontier_tokens() == prompt_len
+        ));
+        assert!(matches!(
+            cohort.participants[1].state,
+            Some(ParticipantState::Admission(None))
+        ));
+        advance_until(&mut cohort, &active, |c| {
+            matches!(&c.participants[1].state, Some(ParticipantState::Tokens(cursor))
+                if cursor.frontier_tokens() == 0)
+        });
+
+        // The first answer token drives decode to EOS in the same native
+        // submission as the second request's first one-token prefill chunk.
+        let scope = cohort.owner.scope().unwrap();
+        let submitted = || {
+            scope.cache_metrics_snapshot().unwrap()["counters"]["submitted_waves"]
+                .as_u64()
+                .unwrap()
+        };
+        let before = submitted();
+        cohort
+            .advance(&active, &futures::task::noop_waker())
+            .unwrap();
+        assert_eq!(submitted(), before + 1);
+        let first = cohort.participants[0].completed.as_ref().unwrap();
+        assert_eq!(first.frontier.consumed_tokens(), prompt_len + 1);
+        assert_eq!(first.history.ids(), independent[0].0);
+        assert!(matches!(
+            &cohort.participants[1].state,
+            Some(ParticipantState::Tokens(cursor)) if cursor.frontier_tokens() == 1
+        ));
+        drop(scope);
+
+        let cancelled = [false, cancel_second];
+        advance_until(&mut cohort, &cancelled, retiring);
+        let second = &cohort.participants[1];
+        if cancel_second {
+            assert_eq!(
+                second.failure.as_ref().unwrap().finish,
+                FinishReason::Cancelled
+            );
+        } else {
+            assert_eq!(
+                second.completed.as_ref().unwrap().history.ids(),
+                independent[1].0
+            );
+        }
+        assert_ne!(cohort.participants[0].ended, second.ended);
+        for participant in &cohort.participants {
+            let end = participant.ended.as_ref().unwrap();
+            assert_eq!(end.sequence().observed_end().as_ref(), Some(end));
+        }
+        let results = complete(&mut cohort, &cancelled).await.unwrap();
+        assert_eq!(results.len(), independent.len());
+        for (index, result) in results.into_iter().enumerate() {
+            match result {
+                ExpansionParticipantResult::Expanded(text) if !cancelled[index] => {
+                    assert_eq!(text, independent[index].1)
+                }
+                ExpansionParticipantResult::Cancelled if cancelled[index] => {}
+                _ => panic!("unexpected expansion result for request {index}"),
+            }
+        }
+        assert_eq!(
+            cohort.cleanup().snapshot().phase(),
+            ExecutorShutdownPhase::Retired
+        );
+        assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+        assert_eq!(host.usage().unwrap().allocated_bytes(), 0);
+        assert_eq!(runtime.resident_bytes(), 0);
+    }
+}
+
+#[tokio::test]
 async fn real_prefill_and_decode_batch_each_submit_once_and_trace_original_members() {
     let mut fixture = Fixture::new_two_answers();
     let assets = fixture.take_expansion();

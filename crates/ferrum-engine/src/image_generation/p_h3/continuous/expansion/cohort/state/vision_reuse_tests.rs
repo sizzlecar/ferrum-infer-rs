@@ -93,7 +93,7 @@ fn main_vision_cohort_defers_each_edit_and_retires_cancelled_metadata() {
         unvalidated_outcomes: vec![],
         retired_at: Some(Instant::now()),
         inputs: vec![],
-        _requirements: None,
+        requirements: None,
     };
     let wake = futures::task::noop_waker();
     let progress = pipeline.advance_cohort(&mut cohort, &views, &wake).unwrap();
@@ -158,12 +158,16 @@ fn main_vision_cohort_defers_each_edit_and_retires_cancelled_metadata() {
 }
 
 #[test]
-fn cohort_exact_image_reuses_only_retired_output_and_survives_producer_cancellation() {
-    for (policy, different_image, cancel_producer) in [
-        (Policy::Off, false, false),
-        (Policy::ExactImageWithinCohort, false, false),
-        (Policy::ExactImageWithinCohort, true, false),
-        (Policy::ExactImageWithinCohort, false, true),
+fn cohort_weight_and_output_reuse_are_independent_and_survive_producer_cancellation() {
+    for (policy, different_image, cancel_producer, share_weights) in [
+        (Policy::Off, false, false, false),
+        (Policy::ExactImageWithinCohort, false, false, false),
+        (Policy::ExactImageWithinCohort, true, false, false),
+        (Policy::ExactImageWithinCohort, false, true, false),
+        // Different images must run both forwards even after the original
+        // installer was cancelled. Only their static installation is shared.
+        (Policy::Off, true, true, true),
+        (Policy::ExactImageWithinCohort, false, false, true),
     ] {
         let mut fixture = MergedExpansionFixture::new();
         assert_eq!(fixture.expansion.vision_reuse(), Policy::Off);
@@ -175,6 +179,13 @@ fn cohort_exact_image_reuses_only_retired_output_and_survives_producer_cancellat
             serde_json::to_value(policy).unwrap()
         );
         let mut pipeline = super::super::super::vision::tests::pipeline();
+        if share_weights {
+            Arc::get_mut(&mut fixture.expansion)
+                .unwrap()
+                .weight_residency = PH3ImagePromptExpansionWeightResidency::Adaptive;
+            pipeline.execution.config.residency =
+                crate::image_generation::ImageResidencyPolicy::Adaptive;
+        }
         let host = pipeline.host_account().clone();
         let runtime = pipeline.runtime().clone();
         let requests = [
@@ -281,7 +292,7 @@ fn cohort_exact_image_reuses_only_retired_output_and_survives_producer_cancellat
             unvalidated_outcomes: vec![],
             retired_at: None,
             inputs: vec![],
-            _requirements: None,
+            requirements: None,
         };
         let wake = futures::task::noop_waker();
         assert!(
@@ -292,10 +303,14 @@ fn cohort_exact_image_reuses_only_retired_output_and_survives_producer_cancellat
         );
         let first = runtime.snapshot();
         assert!(first.submissions > 0);
-        assert_eq!(
-            first.live_allocations, 0,
-            "retained source is fully retired"
-        );
+        let original = pipeline
+            .execution
+            .resident_stages
+            .producer
+            .evidence()
+            .cloned();
+        assert_eq!(original.is_some(), share_weights);
+        assert_eq!(first.live_allocations > 0, share_weights);
         let first_inputs = cohort.preparations[0]
             .as_ref()
             .unwrap()
@@ -340,7 +355,11 @@ fn cohort_exact_image_reuses_only_retired_output_and_survives_producer_cancellat
         let second = runtime.snapshot();
         let expected_hit = policy != Policy::Off && !different_image;
         assert_eq!(second.submissions == first.submissions, expected_hit);
-        assert_eq!(second.live_allocations, 0);
+        assert_eq!(second.live_allocations, first.live_allocations);
+        assert_eq!(
+            pipeline.execution.resident_stages.producer.evidence(),
+            original.as_ref()
+        );
         assert_eq!(
             host.usage()
                 .unwrap()
@@ -370,10 +389,7 @@ fn cohort_exact_image_reuses_only_retired_output_and_survives_producer_cancellat
                 cohort.outcomes[0],
                 Some(ExpansionParticipantResult::Cancelled)
             ));
-            assert!(
-                receipt.reused,
-                "cancelled producer need not complete a causal sequence"
-            );
+            assert_eq!(receipt.reused, expected_hit);
         }
         // Cancel both before causal acquisition: production install must drop
         // the saved Output even when no original member remains alive.
@@ -384,6 +400,27 @@ fn cohort_exact_image_reuses_only_retired_output_and_survives_producer_cancellat
         pipeline.install_cohort(&mut cohort).unwrap();
         assert!(cohort.retained_visual.is_none());
         assert_eq!(
+            pipeline.execution.resident_stages.producer.evidence(),
+            original.as_ref()
+        );
+        if let Some(weights) = &original {
+            if policy == Policy::Off {
+                // A just-published owner must yield to the next causal
+                // install even when the original admission saw no owner.
+                let peak = AuxiliaryPeak {
+                    producer: weights.physical_bytes(),
+                    program: pipeline.execution.config.device_capacity_bytes
+                        - pipeline.execution.device_opaque_allowance_bytes,
+                    program_static: 0,
+                };
+                assert!(pipeline
+                    .execution
+                    .trim_producer_for_program(peak)
+                    .unwrap_or_else(|failure| panic!("producer retirement: {failure}")));
+                assert_eq!(runtime.snapshot().live_allocations, 0);
+            }
+        }
+        assert_eq!(
             host.usage()
                 .unwrap()
                 .class_allocated_bytes(HostMemoryClass::Output),
@@ -392,6 +429,7 @@ fn cohort_exact_image_reuses_only_retired_output_and_survives_producer_cancellat
         assert!(cohort.stage == CohortPhase::Done);
         drop((cohort, requirements, requests));
         pipeline.shutdown().unwrap();
+        assert_eq!(runtime.snapshot().live_allocations, 0);
         drop((pipeline, runtime, fixture));
         assert_eq!(host.usage().unwrap().committed_bytes(), 0);
     }

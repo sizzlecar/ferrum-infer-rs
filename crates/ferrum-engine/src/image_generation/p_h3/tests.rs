@@ -65,6 +65,7 @@ fn prompt_expansion_cohort_selection_guards_asset_reconfiguration() -> anyhow::R
     let native = &prefill.expansion.as_ref().unwrap().assets;
     assert!(native.selects_after_vision());
     assert!(native.selects_before_prefill());
+    assert!(!native.reserves_late_member());
     assert!(prefill
         .with_prompt_expansion_weight_residency(Residency::Private)
         .is_err());
@@ -75,6 +76,14 @@ fn prompt_expansion_cohort_selection_guards_asset_reconfiguration() -> anyhow::R
         .with_prompt_expansion_vision_reuse(
             PH3ImagePromptExpansionVisionReuse::ExactImageWithinCohort
         )
+        .is_err());
+    let late =
+        staged()?.with_prompt_expansion_cohort_selection(Selection::BeforePrefillWithLateJoin)?;
+    let native = &late.expansion.as_ref().unwrap().assets;
+    assert!(native.selects_before_prefill());
+    assert!(native.reserves_late_member());
+    assert!(late
+        .with_prompt_expansion_weight_residency(Residency::Private)
         .is_err());
     Ok(())
 }

@@ -27,6 +27,8 @@ pub(super) struct CohortRequirements {
     attached: ExecutionHostBudget,
     pub peak: AuxiliaryPeak,
     pub causal: ExpansionHostRequirements,
+    // Sizing metadata never enters the real member or cancellation lists.
+    pub late: Option<Box<PreparedExpansionCohort>>,
     _visual: Vec<ExpansionVisionHostRequirements>,
 }
 impl CohortRequirements {
@@ -56,6 +58,7 @@ impl CohortRequirements {
             attached,
             peak,
             causal,
+            late: None,
             _visual: leases,
         })
     }

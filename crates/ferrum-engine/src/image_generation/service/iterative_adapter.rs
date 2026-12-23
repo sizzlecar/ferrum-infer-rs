@@ -535,6 +535,22 @@ impl<T: BatchWorker> core::InitializationCohortGenerator for T {
             .expect("declared image cohort capability remains stable")
             .begin_initialization_cohort(prepared, &members)
     }
+    fn accepts_late_member(&mut self, initialization: &ImageRequestInitialization) -> bool {
+        BatchWorker::denoising_generator(self)
+            .and_then(|generator| generator.initialization_cohort_generator())
+            .expect("declared image cohort capability remains stable")
+            .accepts_late_member(initialization)
+    }
+    fn try_append_late_member(
+        &mut self,
+        initialization: &mut ImageRequestInitialization,
+        input: &mut ImageInitializationCohortMember,
+    ) -> Result<bool, ImageBatchError> {
+        BatchWorker::denoising_generator(self)
+            .and_then(|generator| generator.initialization_cohort_generator())
+            .expect("declared image cohort capability remains stable")
+            .try_append_late_member(initialization, input)
+    }
     fn advance_initialization_cohort(
         &mut self,
         initialization: &mut ImageRequestInitialization,

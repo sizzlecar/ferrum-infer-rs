@@ -133,6 +133,38 @@ pub(super) struct ExpansionParticipant {
     pub(super) observation: Option<super::diagnostics::PhaseObservation>,
 }
 
+impl ExpansionParticipant {
+    fn new(
+        prepared: PreparedTextExpansion,
+        diagnostic: Option<(super::DiagnosticContext, Instant)>,
+        shared_owner: Option<super::diagnostics::SharedOwner>,
+    ) -> Self {
+        let observation = diagnostic.map(|(context, started)| {
+            let observation = super::diagnostics::PhaseObservation::new(
+                context,
+                prepared.tokens.len(),
+                prepared.generation.eos_token_id,
+                started,
+            )
+            .with_vision_binding(prepared.vision_binding);
+            match shared_owner {
+                Some(owner) => observation.with_shared_owner(owner),
+                None => observation,
+            }
+        });
+        Self {
+            prepared,
+            request: RequestId::new(),
+            state: Some(ParticipantState::Admission(None)),
+            result: None,
+            ended: None,
+            failure: None,
+            completed: None,
+            observation,
+        }
+    }
+}
+
 pub(super) enum CohortState {
     Running,
     Retiring {
@@ -152,6 +184,21 @@ pub(crate) struct NativeExpansionCohort {
     next: usize,
     retained_waves: Vec<RetainedExpansionWave>,
     next_wave: u64,
+    late_seat: Option<LateSeat>,
+}
+
+struct LateSeat {
+    context: usize,
+    owner: uuid::Uuid,
+}
+
+// Experimental, explicitly reserved cohorts only. Close the window after
+// a quarter chunk of decode progress or half the generation budget.
+// The first cursor cannot retire while a new request catches up.
+fn within_late_window(consumed: usize, prompt: usize, chunk: usize, output: usize) -> bool {
+    prompt
+        .checked_add((chunk / 4).min(output / 2))
+        .is_some_and(|last| consumed <= last)
 }
 
 struct RetainedExpansionWave {
@@ -215,6 +262,7 @@ impl NativeExpansionCohort {
             )
             .into());
         }
+        let late_context = prepared.validate_late_seat(&assets)?;
         let timing = prepared.requests[0].device_timing;
         if prepared
             .requests
@@ -246,7 +294,7 @@ impl NativeExpansionCohort {
         if timing == ferrum_runtime::DeviceTimingMode::Kernel {
             scope.attach_execution_event_sink(Arc::new(super::diagnostics::KernelMetricsOnlySink));
         }
-        Ok(Self::from_owner(
+        let mut cohort = Self::from_owner(
             assets,
             prepared.requests,
             owner,
@@ -256,7 +304,16 @@ impl NativeExpansionCohort {
                 .into_iter()
                 .map(|context| context.map(|context| (context, started)))
                 .collect(),
-        ))
+        );
+        if let Some(context) = late_context {
+            let owner = uuid::Uuid::new_v4();
+            cohort.late_seat = Some(LateSeat { context, owner });
+            cohort.set_head_owner(super::diagnostics::SharedOwner {
+                id: owner,
+                participants: 1,
+            });
+        }
+        Ok(cohort)
     }
 
     fn from_owner(
@@ -275,30 +332,11 @@ impl NativeExpansionCohort {
         let participants = requests
             .into_iter()
             .map(|prepared| {
-                let observation = diagnostics.next().flatten().map(|(context, started)| {
-                    let observation = super::diagnostics::PhaseObservation::new(
-                        context,
-                        prepared.tokens.len(),
-                        prepared.generation.eos_token_id,
-                        started,
-                    )
-                    .with_vision_binding(prepared.vision_binding);
-                    if shared_owner.participants > 1 {
-                        observation.with_shared_owner(shared_owner)
-                    } else {
-                        observation
-                    }
-                });
-                ExpansionParticipant {
+                ExpansionParticipant::new(
                     prepared,
-                    request: RequestId::new(),
-                    state: Some(ParticipantState::Admission(None)),
-                    result: None,
-                    ended: None,
-                    failure: None,
-                    completed: None,
-                    observation,
-                }
+                    diagnostics.next().flatten(),
+                    (shared_owner.participants > 1).then_some(shared_owner),
+                )
             })
             .collect();
         Self {
@@ -311,7 +349,75 @@ impl NativeExpansionCohort {
             next: 0,
             retained_waves: Vec::new(),
             next_wave: 0,
+            late_seat: None,
         }
+    }
+
+    fn set_head_owner(&mut self, owner: super::diagnostics::SharedOwner) {
+        let observation = &mut self.participants[0].observation;
+        *observation = observation.take().map(|o| o.with_shared_owner(owner));
+    }
+
+    pub(in crate::image_generation::p_h3) fn accepts_late_member(&self) -> bool {
+        let [head] = self.participants.as_slice() else {
+            return false;
+        };
+        self.late_seat.is_some()
+            && matches!(self.state, Some(CohortState::Running))
+            && self.scope.is_some()
+            && self.retained_waves.is_empty()
+            && head.result.is_none()
+            && head.failure.is_none()
+            && head.completed.is_none()
+            && head.ended.is_none()
+            && match &head.state {
+                Some(ParticipantState::Admission(None)) => true,
+                Some(ParticipantState::Tokens(cursor)) => within_late_window(
+                    cursor.frontier_tokens(),
+                    head.prepared.tokens.len(),
+                    head.prepared.prefill_chunk_tokens,
+                    head.prepared.generation.max_new_tokens as usize,
+                ),
+                _ => false,
+            }
+    }
+
+    pub(in crate::image_generation::p_h3) fn can_append_late_member(
+        &self,
+        prepared: &PreparedTextExpansion,
+    ) -> bool {
+        self.accepts_late_member()
+            && self.late_seat.as_ref().is_some_and(|seat| {
+                self.assets
+                    .late_member_fits(&self.participants[0].prepared, prepared, seat.context)
+                    .unwrap_or(false)
+            })
+    }
+
+    pub(in crate::image_generation::p_h3) fn append_late_member(
+        &mut self,
+        prepared: PreparedTextExpansion,
+        diagnostic: Option<super::DiagnosticContext>,
+    ) -> Result<()> {
+        if !self.can_append_late_member(&prepared) {
+            return Err(FerrumError::request_validation(
+                "new expansion request exceeds the reserved seat or admission window",
+            ));
+        }
+        self.assets.validate_bound_inputs(&prepared)?;
+        // The original scope, executor, first cursor and all completed wave
+        // observations stay untouched. Only the new request enters admission.
+        let owner = super::diagnostics::SharedOwner {
+            id: self.late_seat.take().expect("validated late seat").owner,
+            participants: 2,
+        };
+        self.set_head_owner(owner);
+        self.participants.push(ExpansionParticipant::new(
+            prepared,
+            diagnostic.map(|d| (d, Instant::now())),
+            Some(owner),
+        ));
+        Ok(())
     }
 
     pub(crate) fn cleanup(&self) -> ExecutorShutdownObserver {
@@ -671,7 +777,7 @@ impl NativeExpansionCohort {
             });
         };
         self.next = (index + 1) % self.participants.len();
-        if self.participants.len() > 1
+        if (self.participants.len() > 1 || self.late_seat.is_some())
             && !cancelled[index]
             && matches!(
                 self.participants[index].state,

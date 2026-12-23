@@ -1,5 +1,5 @@
 //! Request-persistent H3 streams and one actual packed DiT continuation.
-//! Membership is sealed only after fresh compilation and real admission.
+//! Membership is sealed only after exact recipe validation and real admission.
 //! Every request keeps its own sampling Host authority across cohort changes.
 use super::{
     editing::ReferenceState,
@@ -43,6 +43,7 @@ pub(in crate::image_generation) use initialize::PreparedContinuousRequest;
 /// minimum_work keeps at least its first actual forward admitted on Host.
 struct ContinuousRequestParts<R: DeviceRuntime> {
     pub geometry: RequestGeometry,
+    pub single: CompiledSteady<R>,
     pub image: ManagedHostTensor,
     pub audio: ManagedHostTensor,
     pub cache: PH3ImageRefinedTextCache,
@@ -70,6 +71,9 @@ struct ContinuousRequestBindFailure<R: DeviceRuntime> {
 pub(in crate::image_generation) struct ContinuousRequest<R: DeviceRuntime> {
     pipeline: Arc<()>,
     geometry: RequestGeometry,
+    // The original single-request recipe describes geometry, independent of
+    // the solver cursor. It owns neither a live session nor a device grant.
+    single: Arc<CompiledSteady<R>>,
     image: ManagedHostTensor,
     audio: Option<ManagedHostTensor>,
     cache: Option<PH3ImageRefinedTextCache>,
@@ -156,6 +160,7 @@ impl<R: DeviceRuntime> ContinuousRequest<R> {
         let request = Self {
             pipeline: pipeline.execution.service_preparation_identity.clone(),
             geometry: parts.geometry,
+            single: Arc::new(parts.single),
             image: parts.image,
             audio: Some(parts.audio),
             cache: Some(parts.cache),
@@ -202,7 +207,7 @@ impl<R: DeviceRuntime> ContinuousRequest<R> {
 pub(in crate::image_generation) struct ContinuousBatch<R: DeviceRuntime> {
     pipeline: Arc<()>,
     members: Vec<RequestIdentity>,
-    prepared: CompiledSteady<R>,
+    prepared: Arc<CompiledSteady<R>>,
     active: Option<ActiveImageStage<R>>,
     work: Option<HostMemoryScope>,
     work_budget: ExecutionHostBudget,
@@ -514,13 +519,22 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                     "H3 cohort requests refer to different native weight snapshots"
                 );
             }
-            let continuation::PreparedContinuation {
-                prepared,
-                candidate_cache,
-            } = match prepared_candidate {
-                Some(candidate) => candidate,
-                None => self
-                    .compile_continuation_recipe(requests.iter().map(|r| &r.geometry).collect())?,
+            // A lone survivor already has the exact plan used to size its
+            // minimum work scope. All new grants and attachment checks below
+            // still apply, including after cancellation or weight restoration.
+            let (prepared, candidate_cache) = if let [only] = requests {
+                (Arc::clone(&only.single), None)
+            } else {
+                let candidate = match prepared_candidate {
+                    Some(candidate) => candidate,
+                    None => self.compile_continuation_recipe(
+                        requests.iter().map(|r| &r.geometry).collect(),
+                    )?,
+                };
+                (
+                    Arc::new(candidate.prepared),
+                    Some(candidate.candidate_cache),
+                )
             };
             ensure!(
                 prepared.recipe.request_ids()
@@ -528,7 +542,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                         .iter()
                         .map(|r| r.geometry.identity.clone())
                         .collect::<Vec<_>>(),
-                "fresh H3 recipe differs from candidate request identities"
+                "H3 recipe differs from candidate request identities"
             );
             self.execution
                 .validate_capacity_with_prefix(&[&prepared.stage], None)?;
@@ -614,7 +628,9 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             }
             return Err(active.processing(source));
         }
-        candidate_cache.commit();
+        if let Some(cache) = candidate_cache {
+            cache.commit();
+        }
         if let Err(source) = self
             .execution
             .host

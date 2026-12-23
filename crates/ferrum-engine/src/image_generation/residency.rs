@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 
 mod adaptive;
 mod program;
-pub(super) use program::{AuxiliaryPeak, ResidentProgram};
+pub(super) use program::{AuxiliaryPeak, ResidentProducer, ResidentProgram};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -261,6 +261,7 @@ fn same_resident_plan(left: &ImageStagePlanReceipt, right: &ImageStagePlanReceip
 
 pub(super) struct ResidentStages<R: DeviceRuntime> {
     pub(super) auxiliary: ResidentProgram<R>,
+    pub(super) producer: ResidentProducer<R>,
     text_encoder: Option<ActiveImageStage<R>>,
     text_connector: Option<ActiveImageStage<R>>,
     text_refiner: Option<ActiveImageStage<R>>,
@@ -298,6 +299,7 @@ impl<R: DeviceRuntime> ResidentStages<R> {
     pub(super) fn new<S: ImagePipelineSourceAdapter>(sources: &S) -> Self {
         Self {
             auxiliary: ResidentProgram::default(),
+            producer: ResidentProducer::default(),
             text_encoder: None,
             text_connector: None,
             text_refiner: None,
@@ -989,6 +991,13 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
                     completed_steps: Vec::new(),
                 });
             }
+        }
+        if let Err(failure) = self.resident_stages.producer.retire() {
+            return Err(ImageGenerationError {
+                failure,
+                completed_stages,
+                completed_steps: Vec::new(),
+            });
         }
         if let Err(failure) = self.resident_stages.auxiliary.retire() {
             return Err(ImageGenerationError {

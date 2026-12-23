@@ -3,6 +3,7 @@
 //! and the handoff to the causal executor. Success requires an actual close ack.
 use super::visual_assets::ExpansionVisualAssets;
 use crate::image_generation::host_budget::{stored_staging_bytes, sum_ports, ExecutionHostBudget};
+use crate::image_generation::{residency::ResidentProducer, ImageGenerationFailure};
 use anyhow::{ensure, Context, Result};
 use ferrum_execution::{
     component::{
@@ -139,6 +140,10 @@ pub(crate) enum ExpansionVisionFailure<R: DeviceRuntime> {
         source: RetainedComponentCloseError<R, ExpansionVisionOwnedPhase>,
         _outputs: Vec<TensorExecutionOutput>,
     },
+    WeightsClose {
+        source: Box<ImageGenerationFailure<R>>,
+        _phase: HostMemoryScope,
+    },
 }
 impl<R: DeviceRuntime> fmt::Display for ExpansionVisionFailure<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -152,6 +157,9 @@ impl<R: DeviceRuntime> fmt::Display for ExpansionVisionFailure<R> {
             Self::Close { source, .. } => {
                 write!(f, "upsampler vision close: {source}")
             }
+            Self::WeightsClose { source, .. } => {
+                write!(f, "upsampler vision weights close: {source}")
+            }
         }
     }
 }
@@ -162,7 +170,7 @@ impl<R: DeviceRuntime> fmt::Debug for ExpansionVisionFailure<R> {
 }
 impl<R: DeviceRuntime> std::error::Error for ExpansionVisionFailure<R> {}
 
-pub(crate) type ExpansionVisionOwnedPhase = (HostMemoryScope, HostBackingPreparation);
+pub(crate) type ExpansionVisionOwnedPhase = (HostMemoryScope, Option<HostBackingPreparation>);
 
 impl<R: DeviceRuntime> PreparedExpansionVision<R> {
     /// Reuse one immutable, fully validated source across request dimensions.
@@ -354,16 +362,97 @@ impl<R: DeviceRuntime> PreparedExpansionVision<R> {
         Ok(())
     }
 
+    fn open_visual_session(
+        &self,
+        phase: HostMemoryScope,
+        config: ComponentInitializationConfig,
+        mut slot: Option<&mut ResidentProducer<R>>,
+    ) -> std::result::Result<
+        RetainedTensorComponentSession<R, ExpansionVisionOwnedPhase>,
+        ExpansionVisionFailure<R>,
+    > {
+        let plan = self.component.executable().execution_plan();
+        let host = phase.account();
+        if let Some(slot) = slot.as_deref_mut() {
+            if let Some((assets, weights)) = &slot.current {
+                // Never charge this producer for a larger installation. Require
+                // the original source as well as the runtime's placement,
+                // layout and capacity compatibility.
+                if Arc::ptr_eq(assets, &self.assets.installation_id)
+                    && weights.evidence().physical_bytes() <= plan.payload().memory().static_bytes()
+                    && weights.validate_for(plan, &self.runtime).is_ok()
+                {
+                    tracing::debug!(target: "ferrum.h3.vision", run_id=%config.run_id, static_bytes=weights.evidence().physical_bytes(), "attaching expansion vision weights");
+                    return self
+                        .component
+                        .initialize_retained_with_shared_weights(
+                            self.runtime.clone(),
+                            host,
+                            weights,
+                            config,
+                            (phase, None),
+                        )
+                        .map_err(|source| ExpansionVisionFailure::Initialization { source });
+                }
+                if let Err(source) = slot.retire() {
+                    return Err(ExpansionVisionFailure::WeightsClose {
+                        source: Box::new(source),
+                        _phase: phase,
+                    });
+                }
+            }
+        }
+        let source = self.assets.weights().installation_source(&host);
+        let backing = match plan.prepare_host_backing(self.component.family(), Some(&source)) {
+            Ok(backing) => backing,
+            Err(error) => {
+                return Err(ExpansionVisionFailure::Preflight {
+                    source: error.into(),
+                    phase,
+                })
+            }
+        };
+        let source = ComponentWeightSource::Stored(&source);
+        let owned = (phase, Some(backing));
+        let initialized = if let Some(slot) =
+            slot.filter(|_| SharedComponentWeights::<R>::validate_plan(plan).is_ok())
+        {
+            self.component
+                .initialize_retained_shared_weights(
+                    self.runtime.clone(),
+                    host.clone(),
+                    source,
+                    config,
+                    owned,
+                )
+                .map(|(session, weights)| {
+                    tracing::debug!(target: "ferrum.h3.vision", static_bytes=weights.evidence().physical_bytes(), "installed expansion vision weights");
+                    slot.current = Some((self.assets.installation_id.clone(), weights));
+                    session
+                })
+        } else {
+            self.component.initialize_retained(
+                self.runtime.clone(),
+                host.clone(),
+                source,
+                config,
+                owned,
+            )
+        };
+        initialized.map_err(|source| ExpansionVisionFailure::Initialization { source })
+    }
+
     /// Pull each picture only after the preceding forward has completed.
     /// The single-plan input and device peaks stay unchanged. Only the ordered
     /// readbacks coexist, as accounted for by ExpansionVisionHostRequirements.
-    pub(crate) fn execute_on_actor(
+    pub(in crate::image_generation) fn execute_on_actor(
         &self,
         phase: HostMemoryScope,
         pictures: impl Iterator<Item = Result<(RunId, ManagedRgba8Image)>>,
         actor: &mut TensorSerialActor<R>,
         request_id: RequestIdentity,
         transaction_id: TransactionId,
+        slot: Option<&mut ResidentProducer<R>>,
     ) -> std::result::Result<CompletedExpansionVision, ExpansionVisionFailure<R>> {
         let host = phase.account();
         let mut prepared = pictures.map(|picture| {
@@ -379,25 +468,8 @@ impl<R: DeviceRuntime> PreparedExpansionVision<R> {
             Ok(first) => first,
             Err(source) => return Err(ExpansionVisionFailure::Preflight { source, phase }),
         };
-        let source = self.assets.weights().installation_source(&host);
-        let backing = match self
-            .component
-            .executable()
-            .execution_plan()
-            .prepare_host_backing(self.component.family(), Some(&source))
-        {
-            Ok(backing) => backing,
-            Err(error) => {
-                return Err(ExpansionVisionFailure::Preflight {
-                    source: error.into(),
-                    phase,
-                })
-            }
-        };
-        let initialized = self.component.initialize_retained(
-            self.runtime.clone(),
-            host.clone(),
-            ComponentWeightSource::Stored(&source),
+        let mut session = self.open_visual_session(
+            phase,
             ComponentInitializationConfig {
                 run_id: run_id.clone(),
                 request_id: request_id.clone(),
@@ -405,15 +477,8 @@ impl<R: DeviceRuntime> PreparedExpansionVision<R> {
                 static_policy: self.static_policy,
                 executor: self.executor.clone(),
             },
-            (phase, backing),
-        );
-        // Release the conversion slot before any forward or failure recovery.
-        // Pending native owners retain their own charge until quiescence.
-        drop(source);
-        let mut session = match initialized {
-            Ok(session) => session,
-            Err(source) => return Err(ExpansionVisionFailure::Initialization { source }),
-        };
+            slot,
+        )?;
         let mut outputs = Vec::new();
         let mut rejected = None;
         for picture in std::iter::once(Ok((run_id, inputs))).chain(prepared) {

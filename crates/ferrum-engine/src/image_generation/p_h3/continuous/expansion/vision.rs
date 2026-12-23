@@ -12,6 +12,9 @@ use ferrum_models::{
     qwen_image21::image_input::{png_dimensions_hint, ImageInputLimits, ManagedRgba8Image},
 };
 
+pub(super) const PROGRAM_CAPACITY_AFTER_VISION: &str =
+    "insufficient device capacity for prompt expansion after vision";
+
 pub(super) struct PreparedVisual<R: DeviceRuntime> {
     additional: Vec<PreparedVisual<R>>,
     producer: Arc<PreparedExpansionVision<R>>,
@@ -178,7 +181,7 @@ pub(super) struct VisionInitialization<R: DeviceRuntime> {
     prepared: PreparedTextExpansion,
     visual: PreparedVisual<R>,
     phase: HostMemoryScope,
-    _requirements: InitializationRequirements,
+    requirements: InitializationRequirements,
 }
 impl<R: DeviceRuntime> VisionInitialization<R> {
     pub fn new(
@@ -193,7 +196,7 @@ impl<R: DeviceRuntime> VisionInitialization<R> {
             prepared,
             visual,
             phase,
-            _requirements: requirements,
+            requirements,
         }
     }
 }
@@ -279,6 +282,13 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 return Ok(Err(diagnostic));
             }
         };
+        if !self
+            .execution
+            .trim_producer_for_program(pending.requirements.peak)
+            .map_err(|failure| self.h3_step_error(failure))?
+        {
+            return Ok(Err(PROGRAM_CAPACITY_AFTER_VISION.into()));
+        }
         match self.initialize_expansion(pending.assets, pending.prepared, phase, job, correlation) {
             Ok(phase) => Ok(Ok(phase)),
             Err(ImageBatchError::Rejected(diagnostic)) => Ok(Err(diagnostic)),
@@ -366,6 +376,8 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 },
             );
         }
+        let share = self.program_slot(assets).is_some();
+        let mut weights = share.then_some(&mut self.execution.resident_stages.producer);
         let Some(actor) = self.execution.serial_actor.as_mut() else {
             return Ok(VisualInputBinding::Rejected {
                 phase,
@@ -410,6 +422,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 actor,
                 request.clone(),
                 transaction,
+                weights.as_deref_mut(),
             ) {
                 Ok(completed) => completed,
                 Err(ExpansionVisionFailure::Preflight { source, phase }) => {
