@@ -742,6 +742,7 @@ fn classify_bench_core(relative: &str) -> Option<(Vec<ChangeArea>, &'static str)
             | "src/resource_usage/timing.rs"
             | "src/stats.rs"
             | "src/images.rs"
+            | "src/images/arrival.rs"
             | "src/images/continuous_trace.rs"
             | "src/images/continuous_trace/expansion.rs"
             | "src/images/continuous_trace/join.rs"
@@ -752,10 +753,12 @@ fn classify_bench_core(relative: &str) -> Option<(Vec<ChangeArea>, &'static str)
             | "src/images/continuous_trace/tests/expansion.rs"
             | "src/images/continuous_trace/tests/producer_extensions.rs"
             | "src/images/continuous_trace/tests/timing.rs"
+            | "src/images/delivery.rs"
             | "src/images/png_response.rs"
             | "src/images/request_mode.rs"
             | "src/images/resource_usage.rs"
             | "src/images/tests.rs"
+            | "src/images/tests/delivery.rs"
             | "src/images/workload.rs"
             | "src/sse_text_event_gap.rs"
             | "src/sse_text_event_gap/tests.rs"
@@ -1554,6 +1557,9 @@ mod tests {
             "crates/ferrum-bench-core/examples/regression_plan/readme_tests.rs",
             "crates/ferrum-bench-core/examples/release_candidate/workspace.rs",
             "crates/ferrum-bench-core/src/stats.rs",
+            "crates/ferrum-bench-core/src/images/arrival.rs",
+            "crates/ferrum-bench-core/src/images/delivery.rs",
+            "crates/ferrum-bench-core/src/images/tests/delivery.rs",
             "crates/ferrum-bench-core/src/images/png_response.rs",
             "crates/ferrum-bench-core/src/images/continuous_trace.rs",
             "crates/ferrum-bench-core/src/images/continuous_trace/join.rs",
