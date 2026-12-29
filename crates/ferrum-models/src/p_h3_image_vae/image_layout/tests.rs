@@ -243,3 +243,43 @@ fn rgb_finalization_has_channel_specific_affine_clamp_and_keeps_output_charge() 
     drop(out);
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }
+
+#[test]
+fn unpatchify_rectangular_batches_match_scalar_placement_in_both_domains() {
+    let layout = layout(2, 3, 5);
+    let host = host(8192);
+    let spec = layout.patch_output_spec().unwrap();
+    let mut input = vec![f32::NAN; extent(&spec).unwrap() / 4];
+    for b in 0..2 {
+        for p in 0..15 {
+            for i in 0..12 {
+                let index = (b * layout.sequence_length() + p) * 12 + i;
+                input[index] = match index % 41 {
+                    0 => -0.0,
+                    1 => f32::from_bits(1),
+                    _ => (index as f32 - 211.0) / 64.0,
+                };
+            }
+        }
+    }
+    let bytes = bytes(&host, HostMemoryClass::Output, &input);
+    for finalize in [false, true] {
+        let (shape, output) = layout
+            .unpatchify_with_profile(&host, &spec, &bytes, finalize)
+            .unwrap();
+        assert_eq!(shape.dimensions(), [2, 3, 6, 10]);
+        for (i, actual) in values(&output).into_iter().enumerate() {
+            let (b, c, y, x) = (i / 180, i / 60 % 3, i / 10 % 6, i % 10);
+            let p = y / 2 * 5 + x / 2;
+            let raw = input[(b * layout.sequence_length() + p) * 12 + c * 4 + (y % 2) * 2 + x % 2];
+            let expected = if finalize {
+                (raw * [0.229, 0.224, 0.225][c] + [0.485, 0.456, 0.406][c]).clamp(0.0, 1.0)
+            } else {
+                raw
+            };
+            assert_eq!(actual.to_bits(), expected.to_bits(), "NCHW index {i}");
+        }
+    }
+    drop(bytes);
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}

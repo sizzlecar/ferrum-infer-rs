@@ -422,6 +422,21 @@ fn cuda_dit_explicit_sdpa_latent_trajectory_isolates_mixed_progress_reorder_canc
     mixed_progress_trajectory(ImageCudaAttentionPolicy::CudnnSdpaExperimentalV1);
 }
 
+// Run alone in a fresh process. Exercise the first engine teardown before a
+// different worker asks cuDNN to select a reference-image convolution.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires CUDA and an explicit split cuDNN 9 deployment"]
+async fn cuda_reopen_cudnn_after_sdpa_for_reference_convolution() -> anyhow::Result<()> {
+    std::thread::spawn(|| {
+        let _gpu = gpu_guard();
+        mixed_progress_trajectory(ImageCudaAttentionPolicy::CudnnSdpaExperimentalV1);
+    })
+    .join()
+    .expect("SDPA worker must finish before reopening cuDNN");
+    crate::image_generation::p_h3::tests::cuda_pipeline::sequential_disabled_run_service().await
+}
+
 fn mixed_progress_trajectory(policy: ImageCudaAttentionPolicy) {
     let mut f = Fixture::with_attention_policy(policy);
     let initial = f.geometry("a", false);

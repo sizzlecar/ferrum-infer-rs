@@ -5,12 +5,13 @@
 
 use anyhow::{ensure, Context, Result};
 use ferrum_execution::TensorExecutionOutput;
-use ferrum_quantization::SafetensorsArchive;
+use ferrum_quantization::{comfy_convrot::ComfyCanonicalWeightSource, SafetensorsArchive};
 use ferrum_runtime::{
     CompiledTensorPort, ElementType, HostMemoryAccount, HostMemoryClass, ManagedHostTensor,
     ProgramValueId, ResolvedTensorLayout, ResolvedTensorSpec,
 };
 use half::bf16;
+use std::sync::Arc;
 
 use super::text_connector::PH3ImageTextConnectorAffineArithmetic;
 use super::text_connector_projection::PH3ImageTextConnectorCheckpointLayout;
@@ -40,6 +41,55 @@ impl PH3ImageConditioningPrecision {
             Self::F32 => 4,
             Self::Bf16 => 2,
         }
+    }
+}
+
+/// A completed checkpoint validation tied to the exact immutable source.
+/// Retaining its Arc keeps the original mapping alive without a weight copy.
+pub struct PH3ImageTextConnectorValidation {
+    source: Arc<ComfyCanonicalWeightSource>,
+    config: PH3ImageTextConnectorConfig,
+    limits: PH3ImageTextConnectorProjectionLimits,
+    layout: PH3ImageTextConnectorCheckpointLayout,
+}
+
+impl PH3ImageTextConnectorValidation {
+    pub fn new(
+        config: &PH3ImageTextConnectorConfig,
+        source: Arc<ComfyCanonicalWeightSource>,
+        limits: PH3ImageTextConnectorProjectionLimits,
+        layout: PH3ImageTextConnectorCheckpointLayout,
+    ) -> Result<Self> {
+        PH3ImageTextConnectorCheckpoint::new_with_layout(config, source.archive(), limits, layout)?;
+        Ok(Self {
+            source,
+            config: config.clone(),
+            limits,
+            layout,
+        })
+    }
+
+    /// Only the projection scan is shared. Borrow the small parameter views
+    /// from the validated mapping and retain their ordinary value checks.
+    pub fn checkpoint(
+        &self,
+        config: &PH3ImageTextConnectorConfig,
+        source: &Arc<ComfyCanonicalWeightSource>,
+        limits: PH3ImageTextConnectorProjectionLimits,
+        layout: PH3ImageTextConnectorCheckpointLayout,
+    ) -> Result<PH3ImageTextConnectorCheckpoint<'_>> {
+        ensure!(
+            Arc::ptr_eq(source, &self.source)
+                && config == &self.config
+                && limits.max_projection_bytes == self.limits.max_projection_bytes
+                && layout == self.layout,
+            "connector checkpoint differs from the validated source or configuration"
+        );
+        PH3ImageTextConnectorCheckpoint::from_validated_projection(
+            &self.config,
+            self.source.archive(),
+            self.layout,
+        )
     }
 }
 
@@ -82,16 +132,24 @@ impl<'a> PH3ImageTextConnectorCheckpoint<'a> {
                 && projection_config.projection_bytes()? <= limits.max_projection_bytes,
             "connector projection exceeds declared checkpoint capacity"
         );
-        let input = [config.input_dim()];
-        let output = [config.out_channels()];
-        let names = layout.names();
         // Validate even projection parameters used only by subsequently
         // replaced sink rows. No copied/dequantized weight buffer is made.
         f32_tensor(
             archive,
-            names.projection,
+            layout.names().projection,
             &[config.out_channels(), config.input_dim()],
         )?;
+        Self::from_validated_projection(config, archive, layout)
+    }
+
+    fn from_validated_projection(
+        config: &'a PH3ImageTextConnectorConfig,
+        archive: &'a SafetensorsArchive,
+        layout: PH3ImageTextConnectorCheckpointLayout,
+    ) -> Result<Self> {
+        let input = [config.input_dim()];
+        let output = [config.out_channels()];
+        let names = layout.names();
         let checkpoint = Self {
             config,
             archive,
@@ -289,13 +347,24 @@ impl<'a> PH3ImageTextConnectorManagedAdapter<'a> {
         self.check_checkpoint(checkpoint)?;
         self.validate_states(states)?;
         let rows = self.rows();
-        for row in 0..rows {
-            if row % self.shape.tokens() == 0 {
-                continue;
-            }
-            for column in 0..self.shape.input_dim() {
+        let tokens = self.shape.tokens();
+        let hidden = self.shape.hidden_size();
+        // Original sink values were validated above. Leave their rows in the
+        // zeroed allocation untouched, including the first row of each batch.
+        let non_sinks = (0..self.shape.batch()).flat_map(|b| b * tokens + 1..(b + 1) * tokens);
+        let normalized_tap = move |row: usize, tap: usize| {
+            let state = &states[tap];
+            let start = row * hidden;
+            let column = tap * hidden;
+            (0..hidden).map(move |i| {
+                let centered = state.value(start + i) - read_f32(checkpoint.input_mean, column + i);
+                centered / read_f32(checkpoint.input_std, column + i)
+            })
+        };
+        for row in non_sinks.clone() {
+            for tap in 0..states.len() {
                 ensure!(
-                    self.normalized(states, checkpoint, row, column).is_finite(),
+                    normalized_tap(row, tap).all(f32::is_finite),
                     "connector standardized input is not finite"
                 );
             }
@@ -308,14 +377,15 @@ impl<'a> PH3ImageTextConnectorManagedAdapter<'a> {
             .filter(|bytes| *bytes <= isize::MAX as usize)
             .context("connector standardized bytes exceed address space")?;
         let mut allocation = host.allocate_zeroed(HostMemoryClass::InputPreprocess, bytes)?;
-        for (index, destination) in allocation.as_mut().chunks_exact_mut(4).enumerate() {
-            let row = index / self.shape.input_dim();
-            let value = if row % self.shape.tokens() == 0 {
-                0.0
-            } else {
-                self.normalized(states, checkpoint, row, index % self.shape.input_dim())
-            };
-            destination.copy_from_slice(&value.to_le_bytes());
+        let row_bytes = self.shape.input_dim() * 4;
+        for row in non_sinks {
+            let output = &mut allocation.as_mut()[row * row_bytes..(row + 1) * row_bytes];
+            for (tap, slice) in output.chunks_exact_mut(hidden * 4).enumerate() {
+                for (destination, value) in slice.chunks_exact_mut(4).zip(normalized_tap(row, tap))
+                {
+                    destination.copy_from_slice(&value.to_le_bytes());
+                }
+            }
         }
         let config = checkpoint.projection_config()?;
         let spec = config.input_spec(u64::try_from(rows)?)?;
@@ -444,19 +514,6 @@ impl<'a> PH3ImageTextConnectorManagedAdapter<'a> {
             );
         }
         Ok(())
-    }
-    fn normalized<S: HiddenStateView>(
-        &self,
-        states: &[S],
-        checkpoint: &PH3ImageTextConnectorCheckpoint<'_>,
-        row: usize,
-        column: usize,
-    ) -> f32 {
-        let tap = column / self.shape.hidden_size();
-        let hidden = column % self.shape.hidden_size();
-        let value = states[tap].value(row * self.shape.hidden_size() + hidden);
-        let centered = value - read_f32(checkpoint.input_mean, column);
-        centered / read_f32(checkpoint.input_std, column)
     }
     fn finished(
         &self,

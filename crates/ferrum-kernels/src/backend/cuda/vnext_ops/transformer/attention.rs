@@ -110,6 +110,7 @@ pub(in crate::backend::cuda::vnext_ops) struct CudaGatedDeltaRecurrentAttentionP
 
 #[derive(Clone)]
 struct AttentionFunctions {
+    participant_prefill: bool,
     bf16_gemv: super::bf16_gemv::Bf16Gemv,
     mxfp8: Option<super::mxfp8::RoundActivations>,
     weight_support: ProjectionWeightSupport,
@@ -299,6 +300,7 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
         let mut provider_fingerprint_parts = vec![
             source.as_bytes(),
             include_bytes!("../transformer.rs"),
+            include_bytes!("prefill_projection.rs"),
             if weight_support == ProjectionWeightSupport::DenseF16 {
                 &b"explicit-dense-f16"[..]
             } else if weight_support == ProjectionWeightSupport::DenseBf16 {
@@ -384,6 +386,11 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
                     .as_runtime_value()
                     .as_bytes(),
             );
+        }
+        let participant_prefill = weight_support == ProjectionWeightSupport::DenseF16
+            && runtime.participant_prefill_projections();
+        if participant_prefill {
+            provider_fingerprint_parts.push(b"dense-f16-participant-prefill-v1");
         }
         let provider_fingerprint = if matches!(precision, AttentionPrecision::Bf16GdnPrefill) {
             crate::native_ops::flashinfer_gdn::provider_source_fingerprint()
@@ -568,6 +575,7 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             .map_err(|error| CudaDeviceRuntimeError::driver("attention residual module", error))?;
         let bf16 = precision.activation() == ElementType::Bf16;
         let functions = AttentionFunctions {
+            participant_prefill,
             bf16_gemv: super::bf16_gemv::Bf16Gemv::load(runtime, bf16)?,
             mxfp8: precision
                 .sigmoid_block()
@@ -2738,12 +2746,34 @@ fn encode_attention(
                 .ok_or_else(|| "attention transfer count overflows".to_owned())
             })?;
 
+    let row_parts = super::prefill_projection_parts(
+        functions.participant_prefill
+            && use_packed
+            && (matches!(shared.qkvzba, SharedProjectionWeight::F16 { .. })
+                || matches!(shared.output, SharedProjectionWeight::F16 { .. })),
+        total_tokens,
+        participant_count,
+        invocation
+            .participant_token_ranges()
+            .iter()
+            .map(|r| r.immediate_token_range()),
+    )?;
+    let dense_projections = u64::from(matches!(shared.qkvzba, SharedProjectionWeight::F16 { .. }))
+        + u64::from(matches!(shared.output, SharedProjectionWeight::F16 { .. }));
+    let logical_compute_dispatches = logical_compute_dispatches
+        .checked_add(dense_projections * row_parts.len().saturating_sub(1) as u64)
+        .ok_or("GDN partition count overflow")?;
+    let split_prefill = !row_parts.is_empty();
+    for &(first, count) in &row_parts {
+        replay_key = replay_key.u64(first).i32(count);
+    }
     let enqueue = move |stream: &CudaStream,
                         blas: &CudaBlas,
                         regions: &[CudaBufferRegion],
                         host_storage: &[Box<[u8]>]| {
         for launch in &launches {
             enqueue_attention(
+                &row_parts,
                 stream,
                 blas,
                 &functions,
@@ -2786,7 +2816,7 @@ fn encode_attention(
     }
     .and_then(|command| {
         command.with_work_attribution(
-            if use_packed {
+            if use_packed && !split_prefill {
                 DeviceBatchingForm::Packed
             } else {
                 DeviceBatchingForm::ParticipantLoop
@@ -2966,6 +2996,7 @@ fn enqueue_state_bindings(
 
 #[allow(clippy::too_many_arguments)]
 fn enqueue_attention(
+    row_parts: &[(u64, i32)],
     stream: &CudaStream,
     blas: &CudaBlas,
     functions: &AttentionFunctions,
@@ -3178,6 +3209,7 @@ fn enqueue_attention(
         )?;
     } else {
         launch_attention_projection(
+            row_parts,
             stream,
             blas,
             projection,
@@ -3408,6 +3440,7 @@ fn enqueue_attention(
             )?;
         }
         launch_attention_projection(
+            row_parts,
             stream,
             blas,
             projection,
@@ -3449,6 +3482,7 @@ fn enqueue_attention(
 
 #[allow(clippy::too_many_arguments)]
 fn launch_attention_projection(
+    row_parts: &[(u64, i32)],
     stream: &CudaStream,
     blas: &CudaBlas,
     projection: AttentionProjection,
@@ -3566,7 +3600,8 @@ fn launch_attention_projection(
                 "MXFP8 GDN requires the group-scaled projection launcher",
             ))
         }
-        SharedProjectionWeight::F16 { region } => launch_gemm_f16(
+        SharedProjectionWeight::F16 { region } => super::launch_partitioned_f16(
+            row_parts,
             blas,
             input,
             regions[region].device_ptr(),

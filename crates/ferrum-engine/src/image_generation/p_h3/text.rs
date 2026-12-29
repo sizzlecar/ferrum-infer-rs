@@ -130,11 +130,9 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 "conditioning stages differ from their validated component recipes"
             );
             validate_connector_domain(&recipe.config.connector_config()?, &assets.connector)?;
-            // This keeps the existing checkpoint validation contract. It
-            // borrows original mmap bytes and never expands/copies weights.
-            let checkpoint = PH3ImageTextConnectorCheckpoint::new_with_layout(
+            let checkpoint = assets.connector_validation.checkpoint(
                 &assets.connector,
-                assets.sources.text_encoder.archive(),
+                &assets.sources.text_encoder,
                 assets.limits.connector,
                 PH3ImageTextConnectorCheckpointLayout::ComfyMergedTextEncoder,
             )?;

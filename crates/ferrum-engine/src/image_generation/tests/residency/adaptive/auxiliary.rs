@@ -101,6 +101,15 @@ fn auxiliary_trims_only_the_needed_idle_dynamic_pool_before_any_static_owner() {
 
 #[test]
 fn program_prefers_the_sufficient_cheaper_owner_and_keeps_the_older_encoder() {
+    check_program_reclamation(true);
+}
+
+#[test]
+fn program_without_attachable_weights_still_minimizes_reload_cost() {
+    check_program_reclamation(false);
+}
+
+fn check_program_reclamation(attachable: bool) {
     let (mut pipeline, _directory) = pipeline();
     pipeline.execution.config.dynamic_residency = ImageDynamicResidencyPolicy::Release;
     let mut receipts = Vec::new();
@@ -122,7 +131,11 @@ fn program_prefers_the_sufficient_cheaper_owner_and_keeps_the_older_encoder() {
             crate::image_generation::residency::AuxiliaryPeak {
                 program,
                 producer: 0,
-                program_static: auxiliary.plan.static_bytes,
+                program_static: if attachable {
+                    auxiliary.plan.static_bytes
+                } else {
+                    0
+                },
             },
             false,
             &mut receipts,
@@ -135,6 +148,56 @@ fn program_prefers_the_sufficient_cheaper_owner_and_keeps_the_older_encoder() {
     assert!(!execution.resident_stages.has_weights(ImageStage::Decoder));
     let reused = execute(&mut pipeline, ImageStage::TextEncoder, 1, 2, &mut receipts);
     assert!(reused.weights_reused && reused.session_reused);
+    close(&mut pipeline);
+}
+
+#[test]
+fn non_attachable_program_retries_without_evicting_a_pinned_owner() {
+    let (mut pipeline, _directory) = pipeline();
+    pipeline.execution.config.dynamic_residency = ImageDynamicResidencyPolicy::Release;
+    let mut receipts = Vec::new();
+    let text = execute(&mut pipeline, ImageStage::TextEncoder, 1, 0, &mut receipts);
+    let decoder = execute(&mut pipeline, ImageStage::Decoder, 1, 1, &mut receipts);
+    let plan = stage(&pipeline, ImageStage::VisionEncoder, 1);
+    let peak = crate::image_generation::residency::AuxiliaryPeak {
+        program: plan.plan.static_bytes + demand(&plan),
+        program_static: 0,
+        producer: 0,
+    };
+    let execution = &mut pipeline.execution;
+    execution
+        .resident_stages
+        .set_weight_reload_timing(ImageStage::TextEncoder, 90);
+    execution
+        .resident_stages
+        .set_weight_reload_timing(ImageStage::Decoder, 10);
+    execution.config.device_capacity_bytes =
+        peak.program + text.plan.static_bytes + decoder.plan.static_bytes - 1;
+    let text_pin = execution
+        .pin_weight_owner(ImageWeightOwnerKey::TextEncoder)
+        .unwrap();
+    let decoder_pin = execution
+        .pin_weight_owner(ImageWeightOwnerKey::Decoder)
+        .unwrap();
+    let offset = receipts.len();
+    let before = execution.runtime.snapshot();
+    assert!(!execution
+        .admit_program_peak(peak, false, &mut receipts)
+        .unwrap_or_else(|failure| panic!("blocked admission: {failure}")));
+    assert_eq!(receipts.len(), offset);
+    assert_eq!(
+        execution.runtime.snapshot().live_allocations,
+        before.live_allocations
+    );
+    drop(text_pin);
+    assert!(execution
+        .admit_program_peak(peak, false, &mut receipts)
+        .unwrap_or_else(|failure| panic!("retry admission: {failure}")));
+    assert!(!execution
+        .resident_stages
+        .has_weights(ImageStage::TextEncoder));
+    assert!(execution.resident_stages.has_weights(ImageStage::Decoder));
+    drop(decoder_pin);
     close(&mut pipeline);
 }
 

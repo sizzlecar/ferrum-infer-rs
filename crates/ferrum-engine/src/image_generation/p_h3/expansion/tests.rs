@@ -120,6 +120,40 @@ async fn native_expansion_length_never_publishes_an_answer_and_retires_original_
 }
 
 #[test]
+fn single_admission_plan_clears_peer_on_invalid_model_info() {
+    let fixture = Fixture::new();
+    let assets = fixture.expansion();
+    let request = prepared(assets, 2);
+    let (composition, runtime) = composition();
+    let host = host();
+    let source = assets
+        .selected_model(&request)
+        .unwrap()
+        .weight_source(&host);
+    let mut peer = None;
+    for valid in [true, false] {
+        let (mut info, config, materializer) = assets
+            .compilation_inputs(&composition, &request, &request.engine)
+            .unwrap();
+        if !valid {
+            info.vocab_size = 0;
+        }
+        let result = composition.preflight_model(
+            source.execution_input().unwrap(),
+            info,
+            &request.engine,
+            config,
+            materializer,
+            None,
+            &mut peer,
+        );
+        assert_eq!(result.is_ok(), valid);
+        assert_eq!(peer.is_some(), valid);
+    }
+    assert_eq!(runtime.resident_bytes(), 0);
+}
+
+#[test]
 fn native_preparation_stays_source_bound_and_checks_context_before_installation() {
     let first = Fixture::new();
     let second = Fixture::new();

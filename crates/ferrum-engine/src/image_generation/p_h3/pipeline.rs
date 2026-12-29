@@ -56,8 +56,12 @@ pub struct PH3ImagePipeline<R: DeviceRuntime> {
         Option<super::final_latent_diagnostics::FinalLatentDiagnostics>,
     pub(super) dit_input_diagnostics: Option<super::dit_input_diagnostics::DitInputDiagnostics>,
     pub(super) downstream_preparation: Arc<super::continuous::PreparationSlot>,
-    /// Only live expansion requests own the compiled visual producer.
+    /// Live requests can share the same compiled expansion vision plan.
     pub(super) expansion_visual: Weak<super::expansion::vision::PreparedExpansionVision<R>>,
+    /// Only the original candidate owns this plan, never a preparation fork.
+    pub(super) expansion_preflight: Weak<crate::image_generation::plan_cache::PreflightSlot<R>>,
+    /// Optional single strong reference, separate from the main stage cache.
+    pub(super) retained_visual: Option<Arc<super::expansion::vision::PreparedExpansionVision<R>>>,
 }
 impl<R: DeviceRuntime> PH3ImagePipeline<R> {
     /// Metadata preparation shares sources and bounded plans, with no actor,
@@ -79,6 +83,8 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             dit_input_diagnostics: None,
             downstream_preparation: self.downstream_preparation.clone(),
             expansion_visual: Weak::new(),
+            expansion_preflight: Weak::new(),
+            retained_visual: None,
         }
     }
 
@@ -133,6 +139,8 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             dit_input_diagnostics: None,
             downstream_preparation: Arc::new(super::continuous::PreparationSlot::default()),
             expansion_visual: Weak::new(),
+            expansion_preflight: Weak::new(),
+            retained_visual: None,
         })
     }
     /// Enable one synchronous borrowed capture after each validated main vision
@@ -249,6 +257,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         self.execution.runtime()
     }
     pub fn shutdown(&mut self) -> Result<Vec<ImageStageReceipt>, ImageGenerationError<R>> {
+        self.retained_visual = None;
         self.execution.shutdown()
     }
     pub fn with_device_timing_mode(mut self, mode: DeviceTimingMode) -> Result<Self> {

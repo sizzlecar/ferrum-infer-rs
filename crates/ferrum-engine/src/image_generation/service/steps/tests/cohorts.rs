@@ -6,6 +6,7 @@ use std::task::Waker;
 mod handoff;
 mod late;
 mod ready_capacity;
+mod retained_input;
 mod staging;
 
 #[derive(Clone, Copy)]
@@ -17,7 +18,8 @@ enum Mode {
         defer: bool,
     },
     AuxiliaryUnknownProgress,
-    ExclusiveHandoff,
+    ExclusiveHandoff(&'static [f64]),
+    HostThenNativeRefusal,
     BlockingHandoff {
         unknown_peer: bool,
         asynchronous: bool,
@@ -53,12 +55,16 @@ impl Error for FormatterPanic {}
 #[derive(Default)]
 struct State {
     staging: staging::Observations,
+    input_probe: Option<retained_input::Probe>,
     metadata_entered: bool,
     maximum_probed: bool,
     prefix_cancel_wait: Option<(Arc<ResourceSignal>, u64)>,
     prefix_cancel_entered: bool,
     deferred_ready_join: bool,
     downstream_waited: bool,
+    // The first decoder and late third member both need a fresh Output grant.
+    competing_output: bool,
+    retain_decoder_work: bool,
     metadata_turns: Vec<u64>,
     recipe_ready: bool,
     pressure: Option<ManagedHostBuffer>,
@@ -68,6 +74,8 @@ struct State {
     groups: Vec<Vec<(Uuid, u64)>>,
     snapshots: Vec<Vec<(Uuid, bool)>>,
     late_offers: Vec<(usize, usize)>,
+    late_preparation_closes: Vec<Uuid>,
+    hold_visual: bool,
     hold_after_cutoff: bool,
     events: Vec<&'static str>,
     live: bool,
@@ -75,12 +83,18 @@ struct State {
     phase_bytes: usize,
     wake: Option<Waker>,
     initialized: Vec<(u64, usize)>,
+    release_unstarted: bool,
+    hold_before_begin: bool,
+    admission_entered: bool,
+    initial_withdrawal: bool,
+    retirement_offers: Vec<Uuid>,
     cancelled_initializations: Vec<(u64, usize)>,
     native_pressure: Option<native_pressure::NativePressure>,
 }
 #[derive(Default)]
 struct Control {
     state: Mutex<State>,
+    decoder_denied: AtomicBool,
     gate: Condvar,
     changed: tokio::sync::Notify,
 }
@@ -118,6 +132,10 @@ impl Control {
         self.state.lock().unwrap().release_metadata = true;
         self.gate.notify_all();
     }
+    fn complete_visual(&self) {
+        self.state.lock().unwrap().hold_visual = false;
+        self.gate.notify_all();
+    }
     fn finish(&self) {
         let wake = {
             let mut s = self.state.lock().unwrap();
@@ -133,6 +151,7 @@ struct Release(Arc<Control>);
 impl Drop for Release {
     fn drop(&mut self) {
         self.0.metadata();
+        self.0.complete_visual();
         self.0.finish();
     }
 }
@@ -166,6 +185,7 @@ struct Cohorted {
     inner: Preconditioned,
     control: Arc<Control>,
     mode: Mode,
+    decoder_pin: Option<crate::image_generation::ImageWeightOwnerPin<Runtime>>,
 }
 impl ImageGenerator for Cohorted {
     fn denoising_generator(
@@ -208,6 +228,7 @@ impl ImageGenerator for Cohorted {
         panic!("real step consumer is required")
     }
     fn shutdown(&mut self) -> Result<(), GeneratorError> {
+        drop(self.decoder_pin.take());
         ImageGenerator::shutdown(&mut self.inner)
     }
 }
@@ -219,7 +240,7 @@ impl ImageDenoisingGenerator for Cohorted {
             Mode::AuxiliaryTail
                 | Mode::AuxiliaryLong { .. }
                 | Mode::AuxiliaryUnknownProgress
-                | Mode::ExclusiveHandoff
+                | Mode::ExclusiveHandoff(_)
                 | Mode::BlockingHandoff { .. }
         )
     }
@@ -229,7 +250,7 @@ impl ImageDenoisingGenerator for Cohorted {
             Mode::AuxiliaryTail
                 | Mode::AuxiliaryLong { .. }
                 | Mode::Handoff
-                | Mode::ExclusiveHandoff
+                | Mode::ExclusiveHandoff(_)
                 | Mode::BlockingHandoff { .. }
         ) {
             return None;
@@ -263,6 +284,16 @@ impl ImageDenoisingGenerator for Cohorted {
     ) -> Option<&mut dyn ImageInitializationCohortGenerator> {
         Some(self)
     }
+    fn close_late_preparation(&mut self, owner: &mut ImageRequestInitialization) {
+        let phase = owner.get::<Phase>().unwrap();
+        assert!(phase.scope.is_some());
+        self.control
+            .state
+            .lock()
+            .unwrap()
+            .late_preparation_closes
+            .push(phase.members[0].0);
+    }
     fn prepare_request(
         &mut self,
         r: &ImageGenerationRequest,
@@ -294,6 +325,7 @@ impl ImageDenoisingGenerator for Cohorted {
         p: &mut ImageBatchPreparation,
         r: ImagePreparationResources,
     ) -> Result<bool, ImageBatchError> {
+        self.probe_input(p, retained_input::Point::Single)?;
         self.inner.try_admit_request(p, r)
     }
     fn start_request(
@@ -306,7 +338,7 @@ impl ImageDenoisingGenerator for Cohorted {
     fn starts_exclusive_stage(&self, initialization: &ImageRequestInitialization) -> bool {
         matches!(
             self.mode,
-            Mode::ExclusiveHandoff | Mode::BlockingHandoff { .. }
+            Mode::ExclusiveHandoff(_) | Mode::BlockingHandoff { .. }
         ) && initialization.get::<u64>().is_ok()
     }
     fn can_prepare_behind_waiter(
@@ -408,7 +440,8 @@ impl ImageDenoisingGenerator for Cohorted {
                     Mode::Staging(staging::Behavior::OutputPressure { decoder: false, .. }),
                     1
                 )
-        ) {
+        ) || (seed == 3 && self.control.state.lock().unwrap().competing_output)
+        {
             match self
                 .host_account()
                 .allocate_zeroed(HostMemoryClass::Output, 128 * 1024)
@@ -520,6 +553,7 @@ impl ImageDenoisingGenerator for Cohorted {
     ) -> Result<ImageGenerationOutput, ImageBatchError> {
         // This fixture's independently owned native pressure retires only
         // after an actual solver completes, before its larger decoder starts.
+        drop(self.decoder_pin.take());
         let pressure = self.control.state.lock().unwrap().native_pressure.take();
         if let Some(pressure) = pressure {
             pressure.close();
@@ -543,15 +577,33 @@ impl ImageDenoisingGenerator for Cohorted {
                 return Ok(None);
             }
         }
-        if matches!(
-            self.mode,
-            Mode::Staging(staging::Behavior::OutputPressure { decoder: true, .. })
-        ) && r.get::<ContinuousRequest<Runtime>>()?.fixture_snapshot().0 == 1
+        // The decoder work grant can survive delivery until the next
+        // fenced decoder takes over the batch's work scope.
+        let (retain_work, work_held, pinned_decoder) = {
+            let state = self.control.state.lock().unwrap();
+            (
+                state.retain_decoder_work,
+                state.pressure.is_some(),
+                state.retain_decoder_work && state.native_pressure.is_some(),
+            )
+        };
+        if retain_work && r.get::<ContinuousRequest<Runtime>>()?.fixture_snapshot().0 == 2 {
+            drop(self.control.state.lock().unwrap().pressure.take());
+        }
+        if !(retain_work && work_held)
+            && (matches!(
+                self.mode,
+                Mode::Staging(staging::Behavior::OutputPressure { decoder: true, .. })
+            ) || self.control.state.lock().unwrap().competing_output)
+            && r.get::<ContinuousRequest<Runtime>>()?.fixture_snapshot().0 == 1
         {
             match self
                 .host_account()
                 .allocate_zeroed(HostMemoryClass::Output, 128 * 1024)
             {
+                Ok(bytes) if retain_work => {
+                    self.control.state.lock().unwrap().pressure = Some(bytes)
+                }
                 Ok(bytes) => drop(bytes),
                 Err(error) if error.is_temporary_capacity() => {
                     self.control.state.lock().unwrap().downstream_waited = true;
@@ -560,6 +612,26 @@ impl ImageDenoisingGenerator for Cohorted {
                 }
                 Err(error) => return Err(ImageBatchError::Rejected(error.to_string())),
             }
+        }
+        if pinned_decoder && r.get::<ContinuousRequest<Runtime>>()?.fixture_snapshot().0 == 1 {
+            // As in H3, the decoder has obtained its Host scope before
+            // trying native admission. Keep the real DiT pinned for this
+            // request's decoder attempts. Its successor can run normally.
+            if self.decoder_pin.is_none() {
+                self.decoder_pin = Some(
+                    self.inner
+                        .pipeline
+                        .execution
+                        .pin_weight_owner(crate::image_generation::ImageWeightOwnerKey::Denoiser)
+                        .unwrap(),
+                );
+            }
+            return native_completion::try_finish_decoder(
+                &mut self.inner,
+                &self.control.decoder_denied,
+                r,
+                b,
+            );
         }
         self.finish_request(r, b).map(Some)
     }
@@ -571,11 +643,25 @@ impl ImageInitializationCohortGenerator for Cohorted {
     ) -> Result<usize, ImageBatchError> {
         self.control.state.lock().unwrap().maximum_probed = true;
         self.control.changed.notify_one();
-        Ok(if *p.get_mut::<u64>()? == 0 {
+        let seed = *p.get_mut::<u64>()?;
+        Ok(if seed == 0 {
             0
+        } else if seed == 2
+            && matches!(
+                self.mode,
+                Mode::Late(late::Offer::LimitToPair)
+                    | Mode::Staging(staging::Behavior::LimitToPair)
+            )
+        {
+            2
         } else if matches!(
             self.mode,
-            Mode::ReadyCapacity | Mode::WaitingForCredit | Mode::Staging(_)
+            Mode::Ready
+                | Mode::ReadyCapacity
+                | Mode::WaitingForCredit
+                | Mode::Staging(_)
+                | Mode::Late(_)
+                | Mode::ExclusiveHandoff(_)
         ) {
             self.inner.pipeline.execution.config.maximum_batch_size
         } else {
@@ -614,7 +700,10 @@ impl ImageInitializationCohortGenerator for Cohorted {
         resources: ImagePreparationResources,
     ) -> Result<bool, ImageBatchError> {
         match self.mode {
-            Mode::Staging(behavior) => self.stage_head(behavior, prepared, resources),
+            Mode::Staging(behavior) => {
+                self.probe_input(prepared, retained_input::Point::Stage)?;
+                self.stage_head(behavior, prepared, resources)
+            }
             _ => Ok(false),
         }
     }
@@ -661,7 +750,18 @@ impl ImageInitializationCohortGenerator for Cohorted {
         _: Option<&mut ImageDenoisingBatch>,
         _: &mut [&mut ImageDenoisingRequest],
     ) -> Result<bool, ImageBatchError> {
+        self.probe_input(p, retained_input::Point::Cohort)?;
         let p = p.get_mut::<Prepared>()?;
+        if matches!(self.mode, Mode::Staging(staging::Behavior::AwaitAdmission))
+            && p.members[0].1 == 1
+        {
+            let mut state = self.control.state.lock().unwrap();
+            if !state.allow_finish {
+                state.admission_entered = true;
+                self.control.changed.notify_one();
+                return Ok(false);
+            }
+        }
         if matches!(self.mode, Mode::Pressure) && p.members.iter().any(|(_, seed)| *seed == 1) {
             return Err(ImageBatchError::InitializationAwaitDenoisingProgress {
                 diagnostic: "controlled zero-native pressure".into(),
@@ -674,7 +774,17 @@ impl ImageInitializationCohortGenerator for Cohorted {
                 host.reserve_scope(&[(HostMemoryClass::InputPreprocess, bytes)])
                     .unwrap(),
             );
-            self.control.state.lock().unwrap().phase_bytes = bytes;
+            let mut state = self.control.state.lock().unwrap();
+            state.phase_bytes = bytes;
+            if state.hold_before_begin {
+                state.hold_before_begin = false;
+                state.release_metadata = false;
+                state.admission_entered = true;
+                self.control.changed.notify_one();
+                while !state.release_metadata {
+                    state = self.control.gate.wait(state).unwrap();
+                }
+            }
         }
         Ok(true)
     }
@@ -702,6 +812,7 @@ impl ImageInitializationCohortGenerator for Cohorted {
         {
             let mut s = self.control.state.lock().unwrap();
             s.groups.push(p.members.clone());
+            s.initial_withdrawal = members.iter().any(|m| m.cancelled);
             s.events.push("begin");
             s.live = true;
         }
@@ -719,6 +830,48 @@ impl ImageInitializationCohortGenerator for Cohorted {
                 .get::<Phase>()
                 .is_ok_and(|phase| phase.members[0].1 == 1)
     }
+    fn try_retire_unstarted_member(
+        &mut self,
+        owner: &mut ImageRequestInitialization,
+        id: Uuid,
+    ) -> bool {
+        let mut state = self.control.state.lock().unwrap();
+        state.retirement_offers.push(id);
+        if !state.release_unstarted {
+            return false;
+        }
+        drop(state);
+        let phase = owner.get_mut::<Phase>().unwrap();
+        let index = phase
+            .members
+            .iter()
+            .position(|&(member, _)| member == id)
+            .unwrap();
+        assert_ne!(index, 0);
+        phase.members.remove(index);
+        true
+    }
+    fn try_append_late_member_if_current(
+        &mut self,
+        owner: &mut ImageRequestInitialization,
+        input: &mut ImageInitializationCohortMember,
+        withdrawn: &dyn Fn() -> bool,
+    ) -> Result<bool, ImageBatchError> {
+        {
+            let mut s = self.control.state.lock().unwrap();
+            if s.hold_visual {
+                s.events.push("visual");
+                self.control.changed.notify_one();
+                while s.hold_visual {
+                    s = self.control.gate.wait(s).unwrap();
+                }
+            }
+        }
+        if withdrawn() {
+            return Ok(false);
+        }
+        self.try_append_late_member(owner, input)
+    }
     fn try_append_late_member(
         &mut self,
         owner: &mut ImageRequestInitialization,
@@ -730,7 +883,7 @@ impl ImageInitializationCohortGenerator for Cohorted {
         s.late_offers
             .push((before, input.resources.output_credit_bytes));
         match offer {
-            late::Offer::Accept => {
+            late::Offer::Accept | late::Offer::LimitToPair => {
                 let seed = std::mem::take(&mut input.preparation).into_inner::<u64>()?;
                 owner
                     .get_mut::<Phase>()?
@@ -837,7 +990,7 @@ impl ImageInitializationCohortGenerator for Cohorted {
                 ))
             } else if matches!(
                 self.mode,
-                Mode::BlockingHandoff { .. } | Mode::ExclusiveHandoff
+                Mode::BlockingHandoff { .. } | Mode::ExclusiveHandoff(_)
             ) || matches!(self.mode, Mode::WaitingForCredit) && request.seed != 1
             {
                 ImageInitializationCohortOutcome::Pending(ImageRequestInitialization::new(
@@ -955,8 +1108,20 @@ fn start_cohort_with_capacity(
     Arc<Runtime>,
     Arc<Control>,
 ) {
-    let (mut pipeline, source) = fixture_pipeline();
-    let native_pressure = if matches!(mode, Mode::ReadyCapacity) {
+    let host_then_native = matches!(mode, Mode::HostThenNativeRefusal);
+    let (mut pipeline, source) = if host_then_native {
+        native_completion::native_pipeline("device.service.decoder.after_host_refund")
+    } else {
+        fixture_pipeline()
+    };
+    let mode = if host_then_native {
+        Mode::ExclusiveHandoff(&[1.0, 0.875, 0.75, 0.5, 0.375, 0.125])
+    } else {
+        mode
+    };
+    let native_pressure = if host_then_native {
+        Some(native_completion::decoder_pressure(&pipeline))
+    } else if matches!(mode, Mode::ReadyCapacity) {
         extended_schedule(&mut pipeline);
         let (bounded, pressure) = ready_capacity::bounded_pipeline(pipeline);
         pipeline = bounded;
@@ -987,8 +1152,8 @@ fn start_cohort_with_capacity(
         extended_schedule(&mut pipeline);
         pipeline.execution.config.maximum_batch_size = 3;
     }
-    if matches!(mode, Mode::ExclusiveHandoff) {
-        set_schedule(&mut pipeline, &[1.0, 0.75, 0.5, 0.25]);
+    if let Mode::ExclusiveHandoff(sigmas) = mode {
+        set_schedule(&mut pipeline, sigmas);
     }
     if let Some(capacity) = capacity {
         pipeline.execution.config.maximum_batch_size = capacity;
@@ -1009,6 +1174,7 @@ fn start_cohort_with_capacity(
             },
             control: control.clone(),
             mode,
+            decoder_pin: None,
         },
         ImageServiceConfig {
             batching,
@@ -1355,6 +1521,116 @@ async fn finite_initialization_cohort_handoff_uses_original_pending_downstream_c
     drop((a, b));
     finish(&service, &runtime).await;
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unstarted_member_needs_owner_acknowledgement_before_releasing_output() {
+    // Leave a seat open until withdrawal. A full group has already been
+    // notified at begin and must not be notified again when a member leaves.
+    for (before_begin, ack, capacity) in [
+        (false, false, 3),
+        (false, true, 3),
+        (true, false, 3),
+        (true, true, 3),
+        (false, true, 2),
+    ] {
+        let (service, boundary, trace, runtime, control) =
+            start_cohort_with_capacity(Mode::Ready, 0, ImageBatchPolicy::Auto, Some(capacity));
+        let _release = Release(control.clone());
+        let _steps = ReleaseOnDrop(boundary.clone());
+        boundary.state.lock().unwrap().all = true;
+        let host = service.host_account().clone();
+        let gate = Arc::new(HostOutputGate {
+            host: host.clone(),
+            logical: 16,
+        });
+        control.state.lock().unwrap().release_unstarted = ack;
+        control.state.lock().unwrap().hold_before_begin = before_begin;
+        let first = service
+            .try_submit_with_output(request(1), gate.clone())
+            .unwrap();
+        control.wait(|s| s.metadata_entered).await;
+        let second = service.try_submit_with_output(request(2), gate).unwrap();
+        control.metadata();
+        if before_begin {
+            control.wait(|s| s.admission_entered).await;
+        } else {
+            control.wait(|s| s.wake.is_some()).await;
+            assert_eq!(
+                control.state.lock().unwrap().late_preparation_closes.len(),
+                usize::from(capacity == 2)
+            );
+        }
+        let held = || {
+            host.usage()
+                .unwrap()
+                .class_committed_bytes(HostMemoryClass::Output)
+        };
+        let both = held();
+        second.cancel();
+        if before_begin {
+            control.metadata();
+        }
+        control
+            .wait(|s| {
+                s.snapshots.last().is_some_and(|v| {
+                    if ack {
+                        v.len() == 1
+                    } else {
+                        v.len() == 2 && v[1].1
+                    }
+                })
+            })
+            .await;
+        assert_eq!(
+            service.snapshot().preparing_requests,
+            if ack { 1 } else { 2 }
+        );
+        assert!(trace.lock().unwrap().is_empty());
+        {
+            let state = control.state.lock().unwrap();
+            assert!(state.live);
+            assert_eq!(state.drops, 0);
+            assert_eq!(state.initial_withdrawal, before_begin);
+            assert_eq!(state.late_preparation_closes, [state.groups[0][0].0]);
+            assert_eq!(
+                state.snapshots.last().unwrap()[0],
+                (state.groups[0][0].0, false)
+            );
+        }
+        if ack {
+            assert!(held() > 0 && held() < both);
+        } else {
+            assert_eq!(held(), both);
+            control.finish();
+        }
+        assert_eq!(
+            second.wait().await.err().unwrap().kind(),
+            ImageServiceErrorKind::Cancelled
+        );
+        if ack {
+            assert!(control.state.lock().unwrap().live);
+            control.finish();
+        }
+        assert_eq!(first.wait().await.unwrap().receipt.seed, 1);
+        {
+            let state = control.state.lock().unwrap();
+            assert_eq!(state.retirement_offers, [state.groups[0][1].0]);
+            assert_eq!(state.late_preparation_closes.len(), 1);
+        }
+        assert_eq!(
+            service
+                .try_submit(request(3))
+                .unwrap()
+                .wait()
+                .await
+                .unwrap()
+                .receipt
+                .seed,
+            3
+        );
+        finish(&service, &runtime).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finite_initialization_cohort_cancel_snapshot_keeps_shared_phase_and_original_output_credit(
 ) {

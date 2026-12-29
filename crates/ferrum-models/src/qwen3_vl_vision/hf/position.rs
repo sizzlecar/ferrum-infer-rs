@@ -56,9 +56,11 @@ impl Qwen3VLVisionHfConfig {
                 && self.grid().width() <= 1 << 24,
             "HF position coordinates exceed declared numerical profile"
         );
+        // The retained archive region is immutable throughout this borrow.
+        // Read its slice once for both validation and the four taps per channel.
+        let table = table.bytes();
         ensure!(
             table
-                .bytes()
                 .chunks_exact(2)
                 .all(|v| u16::from_le_bytes(v.try_into().unwrap()) & 0x7f80 != 0x7f80),
             "nonfinite original learned visual positions"
@@ -70,9 +72,16 @@ impl Qwen3VLVisionHfConfig {
         let mut pos = grants.next().unwrap().allocate_zeroed()?;
         let mut cos = grants.next().unwrap().allocate_zeroed()?;
         let mut sin = grants.next().unwrap().allocate_zeroed()?;
+        let (positions, cosine, sine) = (pos.as_mut(), cos.as_mut(), sin.as_mut());
         let merge = a.merge_size() as usize;
         let width = self.grid().width() as usize;
         let height = self.grid().height() as usize;
+        let mut inverse = [0f32; 256 / 4];
+        let inverse = &mut inverse[..d / 4];
+        for (frequency, inv) in inverse.iter_mut().enumerate() {
+            *inv = 1. / libm::powf(10000., (2 * frequency) as f32 / (d / 2) as f32);
+        }
+        let axis_bytes = inverse.len() * 4;
         for row in 0..rows {
             let y = row / (merge * merge * (width / merge)) * merge + (row / merge) % merge;
             let x = (row / (merge * merge)) % (width / merge) * merge + row % merge;
@@ -85,31 +94,50 @@ impl Qwen3VLVisionHfConfig {
                 ys[1] * side + xs[0],
                 ys[1] * side + xs[1],
             ];
-            for channel in 0..h {
+            // Each tap reads a contiguous BF16 row. Check the four spans once
+            // so adjacent channels can be evaluated together. The four F32
+            // additions for each channel still run in tap order.
+            let taps = locations.map(|location| {
+                let offset = location * h * 2;
+                table[offset..offset + h * 2].as_chunks::<2>().0
+            });
+            let start = row * h * 4;
+            let output = positions[start..start + h * 4].as_chunks_mut::<4>().0;
+            let mut finite = true;
+            for (channel, out) in output.iter_mut().enumerate() {
                 let mut value = 0f32;
                 for tap in 0..4 {
-                    let o = (locations[tap] * h + channel) * 2;
-                    let v = bf16::from_bits(u16::from_le_bytes(
-                        table.bytes()[o..o + 2].try_into().unwrap(),
-                    ))
-                    .to_f32();
+                    let v = bf16::from_bits(u16::from_le_bytes(taps[tap][channel])).to_f32();
                     value += v * weights[tap];
                 }
-                ensure!(value.is_finite(), "HF F32 position interpolation overflow");
-                let o = (row * h + channel) * 4;
-                pos.as_mut()[o..o + 4].copy_from_slice(&value.to_le_bytes());
+                finite &= value.is_finite();
+                *out = value.to_le_bytes();
             }
-            for pair in 0..d / 2 {
-                let frequency = pair % (d / 4);
-                let coordinate = if pair < d / 4 { y } else { x };
-                let inv = 1. / libm::powf(10000., (2 * frequency) as f32 / (d / 2) as f32);
-                let phase = coordinate as f32 * inv;
-                for column in [pair, pair + d / 2] {
-                    let o = (row * d + column) * 4;
-                    cos.as_mut()[o..o + 4].copy_from_slice(&libm::cosf(phase).to_le_bytes());
-                    sin.as_mut()[o..o + 4].copy_from_slice(&libm::sinf(phase).to_le_bytes());
+            ensure!(finite, "HF F32 position interpolation overflow");
+            // In merge order the row index is the sum of the indices at
+            // (y, 0) and (0, x). Each is the first use of its axis coordinate.
+            let first_y = (y / merge * width + y % merge) * merge;
+            let first_x = row - first_y;
+            let start = row * d * 4;
+            for (coordinate, first, offset) in [(y, first_y, 0), (x, first_x, axis_bytes)] {
+                let dest = start + offset;
+                if first != row {
+                    let src = first * d * 4 + offset;
+                    cosine.copy_within(src..src + axis_bytes, dest);
+                    sine.copy_within(src..src + axis_bytes, dest);
+                    continue;
+                }
+                for (frequency, &inv) in inverse.iter().enumerate() {
+                    let phase = coordinate as f32 * inv;
+                    let o = dest + frequency * 4;
+                    cosine[o..o + 4].copy_from_slice(&libm::cosf(phase).to_le_bytes());
+                    sine[o..o + 4].copy_from_slice(&libm::sinf(phase).to_le_bytes());
                 }
             }
+            // Both halves have the same [y, x] frequency order.
+            let middle = start + 2 * axis_bytes;
+            cosine.copy_within(start..middle, middle);
+            sine.copy_within(start..middle, middle);
         }
         let input =
             |name: &str, width: usize, bytes: ManagedHostBytes| -> Result<ManagedHostTensor> {

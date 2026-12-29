@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use super::replay_encoding::{Encoding, EncodingTarget};
 use super::{
     attach_invocation_binding, ensure_estimator_request, estimate, launch_gemm_bf16,
-    launch_gemm_f16, provider_failure, ProjectionWeightSupport,
+    provider_failure, ProjectionWeightSupport,
 };
 #[cfg(feature = "vllm-marlin")]
 use super::{
@@ -274,6 +274,7 @@ impl CausalAttentionSemantics {
 
 #[derive(Clone)]
 struct CausalAttentionFunctions {
+    participant_prefill: bool,
     mxfp8: Option<super::mxfp8::RoundActivations>,
     weight_support: ProjectionWeightSupport,
     native: CudaNativeBlockKernels,
@@ -712,6 +713,7 @@ impl CudaCausalPagedAttentionProvider {
             source.as_bytes(),
             include_bytes!("causal_attention/indexed_qsa.rs"),
             include_bytes!("../transformer.rs"),
+            include_bytes!("prefill_projection.rs"),
             weight_support_identity,
             packed_decode_mode.as_slice(),
             grouping_identity,
@@ -800,6 +802,11 @@ impl CudaCausalPagedAttentionProvider {
                 include_bytes!("causal_attention/qsa_prefill.rs").as_slice(),
                 crate::ptx::QSA_PAGED_PREFILL_256.as_bytes(),
             ]);
+        }
+        let participant_prefill = weight_support == ProjectionWeightSupport::DenseF16
+            && runtime.participant_prefill_projections();
+        if participant_prefill {
+            provider_sources.push(b"dense-f16-participant-prefill-v1");
         }
         let provider_fingerprint = implementation_fingerprint(&provider_sources);
         let mut estimator_sources: Vec<&[u8]> = vec![
@@ -1064,6 +1071,7 @@ impl CudaCausalPagedAttentionProvider {
                 CudaDeviceRuntimeError::driver("causal attention residual module", error)
             })?;
         let functions = CausalAttentionFunctions {
+            participant_prefill,
             qsa_prefill,
             mxfp8: (semantics.is_qsa())
                 .then(|| super::mxfp8::RoundActivations::load(runtime))
@@ -4277,6 +4285,25 @@ fn encode_attention(
         upstream_work.0,
         upstream_work.2,
     )?;
+    let dense_projections = [
+        &shared.query_weight,
+        &shared.key_weight,
+        &shared.value_weight,
+        &shared.output_weight,
+    ]
+    .iter()
+    .filter(|w| matches!(w, SharedProjectionWeight::F16 { .. }))
+    .count() as u64;
+    let row_parts = super::prefill_projection_parts(
+        functions.participant_prefill && packed_enabled && dense_projections > 0,
+        total_tokens,
+        participant_count,
+        token_ranges.iter().map(|r| r.immediate_token_range()),
+    )?;
+    let compute_dispatch_count = compute_dispatch_count
+        .checked_add(dense_projections * row_parts.len().saturating_sub(1) as u64)
+        .ok_or("causal projection dispatch count overflow")?;
+    let split_prefill = !row_parts.is_empty();
     let q8_replay_bytes = q8act.as_ref().map(|plan| plan.replay_bytes()).transpose()?;
     // Keep the original single-row prepare/attention launches. Unlike a local
     // source-position slice, row zero of a packed offsets buffer stays put as
@@ -4448,6 +4475,9 @@ fn encode_attention(
                         .u64(launch.path.replay_id());
                 }
             }
+            for &(first, count) in &row_parts {
+                replay_key = replay_key.u64(first).i32(count);
+            }
             replay_key.finish()
         });
 
@@ -4470,6 +4500,7 @@ fn encode_attention(
         move |stream: &CudaStream, blas: &CudaBlas, regions: &[CudaBufferRegion]| {
             if let Some(packed) = packed {
                 enqueue_packed_attention(
+                    &row_parts,
                     stream,
                     blas,
                     &functions,
@@ -4537,7 +4568,7 @@ fn encode_attention(
     })
     .and_then(|command| {
         command.with_work_attribution(
-            if packed_enabled {
+            if packed_enabled && !split_prefill {
                 DeviceBatchingForm::Packed
             } else if participant_count == 1 {
                 DeviceBatchingForm::Scalar
@@ -4932,6 +4963,7 @@ fn marlin_workspace_for_invocation<'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn enqueue_packed_attention(
+    row_parts: &[(u64, i32)],
     stream: &CudaStream,
     blas: &CudaBlas,
     functions: &CausalAttentionFunctions,
@@ -4995,6 +5027,7 @@ fn enqueue_packed_attention(
         input
     };
     launch_causal_qkv(
+        row_parts,
         stream,
         blas,
         functions,
@@ -5233,6 +5266,7 @@ fn enqueue_packed_attention(
         )?;
     }
     launch_causal_projection(
+        row_parts,
         stream,
         blas,
         projection,
@@ -5357,6 +5391,7 @@ fn enqueue_attention(
         input
     };
     launch_causal_qkv(
+        &[],
         stream,
         blas,
         functions,
@@ -5428,6 +5463,7 @@ fn enqueue_attention(
         )?;
     }
     launch_causal_projection(
+        &[],
         stream,
         blas,
         projection,
@@ -5521,6 +5557,7 @@ fn prepare_mxfp8(
 
 #[allow(clippy::too_many_arguments)]
 fn launch_causal_qkv(
+    row_parts: &[(u64, i32)],
     stream: &CudaStream,
     blas: &CudaBlas,
     functions: &CausalAttentionFunctions,
@@ -5561,6 +5598,7 @@ fn launch_causal_qkv(
         .enumerate()
         {
             launch_causal_projection(
+                row_parts,
                 stream,
                 blas,
                 projection,
@@ -5608,6 +5646,7 @@ fn launch_causal_qkv(
 
 #[allow(clippy::too_many_arguments)]
 fn launch_causal_projection(
+    row_parts: &[(u64, i32)],
     stream: &CudaStream,
     blas: &CudaBlas,
     projection: CausalProjection,
@@ -5751,7 +5790,8 @@ fn launch_causal_projection(
                 .transpose()?
                 .unwrap_or(0),
         ),
-        SharedProjectionWeight::F16 { region } => launch_gemm_f16(
+        SharedProjectionWeight::F16 { region } => super::launch_partitioned_f16(
+            row_parts,
             blas,
             input,
             regions[region].device_ptr(),

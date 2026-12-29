@@ -17,6 +17,7 @@ pub fn reference_channelwise_f32_numerical_profile(kind: F32ChannelwiseOp) -> &'
         F32ChannelwiseOp::AdaptiveAvgPool => {
             "reference.adaptive_avg_pool_rows.f32.ascending_add_divide.v1"
         }
+        F32ChannelwiseOp::BiasSiluMul => "reference.bias_silu_mul.f32.exp.gradual.v1",
         F32ChannelwiseOp::BiasAdd => "reference.channel_bias_add.f32.rne.gradual.v1",
         F32ChannelwiseOp::ScaledResidual => {
             "reference.channel_scaled_residual.f32.single_fma.gradual.v1"

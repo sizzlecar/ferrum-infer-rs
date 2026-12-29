@@ -15,6 +15,32 @@ use ferrum_models::{
 };
 
 #[test]
+fn join_profiles_preserve_projection_rows_only_for_dense_f16() {
+    use PH3ImagePromptExpansionCohortSelection::*;
+    let profile = CudaDenseF16CausalProfile::new(1 << 20, "fixture-f16").unwrap();
+    let bf16 = CudaDenseF16CausalProfile::new_bf16(1 << 20, "fixture-bf16").unwrap();
+    for selection in [
+        BeforePrefillWithLateJoin,
+        BeforePrefillWithShortJoin,
+        BeforePrefillWithMultiJoin,
+    ] {
+        let selected = expansion_prefill_profile(profile.clone(), selection).unwrap();
+        assert!(selected.participant_prefill_projections());
+        assert_eq!(
+            expansion_prefill_profile(bf16.clone(), selection).unwrap(),
+            bf16
+        );
+    }
+    assert!(!profile.participant_prefill_projections());
+    for selection in [AtAdmission, AfterVision, BeforePrefill] {
+        assert_eq!(
+            expansion_prefill_profile(profile.clone(), selection).unwrap(),
+            profile
+        );
+    }
+}
+
+#[test]
 fn initial_cache_respects_all_stream_allowances_and_the_observed_ceiling() {
     let configured = config();
     let opaque = configured.opaque_bytes().unwrap();

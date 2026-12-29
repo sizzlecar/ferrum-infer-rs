@@ -158,3 +158,72 @@ fn explicit_rgb_resize_keeps_transparent_color_and_uses_the_shared_physical_plan
         .iter()
         .all(|&v| v == 0));
 }
+
+#[test]
+fn resampling_lanes_match_signed_scalar_taps_in_both_directions() {
+    let account = host(1 << 20);
+    // Include cropped edge support, negative lobes, long filters, and
+    // translucent pixels with differing hidden RGB values.
+    for (width, height, out) in [(3, 7, 13), (33, 9, 2), (1, 5, 1), (12, 17, 8)] {
+        let source: Vec<u8> = (0..width * height)
+            .flat_map(|i| {
+                [
+                    (i * 71 + 5) as u8,
+                    (i * 43 + 127) as u8,
+                    if i % 2 == 0 { 255 } else { 0 },
+                    [0, 1, 73, 128, 254, 255][i % 6],
+                ]
+            })
+            .collect();
+        for horizontal in [false, true] {
+            let input = if horizontal { width } else { height };
+            let axis = Axis::new(input as u32, out).unwrap();
+            let mut table = vec![0; axis.bytes];
+            axis.write(&mut table).unwrap();
+            let (w, h) = if horizontal {
+                (axis.output, height)
+            } else {
+                (width, axis.output)
+            };
+            for premultiply in [false, true] {
+                let mut actual = account
+                    .allocate_zeroed(HostMemoryClass::InputPreprocess, 4 * w * h)
+                    .unwrap();
+                pass(
+                    &source,
+                    width,
+                    height,
+                    &mut actual,
+                    &axis,
+                    &table,
+                    horizontal,
+                    premultiply,
+                );
+                for (index, pixel) in actual.as_ref().chunks_exact(4).enumerate() {
+                    let (x, y) = (index % w, index / w);
+                    let row = &table[(if horizontal { x } else { y }) * axis.stride..];
+                    let field =
+                        |n: usize| i32::from_le_bytes(row[n * 4..n * 4 + 4].try_into().unwrap());
+                    for (channel, &byte) in pixel.iter().enumerate() {
+                        let mut total = UNIT / 2;
+                        for tap in 0..field(1) as usize {
+                            let pos = field(0) as usize + tap;
+                            let offset = 4 * if horizontal {
+                                y * width + pos
+                            } else {
+                                pos * width + x
+                            };
+                            let mut v = i64::from(source[offset + channel]);
+                            if premultiply && channel != 3 {
+                                v = (v * i64::from(source[offset + 3]) + 127) / 255;
+                            }
+                            total += v * i64::from(field(tap + 2));
+                        }
+                        assert_eq!(byte, (total >> FRACTION_BITS).clamp(0, 255) as u8);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(account.usage().unwrap().committed_bytes(), 0);
+}

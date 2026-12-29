@@ -2,43 +2,37 @@
 use super::*;
 
 impl<R: DeviceRuntime> PH3ImagePipeline<R> {
-    fn reserve_cohort_host(&self, prepared: &mut PreparedCohort<R>) -> InitResult<bool> {
+    fn reserve_cohort_host(
+        &self,
+        prepared: &mut PreparedCohort<R>,
+        retained_input: usize,
+    ) -> InitResult<bool> {
         if prepared.phase.is_some() {
             return Ok(true);
         }
         let claims = prepared
             .requirements
             .claims(self.execution.resident_stages.auxiliary.ready().is_some());
-        let mut peak = claims.to_vec();
         let outputs = prepared.members.iter().try_fold(0usize, |sum, member| {
             sum.checked_add(member.output_credit).ok_or_else(|| {
                 ImageBatchError::Rejected("H3 cohort output credit overflows".into())
             })
         })?;
-        peak.push((HostMemoryClass::Output, outputs));
         let ingress = prepared.members.iter().try_fold(0usize, |sum, member| {
             sum.checked_add(member.ingress_backing_bytes)
                 .ok_or_else(|| {
                     ImageBatchError::Rejected("H3 cohort ingress backing overflows".into())
                 })
         })?;
-        peak.push((HostMemoryClass::InputPreprocess, ingress));
-        self.execution
-            .check_scope_capacity_with_retained_diagnostics(&peak)
-            .map_err(|e| preparation_error(e.into()))?;
-        match self.execution.host.reserve_scope(&claims) {
-            Ok(phase) => {
-                prepared.phase = Some(phase);
-                Ok(true)
-            }
-            Err(error) if error.is_temporary_capacity() => Ok(false),
-            Err(error) => Err(preparation_error(error.into())),
-        }
+        prepared.phase =
+            self.try_reserve_expansion_phase(&claims, retained_input, ingress, outputs)?;
+        Ok(prepared.phase.is_some())
     }
 
     pub(super) fn admit_expansion_cohort(
         &mut self,
         prepared: &mut PreparedCohort<R>,
+        retained_input: usize,
         batch: Option<&mut ContinuousBatch<R>>,
         requests: &mut [&mut ContinuousRequest<R>],
     ) -> InitResult<bool> {
@@ -69,7 +63,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             )
             .map_err(|failure| self.h3_step_error(failure))?;
         if ready {
-            return self.reserve_cohort_host(prepared);
+            return self.reserve_cohort_host(prepared, retained_input);
         }
         let waiting = || ImageBatchError::InitializationAwaitDenoisingProgress {
             diagnostic: "prompt cohort awaits original image owners' device capacity".into(),
@@ -80,7 +74,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         if requests.is_empty() || batch.suspended {
             return Err(waiting());
         }
-        if !self.reserve_cohort_host(prepared)? {
+        if !self.reserve_cohort_host(prepared, retained_input)? {
             return Ok(false);
         }
         if !self

@@ -184,11 +184,26 @@ impl<R: DeviceRuntime> CachedStage<R> {
     }
 }
 
+/// The candidate owns the only slot. The cache may reclaim the metadata for
+/// a normal insertion without waiting for this candidate to be selected.
+pub(super) struct PreflightSlot<R: DeviceRuntime> {
+    plan: Mutex<Option<Arc<ferrum_execution::driver::ProgramPreflight<R>>>>,
+}
+
+impl<R: DeviceRuntime> PreflightSlot<R> {
+    pub(super) fn plan(&self) -> Option<Arc<ferrum_execution::driver::ProgramPreflight<R>>> {
+        self.plan.lock().ok()?.clone()
+    }
+}
+
 struct CacheState<R: DeviceRuntime> {
     policy: ImagePlanCachePolicy,
     // Front is least recently acquired. No native/device operation is performed
     // while this lock is held, including destruction of an evicted provider.
     entries: VecDeque<CachedStage<R>>,
+    // A live auxiliary candidate holds its own metadata, in a separate
+    // one-entry role. Its charge expires with that exact candidate.
+    preflight: Option<(std::sync::Weak<PreflightSlot<R>>, usize)>,
     encoded_bytes: usize,
     hits: u64,
     misses: u64,
@@ -201,6 +216,7 @@ impl<R: DeviceRuntime> CacheState<R> {
         Self {
             policy,
             entries: VecDeque::new(),
+            preflight: None,
             encoded_bytes: 0,
             hits: 0,
             misses: 0,
@@ -215,22 +231,57 @@ impl<R: DeviceRuntime> CacheState<R> {
         } else {
             // Production pipeline configuration is immutable; this also makes
             // explicit policy changes in injected tests release old metadata.
+            self.revoke_preflight();
             let mut next = Self::new(policy);
             next.next_insertion = self.next_insertion;
             std::mem::replace(self, next).entries
         }
     }
+    fn revoke_preflight(&mut self) {
+        if let Some(slot) = self.preflight.take().and_then(|(weak, _)| weak.upgrade()) {
+            // No compiled component, device allocation or provider lives in
+            // this slot. The slot lock never nests a cache or runtime lock.
+            slot.plan
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+        }
+    }
+    fn make_room_for_stage(&mut self, bytes: usize) {
+        if let ImagePlanCachePolicy::MultiShape {
+            maximum_encoded_metadata_bytes: limit,
+            ..
+        } = self.policy
+        {
+            let spare = limit - self.encoded_bytes;
+            if bytes > spare - self.preflight_bytes() {
+                self.revoke_preflight();
+            }
+        }
+    }
+    fn preflight_bytes(&self) -> usize {
+        self.preflight
+            .as_ref()
+            .filter(|(plan, _)| plan.strong_count() != 0)
+            .map_or(0, |(_, bytes)| *bytes)
+    }
     fn snapshot(&self, stage: ImageStage, retained: bool) -> ImagePlanCacheReceipt {
+        let preflight = self.preflight_bytes();
         ImagePlanCacheReceipt {
             policy: self.policy,
-            entries: self.entries.len(),
+            entries: self.entries.len()
+                + usize::from(
+                    self.preflight
+                        .as_ref()
+                        .is_some_and(|(weak, _)| weak.strong_count() != 0),
+                ),
             stage_entries: self
                 .entries
                 .iter()
                 .filter(|e| e.receipt.stage == stage)
                 .count(),
             encoded_metadata_bytes: matches!(self.policy, ImagePlanCachePolicy::MultiShape { .. })
-                .then_some(self.encoded_bytes),
+                .then_some(self.encoded_bytes + preflight),
             hits: self.hits,
             misses: self.misses,
             evictions: self.evictions,
@@ -328,6 +379,58 @@ fn release_candidate_entries<R: DeviceRuntime>(cache: &Mutex<CacheState<R>>, fir
     drop(removed);
 }
 impl<R: DeviceRuntime> StagePlanCache<R> {
+    #[cfg(test)]
+    pub(super) fn active_preflight_bytes(&self) -> usize {
+        self.state.lock().unwrap().preflight_bytes()
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_stage_space_for_test(&self, bytes: usize) {
+        self.state.lock().unwrap().make_room_for_stage(bytes);
+    }
+
+    /// An optional preflight uses only spare capacity. Never evict resident
+    /// stages to accommodate a candidate, or keep its plan alive here.
+    pub(super) fn admit_preflight(
+        &self,
+        policy: ImagePlanCachePolicy,
+        plan: Arc<ferrum_execution::driver::ProgramPreflight<R>>,
+    ) -> Option<Arc<PreflightSlot<R>>> {
+        let (limit, bytes) = match policy {
+            ImagePlanCachePolicy::MultiShape {
+                maximum_encoded_metadata_bytes: limit,
+                ..
+            } => {
+                let (options, metadata) = plan.sizing_metadata();
+                let bytes = count_metadata(&(metadata, compile_options_projection(options)), limit)
+                    .ok()??;
+                (limit, bytes)
+            }
+            ImagePlanCachePolicy::LastPerStage => (usize::MAX, 0),
+            ImagePlanCachePolicy::Disabled => return None,
+        };
+        let mut state = self.state.lock().ok()?;
+        if state
+            .preflight
+            .as_ref()
+            .is_some_and(|(weak, _)| weak.strong_count() != 0)
+            || state.encoded_bytes > limit - bytes
+        {
+            return None;
+        }
+        if state.policy != policy {
+            if !state.entries.is_empty() {
+                return None;
+            }
+            state.policy = policy;
+        }
+        let slot = Arc::new(PreflightSlot {
+            plan: Mutex::new(Some(plan)),
+        });
+        state.preflight = Some((Arc::downgrade(&slot), bytes));
+        Some(slot)
+    }
+
     pub(super) fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(CacheState::new(ImagePlanCachePolicy::default()))),
@@ -553,6 +656,7 @@ impl<R: DeviceRuntime> StagePlanCache<R> {
                     .expect("stage at capacity");
                 state.evict(index, &mut removed);
             }
+            state.make_room_for_stage(encoded_bytes);
             while state.encoded_bytes > byte_limit - encoded_bytes {
                 state.evict(0, &mut removed);
             }
@@ -588,13 +692,7 @@ fn encoded_size<R: DeviceRuntime>(
     declaration: &ImageStageDeclaration,
     limit: usize,
 ) -> anyhow::Result<Option<usize>> {
-    let mut counter = LimitedCounter {
-        bytes: 0,
-        limit,
-        exceeded: false,
-    };
-    let result = serde_json::to_writer(
-        &mut counter,
+    count_metadata(
         &(
             component.family(),
             component.executable().execution_plan(),
@@ -603,7 +701,17 @@ fn encoded_size<R: DeviceRuntime>(
             receipt,
             declaration,
         ),
-    );
+        limit,
+    )
+}
+
+fn count_metadata(metadata: &impl Serialize, limit: usize) -> anyhow::Result<Option<usize>> {
+    let mut counter = LimitedCounter {
+        bytes: 0,
+        limit,
+        exceeded: false,
+    };
+    let result = serde_json::to_writer(&mut counter, metadata);
     if counter.exceeded {
         Ok(None)
     } else {

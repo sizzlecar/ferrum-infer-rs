@@ -2,7 +2,7 @@
 //! its one causal owner. Original members survive filtering and downstream handoff.
 use super::*;
 use crate::image_generation::p_h3::expansion::cohort::{
-    ExpansionCohortProgress, ExpansionParticipantResult, PreparedExpansionCohort,
+    ExpansionCohortProgress, ExpansionParticipantResult, LateMemberWindow, PreparedExpansionCohort,
 };
 use crate::image_generation::p_h3::expansion::product::ProductExpansionCohort;
 use crate::image_generation::p_h3::PH3ImagePromptExpansionScheduling;
@@ -21,7 +21,7 @@ mod state;
 pub(super) mod synchronous;
 #[cfg(test)]
 mod tests;
-use requirements::{CohortRequirements, VisualRequirements};
+use requirements::{CohortRequirements, LatePlan, VisualRequirements};
 use state::{Cohort, CohortFailure, CohortPhase};
 
 struct Member {
@@ -34,6 +34,7 @@ struct Member {
     prompt_trace: Option<u64>,
 }
 pub(super) struct PreparedCohort<R: DeviceRuntime> {
+    late_preflight: Option<Arc<PreflightSlot<R>>>,
     pipeline: Arc<()>,
     assets: Arc<NativeTextExpansion>,
     prepared: Option<PreparedExpansionCohort>,
@@ -77,6 +78,36 @@ enum CohortInputs<'a, R: DeviceRuntime> {
 }
 
 impl<R: DeviceRuntime> PH3ImagePipeline<R> {
+    pub(super) fn late_preflight_slot<'a>(
+        &self,
+        owner: &'a ImageRequestInitialization,
+    ) -> Option<&'a PreflightSlot<R>> {
+        let cohort = owner.get::<Cohort<R>>().ok()?;
+        let slot = cohort.late_preflight.as_deref()?;
+        let configured = self.execution.sources.assets.expansion.as_ref()?;
+        if cohort.stage != CohortPhase::Native
+            || !Arc::ptr_eq(&configured.assets, &cohort.assets)
+            || !self.late_member_allowed(cohort)
+        {
+            return None;
+        }
+        Some(slot)
+    }
+
+    pub(in crate::image_generation::p_h3::continuous) fn release_late_preflight(
+        &self,
+        owner: &mut ImageRequestInitialization,
+    ) {
+        if let Ok(cohort) = owner.get_mut::<Cohort<R>>() {
+            if Arc::ptr_eq(
+                &cohort.pipeline,
+                &self.execution.service_preparation_identity,
+            ) {
+                cohort.late_preflight = None;
+            }
+        }
+    }
+
     fn plan_cohort<'a>(
         &self,
         inputs: CohortInputs<'_, R>,
@@ -111,6 +142,17 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 )
                 .map_err(|e| preparation_error(e.into()))?,
         };
+        let requirements = self.cohort_requirements(causal, &mut prepared, visuals)?;
+        Ok((prepared, requirements))
+    }
+
+    fn cohort_requirements<'a>(
+        &self,
+        causal: ExpansionHostRequirements,
+        prepared: &mut PreparedExpansionCohort,
+        visuals: impl Iterator<Item = Option<&'a PreparedVisual<R>>>,
+    ) -> InitResult<CohortRequirements> {
+        let host = &self.execution.host;
         let visual_requirements = prepared
             .requests_mut()
             .iter()
@@ -131,9 +173,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             })
             .collect::<Result<Vec<_>>>()
             .map_err(preparation_error)?;
-        let requirements =
-            CohortRequirements::new(causal, visual_requirements).map_err(preparation_error)?;
-        Ok((prepared, requirements))
+        CohortRequirements::new(causal, visual_requirements).map_err(preparation_error)
     }
 }
 
@@ -282,6 +322,7 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
             visuals.iter().map(Option::as_ref),
         )?;
         Ok(ImageBatchPreparation::new(PreparedCohort {
+            late_preflight: None,
             pipeline: self.execution.service_preparation_identity.clone(),
             assets,
             prepared: Some(prepared),
@@ -298,6 +339,7 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
         batch: Option<&mut ImageDenoisingBatch>,
         requests: &mut [&mut ImageDenoisingRequest],
     ) -> InitResult<bool> {
+        let retained_input = prepared.retained_input_bytes();
         let prepared = prepared.get_mut::<PreparedCohort<R>>()?;
         let batch = batch
             .map(|b| b.get_mut::<ContinuousBatch<R>>())
@@ -306,7 +348,7 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
             .iter_mut()
             .map(|r| r.get_mut::<ContinuousRequest<R>>())
             .collect::<InitResult<Vec<_>>>()?;
-        self.admit_expansion_cohort(prepared, batch, &mut requests)
+        self.admit_expansion_cohort(prepared, retained_input, batch, &mut requests)
     }
     fn begin_initialization_cohort(
         &mut self,
@@ -353,13 +395,56 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
             .is_ok_and(|cohort| self.late_member_allowed(cohort))
     }
 
+    fn try_retire_unstarted_member(
+        &mut self,
+        initialization: &mut ImageRequestInitialization,
+        request_id: Uuid,
+    ) -> bool {
+        let Ok(cohort) = initialization.get_mut::<Cohort<R>>() else {
+            return false;
+        };
+        if !Arc::ptr_eq(
+            &cohort.pipeline,
+            &self.execution.service_preparation_identity,
+        ) {
+            return false;
+        }
+        let Some(member) = cohort.remove_unstarted_visual(request_id) else {
+            return false;
+        };
+        cohort.late_preflight = None;
+        self.trace_phase_finished_at(
+            member.prompt_trace,
+            crate::image_generation::continuous_trace::ImageTracePhaseOutcome::Cancelled,
+            Instant::now(),
+        );
+        true
+    }
+
     fn try_append_late_member(
         &mut self,
         initialization: &mut ImageRequestInitialization,
         input: &mut ImageInitializationCohortMember,
     ) -> InitResult<bool> {
+        self.try_append_late_member_if_current(initialization, input, &|| false)
+    }
+
+    fn try_append_late_member_if_current(
+        &mut self,
+        initialization: &mut ImageRequestInitialization,
+        input: &mut ImageInitializationCohortMember,
+        withdrawn: &dyn Fn() -> bool,
+    ) -> InitResult<bool> {
         let cohort = initialization.get_mut::<Cohort<R>>()?;
-        self.append_visual_member(cohort, input)
+        let appended = self.append_visual_member(cohort, input, withdrawn);
+        if cohort.late_preflight.is_some()
+            && (appended.is_err()
+                || matches!(appended, Ok(true))
+                    && self.late_member_window(cohort) == LateMemberWindow::Closed)
+        {
+            cohort.late_preflight = None;
+        }
+        appended
     }
 
     fn advance_initialization_cohort(
@@ -378,6 +463,14 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
             )?;
             self.advance_cohort(cohort, requests, wake)
         })();
+        if cohort.late_preflight.is_some()
+            && (result.is_err()
+                || cohort.stage == CohortPhase::Done
+                || (cohort.stage == CohortPhase::Native
+                    && self.late_member_window(cohort) == LateMemberWindow::Closed))
+        {
+            cohort.late_preflight = None;
+        }
         match result {
             Ok(progress) => Ok(progress),
             Err(source) => {
@@ -398,8 +491,8 @@ impl<R: DeviceRuntime> ImageInitializationCohortGenerator for PH3ImagePipeline<R
 }
 
 /// Called only after the original native owner reports retirement. Close every
-/// member at that one boundary before any member's downstream preparation; a
-/// downstream rejection cannot change an already-completed expansion phase.
+/// member at that one boundary before handing off any request. Speculative
+/// CPU preparation cannot change the outcome of a shared expansion phase.
 fn finish_retired_prompt_spans(
     members: &mut [Member],
     requests: &[ImageInitializationCohortRequest<'_>],

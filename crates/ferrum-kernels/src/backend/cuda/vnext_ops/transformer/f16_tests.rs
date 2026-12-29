@@ -366,3 +366,96 @@ fn planar_gated_activations_match_f64_and_preserve_guards_on_cuda() {
         }
     }
 }
+
+#[test]
+#[ignore = "exclusive CUDA packed prefill equivalence"]
+fn mixed_prefill_partitions_match_independent_and_reject_overlap_on_cuda() {
+    let ctx = CudaContext::new(0).unwrap();
+    let stream = ctx.new_stream().unwrap();
+    let blas = CudaBlas::new(stream.clone()).unwrap();
+    let guard = f16::from_f32(-117.);
+    let (k, n) = (4096usize, 1024usize);
+    let weight = values(k * n, 335);
+    let w = Guarded::new(&stream, &weight, guard);
+    for lengths in [[256usize, 179, 234], [1, 17, 3], [234, 256, 256]] {
+        let rows = lengths.iter().sum::<usize>();
+        let data = values(k * rows, 23);
+        let x = Guarded::new(&stream, &data, guard);
+        let y = Guarded::new(&stream, &vec![guard; rows * n], guard);
+        let run = |parts: &[(u64, i32)]| {
+            launch_partitioned_f16(
+                parts,
+                &blas,
+                x.pointer(&stream),
+                w.pointer(&stream),
+                y.pointer(&stream),
+                rows as i32,
+                n as i32,
+                k as i32,
+                "mixed prefill",
+            )
+        };
+        for bad in [
+            &[(0, 2), (1, rows as i32 - 1)],
+            &[(0, 1), (3, rows as i32 - 3)],
+            &[(0, 2), (2, rows as i32)],
+        ] {
+            assert!(run(bad).is_err());
+            y.assert_unchanged(&stream);
+        }
+        assert!(run(&[(0, rows as i32 - 1)]).is_err());
+        y.assert_unchanged(&stream);
+        let packed = Guarded::new(&stream, &vec![f16::NAN; rows * n], guard);
+        launch_gemm_f16(
+            &blas,
+            x.pointer(&stream),
+            w.pointer(&stream),
+            packed.pointer(&stream),
+            rows as i32,
+            n as i32,
+            k as i32,
+            "whole prefill",
+        )
+        .unwrap();
+        run(&[]).unwrap();
+        assert_eq!(y.read(&stream), packed.read(&stream));
+        let mut parts = Vec::new();
+        let mut expected = Vec::new();
+        let mut first = 0usize;
+        for len in lengths {
+            parts.push((first as u64, len as i32));
+            let one = Guarded::new(&stream, &data[first * k..(first + len) * k], guard);
+            let out = Guarded::new(&stream, &vec![f16::NAN; len * n], guard);
+            launch_gemm_f16(
+                &blas,
+                one.pointer(&stream),
+                w.pointer(&stream),
+                out.pointer(&stream),
+                len as i32,
+                n as i32,
+                k as i32,
+                "independent",
+            )
+            .unwrap();
+            expected.extend_from_slice(&out.read(&stream));
+            one.assert_unchanged(&stream);
+            first += len;
+        }
+        run(&parts).unwrap();
+        let got = y.read(&stream);
+        assert_eq!(got.len(), expected.len());
+        assert!(got
+            .iter()
+            .zip(expected.iter())
+            .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        for (first, len) in parts {
+            for i in [first as usize, first as usize + len as usize - 1] {
+                for j in [0, n / 2, n - 1] {
+                    projection_element(&data, &weight, &got, k, n, i, j);
+                }
+            }
+        }
+        x.assert_unchanged(&stream);
+    }
+    w.assert_unchanged(&stream);
+}

@@ -70,6 +70,8 @@ mod mxfp8;
 mod mxfp8_lt;
 mod mxfp8_weights;
 pub(super) mod ple_inject;
+mod prefill_projection;
+use prefill_projection::{launch_partitioned_f16, prefill_projection_parts};
 pub(super) mod qsa_index;
 pub(super) mod routed_shared_bf16;
 mod visual_row_select_f16;
@@ -675,6 +677,7 @@ fn dense_swiglu_projection(
 }
 
 pub(super) struct CudaDenseSwiGluProvider {
+    participant_prefill: bool,
     descriptor: OperationProviderDescriptor,
     weight_mode: ProjectionWeightSupport,
     silu_mul: CudaFunction,
@@ -812,8 +815,12 @@ impl CudaDenseSwiGluProvider {
             dense_swiglu_contract()
         }
         .map_err(contract_error)?;
+        let participant_prefill =
+            mode == ProjectionWeightSupport::DenseF16 && runtime.participant_prefill_projections();
         let provider_fingerprint = implementation_fingerprint(&[
-            if bf16 {
+            if participant_prefill {
+                b"explicit-dense-f16-participant-prefill-v1"
+            } else if bf16 {
                 b"explicit-dense-bf16"
             } else if mode == ProjectionWeightSupport::DenseF16 {
                 b"explicit-dense-f16"
@@ -821,6 +828,7 @@ impl CudaDenseSwiGluProvider {
                 b"legacy-declared-formats"
             },
             include_str!("transformer.rs").as_bytes(),
+            include_bytes!("transformer/prefill_projection.rs"),
             include_str!("transformer/native_swiglu.rs").as_bytes(),
             include_str!("transformer/native_matrix.rs").as_bytes(),
             include_str!("native_blocks.rs").as_bytes(),
@@ -913,6 +921,7 @@ impl CudaDenseSwiGluProvider {
         Ok(Self {
             descriptor,
             weight_mode: mode,
+            participant_prefill,
             silu_mul,
             native: super::native_blocks::CudaNativeBlockKernels::load(runtime.context())?,
             #[cfg(feature = "vllm-marlin")]
@@ -1152,6 +1161,7 @@ impl OperationProvider<CudaDeviceRuntime> for CudaDenseSwiGluProvider {
             self.descriptor.provider_implementation_fingerprint(),
             &self.silu_mul,
             self.weight_mode.element_type(),
+            self.participant_prefill,
             invocation,
         )
         .map(EncodedDeviceOperation::compute)
@@ -3707,6 +3717,7 @@ fn encode_dense_swiglu(
     provider_fingerprint: &str,
     silu_mul: &CudaFunction,
     element_type: ElementType,
+    participant_prefill: bool,
     invocation: BatchedOperationInvocation<'_, CudaDeviceBuffer>,
 ) -> Result<CudaDeviceCommand, String> {
     ensure_invocation(
@@ -3717,11 +3728,6 @@ fn encode_dense_swiglu(
             DENSE_SWIGLU_OPERATION_ID
         },
     )?;
-    let gemm = if element_type == ElementType::Bf16 {
-        launch_gemm_bf16
-    } else {
-        launch_gemm_f16
-    };
     let first = &invocation.participants()[0];
     let first_input = binding(first.bindings(), ResolvedValueRole::Input, 0)?;
     let first_gate_up = binding(first.bindings(), ResolvedValueRole::Input, 1)?;
@@ -3803,13 +3809,34 @@ fn encode_dense_swiglu(
     let hidden_size = checked_i32(hidden_size, "dense SwiGLU hidden size")?;
     let intermediate_size = checked_i32(intermediate_size, "dense SwiGLU intermediate size")?;
     let silu_mul = silu_mul.clone();
-    let replay_key = CudaCommandReplayKeyBuilder::new(provider_fingerprint, "vnext_dense_swiglu")
+    let parts = prefill_projection_parts(
+        participant_prefill && element_type == ElementType::F16,
+        token_count,
+        participant_count,
+        invocation
+            .participant_token_ranges()
+            .iter()
+            .map(|r| r.immediate_token_range()),
+    )?;
+    let form = if parts.is_empty() {
+        DeviceBatchingForm::Packed
+    } else {
+        DeviceBatchingForm::ParticipantLoop
+    };
+    let dispatches = 1 + 2 * parts.len().max(1) as u64;
+    let mut key = CudaCommandReplayKeyBuilder::new(provider_fingerprint, "vnext_dense_swiglu")
         .i32(tokens)
         .i32(hidden_size)
         .i32(intermediate_size)
         .u64(gate_up_bytes)
-        .u64(required_scratch_bytes)
-        .finish();
+        .u64(required_scratch_bytes);
+    if !parts.is_empty() {
+        key = key.u64(parts.len() as u64);
+    }
+    for &(row, count) in &parts {
+        key = key.u64(row).i32(count);
+    }
+    let replay_key = key.finish();
     CudaDeviceCommand::replayable_operation_with_blas(
         "vnext_dense_swiglu",
         regions,
@@ -3829,17 +3856,25 @@ fn encode_dense_swiglu(
             let activation = gate_up_output.checked_add(gate_up_bytes).ok_or_else(|| {
                 CudaDeviceRuntimeError::contract("vNext dense SwiGLU activation pointer overflows")
             })?;
-            gemm(
-                blas,
+            let gate_width = intermediate_size.checked_mul(2).ok_or_else(|| {
+                CudaDeviceRuntimeError::contract("vNext dense SwiGLU packed width overflows i32")
+            })?;
+            let project = |input, weight, output, columns, inner, operation: &'static str| {
+                if element_type == ElementType::Bf16 {
+                    launch_gemm_bf16(
+                        blas, input, weight, output, tokens, columns, inner, operation,
+                    )
+                } else {
+                    launch_partitioned_f16(
+                        &parts, blas, input, weight, output, tokens, columns, inner, operation,
+                    )
+                }
+            };
+            project(
                 input,
                 gate_up_weight,
                 gate_up_output,
-                tokens,
-                intermediate_size.checked_mul(2).ok_or_else(|| {
-                    CudaDeviceRuntimeError::contract(
-                        "vNext dense SwiGLU packed width overflows i32",
-                    )
-                })?,
+                gate_width,
                 hidden_size,
                 "vNext dense SwiGLU gate/up GEMM",
             )?;
@@ -3851,12 +3886,10 @@ fn encode_dense_swiglu(
                 intermediate_size,
                 activation_elements,
             )?;
-            gemm(
-                blas,
+            project(
                 activation,
                 down_weight,
                 output,
-                tokens,
                 hidden_size,
                 intermediate_size,
                 "vNext dense SwiGLU down GEMM",
@@ -3865,13 +3898,7 @@ fn encode_dense_swiglu(
         },
     )
     .and_then(|command| {
-        command.with_work_attribution(
-            DeviceBatchingForm::Packed,
-            participant_count,
-            token_count,
-            3,
-            0,
-        )
+        command.with_work_attribution(form, participant_count, token_count, dispatches, 0)
     })
     .map_err(|error| error.to_string())
 }

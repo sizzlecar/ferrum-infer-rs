@@ -479,7 +479,7 @@ async fn cuda_h3_reference_latent_reuse_preserves_independent_seeded_patch_noise
             prepared.bind_main_vision_reuse(shared.clone());
         }
         assert!(pipeline
-            .try_admit_continuous_request(&mut prepared, 0)
+            .try_admit_continuous_request(&mut prepared, 0, 0)
             .unwrap());
         let lane = pipeline
             .start_continuous_image_request(prepared, ImageRequestRef::Edit(&request))

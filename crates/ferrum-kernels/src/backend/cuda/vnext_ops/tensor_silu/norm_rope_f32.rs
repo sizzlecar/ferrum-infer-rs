@@ -12,7 +12,7 @@ use ferrum_runtime::{
 pub const HEAD_PROFILE: &str = "cuda.head_rms_norm.f32.cta256_strided_tree.rn_sqrt_div.no_ftz.v1";
 pub const ROPE_PROFILE: &str = "cuda.half_split_rope.f32.separate_rn_mul_add.no_ftz.v1";
 pub const UNIT_PARTIAL_PROFILE: &str =
-    "cuda.unit_head_rms_partial_rope.f32.cta256_tree.separate_rn_mul_add.no_ftz.v1";
+    "cuda.unit_head_rms_partial_rope.f32.warp32_d64_else_cta256_tree.separate_rn_mul_add.no_ftz.v2";
 pub(super) const FUNCTIONS: [&str; 3] = [
     "ferrum_vnext_head_rms_norm_f32",
     "ferrum_vnext_half_split_rope_f32",
@@ -300,6 +300,12 @@ impl Provider {
                     let width = shape.head_dim() as u32;
                     let rot = shape.rotary_dim() as u32;
                     let epsilon = shape.effective_epsilon();
+                    // A 256-thread block processes eight independent 64-wide heads.
+                    let blocks = if width == 64 {
+                        groups.div_ceil(8)
+                    } else {
+                        groups
+                    };
                     launch
                         .arg(&x)
                         .arg(&parameter)
@@ -312,7 +318,7 @@ impl Provider {
                         .arg(&epsilon);
                     unsafe {
                         launch.launch(LaunchConfig {
-                            grid_dim: (groups.min(65535) as u32, 1, 1),
+                            grid_dim: (blocks.min(65535) as u32, 1, 1),
                             block_dim: (256, 1, 1),
                             shared_mem_bytes: 0,
                         })

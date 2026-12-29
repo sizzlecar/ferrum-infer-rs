@@ -3,7 +3,7 @@
 //! concurrency qualification of the complete released model.
 use super::{
     PH3ImageAssets, PH3ImageConvRotOutputPolicy, PH3ImageF32AttentionPolicy, PH3ImagePipeline,
-    PH3ImagePipelineOptions,
+    PH3ImagePipelineOptions, PH3ImagePromptExpansionCohortSelection,
 };
 use crate::image_generation::{
     cuda::ImageCudaMemoryPolicy, ImageCudaAttentionPolicy, ImageCudaConvolutionWorkspacePolicy,
@@ -27,6 +27,27 @@ mod operations;
 mod preflight;
 
 pub const PH3_IMAGE_CUDA_PRESET_ID: &str = "comfy_w4a8_f32_v1";
+
+fn expansion_prefill_profile(
+    profile: CudaDenseF16CausalProfile,
+    selection: PH3ImagePromptExpansionCohortSelection,
+) -> Result<CudaDenseF16CausalProfile> {
+    // Changing the packed row count may change the GEMM reduction and the
+    // greedy output. Preserve each prompt's row count even if its peers
+    // are already decoding. Pure decode waves still share one projection.
+    if matches!(
+        selection,
+        PH3ImagePromptExpansionCohortSelection::BeforePrefillWithLateJoin
+            | PH3ImagePromptExpansionCohortSelection::BeforePrefillWithShortJoin
+            | PH3ImagePromptExpansionCohortSelection::BeforePrefillWithMultiJoin
+    ) && !profile.is_bf16()
+    {
+        return profile
+            .with_participant_prefill_projections()
+            .map_err(anyhow::Error::msg);
+    }
+    Ok(profile)
+}
 
 fn validate_decode_replay_limits(
     engine: Option<&ferrum_types::EngineConfig>,
@@ -112,6 +133,8 @@ pub struct PH3ImageCudaCompositionReceipt {
     pub prompt_expansion_causal_module_memory_bytes: Option<u64>,
     pub prompt_expansion_causal_opaque_profile: Option<String>,
     pub prompt_expansion_causal_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_expansion_prefill_projections: Option<&'static str>,
     pub prompt_expansion_decode_replay_limits: Option<(usize, u64)>,
     pub prompt_expansion_vision_profile: Option<String>,
     pub cudnn_library: std::path::PathBuf,
@@ -335,6 +358,15 @@ impl PH3ImageCudaConfig {
                 == bf16_expansion,
             "causal CUDA precision differs from the prepared model definition"
         );
+        if let Some(expansion) = &assets.expansion {
+            self.prompt_expansion_causal = self
+                .prompt_expansion_causal
+                .take()
+                .map(|profile| {
+                    expansion_prefill_profile(profile, expansion.assets.cohort_selection)
+                })
+                .transpose()?;
+        }
         if visual_expansion {
             self.prompt_expansion_causal = self
                 .prompt_expansion_causal
@@ -651,6 +683,11 @@ impl PH3ImageCudaConfig {
                 .prompt_expansion_causal
                 .as_ref()
                 .map(|profile| profile.opaque_memory_profile().to_owned()),
+            prompt_expansion_prefill_projections: self
+                .prompt_expansion_causal
+                .as_ref()
+                .filter(|profile| profile.participant_prefill_projections())
+                .map(|_| "per_participant_f16_v1"),
             prompt_expansion_decode_replay_limits: self
                 .prompt_expansion_causal
                 .as_ref()

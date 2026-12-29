@@ -32,11 +32,8 @@ pub(super) fn compose(
             PH3ImageDiTFamily::RAW_TEXT_ID,
         )])?,
     )?;
-    let main = fragment::Fragment::family(
-        &stack,
-        &c.stack,
-        PH3ImageCurveStackFamily::cuda_profile_id(&c.stack),
-        stack.compile_options(&c.stack)?.tensor_specs(),
+    let main = fragment::Fragment::composition(
+        stack.composition(&c.stack)?,
         fragment::mapping(&[
             (PH3ImageCurveStackFamily::INPUT_ID, PACKED),
             (
@@ -52,6 +49,7 @@ pub(super) fn compose(
                 PH3ImageDiTFamily::SINE_ID,
             ),
         ])?,
+        None,
     )?;
     let final_head = fragment::Fragment::family(
         &final_layer,

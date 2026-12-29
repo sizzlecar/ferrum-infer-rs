@@ -297,35 +297,47 @@ impl PH3ImageVaeImageLayout {
         }
         let tensor = self.pixel_spec()?;
         let mut output = host.allocate_zeroed(HostMemoryClass::Output, extent(&tensor)?)?;
-        let height = self.height * patch;
-        let width = self.width * patch;
-        for b in 0..self.batch {
-            for y in 0..height {
-                for x in 0..width {
-                    let p = (y / patch) * self.width + x / patch;
-                    for c in 0..channels {
-                        let input = ((b * self.sequence + p) * patch_width
-                            + (c * patch + y % patch) * patch
-                            + x % patch)
-                            * 4;
-                        let out = (((b * channels + c) * height + y) * width + x) * 4;
-                        let raw = &source.bytes()[input..input + 4];
-                        if finalize {
-                            let value = f32::from_le_bytes(raw.try_into().unwrap());
-                            let scaled = value * [0.229_f32, 0.224, 0.225][c];
-                            let shifted = scaled + [0.485_f32, 0.456, 0.406][c];
-                            output.as_mut()[out..out + 4]
-                                .copy_from_slice(&shifted.clamp(0.0, 1.0).to_le_bytes());
-                        } else {
-                            output.as_mut()[out..out + 4].copy_from_slice(raw);
-                        }
+        // Each image ends in discarded register/CLS tokens. Within the image,
+        // patches are channel-major squares, not individual interleaved pixels.
+        let patch_bytes = patch_width * 4;
+        let line_bytes = patch * 4;
+        let row_bytes = self.width * line_bytes;
+        let band_bytes = patch * row_bytes;
+        let planes = output.as_mut().chunks_exact_mut(self.height * band_bytes);
+        for (index, plane) in planes.enumerate() {
+            let c = index % channels;
+            let b = index / channels;
+            let image = &source.bytes()[b * self.sequence * patch_bytes..];
+            let bands = image[..self.patches * patch_bytes].chunks_exact(self.width * patch_bytes);
+            for (blocks, band) in bands.zip(plane.chunks_exact_mut(band_bytes)) {
+                for (x, block) in blocks.chunks_exact(patch_bytes).enumerate() {
+                    let start = c * patch * line_bytes;
+                    let rows = block[start..start + patch * line_bytes].chunks_exact(line_bytes);
+                    let left = x * line_bytes;
+                    for (src, row) in rows.zip(band.chunks_exact_mut(row_bytes)) {
+                        row[left..left + line_bytes].copy_from_slice(src);
                     }
                 }
+            }
+            if finalize {
+                finalize_rgb_plane(plane, c);
             }
         }
         Ok((tensor, output.freeze()))
     }
 }
+
+/// Finalize a complete NCHW color plane only after all raw placement and
+/// blending. Keep the two F32 operations separate, including for tiled images.
+pub(super) fn finalize_rgb_plane(plane: &mut [u8], channel: usize) {
+    let std = [0.229_f32, 0.224, 0.225][channel];
+    let mean = [0.485_f32, 0.456, 0.406][channel];
+    for pixel in plane.as_chunks_mut::<4>().0 {
+        let scaled = f32::from_le_bytes(*pixel) * std;
+        *pixel = (scaled + mean).clamp(0.0, 1.0).to_le_bytes();
+    }
+}
+
 fn product(a: usize, b: usize) -> Result<usize> {
     a.checked_mul(b).context("VAE image extent overflows")
 }

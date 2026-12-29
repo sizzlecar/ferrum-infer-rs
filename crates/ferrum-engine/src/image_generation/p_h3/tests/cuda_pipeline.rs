@@ -435,6 +435,10 @@ pub(super) fn assert_complete_trace(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires CUDA, the pinned native operator set and explicit cuDNN9 paths; expansion Disabled only"]
 async fn cuda_complete_h3_expansion_disabled_generate_edit_and_service_match() -> Result<()> {
+    sequential_disabled_run_service().await
+}
+
+pub(in crate::image_generation::p_h3) async fn sequential_disabled_run_service() -> Result<()> {
     complete_disabled_run_service(
         ImageCudaAttentionPolicy::Sequential,
         PH3ImageMainVisionReuse::ExactImageWithinRequest,

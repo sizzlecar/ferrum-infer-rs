@@ -14,6 +14,7 @@ pub(in crate::image_generation) struct PreparedContinuousRequest<R: DeviceRuntim
     identity: [u8; 32],
     prepared: super::super::stages::PreparedGeneration<R>,
     edit: Option<PreparedReferenceEdit<R>>,
+    ingress_backing_bytes: usize,
     persistent_claims: [(HostMemoryClass, usize); 1],
     work_budget: ExecutionHostBudget,
     persistent: Option<HostMemoryScope>,
@@ -207,9 +208,10 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         // A single accepted request must have a possible complete lifecycle,
         // even though phase work is reserved independently of persistent data.
         let mut whole = requirements.whole_request_budget()?.claims().to_vec();
-        if let Some(edit) = &edit {
-            whole.push((HostMemoryClass::InputPreprocess, edit.ingress_bytes()?));
-        }
+        // Preparation retains the original immutable images. Reuse their
+        // physical total at admission, including every additional reference.
+        let ingress_backing_bytes = input.encoded_backing_bytes();
+        whole.push((HostMemoryClass::InputPreprocess, ingress_backing_bytes));
         self.execution
             .check_scope_capacity_with_retained_diagnostics(&whole)?;
         let persistent_claims = requirements.persistent_claims();
@@ -226,6 +228,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             identity: request_identity(input),
             prepared,
             edit,
+            ingress_backing_bytes,
             persistent_claims,
             work_budget,
             persistent: None,
@@ -243,6 +246,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         &self,
         prepared: &mut PreparedContinuousRequest<R>,
         retained_output_bytes: usize,
+        retained_input_bytes: usize,
     ) -> Result<bool> {
         ensure!(
             Arc::ptr_eq(
@@ -273,9 +277,11 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             .chain(prepared.work_budget.claims())
             .collect::<Vec<_>>();
         let mut own_peak = claims.clone();
-        if let Some(edit) = &prepared.edit {
-            own_peak.push((HostMemoryClass::InputPreprocess, edit.ingress_backing_bytes));
-        }
+        own_peak.push((HostMemoryClass::InputPreprocess, retained_input_bytes));
+        own_peak.push((
+            HostMemoryClass::InputPreprocess,
+            prepared.ingress_backing_bytes,
+        ));
         own_peak.push((HostMemoryClass::Output, retained_output_bytes));
         // Probe the entire first-use grant before reserving either request
         // scope; a temporary miss must not churn work credit/wakeups.

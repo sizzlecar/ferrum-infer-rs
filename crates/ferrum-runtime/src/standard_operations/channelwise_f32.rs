@@ -10,6 +10,8 @@ pub const GROUPED_COLUMN_MEAN_F32_CAPABILITY_ID: &str =
 pub const ADAPTIVE_AVG_POOL_ROWS_F32_OPERATION_ID: &str = "operation.adaptive_avg_pool_rows.f32";
 pub const ADAPTIVE_AVG_POOL_ROWS_F32_CAPABILITY_ID: &str =
     "capability.operation.adaptive_avg_pool_rows.f32";
+pub const BIAS_SILU_MUL_F32_OPERATION_ID: &str = "operation.bias_silu_mul.f32";
+pub const BIAS_SILU_MUL_F32_CAPABILITY_ID: &str = "capability.operation.bias_silu_mul.f32";
 pub const CHANNEL_BIAS_ADD_F32_OPERATION_ID: &str = "operation.channel_bias_add.f32";
 pub const CHANNEL_BIAS_ADD_F32_CAPABILITY_ID: &str = "capability.operation.channel_bias_add.f32";
 pub const CHANNEL_SCALED_RESIDUAL_F32_OPERATION_ID: &str = "operation.channel_scaled_residual.f32";
@@ -28,16 +30,18 @@ pub enum F32ChannelwiseOp {
     GroupedColumnMean,
     AdaptiveAvgPool,
     BiasAdd,
+    BiasSiluMul,
     ScaledResidual,
     NanToNum,
     ScaledResidualSeparate,
 }
 impl F32ChannelwiseOp {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::GroupedColumnSlice,
         Self::GroupedColumnMean,
         Self::AdaptiveAvgPool,
         Self::BiasAdd,
+        Self::BiasSiluMul,
         Self::ScaledResidual,
         Self::NanToNum,
         Self::ScaledResidualSeparate,
@@ -48,6 +52,7 @@ impl F32ChannelwiseOp {
             Self::GroupedColumnMean => GROUPED_COLUMN_MEAN_F32_OPERATION_ID,
             Self::AdaptiveAvgPool => ADAPTIVE_AVG_POOL_ROWS_F32_OPERATION_ID,
             Self::BiasAdd => CHANNEL_BIAS_ADD_F32_OPERATION_ID,
+            Self::BiasSiluMul => BIAS_SILU_MUL_F32_OPERATION_ID,
             Self::ScaledResidual => CHANNEL_SCALED_RESIDUAL_F32_OPERATION_ID,
             Self::NanToNum => NAN_TO_NUM_F32_OPERATION_ID,
             Self::ScaledResidualSeparate => CHANNEL_SCALED_RESIDUAL_SEPARATE_F32_OPERATION_ID,
@@ -59,6 +64,7 @@ impl F32ChannelwiseOp {
             Self::GroupedColumnMean => GROUPED_COLUMN_MEAN_F32_CAPABILITY_ID,
             Self::AdaptiveAvgPool => ADAPTIVE_AVG_POOL_ROWS_F32_CAPABILITY_ID,
             Self::BiasAdd => CHANNEL_BIAS_ADD_F32_CAPABILITY_ID,
+            Self::BiasSiluMul => BIAS_SILU_MUL_F32_CAPABILITY_ID,
             Self::ScaledResidual => CHANNEL_SCALED_RESIDUAL_F32_CAPABILITY_ID,
             Self::NanToNum => NAN_TO_NUM_F32_CAPABILITY_ID,
             Self::ScaledResidualSeparate => CHANNEL_SCALED_RESIDUAL_SEPARATE_F32_CAPABILITY_ID,
@@ -70,7 +76,7 @@ impl F32ChannelwiseOp {
             | Self::GroupedColumnMean
             | Self::AdaptiveAvgPool
             | Self::NanToNum => 1,
-            Self::BiasAdd => 2,
+            Self::BiasAdd | Self::BiasSiluMul => 2,
             Self::ScaledResidual | Self::ScaledResidualSeparate => 3,
         }
     }
@@ -101,6 +107,12 @@ pub fn adaptive_avg_pool_rows_f32_contract() -> Result<StandardOperationContract
 pub fn channel_bias_add_f32_contract() -> Result<StandardOperationContract, VNextError> {
     contract(F32ChannelwiseOp::BiasAdd)
 }
+/// F32 X[R,2C] and bias[2C] are laid out as consecutive gate and up halves.
+/// Round both bias additions to F32, then evaluate the same F32 SiLU and
+/// separate multiply as silu_mul_f32_contract, with output shape [R,C].
+pub fn bias_silu_mul_f32_contract() -> Result<StandardOperationContract, VNextError> {
+    contract(F32ChannelwiseOp::BiasSiluMul)
+}
 /// F32 base/branch/Y[R,C], scale[C]. Y=fma(branch,scale,base), with ONE
 /// final F32 rounding, including cancellation of overflowing separate products.
 /// This is not separate RN32(branch*scale)+base. IEEE NaN/Inf propagation and
@@ -129,6 +141,7 @@ fn contract(kind: F32ChannelwiseOp) -> Result<StandardOperationContract, VNextEr
                 F32ChannelwiseOp::GroupedColumnSlice
                     | F32ChannelwiseOp::GroupedColumnMean
                     | F32ChannelwiseOp::AdaptiveAvgPool
+                    | F32ChannelwiseOp::BiasSiluMul
             ) {
                 "source_columns"
             } else {
@@ -155,11 +168,16 @@ fn contract(kind: F32ChannelwiseOp) -> Result<StandardOperationContract, VNextEr
     if matches!(
         kind,
         F32ChannelwiseOp::BiasAdd
+            | F32ChannelwiseOp::BiasSiluMul
             | F32ChannelwiseOp::ScaledResidual
             | F32ChannelwiseOp::ScaledResidualSeparate
     ) {
         inputs.push(contiguous_tensor(
-            vec![symbol("columns")],
+            vec![symbol(if kind == F32ChannelwiseOp::BiasSiluMul {
+                "source_columns"
+            } else {
+                "columns"
+            })],
             [ElementType::F32],
             TensorAccess::Read,
         )?);
@@ -288,6 +306,15 @@ impl F32ChannelwiseGeometry {
                 .checked_mul(*columns)
                 .ok_or_else(|| invalid("adaptive pooling index product overflows"))?;
             (*columns, 0, *columns)
+        } else if kind == F32ChannelwiseOp::BiasSiluMul {
+            if columns.checked_mul(2) != Some(*source_columns)
+                || inputs[1].dimensions() != [*source_columns]
+            {
+                return Err(invalid(
+                    "requires two equal halves and a rank-one bias covering both",
+                ));
+            }
+            (*columns, 0, *columns)
         } else {
             if inputs[0] != output {
                 return Err(invalid("output must exactly match the first matrix"));
@@ -335,6 +362,7 @@ impl F32ChannelwiseGeometry {
             elements
                 .checked_mul(match kind {
                     F32ChannelwiseOp::BiasAdd => 1,
+                    F32ChannelwiseOp::BiasSiluMul => 7, // Two bias adds plus SiLU and multiply.
                     F32ChannelwiseOp::ScaledResidual | F32ChannelwiseOp::ScaledResidualSeparate => {
                         2
                     }
@@ -384,6 +412,7 @@ impl F32ChannelwiseGeometry {
     pub fn input_elements(self, index: usize) -> Option<u64> {
         match (self.kind, index) {
             (_, 0) => self.rows.checked_mul(self.source_columns),
+            (F32ChannelwiseOp::BiasSiluMul, 1) => Some(self.source_columns),
             (F32ChannelwiseOp::BiasAdd, 1)
             | (F32ChannelwiseOp::ScaledResidual, 2)
             | (F32ChannelwiseOp::ScaledResidualSeparate, 2) => Some(self.columns),

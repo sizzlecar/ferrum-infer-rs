@@ -41,13 +41,15 @@ pub(super) fn output_tensor_specs(
                     .and_then(|groups| groups.checked_mul(count))
                     .ok_or_else(|| invalid("program", "grouped-slice output width overflows"))?;
             }
+            BIAS_SILU_MUL_F32_OPERATION_ID => {
+                tensor.dimensions[1] = c.architecture().intermediate_size()?;
+            }
             HEAD_RMS_NORM_F32_OPERATION_ID
             | UNIT_HEAD_RMS_PARTIAL_ROPE_F32_OPERATION_ID
             | STRUCTURED_GQA_ATTENTION_F32_OPERATION_ID
             | CHANNEL_BIAS_ADD_F32_OPERATION_ID
             | CHANNEL_SCALED_RESIDUAL_F32_OPERATION_ID
-            | NAN_TO_NUM_F32_OPERATION_ID
-            | SILU_MUL_F32_OPERATION_ID => {}
+            | NAN_TO_NUM_F32_OPERATION_ID => {}
             _ => {
                 return Err(invalid(
                     "program",
@@ -278,23 +280,11 @@ pub(super) fn build_with_attention(
     )?);
     let w1 = value("w1_linear")?;
     nodes.push(w8("w1_linear", "ff.w1", norm2, w1.clone(), h, 2 * m)?);
-    let w1_bias = value("w1_biased")?;
-    nodes.push(node(
-        "w1_bias",
-        CHANNEL_BIAS_ADD_F32_OPERATION_ID,
-        vec![w1, weights::value("ff.w1.bias")?],
-        w1_bias.clone(),
-        BTreeMap::new(),
-    )?);
-    let gate = value("gate")?;
-    let up = value("up")?;
-    nodes.push(slice("gate", w1_bias.clone(), gate.clone(), 2 * m, 0, m)?);
-    nodes.push(slice("up", w1_bias, up.clone(), 2 * m, m, m)?);
     let activation = value("activation")?;
     nodes.push(node(
         "activation",
-        SILU_MUL_F32_OPERATION_ID,
-        vec![gate, up],
+        BIAS_SILU_MUL_F32_OPERATION_ID,
+        vec![w1, weights::value("ff.w1.bias")?],
         activation.clone(),
         BTreeMap::new(),
     )?);

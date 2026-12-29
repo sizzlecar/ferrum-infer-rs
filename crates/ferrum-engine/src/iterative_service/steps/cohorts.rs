@@ -45,11 +45,11 @@ pub struct InitializationCohortProgress {
 /// Finite, sealed initialization is explicit generator behavior. The default
 /// denoising-generator method returns None and preserves its singleton path.
 /// Each cohort keeps its original Host phase and native/recovery owner.
-/// Only an explicit singleton extension can add one member after preparation.
+/// A live owner may opt into one FIFO extension per safe boundary.
 pub(crate) trait InitializationCohortGenerator: Send {
     type Request: ServiceRequest;
     /// Zero selects the original singleton protocol for this preparation.
-    /// The worker additionally bounds this by its existing service lane limit.
+    /// The worker enforces every admitted member's limit and its lane limit.
     fn maximum_initialization_cohort_members(
         &mut self,
         prepared: &mut BatchPreparation,
@@ -123,16 +123,33 @@ pub(crate) trait InitializationCohortGenerator: Send {
     ) -> Result<RequestInitialization, BatchError>;
     /// Metadata only. The current owner may accept one late FIFO candidate
     /// at this boundary without waiting or replacing an original member.
+    /// Rechecked at later boundaries after a successful append, up to
+    /// the original width limit. The generator owns any stricter reservation.
     fn accepts_late_member(&mut self, _initialization: &RequestInitialization) -> bool {
+        false
+    }
+    /// Cancellation may already be present in the initial snapshot.
+    /// The worker asks at most once per member. True acknowledges that
+    /// the member never started and its private inputs can be released now.
+    /// Remove exactly that ID from future snapshots. The original owner and
+    /// all survivor ordering and resources must remain valid. False is a no-op.
+    fn try_retire_unstarted_member(
+        &mut self,
+        _initialization: &mut RequestInitialization,
+        _request_id: Uuid,
+    ) -> bool {
         false
     }
     /// Check compatibility and authorize the extension against the live owner.
     /// True consumes the candidate. False or nonfatal failure preserves both
     /// inputs for immediate independent progress. Fatal retains both owners.
+    /// Recheck withdrawal after any blocking preparation, before committing
+    /// the new member. Once committed, the next cohort snapshot takes over.
     fn try_append_late_member(
         &mut self,
         _initialization: &mut RequestInitialization,
         _input: &mut InitializationCohortMember,
+        _withdrawn: &dyn Fn() -> bool,
     ) -> Result<bool, BatchError> {
         Ok(false)
     }
@@ -161,9 +178,16 @@ struct Member<R: ServiceRequest, O> {
     acquired_output: bool,
     joined_late: bool,
     cancelled: bool,
+    retirement_offered: bool,
     completion: Option<InitializationCohortOutcome>,
 }
 impl<R: ServiceRequest, O> Member<R, O> {
+    fn can_extend(&self) -> bool {
+        !self.cancelled
+            && self.completion.is_none()
+            && !self.pending.job.cancelled.load(Ordering::Acquire)
+    }
+
     fn start_trace(&mut self) {
         self.pending.job.trace.initialization_started();
         self.pending.initialization_trace = self
@@ -175,7 +199,12 @@ impl<R: ServiceRequest, O> Member<R, O> {
 }
 pub(crate) struct Cohort<R: ServiceRequest, O> {
     started_at: Option<Instant>,
-    late_open: bool,
+    // The tightest admitted limit, closed on any unsuccessful FIFO offer.
+    late_limit: usize,
+    // A cancellation can close an already full group or retire several members.
+    late_preparation_closed: bool,
+    // Do not emit one identical refusal per token wave.
+    last_offer: Option<(Uuid, &'static str)>,
     // Staging excludes its cutoff. Ordinary admission includes its start.
     late_after: Bound<Instant>,
     // Field order retires native state before releasing the preparation/jobs.
@@ -188,6 +217,17 @@ pub(crate) struct Cohort<R: ServiceRequest, O> {
 impl<R: ServiceRequest, O> Cohort<R, O> {
     fn first_id(&self) -> Uuid {
         self.members[0].pending.job.id()
+    }
+
+    fn trace_offer(&mut self, id: Uuid, reason: &'static str) {
+        if tracing::enabled!(target: admission::TARGET, tracing::Level::DEBUG)
+            && self.last_offer != Some((id, reason))
+        {
+            self.last_offer = Some((id, reason));
+            tracing::debug!(target: admission::TARGET, request_id = %id,
+                group_first_request_id = %self.first_id(), group_size = self.members.len(),
+                decision = "late_member_probe", reason, "iterative admission");
+        }
     }
 
     fn transition(&mut self, decision: &'static str) {
@@ -204,6 +244,20 @@ fn protocol(message: &'static str) -> BatchError {
         message,
     )))
 }
+
+fn close_late_preparation<R: ServiceRequest, O: Send + 'static>(
+    worker: &mut dyn BatchWorker<Request = R, Output = O>,
+    owner: &mut RequestInitialization,
+    closed: &mut bool,
+) {
+    if !*closed {
+        if let Some(generator) = worker.denoising_generator() {
+            generator.close_late_preparation(owner);
+            *closed = true;
+        }
+    }
+}
+
 fn generator<R: ServiceRequest, O: Send + 'static>(
     worker: &mut dyn BatchWorker<Request = R, Output = O>,
 ) -> Result<&mut dyn InitializationCohortGenerator<Request = R>, BatchError> {
@@ -219,6 +273,14 @@ pub(crate) fn prepare_member<R: ServiceRequest, O: Send + 'static>(
     worker: &mut dyn BatchWorker<Request = R, Output = O>,
     candidate: &mut Pending<R, O>,
 ) -> Result<(), BatchError> {
+    prepare_member_with_owner(worker, candidate, None)
+}
+
+fn prepare_member_with_owner<R: ServiceRequest, O: Send + 'static>(
+    worker: &mut dyn BatchWorker<Request = R, Output = O>,
+    candidate: &mut Pending<R, O>,
+    owner: Option<&RequestInitialization>,
+) -> Result<(), BatchError> {
     if candidate.prepared.is_some() {
         return Ok(());
     }
@@ -228,10 +290,11 @@ pub(crate) fn prepare_member<R: ServiceRequest, O: Send + 'static>(
         .job
         .trace
         .phase_started(observations::LifecyclePhase::MetadataPreparation);
-    let prepared = worker
-        .denoising_generator()
-        .unwrap()
-        .prepare_request(&candidate.job.request);
+    let generator = worker.denoising_generator().unwrap();
+    let prepared = match owner {
+        Some(owner) => generator.prepare_late_request(owner, &candidate.job.request),
+        None => generator.prepare_request(&candidate.job.request),
+    };
     candidate.job.preparation_duration = candidate
         .job
         .preparation_duration
@@ -358,7 +421,16 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
     let initial_limit = if stage_first { 1 } else { maximum };
     let mut remaining = initial_limit;
     let mut members = Vec::new();
-    let withdrew = inspect_prefix(worker, shared, pending, &mut members, &mut remaining, None)?;
+    let mut member_limit = maximum;
+    let withdrew = inspect_prefix(
+        worker,
+        shared,
+        pending,
+        &mut members,
+        &mut remaining,
+        &mut member_limit,
+        None,
+    )?;
     if auto && (!stage_first || members.is_empty()) {
         scheduling::trace_prefix(
             head,
@@ -384,7 +456,13 @@ pub(crate) fn collect<R: ServiceRequest, O: Send + 'static>(
     // including optional work on the first original preparation.
     *cohort = Some(Cohort {
         started_at: None,
-        late_open: idle_auto && members.len() == 1 && !withdrew && pending.is_empty(),
+        last_offer: None,
+        late_preparation_closed: false,
+        late_limit: if idle_auto && !withdrew && (stage_first || pending.is_empty()) {
+            member_limit
+        } else {
+            0
+        },
         late_after: Bound::Unbounded,
         owner: None,
         prepared: None,
@@ -420,11 +498,12 @@ fn inspect_prefix<R: ServiceRequest, O: Send + 'static>(
     pending: &mut VecDeque<Pending<R, O>>,
     members: &mut Vec<Member<R, O>>,
     remaining: &mut usize,
+    member_limit: &mut usize,
     cutoff: Option<Instant>,
 ) -> Result<bool, BatchError> {
     let mut withdrew_member = false;
     // Withdrawals also consume this finite turn's inspection budget.
-    while *remaining > 0 {
+    while *remaining > 0 && members.len() < *member_limit {
         let candidate = pending.pop_front().or_else(|| {
             members
                 .first()
@@ -470,6 +549,21 @@ fn inspect_prefix<R: ServiceRequest, O: Send + 'static>(
             .is_some_and(|output| output.lease.is_none());
         let inspect = (|| {
             prepare_member(worker, &mut candidate)?;
+            // The original head was probed by collect. A replacement head
+            // after a withdrawal and every peer have their own width bound.
+            let limit = if members.is_empty() && !withdrew_member {
+                *member_limit
+            } else {
+                generator(worker)?
+                    .maximum_initialization_cohort_members(candidate.prepared.as_mut().unwrap())?
+            };
+            if limit <= members.len() {
+                candidate.job.waiting(
+                    Wait::PreparationIncompatible,
+                    members.first().map(|member| member.pending.job.id()),
+                );
+                return Ok(None);
+            }
             if let Some(first) = members.first_mut() {
                 if !generator(worker)?.initialization_cohort_compatible(
                     first.pending.prepared.as_mut().unwrap(),
@@ -484,6 +578,7 @@ fn inspect_prefix<R: ServiceRequest, O: Send + 'static>(
             if !try_output(worker, &mut candidate.job, shared)? {
                 return Ok(None);
             }
+            *member_limit = (*member_limit).min(limit);
             Ok(Some(PreparationResources {
                 output_credit_bytes: output_credit(shared, &candidate.job)?,
             }))
@@ -495,6 +590,7 @@ fn inspect_prefix<R: ServiceRequest, O: Send + 'static>(
                 acquired_output: needs_output,
                 joined_late: false,
                 cancelled: false,
+                retirement_offered: false,
                 completion: None,
             }),
             Ok(None) => {
@@ -667,6 +763,16 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
     };
     if group.owner.is_none() {
         let closing = shared.lock().closing;
+        // A sealed prefix can wait for external capacity before begin.
+        // Its declined suffix owns no part of the grant. Return withdrawn
+        // metadata before retrying admission, which can need that capacity.
+        initialization::retire_withdrawn(
+            worker,
+            shared,
+            pending,
+            closing,
+            initialization::RetirementScope::Unadmitted,
+        )?;
         if group
             .members
             .iter()
@@ -707,7 +813,11 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
             group
                 .prepared
                 .as_mut()
-                .ok_or_else(|| protocol("cohort preparation was not retained"))?,
+                .ok_or_else(|| protocol("cohort preparation was not retained"))?
+                .for_admission(
+                    shared,
+                    group.members.iter().map(|member| &member.pending.job),
+                ),
             batch.as_mut(),
             &mut running.iter_mut().map(|r| &mut r.state).collect::<Vec<_>>(),
         );
@@ -776,7 +886,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
         let now = Instant::now();
         let size = members.len();
         group.started_at = (shared.config.batching == BatchPolicy::Auto).then_some(now);
-        if group.late_open && group.late_after == Bound::Unbounded {
+        if group.late_limit > size && group.late_after == Bound::Unbounded {
             group.late_after = Bound::Included(now);
         }
         let views = snapshot(members, closing, |index, pending| {
@@ -785,7 +895,16 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
         let begun =
             generator(worker)?.begin_initialization_cohort(prepared.as_mut().unwrap(), &views);
         match begun {
-            Ok(initialization) => *owner = Some(initialization),
+            Ok(mut initialization) => {
+                if group.late_limit <= size || views.iter().any(|view| view.cancelled) {
+                    close_late_preparation(
+                        worker,
+                        &mut initialization,
+                        &mut group.late_preparation_closed,
+                    );
+                }
+                *owner = Some(initialization);
+            }
             Err(error @ BatchError::Fatal(_)) => return Err(error),
             Err(error) => {
                 let (kind, message) = rejection(error)?;
@@ -806,30 +925,89 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
     }
     let (mut closing, offer) = {
         let state = shared.lock();
-        let offer = match group.members.as_slice() {
-            [head]
-                if group.late_open
-                    && running.is_empty()
-                    && pending.is_empty()
-                    && !state.closing
-                    && !head.cancelled
-                    && head.completion.is_none()
-                    && !head.pending.job.cancelled.load(Ordering::Acquire) =>
-            {
-                state
-                    .queue
-                    .front()
-                    .filter(|next| (group.late_after, Bound::Unbounded).contains(&next.submitted))
-                    .map(Queued::id)
-            }
-            _ => None,
-        };
+        let offer = state
+            .queue
+            .front()
+            .filter(|_| running.is_empty() && pending.is_empty() && !state.closing)
+            .map(|next| (next.id(), next.submitted));
         (state.closing, offer)
     };
-    if let Some(id) = offer {
-        if generator(worker)?.accepts_late_member(group.owner.as_ref().unwrap()) {
-            staging::try_append(worker, shared, pending, group, id)?;
+    if let Some((id, submitted)) = offer {
+        if group.late_limit == 0 {
+            group.trace_offer(id, "closed");
+        } else if group.members.len() >= group.late_limit {
+            group.trace_offer(id, "capacity");
+        } else if !(group.late_after, Bound::Unbounded).contains(&submitted) {
+            group.trace_offer(id, "before_cutoff");
+        } else if !group.members.iter().all(Member::can_extend) {
+            group.trace_offer(id, "member_withdrawn_or_completed");
+        } else if !generator(worker)?.accepts_late_member(group.owner.as_ref().unwrap()) {
+            group.trace_offer(id, "owner_unavailable");
+        } else {
+            group.trace_offer(id, "offered");
+            let result = staging::try_append(worker, shared, pending, group, id);
+            if group.late_limit <= group.members.len() {
+                close_late_preparation(
+                    worker,
+                    group.owner.as_mut().unwrap(),
+                    &mut group.late_preparation_closed,
+                );
+            }
+            result?;
             closing = shared.lock().closing;
+        }
+    }
+    // A declined offer can be cancelled during preparation or after it has
+    // returned to the FIFO. A live owner may keep ordinary initialization
+    // from running for many waves, or until an external wake.
+    initialization::retire_withdrawn(
+        worker,
+        shared,
+        pending,
+        closing,
+        initialization::RetirementScope::Unadmitted,
+    )?;
+    // Never replace the cohort anchor or reuse a cancelled seat. An owner
+    // which cannot release a member still gets the sticky cancellation in
+    // its ordinary snapshot, including on close and during native execution.
+    if !closing && group.members.len() > 1 {
+        for index in (1..group.members.len()).rev() {
+            let member = &mut group.members[index];
+            // A snapshot can deliver cancellation before the first opportunity
+            // to ask the owner. A refusal is final for this member.
+            if member.retirement_offered
+                || member.joined_late
+                || member.completion.is_some()
+                || !(member.cancelled || member.pending.job.cancelled.load(Ordering::Acquire))
+            {
+                continue;
+            }
+            member.retirement_offered = true;
+            let id = member.pending.job.id();
+            if generator(worker)?.try_retire_unstarted_member(group.owner.as_mut().unwrap(), id) {
+                group.late_limit = 0;
+                close_late_preparation(
+                    worker,
+                    group.owner.as_mut().unwrap(),
+                    &mut group.late_preparation_closed,
+                );
+                let mut pending = group.members.remove(index).pending;
+                pending.job.trace.phase_finished(
+                    pending.initialization_trace.take(),
+                    observations::PhaseOutcome::Cancelled,
+                );
+                pending.job.transition(
+                    "unstarted_member_retired",
+                    Some((group.first_id(), group.members.len())),
+                );
+                publish_pending_rejection(
+                    worker,
+                    pending,
+                    shared,
+                    ServiceErrorKind::Cancelled,
+                    "cancelled before starting cohort work",
+                );
+            }
         }
     }
     let spans = group
@@ -845,6 +1023,15 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
         .collect::<Vec<_>>();
     let Cohort { owner, members, .. } = group;
     let views = snapshot(members, closing, |_, _| {});
+    // A sticky withdrawal prevents all later offers even if the member
+    // still owns work and the following advance waits for an external wake.
+    if !group.late_preparation_closed && views.iter().any(|view| view.cancelled) {
+        close_late_preparation(
+            worker,
+            owner.as_mut().unwrap(),
+            &mut group.late_preparation_closed,
+        );
+    }
     let result = generator(worker)?.advance_initialization_cohort(
         owner.as_mut().unwrap(),
         &views,
@@ -880,6 +1067,13 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
             .completion = Some(completion.outcome);
     }
     if !progress.finished {
+        if completed_progress {
+            close_late_preparation(
+                worker,
+                group.owner.as_mut().unwrap(),
+                &mut group.late_preparation_closed,
+            );
+        }
         return Ok((
             initialization::Tick {
                 advanced: true,
@@ -905,6 +1099,22 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
     // finished is the explicit quiescent ownership boundary, not member EOS.
     drop(group.owner.take());
     drop(group.prepared.take());
+    let leader = group.first_id();
+    let retired_at = Instant::now();
+    // The sealed prefix can already run together. Preserve its progress
+    // before interrupting it for an extension's exclusive preparation.
+    // A singleton needs a partner, so it keeps the normal join path.
+    let originals: Option<Arc<[Uuid]>> = group
+        .members
+        .iter()
+        .position(|member| member.joined_late)
+        .filter(|&width| width > 1)
+        .map(|width| {
+            group.members[..width]
+                .iter()
+                .map(|member| member.pending.job.id())
+                .collect()
+        });
     group.transition("cohort_retired");
     let auxiliary_elapsed = group.started_at.map(|start| start.elapsed());
     let mut ready = VecDeque::new();
@@ -934,6 +1144,14 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
         }
         match outcome {
             InitializationCohortOutcome::Pending(initialization) => {
+                member.pending.retired_cohort = if member.joined_late {
+                    originals.as_ref().map(|ids| RetiredCohort::Extension {
+                        originals: ids.clone(),
+                    })
+                } else {
+                    (member.pending.job.id() != leader)
+                        .then_some(RetiredCohort::Sibling { leader, retired_at })
+                };
                 member.pending.initialization = Some(initialization);
                 member.pending.handoff_output = initialization::HandoffOutput::Releasable;
                 // Even if cancelled concurrently, the independent continuation

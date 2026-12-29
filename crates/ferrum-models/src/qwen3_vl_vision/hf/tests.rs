@@ -14,7 +14,10 @@ use half::bf16;
 use std::sync::Arc;
 
 pub(super) fn processor(min: u64, max: u64) -> Qwen3VLVisionHfProcessor {
-    let raw = serde_json::json!({"processor_class":"Qwen3VLProcessor","image_processor":{"image_processor_type":"Qwen2VLImageProcessor","do_convert_rgb":true,"do_normalize":true,"do_rescale":true,"do_resize":true,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"patch_size":2,"merge_size":2,"temporal_patch_size":2,"rescale_factor":1./255.,"resample":3,"size":{"shortest_edge":min,"longest_edge":max}}});
+    processor_with_merge(min, max, 2)
+}
+fn processor_with_merge(min: u64, max: u64, merge: u64) -> Qwen3VLVisionHfProcessor {
+    let raw = serde_json::json!({"processor_class":"Qwen3VLProcessor","image_processor":{"image_processor_type":"Qwen2VLImageProcessor","do_convert_rgb":true,"do_normalize":true,"do_rescale":true,"do_resize":true,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"patch_size":2,"merge_size":merge,"temporal_patch_size":2,"rescale_factor":1./255.,"resample":3,"size":{"shortest_edge":min,"longest_edge":max}}});
     Qwen3VLVisionHfProcessor::from_source_bytes(
         &serde_json::to_vec(&raw).unwrap(),
         processor_limits(),
@@ -241,6 +244,87 @@ fn hf_patch_rows_preserve_merge_order_repeated_frames_rgb_and_original_owner() {
     drop(output);
     drop(image);
     assert_eq!(h.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
+fn hf_positions_match_every_interpolated_and_rotary_bit() {
+    check_position_bits(&config(&processor(16, 1024), 6, 8));
+    // Exercise repeated coordinates within and across merge blocks, both
+    // rectangular orientations, and a single row or column with no merging.
+    let base = fixture::qwen35_config(6, 8);
+    for (height, width, merge, head_dim) in
+        [(9, 6, 3, 8), (4, 10, 2, 72), (1, 7, 1, 8), (5, 1, 1, 8)]
+    {
+        let mut architecture = serde_json::to_value(base.architecture()).unwrap();
+        architecture["heads"] = 1.into();
+        architecture["hidden_size"] = head_dim.into();
+        architecture["merge_size"] = merge.into();
+        let config = Qwen3VLVisionHfConfig::new(
+            serde_json::from_value(architecture).unwrap(),
+            Qwen3VLVisionGrid::new(1, height, width).unwrap(),
+            &processor_with_merge(1, 1024, merge),
+        )
+        .unwrap();
+        check_position_bits(&config);
+    }
+}
+
+fn check_position_bits(config: &Qwen3VLVisionHfConfig) {
+    let original = fixture::Original::new(&config.base);
+    let name = super::super::Qwen3VLVisionFamily::POSITION_EXTERNAL_NAME;
+    let (_dir, archive) = original.archive();
+    let table = TensorArchive::tensor(&archive, name).unwrap();
+    let budget = config
+        .position_input_backing_bytes(&fixture::host(1 << 20))
+        .unwrap();
+    let host = fixture::host(budget);
+    let [positions, cosine, sine] = config.managed_position_inputs(&host, &table).unwrap();
+    assert_eq!(host.usage().unwrap().committed_bytes(), budget);
+
+    // Walk merge blocks in raster order. The fixture's 4x4 BF16 table
+    // is already expanded exactly to F32 in the original values.
+    let height = config.grid().height() as usize;
+    let width = config.grid().width() as usize;
+    let merge = config.architecture().merge_size() as usize;
+    let hidden = config.architecture().hidden_size() as usize;
+    let d = config.architecture().head_dim() as usize;
+    let source = &original.values[name];
+    let (mut pos, mut cos, mut sin) = (Vec::new(), Vec::new(), Vec::new());
+    for top in (0..height).step_by(merge) {
+        for left in (0..width).step_by(merge) {
+            for y in top..top + merge {
+                for x in left..left + merge {
+                    let fy = y as f32 * 3. / (height - 1).max(1) as f32;
+                    let fx = x as f32 * 3. / (width - 1).max(1) as f32;
+                    let (iy, ix) = (fy as usize, fx as usize);
+                    let (dy, dx) = (fy.fract(), fx.fract());
+                    for channel in 0..hidden {
+                        let mut value = 0f32;
+                        for (r, wy) in [(iy, 1. - dy), ((iy + 1).min(3), dy)] {
+                            for (c, wx) in [(ix, 1. - dx), ((ix + 1).min(3), dx)] {
+                                value += source[(r * 4 + c) * hidden + channel] * (wy * wx);
+                            }
+                        }
+                        pos.extend_from_slice(&value.to_le_bytes());
+                    }
+                    for coordinate in [y, x, y, x] {
+                        for frequency in 0..d / 4 {
+                            let inv =
+                                1. / libm::powf(10000., (2 * frequency) as f32 / (d / 2) as f32);
+                            let phase = coordinate as f32 * inv;
+                            cos.extend_from_slice(&libm::cosf(phase).to_le_bytes());
+                            sin.extend_from_slice(&libm::sinf(phase).to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(positions.bytes().bytes(), pos.as_slice());
+    assert_eq!(cosine.bytes().bytes(), cos.as_slice());
+    assert_eq!(sine.bytes().bytes(), sin.as_slice());
+    drop((positions, cosine, sine));
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
 }
 
 #[test]

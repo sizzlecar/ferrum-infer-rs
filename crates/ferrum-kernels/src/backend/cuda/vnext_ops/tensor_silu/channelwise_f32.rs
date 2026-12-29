@@ -1,8 +1,9 @@
-//! One retained precise kernel, four independent typed F32 operation profiles.
+//! Retained precise CUDA kernels for typed F32 channelwise operations.
 use super::*;
 use ferrum_runtime::{
     F32ChannelwiseGeometry, F32ChannelwiseOp, PhysicalWeightLayout, WeightFormatId,
 };
+pub const BIAS_SILU_MUL_FUNCTION: &str = "ferrum_vnext_bias_silu_mul_f32";
 pub const FUNCTION: &str = "ferrum_vnext_channelwise_f32";
 pub fn numerical_profile(kind: F32ChannelwiseOp) -> &'static str {
     match kind {
@@ -13,6 +14,7 @@ pub fn numerical_profile(kind: F32ChannelwiseOp) -> &'static str {
         F32ChannelwiseOp::AdaptiveAvgPool => {
             "cuda.adaptive_avg_pool_rows.f32.ascending_add_divide.v1"
         }
+        F32ChannelwiseOp::BiasSiluMul => "cuda.bias_silu_mul.f32.expf.rne.gradual.v1",
         F32ChannelwiseOp::BiasAdd => "cuda.channel_bias_add.f32.rne.gradual.v1",
         F32ChannelwiseOp::ScaledResidual => {
             "cuda.channel_scaled_residual.f32.single_fma.gradual.v1"
@@ -188,7 +190,12 @@ impl Provider {
         }
         let kernels = Arc::clone(&self.kernels);
         let inputs = self.kind.input_count();
-        CudaDeviceCommand::operation(FUNCTION, regions, move |stream, regions| {
+        let name = if self.kind == F32ChannelwiseOp::BiasSiluMul {
+            BIAS_SILU_MUL_FUNCTION
+        } else {
+            FUNCTION
+        };
+        CudaDeviceCommand::operation(name, regions, move |stream, regions| {
             let x = regions[0].device_ptr();
             let p1 = if inputs > 1 {
                 regions[1].device_ptr()
@@ -215,6 +222,28 @@ impl Provider {
                 F32ChannelwiseOp::ScaledResidualSeparate => 4,
                 F32ChannelwiseOp::GroupedColumnMean => 5,
                 F32ChannelwiseOp::AdaptiveAvgPool => 6,
+                F32ChannelwiseOp::BiasSiluMul => {
+                    let rows = g.rows();
+                    let mut launch = stream.launch_builder(kernels.bias_silu_mul_f32_function());
+                    launch.arg(&x).arg(&p1).arg(&y).arg(&rows).arg(&columns);
+                    // Geometry proves exact [R, 2C], [2C], [R, C] spans. Both
+                    // axes stride in the kernel if their grid limit is reached.
+                    return unsafe {
+                        launch.launch(LaunchConfig {
+                            grid_dim: (
+                                columns.div_ceil(256).min(MAX_BLOCKS) as u32,
+                                rows.min(65535) as u32,
+                                1,
+                            ),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map(|_| ())
+                    .map_err(|e| {
+                        CudaDeviceRuntimeError::driver("F32 bias SiLU multiply launch", e)
+                    });
+                }
             };
             let mut launch = stream.launch_builder(kernels.channelwise_f32_function());
             launch

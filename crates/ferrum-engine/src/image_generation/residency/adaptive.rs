@@ -8,6 +8,12 @@ enum Eviction {
     Auxiliary,
 }
 
+#[derive(Clone, Copy)]
+enum AuxiliaryAdmission {
+    BarePeak,
+    Program { compatible: bool },
+}
+
 impl<R: DeviceRuntime> ResidentStages<R> {
     #[cfg(test)]
     pub(in crate::image_generation) fn set_weight_reload_timing(
@@ -204,13 +210,13 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
         required_peak: u64,
         receipts: &mut Vec<ImageStageReceipt>,
     ) -> Result<bool, ImageGenerationFailure<R>> {
-        self.admit_program_peak(
+        self.admit_peak(
             AuxiliaryPeak {
                 program: required_peak,
                 producer: 0,
                 program_static: 0,
             },
-            false,
+            AuxiliaryAdmission::BarePeak,
             receipts,
         )
     }
@@ -223,7 +229,16 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
         compatible: bool,
         receipts: &mut Vec<ImageStageReceipt>,
     ) -> Result<bool, ImageGenerationFailure<R>> {
-        if !self.admit_sequential_program(peak, compatible, receipts)? {
+        self.admit_peak(peak, AuxiliaryAdmission::Program { compatible }, receipts)
+    }
+
+    fn admit_peak(
+        &mut self,
+        peak: AuxiliaryPeak,
+        admission: AuxiliaryAdmission,
+        receipts: &mut Vec<ImageStageReceipt>,
+    ) -> Result<bool, ImageGenerationFailure<R>> {
+        if !self.admit_sequential_program(peak, admission, receipts)? {
             return Ok(false);
         }
         self.admit_producer_overlap(peak)
@@ -232,7 +247,7 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
     fn admit_sequential_program(
         &mut self,
         peak: AuxiliaryPeak,
-        compatible: bool,
+        admission: AuxiliaryAdmission,
         receipts: &mut Vec<ImageStageReceipt>,
     ) -> Result<bool, ImageGenerationFailure<R>> {
         let required_peak = peak.cold();
@@ -258,7 +273,8 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
             return Ok(false);
         }
         let cached = &self.resident_stages.auxiliary;
-        let warm = compatible && cached.ready().is_some();
+        let warm = matches!(admission, AuxiliaryAdmission::Program { compatible: true })
+            && cached.ready().is_some();
         let additional = if warm {
             peak.additional()
                 .context("program static bytes exceed its peak")
@@ -303,8 +319,11 @@ impl<R: DeviceRuntime, S: ImagePipelineSourceAdapter> ImagePipelineExecution<R, 
         // A serial auxiliary can displace most of the image pipeline. Cost
         // the full shortfall once, before LRU would discard several small
         // encoders and only then the one unavoidable large installation.
-        // Bare peaks have no program identity and keep the original order.
-        if peak.program_static != 0 && self.reclaim_for_program(demand, receipts, true)? {
+        // A compiled program can have no attachable static weights. Its
+        // cold peak is still known. Bare byte estimates keep the LRU order.
+        if matches!(admission, AuxiliaryAdmission::Program { .. })
+            && self.reclaim_for_program(demand, receipts, true)?
+        {
             return Ok(true);
         }
         for stage in order {

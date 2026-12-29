@@ -24,7 +24,12 @@ struct ElfDynamic {
 }
 
 pub(super) unsafe fn load_checked(path: &Path) -> Result<Library, String> {
-    let library = unsafe { UnixLibrary::open(Some(path), RTLD_NOW | RTLD_LOCAL) }
+    // glibc can retain individual split libraries (e.g. the graph backend)
+    // across dlclose. Their process-wide dispatch tables can still refer to
+    // engines loaded beside them. Keep the explicit set mapped as a unit.
+    // Each owner still closes its handles and releases its CUDA resources.
+    let flags = RTLD_NOW | RTLD_LOCAL | libc::RTLD_NODELETE;
+    let library = unsafe { UnixLibrary::open(Some(path), flags) }
         .map_err(|error| format!("cuDNN dependency load {}: {error}", path.display()))?;
     let handle = library.into_raw();
     // Arm before any introspection that can return Err or unwind. The caller

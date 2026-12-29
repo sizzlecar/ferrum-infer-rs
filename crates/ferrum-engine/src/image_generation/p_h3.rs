@@ -41,7 +41,8 @@ pub use dit_input_diagnostics::{PH3ImageDitInputObservation, PH3ImageDitInputObs
 pub use edit_noise::PH3ImageEditNoisePolicy;
 pub use expansion::{
     PH3ImagePromptExpansionCohortSelection, PH3ImagePromptExpansionDiagnosticPolicy,
-    PH3ImagePromptExpansionMtp, PH3ImagePromptExpansionOptions, PH3ImagePromptExpansionScheduling,
+    PH3ImagePromptExpansionDownstreamPreparation, PH3ImagePromptExpansionMtp,
+    PH3ImagePromptExpansionOptions, PH3ImagePromptExpansionScheduling,
     PH3ImagePromptExpansionSourceBacking, PH3ImagePromptExpansionVisionReuse,
     PH3ImagePromptExpansionWeightResidency, PH3_IMAGE_PROMPT_EXPANSION_MAX_CAPTURE_BYTES,
 };

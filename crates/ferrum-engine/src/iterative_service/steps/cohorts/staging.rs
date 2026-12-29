@@ -38,7 +38,7 @@ fn withdrawn<R: ServiceRequest, O>(
     }
 }
 
-/// One FIFO offer at a live singleton boundary. A declined offer rejoins
+/// One FIFO offer at a live owner boundary. A declined offer rejoins
 /// pending ahead of any newer arrivals. The caller always advances this turn.
 pub(super) fn try_append<R: ServiceRequest, O: Send + 'static>(
     worker: &mut dyn BatchWorker<Request = R, Output = O>,
@@ -47,7 +47,8 @@ pub(super) fn try_append<R: ServiceRequest, O: Send + 'static>(
     group: &mut Cohort<R, O>,
     offered: Uuid,
 ) -> Result<(), BatchError> {
-    group.late_open = false;
+    let mut limit = std::mem::take(&mut group.late_limit);
+    let width = group.members.len();
     let candidate = {
         let mut state = shared.lock();
         let Some(next) = state.queue.front() else {
@@ -55,11 +56,7 @@ pub(super) fn try_append<R: ServiceRequest, O: Send + 'static>(
         };
         if state.closing
             || next.id() != offered
-            || group.members[0]
-                .pending
-                .job
-                .cancelled
-                .load(Ordering::Acquire)
+            || !group.members.iter().all(Member::can_extend)
             || next.cancelled.load(Ordering::Acquire)
             || !worker
                 .denoising_generator()
@@ -89,14 +86,22 @@ pub(super) fn try_append<R: ServiceRequest, O: Send + 'static>(
         acquired_output,
         joined_late: true,
         cancelled: false,
+        retirement_offered: false,
         completion: None,
     });
-    if group.members[1].pending.job.id() == group.first_id() {
+    if group.members[..width]
+        .iter()
+        .any(|member| member.pending.job.id() == offered)
+    {
         return Err(protocol("late member duplicates the original request"));
     }
     // An invalid request has no preparation to restore. Publish its own
     // rejection now, while the original owner continues independently.
-    match prepare_member(worker, &mut group.members[1].pending) {
+    match prepare_member_with_owner(
+        worker,
+        &mut group.members[width].pending,
+        group.owner.as_ref(),
+    ) {
         Ok(()) => {}
         Err(error @ BatchError::Fatal(_)) => return Err(error),
         Err(BatchError::AwaitHostCapacity { account, pressure })
@@ -106,11 +111,11 @@ pub(super) fn try_append<R: ServiceRequest, O: Send + 'static>(
                     .as_ref()
                     .is_some_and(|host| host.same_parent(&account)) =>
         {
-            group.members[1]
+            group.members[width]
                 .pending
                 .job
                 .waiting(Wait::HostCapacity, None);
-            restore_suffix(group, pending, 1);
+            restore_suffix(group, pending, width);
             return Ok(());
         }
         Err(error) => {
@@ -127,18 +132,22 @@ pub(super) fn try_append<R: ServiceRequest, O: Send + 'static>(
             return Ok(());
         }
     }
-    let (head, suffix) = group.members.split_first_mut().unwrap();
-    let late = &mut suffix[0];
+    let (late, existing) = group.members.split_last_mut().unwrap();
     let withdrawn = |job: &Queued<R, O>| {
         shared.lock().closing
-            || head.pending.job.cancelled.load(Ordering::Acquire)
+            || !existing.iter().all(Member::can_extend)
             || job.cancelled.load(Ordering::Acquire)
     };
     let result = (|| {
-        if withdrawn(&late.pending.job)
-            || generator(worker)?
-                .maximum_initialization_cohort_members(late.pending.prepared.as_mut().unwrap())?
-                < 2
+        if withdrawn(&late.pending.job) {
+            return Ok(false);
+        }
+        // A late member's limit also constrains subsequent offers.
+        limit = limit.min(
+            generator(worker)?
+                .maximum_initialization_cohort_members(late.pending.prepared.as_mut().unwrap())?,
+        );
+        if limit <= width
             || !try_output(worker, &mut late.pending.job, shared)?
             || withdrawn(&late.pending.job)
         {
@@ -152,7 +161,10 @@ pub(super) fn try_append<R: ServiceRequest, O: Send + 'static>(
             resources: late.resources,
         };
         let started = Instant::now();
-        let result = generator.try_append_late_member(group.owner.as_mut().unwrap(), &mut input);
+        let result =
+            generator.try_append_late_member(group.owner.as_mut().unwrap(), &mut input, &|| {
+                withdrawn(&late.pending.job)
+            });
         late.pending.prepared = Some(input.preparation);
         late.pending.job.preparation_duration = late
             .pending
@@ -165,15 +177,18 @@ pub(super) fn try_append<R: ServiceRequest, O: Send + 'static>(
         Ok(true) => {
             drop(late.pending.prepared.take());
             late.start_trace();
-            late.pending.record_first_admission(Instant::now(), 1, 2);
+            late.pending
+                .record_first_admission(Instant::now(), width, width + 1);
+            group.late_limit = limit;
             group.transition("cohort_extended");
         }
         Err(error @ BatchError::Fatal(_)) => return Err(error),
         Ok(false) | Err(_) => {
-            late.pending
-                .job
-                .transition("late_member_declined", Some((head.pending.job.id(), 1)));
-            restore_suffix(group, pending, 1);
+            late.pending.job.transition(
+                "late_member_declined",
+                Some((existing[0].pending.job.id(), width)),
+            );
+            restore_suffix(group, pending, width);
         }
     }
     Ok(())
@@ -203,8 +218,14 @@ pub(super) fn try_seal<R: ServiceRequest, O: Send + 'static>(
     let first = &mut group.members[0].pending;
     first.job.transition("stage_started", None);
     let started = Instant::now();
-    let staged = generator(worker)?
-        .stage_initialization_candidate(first.prepared.as_mut().unwrap(), resources);
+    let staged = generator(worker)?.stage_initialization_candidate(
+        first
+            .prepared
+            .as_mut()
+            .unwrap()
+            .for_admission(shared, std::iter::once(&first.job)),
+        resources,
+    );
     let cutoff = Instant::now();
     if !matches!(staged, Ok(false)) {
         first.job.preparation_duration = first
@@ -239,6 +260,7 @@ pub(super) fn try_seal<R: ServiceRequest, O: Send + 'static>(
             pending,
             &mut group.members,
             &mut remaining,
+            &mut group.late_limit,
             Some(cutoff),
         )?;
     }

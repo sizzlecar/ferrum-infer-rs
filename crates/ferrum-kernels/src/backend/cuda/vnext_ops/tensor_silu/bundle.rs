@@ -47,6 +47,7 @@ pub(super) struct RetainedFunctions {
     reshape_copy_f32_function: CudaFunction,
     row_scatter_f32_function: CudaFunction,
     channelwise_f32_function: CudaFunction,
+    bias_silu_mul_f32_function: CudaFunction,
     row_selected_modulation_function: CudaFunction,
     row_selected_bf16_functions: [CudaFunction; 3],
     batched_suffix_append_f32_function: CudaFunction,
@@ -336,6 +337,11 @@ impl RetainedFunctions {
             let channelwise_f32_function = module
                 .load_function(channelwise_f32::FUNCTION)
                 .map_err(|e| CudaDeviceRuntimeError::driver("F32 channelwise function load", e))?;
+            let bias_silu_mul_f32_function = module
+                .load_function(channelwise_f32::BIAS_SILU_MUL_FUNCTION)
+                .map_err(|e| {
+                    CudaDeviceRuntimeError::driver("F32 bias SiLU multiply function load", e)
+                })?;
             let row_selected_modulation_function = module
                 .load_function(row_selected_modulation::FUNCTION)
                 .map_err(|e| {
@@ -445,6 +451,7 @@ impl RetainedFunctions {
                 reshape_copy_f32_function,
                 row_scatter_f32_function,
                 channelwise_f32_function,
+                bias_silu_mul_f32_function,
                 row_selected_modulation_function,
                 row_selected_bf16_functions,
                 batched_suffix_append_f32_function,
@@ -490,6 +497,7 @@ impl RetainedFunctions {
             reshape_copy_f32_function,
             row_scatter_f32_function,
             channelwise_f32_function,
+            bias_silu_mul_f32_function,
             row_selected_modulation_function,
             row_selected_bf16_functions,
             batched_suffix_append_f32_function,
@@ -545,6 +553,7 @@ impl RetainedFunctions {
             reshape_copy_f32_function,
             row_scatter_f32_function,
             channelwise_f32_function,
+            bias_silu_mul_f32_function,
             row_selected_modulation_function,
             row_selected_bf16_functions,
             batched_suffix_append_f32_function,
@@ -624,6 +633,9 @@ impl RetainedFunctions {
     }
     pub(super) fn channelwise_f32_function(&self) -> &CudaFunction {
         &self.channelwise_f32_function
+    }
+    pub(super) fn bias_silu_mul_f32_function(&self) -> &CudaFunction {
+        &self.bias_silu_mul_f32_function
     }
     pub(super) fn row_selected_modulation_function(&self) -> &CudaFunction {
         &self.row_selected_modulation_function

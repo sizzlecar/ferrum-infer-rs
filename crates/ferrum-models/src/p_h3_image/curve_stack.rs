@@ -6,6 +6,7 @@ use super::{
     PH3ImageCurveBlockLimits, PH3ImageCurveBlockRequest, PH3ImageCurveTimeEmbedding,
     PH3ImageProjectionStorage, PH3ImageTransformerConfig,
 };
+use crate::tensor_program_fragment::StoredComposition;
 use ferrum_runtime::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,11 +73,19 @@ impl PH3ImageCurveStackFamily {
             limits,
         })
     }
+    /// A fixed stack has a single profile and no schema specialization.
+    /// Parent graphs can consume all four projections of one admitted build.
+    pub(super) fn composition(
+        &self,
+        c: &PH3ImageCurveStackConfig,
+    ) -> Result<StoredComposition, VNextError> {
+        compose::build(c, self.limits)
+    }
     pub fn compile_options(
         &self,
         c: &PH3ImageCurveStackConfig,
     ) -> Result<ProgramPlanCompileOptions, VNextError> {
-        Ok(compose::build(c, self.limits)?.options)
+        Ok(self.composition(c)?.options)
     }
 }
 impl ModelFamilyProvider for PH3ImageCurveStackFamily {
@@ -112,13 +121,13 @@ impl ModelFamilyProvider for PH3ImageCurveStackFamily {
         Ok(c)
     }
     fn weights(&self, c: &Self::Config) -> Result<ModelWeights, VNextError> {
-        Ok(ModelWeights::Stored(compose::build(c, self.limits)?.schema))
+        Ok(ModelWeights::Stored(self.composition(c)?.schema))
     }
     fn numerical_profiles(&self, c: &Self::Config) -> Result<FamilyNumericalProfiles, VNextError> {
         FamilyNumericalProfiles::new(
             &self.id,
             ContractVersion::new(1, 0),
-            vec![compose::build(c, self.limits)?.profile],
+            vec![self.composition(c)?.profile],
             vec![NumericalProfileId::new(Self::cuda_profile_id(c)).map_err(invalid)?],
         )
     }
@@ -127,7 +136,7 @@ impl ModelFamilyProvider for PH3ImageCurveStackFamily {
         c: &Self::Config,
         p: &NumericalExecutionProfile,
     ) -> Result<ModelProgram, VNextError> {
-        let b = compose::build(c, self.limits)?;
+        let b = self.composition(c)?;
         if &b.profile != p {
             return Err(invalid("unknown stack numerical profile"));
         }

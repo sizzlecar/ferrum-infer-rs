@@ -2,8 +2,9 @@
 //! boundary. Advancing one wave never publishes a denoising membership.
 use super::*;
 
-/// Only an independent, unstarted handoff can lend its response credit to
-/// the FIFO head. An ordinary advance consumes that permission permanently.
+/// Only an unstarted handoff can lend its response credit to a waiting
+/// initializer. A decoder at a retirement fence may also reclaim a grant
+/// from an initialization stopped at a clean Host admission boundary.
 pub(super) enum HandoffOutput {
     Bound,
     Releasable,
@@ -12,14 +13,40 @@ pub(super) enum HandoffOutput {
 }
 
 impl<R: ServiceRequest, O> Pending<R, O> {
+    pub(super) fn release_for_decoder(
+        &mut self,
+        shared: &Shared<R, O>,
+        generator: &mut dyn DenoisingGenerator<Request = R, Output = O>,
+    ) -> bool
+    where
+        O: Send + 'static,
+    {
+        if self.state.is_some() {
+            return self.release_idle_output(shared);
+        }
+        let Some(owner) = self.initialization.as_ref() else {
+            return false;
+        };
+        // An unstarted successor can hold the last credit the decoder
+        // needs even when the next initialization has already yielded.
+        if !owner.waiting_on(shared.host.as_ref())
+            && !matches!(self.handoff_output, HandoffOutput::Releasable)
+        {
+            return false;
+        }
+        !generator.initialization_blocks_denoising(owner) && self.defer_output(shared)
+    }
+
     pub(super) fn release_idle_output(&mut self, shared: &Shared<R, O>) -> bool {
         if self.state.is_some() {
             // Ready jobs already pass through try_output before membership.
             return release_host_output(&mut self.job, shared);
         }
-        if matches!(self.handoff_output, HandoffOutput::Releasable)
-            && release_host_output(&mut self.job, shared)
-        {
+        matches!(self.handoff_output, HandoffOutput::Releasable) && self.defer_output(shared)
+    }
+
+    fn defer_output(&mut self, shared: &Shared<R, O>) -> bool {
+        if release_host_output(&mut self.job, shared) {
             self.handoff_output = HandoffOutput::Deferred(None);
             return true;
         }
@@ -31,6 +58,8 @@ impl<R: ServiceRequest, O> Pending<R, O> {
 pub struct RequestInitialization {
     owner: Box<dyn Any + Send>,
     host_wait: Option<HostMemoryAccount>,
+    /// Only this request and the physical queue survive its own handoff.
+    pub(crate) retained_input_bytes: usize,
 }
 impl fmt::Debug for RequestInitialization {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -39,14 +68,23 @@ impl fmt::Debug for RequestInitialization {
     }
 }
 impl RequestInitialization {
+    pub(super) fn waiting_on(&self, host: Option<&HostMemoryAccount>) -> bool {
+        self.host_wait
+            .as_ref()
+            .zip(host)
+            .is_some_and(|(blocked, host)| blocked.same_parent(host))
+    }
+
     pub fn new<T: Any + Send>(value: T) -> Self {
         Self {
             owner: Box::new(value),
             host_wait: None,
+            retained_input_bytes: 0,
         }
     }
-    /// An ordinary Pending may be an async recipe or a permit wait. A
-    /// temporary Host refusal is the only reason to reclaim peer Output.
+    /// Report a temporary Host refusal before submitting work. The owner
+    /// must be idle and able to retry once its response grant is restored.
+    /// Async recipes and independent permit waits use ordinary Pending.
     pub(crate) fn pending_host_capacity(
         &mut self,
         host: &HostMemoryAccount,
@@ -76,6 +114,7 @@ impl RequestInitialization {
             Err(owner) => Err(Self {
                 owner,
                 host_wait: self.host_wait,
+                retained_input_bytes: self.retained_input_bytes,
             }),
         }
     }
@@ -108,6 +147,126 @@ pub(crate) struct Tick {
     pub made_progress: bool,
 }
 
+pub(super) enum RetirementScope {
+    Unadmitted,
+    IncludeReady,
+}
+
+fn withdrawn<R: ServiceRequest, O>(p: &Pending<R, O>, closing: bool) -> bool {
+    closing
+        || p.job.cancelled.load(Ordering::Acquire)
+        || matches!(p.handoff_output, HandoffOutput::Rejected(..))
+}
+
+/// An active cohort can return a declined candidate's metadata and credit.
+/// Ready denoising states still need their ordinary device retirement turn.
+/// An opaque initialization must always retire through its own advance.
+pub(super) fn retire_withdrawn<R: ServiceRequest, O: Send + 'static>(
+    worker: &mut dyn BatchWorker<Request = R, Output = O>,
+    shared: &Shared<R, O>,
+    pending: &mut VecDeque<Pending<R, O>>,
+    closing: bool,
+    scope: RetirementScope,
+) -> Result<(), BatchError> {
+    let mut index = 0;
+    while index < pending.len() {
+        let p = &pending[index];
+        let eligible = match scope {
+            RetirementScope::Unadmitted => !p.admission_recorded && p.state.is_none(),
+            RetirementScope::IncludeReady => true,
+        };
+        if eligible && p.initialization.is_none() && withdrawn(p, closing) {
+            let (kind, message) = cancellation(closing);
+            reject_pending_step(
+                worker,
+                pending.remove(index).unwrap(),
+                shared,
+                kind,
+                message,
+            )?;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Compare the actual arrival gap with the entire post-retirement service.
+/// Each real forward updates both elapsed time and the remaining estimate.
+fn covers_solo_service(
+    separation: Duration,
+    since_retirement: Duration,
+    sample: ForwardSample,
+    remaining: usize,
+    last_finish: Option<Duration>,
+) -> bool {
+    let Some(finish) = last_finish.filter(|d| !d.is_zero()) else {
+        return false;
+    };
+    if remaining <= 1 || sample.width != 1 || sample.elapsed.is_zero() {
+        return false;
+    }
+    u32::try_from(remaining)
+        .ok()
+        .and_then(|n| sample.elapsed.checked_mul(n))
+        .and_then(|tail| since_retirement.checked_add(tail))
+        .and_then(|elapsed| elapsed.checked_add(finish))
+        .is_some_and(|service| separation >= service)
+}
+
+/// Yield only to members of this handoff's own group. An independent
+/// cohort may already have reserved a join with a previous survivor.
+/// Do not use this for queue acquisition, CPU preparation or ready joins.
+fn exclusive_stage_wait<R: ServiceRequest, O: Send + 'static>(
+    worker: &mut dyn BatchWorker<Request = R, Output = O>,
+    policy: BatchPolicy,
+    running: &[Running<R, O>],
+    next: &Pending<R, O>,
+    last_finish: Option<FinishSample>,
+) -> Option<(Wait, Uuid)> {
+    if finish_tail_before_auxiliary_initialization(worker, policy, running) {
+        return Some((Wait::FinalStep, running.first()?.job.id()));
+    }
+    let cohort = next.retired_cohort.as_ref()?;
+    if policy != BatchPolicy::Auto || running.is_empty() {
+        return None;
+    }
+    let generator = worker.denoising_generator()?;
+    if !generator.initialization_uses_auxiliary_model() {
+        return None;
+    }
+    let (leader, retired_at) = match cohort {
+        RetiredCohort::Extension { originals } => {
+            return running
+                .iter()
+                .find(|lane| {
+                    !lane.complete
+                        && !lane.job.cancelled.load(Ordering::Acquire)
+                        && originals.contains(&lane.job.id())
+                })
+                .map(|lane| (Wait::OriginalCohort, lane.job.id()));
+        }
+        RetiredCohort::Sibling { leader, retired_at } => (*leader, *retired_at),
+    };
+    let [lane] = running else {
+        return None;
+    };
+    let finish = last_finish.filter(|s| s.successor == leader)?;
+    if lane.complete || leader != lane.job.id() || lane.job.cancelled.load(Ordering::Acquire) {
+        return None;
+    }
+    covers_solo_service(
+        next.job
+            .submitted
+            .checked_duration_since(lane.job.submitted)?,
+        Instant::now().checked_duration_since(retired_at)?,
+        lane.last_forward?,
+        generator.remaining_denoising_steps(&lane.state)?,
+        Some(finish.elapsed),
+    )
+    .then_some((Wait::SoloTail, leader))
+}
+
 /// Cancellation is not a Drop operation for a possible native initialization.
 /// All ordinary queued/ready cancellations may still retire immediately.
 pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
@@ -116,23 +275,18 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
     batch: &mut Option<DenoisingBatch>,
     running: &mut [Running<R, O>],
     pending: &mut VecDeque<Pending<R, O>>,
+    last_finish: Option<FinishSample>,
+    finishing: &VecDeque<Running<R, O>>,
 ) -> Result<Tick, BatchError> {
     let closing = shared.lock().closing;
-    let cancelled = |p: &Pending<R, O>| {
-        closing
-            || p.job.cancelled.load(Ordering::Acquire)
-            || matches!(p.handoff_output, HandoffOutput::Rejected(..))
-    };
-    let mut index = 0;
-    while index < pending.len() {
-        if cancelled(&pending[index]) && pending[index].initialization.is_none() {
-            let p = pending.remove(index).unwrap();
-            let (kind, message) = cancellation(closing);
-            reject_pending_step(worker, p, shared, kind, message)?;
-        } else {
-            index += 1;
-        }
-    }
+    retire_withdrawn(
+        worker,
+        shared,
+        pending,
+        closing,
+        RetirementScope::IncludeReady,
+    )?;
+    let cancelled = |p: &Pending<R, O>| withdrawn(p, closing);
     // Prefer an actual cancellation over ordinary initialization work, while
     // still retiring at most one original wave per worker iteration.
     let index = pending
@@ -164,10 +318,18 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
     // A CPU recipe may become ready just before a batch retires. Check the
     // actual device boundary too, before acquiring output or pausing the batch.
     // Cancellation, native retirement and suspended batches always go first.
-    if index == 0
-        && !cancelled(&pending[0])
-        && finish_tail_before_auxiliary_initialization(worker, shared.config.batching, running)
-    {
+    let wait = (index == 0 && !cancelled(&pending[0]))
+        .then(|| {
+            exclusive_stage_wait(
+                worker,
+                shared.config.batching,
+                running,
+                &pending[0],
+                last_finish,
+            )
+        })
+        .flatten();
+    if let Some((reason, blocker)) = wait {
         let generator = worker.denoising_generator().unwrap();
         if generator.starts_exclusive_stage(pending[0].initialization.as_ref().unwrap())
             && !batch
@@ -178,9 +340,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
                 .filter_map(|p| p.initialization.as_ref())
                 .any(|init| generator.initialization_blocks_denoising(init))
         {
-            pending[0]
-                .job
-                .waiting(Wait::FinalStep, Some(running[0].job.id()));
+            pending[0].job.waiting(reason, Some(blocker));
             return Ok(Tick {
                 advanced: true,
                 made_progress: false,
@@ -190,17 +350,24 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
     if !cancelled(&pending[index]) {
         let candidate = &mut pending[index];
         if let HandoffOutput::Deferred(subscription) = &mut candidate.handoff_output {
-            // Let an earlier Ready lane join before reclaiming its headroom.
-            if index != 0 {
+            // Restoring a lent grant while its borrower still waits would
+            // repeatedly acquire and refund it without any other progress.
+            if index != 0 || completion::needs_host_output(finishing, shared) {
                 return Ok(Tick::default());
             }
             match restore_output(worker, &mut candidate.job, shared, subscription) {
-                Ok(true) => (),
-                Ok(false) => {
+                Ok(OutputAdmission::Ready) => (),
+                Ok(wait) => {
+                    let refunded = matches!(wait, OutputAdmission::HostWait)
+                        && running.is_empty()
+                        && pending
+                            .iter_mut()
+                            .skip(1)
+                            .any(|peer| peer.release_idle_output(shared));
                     return Ok(Tick {
                         advanced: true,
-                        made_progress: false,
-                    })
+                        made_progress: refunded,
+                    });
                 }
                 Err(error @ BatchError::Fatal(_)) => return Err(error),
                 Err(error) => {
@@ -258,12 +425,7 @@ pub(crate) fn advance<R: ServiceRequest, O: Send + 'static>(
             .can_prepare_behind_waiter(waiter, candidate)
             .then_some(index)
     }) else {
-        if waiter
-            .host_wait
-            .as_ref()
-            .zip(shared.host.as_ref())
-            .is_some_and(|(blocked, host)| blocked.same_parent(host))
-        {
+        if waiter.waiting_on(shared.host.as_ref()) {
             // No runnable solver or independent recipe can free capacity.
             // A later handoff must not make the head wait on itself.
             for successor in pending.iter_mut().skip(1) {
@@ -295,7 +457,13 @@ fn advance_one<R: ServiceRequest, O: Send + 'static>(
             candidate.job.id(),
         );
     }
-    let closing = shared.lock().closing;
+    let (closing, retained_input) = {
+        let state = shared.lock();
+        (
+            state.closing,
+            state.retained_input_bytes(std::iter::once(&candidate.job)),
+        )
+    };
     let cancel_requested = closing
         || candidate.job.cancelled.load(Ordering::Acquire)
         || matches!(candidate.handoff_output, HandoffOutput::Rejected(..));
@@ -305,6 +473,7 @@ fn advance_one<R: ServiceRequest, O: Send + 'static>(
         .phase_started(observations::LifecyclePhase::InitializationAdvance);
     let owner = candidate.initialization.as_mut().unwrap();
     owner.host_wait = None;
+    owner.retained_input_bytes = retained_input;
     let generator = worker.denoising_generator().unwrap();
     let result = if metadata_only {
         generator.advance_initialization_metadata(
@@ -438,4 +607,63 @@ fn cancellation(closing: bool) -> (ServiceErrorKind, &'static str) {
             "image request cancelled before joining a step",
         )
     }
+}
+
+#[test]
+fn sibling_handoff_requires_the_gap_to_cover_all_post_retirement_work() {
+    let ms = Duration::from_millis;
+    let solo = ForwardSample {
+        width: 1,
+        elapsed: ms(10),
+    };
+    let finish = Some(ms(5));
+    let gap = ms(115);
+    assert!(covers_solo_service(gap, ms(80), solo, 3, finish));
+    assert!(!covers_solo_service(
+        gap - Duration::from_nanos(1),
+        ms(80),
+        solo,
+        3,
+        finish
+    ));
+    // A slower next step or an intervening stall can reopen the join.
+    assert!(covers_solo_service(gap, ms(90), solo, 2, finish));
+    assert!(!covers_solo_service(gap, ms(91), solo, 2, finish));
+    assert!(!covers_solo_service(
+        gap,
+        ms(90),
+        ForwardSample {
+            elapsed: ms(11),
+            ..solo
+        },
+        2,
+        finish
+    ));
+    assert!(!covers_solo_service(gap, ms(80), solo, 3, Some(ms(6))));
+}
+
+#[test]
+fn sibling_handoff_ignores_unmeasured_or_unrepresentable_service() {
+    let ms = Duration::from_millis;
+    let covers = |width, elapsed, remaining, finish| {
+        covers_solo_service(
+            Duration::MAX,
+            ms(10),
+            ForwardSample { width, elapsed },
+            remaining,
+            finish,
+        )
+    };
+    let finish = Some(ms(5));
+    assert!(!covers(1, ms(1), 2, None));
+    assert!(!covers(1, ms(1), 2, Some(Duration::ZERO)));
+    assert!(!covers(1, Duration::ZERO, 2, finish));
+    assert!(!covers(2, ms(1), 2, finish));
+    assert!(!covers(1, ms(1), 1, finish));
+    assert!(!covers(1, ms(1), 0, finish));
+    assert!(!covers(1, Duration::MAX, 2, finish));
+    assert!(!covers(1, Duration::MAX / 2, 2, finish));
+    assert!(!covers(1, ms(1), 2, Some(Duration::MAX)));
+    #[cfg(target_pointer_width = "64")]
+    assert!(!covers(1, ms(1), usize::MAX, finish));
 }

@@ -151,6 +151,16 @@ pub(crate) trait DenoisingGenerator: Send {
     fn supports_request(&mut self, request: &Self::Request) -> bool;
     /// Metadata only: no device submissions or pending recovery owners.
     fn prepare_request(&mut self, request: &Self::Request) -> Result<BatchPreparation, BatchError>;
+    /// Metadata only, for the FIFO candidate already offered to this owner.
+    fn prepare_late_request(
+        &mut self,
+        _owner: &RequestInitialization,
+        request: &Self::Request,
+    ) -> Result<BatchPreparation, BatchError> {
+        self.prepare_request(request)
+    }
+    /// Drop optional planning metadata when the worker closes further offers.
+    fn close_late_preparation(&mut self, _owner: &mut RequestInitialization) {}
     /// Nonblocking Host admission. `false` preserves the exact preparation.
     fn try_admit_request(
         &mut self,
@@ -309,6 +319,25 @@ pub(crate) trait DenoisingGenerator: Send {
     }
 }
 
+enum RetiredCohort {
+    Sibling {
+        leader: Uuid,
+        retired_at: Instant,
+    },
+    /// Only request IDs survive retirement. No output or device owner is retained.
+    Extension {
+        originals: Arc<[Uuid]>,
+    },
+}
+
+/// Eligible only for this particular successor. An empty running set allows
+/// the worker to pull an incompatible request without leaving execute().
+#[derive(Clone, Copy)]
+pub(crate) struct FinishSample {
+    successor: Uuid,
+    elapsed: Duration,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ForwardSample {
     pub(super) width: usize,
@@ -326,6 +355,8 @@ pub(crate) struct Running<R: ServiceRequest, O> {
 pub(crate) struct Pending<R: ServiceRequest, O> {
     pub(super) admission_recorded: bool,
     auxiliary_elapsed: Option<Duration>,
+    // Applies only to the next exclusive stage after a shared owner retires.
+    retired_cohort: Option<RetiredCohort>,
     pub(crate) job: Queued<R, O>,
     pub(crate) prepared: Option<BatchPreparation>,
     pub(crate) state: Option<DenoisingRequest>,
@@ -338,6 +369,7 @@ impl<R: ServiceRequest, O> Pending<R, O> {
         Self {
             admission_recorded: false,
             auxiliary_elapsed: None,
+            retired_cohort: None,
             job,
             prepared: None,
             state: None,
@@ -528,6 +560,39 @@ pub(crate) fn pause<R: ServiceRequest, O: Send + 'static>(
     }
     Ok(())
 }
+impl<R: ServiceRequest, O> State<R, O> {
+    /// A queue allocation survives dequeue. Refresh its physical size on
+    /// every attempt, and count only the prompts owned by this admission.
+    fn retained_input_bytes<'a>(&self, members: impl Iterator<Item = &'a Queued<R, O>>) -> usize
+    where
+        O: 'a,
+    {
+        let queue = self
+            .queue_backing
+            .as_ref()
+            .map_or(0, HostMemoryReservation::backing_bytes);
+        // All reservations are disjoint charges against the same finite account.
+        members.fold(queue, |sum, job| {
+            let prompt = job
+                ._prompt_reservation
+                .as_ref()
+                .map_or(0, HostMemoryReservation::backing_bytes);
+            sum.saturating_add(prompt)
+        })
+    }
+}
+
+impl BatchPreparation {
+    fn for_admission<'a, R: ServiceRequest, O: 'a>(
+        &mut self,
+        shared: &Shared<R, O>,
+        members: impl Iterator<Item = &'a Queued<R, O>>,
+    ) -> &mut Self {
+        self.retained_input = shared.lock().retained_input_bytes(members);
+        self
+    }
+}
+
 fn output_credit<R: ServiceRequest, O>(
     shared: &Shared<R, O>,
     candidate: &Queued<R, O>,
@@ -550,25 +615,52 @@ fn try_output<R: ServiceRequest, O: Send + 'static>(
     job: &mut Queued<R, O>,
     shared: &Shared<R, O>,
 ) -> Result<bool, BatchError> {
+    acquire_output(worker, job, shared).map(|result| matches!(result, OutputAdmission::Ready))
+}
+
+enum OutputAdmission {
+    Ready,
+    HostWait,
+    GateWait,
+}
+
+fn acquire_output<R: ServiceRequest, O: Send + 'static>(
+    worker: &dyn BatchWorker<Request = R, Output = O>,
+    job: &mut Queued<R, O>,
+    shared: &Shared<R, O>,
+) -> Result<OutputAdmission, BatchError> {
     if job.output.as_ref().is_some_and(|o| o.lease.is_some()) {
-        return Ok(true);
+        return Ok(OutputAdmission::Ready);
     }
     if !super::scheduler::output_prefix_available(worker, std::slice::from_ref(job), 0, shared)? {
         job.waiting(Wait::OutputCredit, None);
-        return Ok(false);
+        return Ok(OutputAdmission::HostWait);
     }
     if let Some(output) = &mut job.output {
         match output.gate.try_acquire() {
             Ok(Some(lease)) => output.lease = Some(lease),
             Ok(None) => {
+                // A gate can also wait on an independent session. Only a
+                // physical shortfall on this Host can justify lending credit.
+                let host_blocked = shared.host.as_ref().is_some_and(|host| {
+                    let bytes = output.gate.host_output_bytes(host);
+                    bytes > 0
+                        && host
+                            .check_scope_admission(&[(HostMemoryClass::Output, bytes)])
+                            .is_err_and(|error| error.is_temporary_capacity())
+                });
                 job.waiting(Wait::OutputCredit, None);
-                return Ok(false);
+                return Ok(if host_blocked {
+                    OutputAdmission::HostWait
+                } else {
+                    OutputAdmission::GateWait
+                });
             }
             Err(OutputGateError::Capacity(e)) => return Err(BatchError::Overloaded(e)),
             Err(OutputGateError::Failed(e)) => return Err(BatchError::Rejected(e)),
         }
     }
-    Ok(true)
+    Ok(OutputAdmission::Ready)
 }
 
 /// Only a later job's response credit charged to this Host can unblock the
@@ -594,21 +686,24 @@ fn restore_output<R: ServiceRequest, O: Send + 'static>(
     job: &mut Queued<R, O>,
     shared: &Shared<R, O>,
     subscription: &mut Option<OutputLease>,
-) -> Result<bool, BatchError> {
+) -> Result<OutputAdmission, BatchError> {
     let Some(output) = job.output.as_ref().filter(|output| output.lease.is_none()) else {
-        return Ok(true);
+        return Ok(OutputAdmission::Ready);
     };
     subscription.get_or_insert_with(|| output.gate.subscribe_capacity(shared.resources.waker()));
-    let result = try_output(worker, job, shared);
-    if !matches!(result, Ok(false)) {
+    let result = acquire_output(worker, job, shared);
+    if !matches!(
+        result,
+        Ok(OutputAdmission::HostWait | OutputAdmission::GateWait)
+    ) {
         drop(subscription.take());
     }
-    if matches!(result, Ok(true)) {
+    if matches!(result, Ok(OutputAdmission::Ready)) {
         job.transition("output_reacquired", None);
     }
     result
 }
-fn deliver<R: ServiceRequest, O>(shared: &Shared<R, O>, job: Queued<R, O>, output: O) {
+fn deliver<R: ServiceRequest, O>(shared: &Shared<R, O>, job: Queued<R, O>, output: O) -> bool {
     let Queued {
         trace,
         cancelled,
@@ -624,7 +719,7 @@ fn deliver<R: ServiceRequest, O>(shared: &Shared<R, O>, job: Queued<R, O>, outpu
             ServiceErrorKind::Cancelled,
             "image request cancelled at a completed step",
         )));
-        return;
+        return false;
     }
     if let Some(gate) = gate {
         gate.deliver();
@@ -637,6 +732,7 @@ fn deliver<R: ServiceRequest, O>(shared: &Shared<R, O>, job: Queued<R, O>, outpu
     } else {
         super::trace::RequestOutcome::Cancelled
     });
+    delivered
 }
 fn pull<R: ServiceRequest, O: Send + 'static>(
     worker: &mut dyn BatchWorker<Request = R, Output = O>,
@@ -708,6 +804,7 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
             .collect::<VecDeque<_>>();
         let mut running: Vec<Running<R, O>> = Vec::new();
         let mut history = progress::SingleHistory::default();
+        let mut last_finish = None;
         let mut batch = None;
         let mut finishing = VecDeque::new();
         let mut survivor_forward_due = false;
@@ -761,7 +858,8 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                     &mut running,
                     &mut finishing,
                     &mut pending,
-                    true,
+                    cohort.is_some(),
+                    &mut last_finish,
                 ) {
                     return Err(fatal(
                         source(error),
@@ -801,6 +899,8 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                     &mut batch,
                     &mut running,
                     &mut pending,
+                    last_finish,
+                    &finishing,
                 ) {
                     Ok(tick) => tick,
                     Err(error) => {
@@ -814,8 +914,6 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                     }
                 }
             };
-            let initializing =
-                cohort.is_some() || pending.iter().any(|p| p.initialization.is_some());
             match restore_at_boundary(worker, &mut batch, &mut running, &pending, cohort.as_ref()) {
                 Ok(true) => (),
                 Ok(false) => {
@@ -858,7 +956,8 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                 &mut running,
                 &mut finishing,
                 &mut pending,
-                initializing,
+                cohort.is_some(),
+                &mut last_finish,
             ) {
                 return Err(fatal(
                     source(error),
@@ -1025,7 +1124,11 @@ pub(crate) fn execute<R: ServiceRequest, O: Send + 'static>(
                             .denoising_generator()
                             .unwrap()
                             .try_admit_request_at_boundary(
-                                candidate.prepared.as_mut().unwrap(),
+                                candidate
+                                    .prepared
+                                    .as_mut()
+                                    .unwrap()
+                                    .for_admission(shared, std::iter::once(&candidate.job)),
                                 resources,
                                 batch.as_mut(),
                                 &mut running.iter_mut().map(|r| &mut r.state).collect::<Vec<_>>(),

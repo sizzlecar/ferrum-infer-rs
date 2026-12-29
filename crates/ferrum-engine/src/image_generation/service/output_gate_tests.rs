@@ -387,7 +387,7 @@ impl BatchWorker for AdmissionWorker {
         match self.host.reserve(HostMemoryClass::Output, 32) {
             Ok(owner) => {
                 *prepared
-                    .0
+                    .owner
                     .as_mut()
                     .unwrap()
                     .downcast_mut::<Option<HostMemoryReservation>>()

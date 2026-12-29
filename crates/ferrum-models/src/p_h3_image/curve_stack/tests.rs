@@ -92,6 +92,57 @@ fn scene(layers: u64, original: bool, gpu_size: bool) -> Scene {
     }
 }
 #[test]
+fn composed_stack_matches_provider_fragment_for_uniform_and_mixed_layers() {
+    use crate::tensor_program_fragment::Fragment;
+    let family = PH3ImageCurveStackFamily::new(limits()).unwrap();
+    let config = scene(2, false, false).config;
+    let mixed = config
+        .clone()
+        .with_projection_storage(PH3ImageStackProjectionStorage::PerLayer(vec![
+            PH3ImageBlockProjectionStorage::default(),
+            PH3ImageBlockProjectionStorage::uniform(PH3ImageProjectionStorage::Int8W8A8),
+        ]))
+        .unwrap();
+    for c in [config, mixed] {
+        let bindings: BTreeMap<_, _> = c
+            .input_tensor_specs()
+            .unwrap()
+            .into_keys()
+            .map(|id| {
+                let target = if id.as_str() == PH3ImageCurveStackFamily::INPUT_ID {
+                    ProgramValueId::new("value.test.packed").unwrap()
+                } else {
+                    id.clone()
+                };
+                (id, target)
+            })
+            .collect();
+        let expected = Fragment::family(
+            &family,
+            &c,
+            PH3ImageCurveStackFamily::cuda_profile_id(&c),
+            family.compile_options(&c).unwrap().tensor_specs(),
+            bindings.clone(),
+        )
+        .unwrap();
+        let actual =
+            Fragment::composition(family.composition(&c).unwrap(), bindings, None).unwrap();
+        assert_eq!(actual.schema, expected.schema);
+        assert_eq!(actual.nodes, expected.nodes);
+        assert_eq!(actual.weights, expected.weights);
+        assert_eq!(actual.specs, expected.specs);
+        assert_eq!(actual.operations, expected.operations);
+        assert_eq!(actual.boundaries, expected.boundaries);
+        let small = PH3ImageCurveStackFamily::new(PH3ImageCurveStackLimits {
+            max_plan_nodes: 1,
+            ..limits()
+        })
+        .unwrap();
+        assert!(small.composition(&c).is_err());
+    }
+}
+
+#[test]
 fn two_layers_reuse_actual_block_contracts_weights_and_all_transport_shapes() {
     let s = scene(2, false, false);
     let b = compose::build(&s.config, limits()).unwrap();

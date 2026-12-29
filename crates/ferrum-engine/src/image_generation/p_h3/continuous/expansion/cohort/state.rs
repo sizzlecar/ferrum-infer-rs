@@ -20,6 +20,7 @@ pub(super) enum CohortPhase {
 }
 
 pub(super) struct Cohort<R: DeviceRuntime> {
+    pub(super) late_preflight: Option<Arc<PreflightSlot<R>>>,
     pub pipeline: Arc<()>,
     pub assets: Arc<NativeTextExpansion>,
     pub members: Vec<Member>,
@@ -35,6 +36,8 @@ pub(super) struct Cohort<R: DeviceRuntime> {
     outcomes: Vec<Option<ExpansionParticipantResult>>,
     unvalidated_outcomes: Vec<ExpansionParticipantResult>,
     retired_at: Option<Instant>,
+    // At most one metadata task per group. It has no execution authority.
+    early: Option<(Uuid, MetadataTask<R>)>,
     // Keep the original allocation owners independently of the core's move
     // into initialization. Its error may own native cleanup before admissions
     // retain these per-request inputs.
@@ -42,6 +45,56 @@ pub(super) struct Cohort<R: DeviceRuntime> {
     requirements: Option<CohortRequirements>,
 }
 impl<R: DeviceRuntime> Cohort<R> {
+    #[cfg(all(test, feature = "cuda"))]
+    pub(super) fn visual_account(&self) -> HostMemoryAccount {
+        self.phase.as_ref().unwrap().account()
+    }
+
+    /// Only the untouched suffix of the visual queue is independent. Earlier
+    /// producers can own retained inputs for other members. The existing Host
+    /// grant stays with this group until its normal retirement.
+    pub(super) fn remove_unstarted_visual(&mut self, id: Uuid) -> Option<Member> {
+        if self.stage != CohortPhase::Visuals || self.native.is_some() {
+            return None;
+        }
+        let index = self.members.iter().position(|m| m.request_id == id)?;
+        if index == 0 || index < self.next_visual {
+            return None;
+        }
+        // A cancellation in the initial snapshot already dropped both inputs.
+        // Only the untouched suffix is eligible, even with that marker.
+        if !matches!(
+            (
+                self.visuals.get(index)?.as_ref(),
+                self.preparations.get(index)?.as_ref(),
+                self.outcomes.get(index)?.as_ref()
+            ),
+            (Some(_), Some(_), None) | (None, None, Some(ExpansionParticipantResult::Cancelled))
+        ) {
+            return None;
+        }
+        // No active index or preparation task exists until installation. All
+        // parallel vectors shrink in place and next_visual still names the
+        // same boundary between completed and untouched work.
+        drop(self.visuals.remove(index));
+        drop(self.preparations.remove(index));
+        drop(self.outcomes.remove(index));
+        if let Some(requirements) = self.requirements.as_mut() {
+            if matches!(requirements.late, Some(LatePlan::BeforeInstall)) {
+                requirements.late = None;
+            }
+        }
+        if self.next_visual == self.visuals.len() {
+            self.stage = CohortPhase::Install;
+        }
+        Some(self.members.remove(index))
+    }
+
+    #[cfg(test)]
+    pub(super) fn preparing_member(&self) -> Option<Uuid> {
+        self.early.as_ref().map(|(id, _)| *id)
+    }
+
     pub fn new(mut prepared: PreparedCohort<R>) -> Self {
         // Visual producers that completed before selection have already
         // bound their exact causal inputs and transferred the original grant.
@@ -57,6 +110,7 @@ impl<R: DeviceRuntime> Cohort<R> {
         };
         let count = prepared.members.len();
         Self {
+            late_preflight: prepared.late_preflight,
             pipeline: prepared.pipeline,
             assets: prepared.assets,
             members: prepared.members,
@@ -79,11 +133,13 @@ impl<R: DeviceRuntime> Cohort<R> {
             outcomes: (0..count).map(|_| None).collect(),
             unvalidated_outcomes: vec![],
             retired_at: None,
+            early: None,
             inputs: vec![],
             requirements: Some(prepared.requirements),
         }
     }
     fn reject_active(&mut self, diagnostic: &str) {
+        self.late_preflight = None;
         // Prior cancellations and failed visual bindings have their own outcomes.
         for &index in &self.active_indices {
             self.outcomes[index] = Some(ExpansionParticipantResult::Failed(
@@ -95,6 +151,7 @@ impl<R: DeviceRuntime> Cohort<R> {
     }
     pub fn failed_marker(pipeline: Arc<()>, assets: Arc<NativeTextExpansion>) -> Self {
         Self {
+            late_preflight: None,
             pipeline,
             assets,
             members: vec![],
@@ -110,6 +167,7 @@ impl<R: DeviceRuntime> Cohort<R> {
             outcomes: vec![],
             unvalidated_outcomes: vec![],
             retired_at: None,
+            early: None,
             inputs: vec![],
             requirements: None,
         }
@@ -132,7 +190,8 @@ impl<R: DeviceRuntime> CohortFailure<R> {
             .map(ProductExpansionCohort::cleanup)
     }
 
-    pub fn new(source: ImageBatchError, cohort: Cohort<R>) -> Self {
+    pub fn new(source: ImageBatchError, mut cohort: Cohort<R>) -> Self {
+        cohort.late_preflight = None;
         Self {
             source,
             _cohort: cohort,
@@ -164,6 +223,9 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         cohort: &mut Cohort<R>,
         requests: &[ImageInitializationCohortRequest<'_>],
     ) {
+        if cohort.late_preflight.is_some() && requests.iter().any(|r| r.cancelled) {
+            cohort.late_preflight = None;
+        }
         if !matches!(cohort.stage, CohortPhase::Visuals | CohortPhase::Install) {
             return;
         }
@@ -231,10 +293,12 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             .assets
             .prepare_cohort(surviving)
             .map_err(|e| preparation_error(e.into()))?;
-        if let Some(mut sizing) = cohort.requirements.as_mut().and_then(|r| r.late.take()) {
-            // The larger grant covers the original head on a sizing mismatch.
-            if let Err(error) = sizing.try_reserve_head(&mut prepared) {
-                tracing::debug!(target: "ferrum.image.capacity", %error, "late reservation no longer matches head");
+        if let Some(LatePlan::Reserved(mut sizing)) =
+            cohort.requirements.as_mut().and_then(|r| r.late.take())
+        {
+            // The larger grant covers the surviving prefix on a sizing mismatch.
+            if let Err(error) = sizing.try_reserve_prefix(&mut prepared) {
+                tracing::debug!(target: "ferrum.image.capacity", %error, "late reservation no longer matches original members");
             }
         }
         let phase = cohort.phase.take().ok_or_else(|| {
@@ -254,6 +318,11 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             self.program_slot(&cohort.assets),
         ) {
             Ok(native) => {
+                if cohort.late_preflight.is_some()
+                    && native.late_member_window() == LateMemberWindow::Closed
+                {
+                    cohort.late_preflight = None;
+                }
                 cohort.native = Some(native);
                 cohort.stage = CohortPhase::Native;
                 Ok(())
@@ -264,6 +333,62 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 // rejection proof. Preserve earlier member outcomes.
                 cohort.reject_active(&error.to_string());
                 Ok(())
+            }
+        }
+    }
+
+    fn prepare_closed_member(
+        &self,
+        cohort: &mut Cohort<R>,
+        requests: &[ImageInitializationCohortRequest<'_>],
+        wake: &Waker,
+    ) {
+        use crate::image_generation::p_h3::PH3ImagePromptExpansionDownstreamPreparation::AfterMember;
+        if cohort.assets.downstream_preparation != AfterMember
+            || cohort.early.is_some()
+            || cohort.active_indices.len() < 2
+            // Exact reuse must resolve group membership and preflight all
+            // synchronous recipes before any request can start execution.
+            || self.execution.sources.assets.main_vision_reuse
+                == crate::image_generation::p_h3::PH3ImageMainVisionReuse::ExactImageWithinCohort
+            || !self.asynchronous_preparation()
+        {
+            return;
+        }
+        let Some(native) = cohort.native.as_ref() else {
+            return;
+        };
+        // Native indices omit pre-admission cancellations. Resolve the original
+        // request before borrowing its immutable references for the CPU task.
+        let Some((index, text)) =
+            cohort
+                .active_indices
+                .iter()
+                .enumerate()
+                .find_map(|(slot, &index)| {
+                    if requests[index].cancelled {
+                        return None;
+                    }
+                    Some((index, native.closed_prompt(slot)?))
+                })
+        else {
+            return;
+        };
+        let Some(permit) =
+            downstream::PreparationPermit::try_acquire(&self.downstream_preparation, Some(wake))
+        else {
+            return;
+        };
+        let member = &cohort.members[index];
+        let effective = EffectiveRequest::from_expanded(requests[index].request, text.to_owned());
+        match self.prepare_metadata_task(permit, effective, member.job) {
+            Ok(task) => {
+                tracing::debug!(target: "ferrum.h3.metadata_preparation", job = member.job,
+                    request_id = %member.request_id, "member metadata launched before shared retirement");
+                cohort.early = Some((member.request_id, task));
+            }
+            Err(error) => {
+                tracing::debug!(target: "ferrum.h3.metadata_preparation", job = member.job, %error, "early metadata launch declined");
             }
         }
     }
@@ -325,6 +450,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                             }
                         }
                         VisualInputBinding::Rejected { phase, diagnostic } => {
+                            cohort.late_preflight = None;
                             cohort.phase = Some(phase);
                             drop(cohort.preparations[index].take());
                             cohort.outcomes[index] = Some(ExpansionParticipantResult::Failed(
@@ -360,7 +486,10 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 })?;
                 let outcomes = match native.advance(&cancelled, wake) {
                     Ok(ExpansionCohortProgress::Pending { made_progress }) => {
-                        return Ok(pending(made_progress))
+                        if made_progress {
+                            self.prepare_closed_member(cohort, requests, wake);
+                        }
+                        return Ok(pending(made_progress));
                     }
                     Ok(ExpansionCohortProgress::Retired(outcomes)) => outcomes,
                     Err(error) => {
@@ -449,6 +578,17 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             .zip(requests)
             .zip(outcomes)
         {
+            // Never publish a speculative task until the final outcome and
+            // original identity have both been checked. Drop joins on cancel.
+            let early = if cohort
+                .early
+                .as_ref()
+                .is_some_and(|(id, _)| *id == member.request_id)
+            {
+                cohort.early.take().map(|(_, task)| task)
+            } else {
+                None
+            };
             let outcome = if input.cancelled {
                 ImageInitializationCohortOutcome::Cancelled
             } else {
@@ -466,9 +606,16 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                                 job: member.job,
                                 output_credit: member.output_credit,
                                 receipts: std::mem::take(&mut cohort.receipts),
-                                state: InitializationState::PrepareDownstream {
-                                    effective,
-                                    main_vision: main_vision.clone(),
+                                state: match early {
+                                    Some(task) => InitializationState::PreparingDownstream {
+                                        task,
+                                        retry_after_retirement: Some(Box::new(effective)),
+                                        main_vision: main_vision.clone(),
+                                    },
+                                    None => InitializationState::PrepareDownstream {
+                                        effective,
+                                        main_vision: main_vision.clone(),
+                                    },
                                 },
                             },
                         ))

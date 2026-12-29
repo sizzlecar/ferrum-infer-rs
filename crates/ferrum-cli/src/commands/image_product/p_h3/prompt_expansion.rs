@@ -2,8 +2,8 @@
 //! remain separate; loading never downloads a model or executes source code.
 use anyhow::{ensure, Context, Result};
 use ferrum_engine::image_generation::p_h3::{
-    PH3ImagePromptExpansionCohortSelection, PH3ImagePromptExpansionMtp,
-    PH3ImagePromptExpansionOptions, PH3ImagePromptExpansionScheduling,
+    PH3ImagePromptExpansionCohortSelection, PH3ImagePromptExpansionDownstreamPreparation,
+    PH3ImagePromptExpansionMtp, PH3ImagePromptExpansionOptions, PH3ImagePromptExpansionScheduling,
     PH3ImagePromptExpansionSourceBacking, PH3ImagePromptExpansionVisionReuse,
     PH3ImagePromptExpansionWeightResidency,
 };
@@ -71,8 +71,15 @@ pub struct PH3ImagePromptExpansionEnabledConfig {
     /// expansion cohort. This does not cache outputs across cohorts.
     #[serde(default)]
     pub vision_reuse: PH3ImagePromptExpansionVisionReuse,
+    /// Retain one compiled expansion vision plan across requests. Separate
+    /// from the stage cache byte limit. No image data or outputs are cached.
+    #[serde(default)]
+    pub retain_vision_plan: bool,
     #[serde(default)]
     pub scheduling: PH3ImagePromptExpansionScheduling,
+    /// Optional CPU-only overlap after an individual expansion sequence closes.
+    #[serde(default)]
+    pub downstream_preparation: PH3ImagePromptExpansionDownstreamPreparation,
     /// When automatic serving takes its final snapshot of ready expansion requests.
     #[serde(default)]
     pub cohort_selection: PH3ImagePromptExpansionCohortSelection,
@@ -125,7 +132,9 @@ impl Default for PH3ImagePromptExpansionEnabledConfig {
             processor_config: PathBuf::new(),
             vision_limits: Default::default(),
             vision_reuse: Default::default(),
+            retain_vision_plan: false,
             scheduling: Default::default(),
+            downstream_preparation: Default::default(),
             cohort_selection: Default::default(),
             weight_residency: Default::default(),
             mtp: Default::default(),
@@ -374,7 +383,9 @@ impl PH3ImagePromptExpansionConfig {
                     )?,
                 )?
                 .with_prompt_expansion_vision_reuse(config.vision_reuse)?
+                .with_retained_expansion_vision_plan(config.retain_vision_plan)?
                 .with_prompt_expansion_scheduling(config.scheduling)?
+                .with_prompt_expansion_downstream_preparation(config.downstream_preparation)?
                 .with_prompt_expansion_weight_residency(config.weight_residency)?
                 .with_prompt_expansion_mtp(config.mtp)?
                 .with_prompt_expansion_cohort_selection(config.cohort_selection),

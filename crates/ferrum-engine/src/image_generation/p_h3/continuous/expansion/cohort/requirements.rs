@@ -22,13 +22,20 @@ impl VisualRequirements {
         }
     }
 }
+pub(super) enum LatePlan {
+    /// No speculative allocation. Only a real FIFO arrival can resize this
+    /// group, once, before its native execution authority is installed.
+    BeforeInstall,
+    Reserved(Box<PreparedExpansionCohort>),
+}
+
 pub(super) struct CohortRequirements {
     pub budget: ExecutionHostBudget,
     attached: ExecutionHostBudget,
     pub peak: AuxiliaryPeak,
     pub causal: ExpansionHostRequirements,
     // Sizing metadata never enters the real member or cancellation lists.
-    pub late: Option<Box<PreparedExpansionCohort>>,
+    pub late: Option<LatePlan>,
     _visual: Vec<ExpansionVisionHostRequirements>,
 }
 impl CohortRequirements {

@@ -106,6 +106,16 @@ impl<R: DeviceRuntime> ImageDenoisingGenerator for PH3ImagePipeline<R> {
     ) -> Result<ImageBatchPreparation, ImageBatchError> {
         self.prepare_initialization(request)
     }
+    fn prepare_late_image_request(
+        &mut self,
+        owner: &ImageRequestInitialization,
+        request: ImageRequestRef<'_>,
+    ) -> Result<ImageBatchPreparation, ImageBatchError> {
+        self.prepare_late_initialization(request, owner)
+    }
+    fn close_late_preparation(&mut self, owner: &mut ImageRequestInitialization) {
+        self.release_late_preflight(owner);
+    }
     fn start_image_request(
         &mut self,
         prepared: ImageBatchPreparation,

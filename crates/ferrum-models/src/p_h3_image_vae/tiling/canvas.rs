@@ -139,17 +139,14 @@ impl PH3ImageVaeCanvas {
             );
             for bc in 0..self.batch * self.channels {
                 for y in 0..tile.overlap_top {
-                    for x in 0..tile.width {
-                        let a = ((bc * tile.overlap_top + y) * self.plan.x.length + tile.x + x) * 4;
-                        let b = ((bc * tile.height + y) * tile.width + x) * 4;
-                        let result = blend(
-                            read(strip.bytes(), a),
-                            read(working.as_ref(), b),
-                            y,
-                            tile.overlap_top,
-                        )?;
-                        working.as_mut()[b..b + 4].copy_from_slice(&result.to_le_bytes());
-                    }
+                    let a = ((bc * tile.overlap_top + y) * self.plan.x.length + tile.x) * 4;
+                    let b = (bc * tile.height + y) * tile.width * 4;
+                    let ratio = y as f32 / tile.overlap_top as f32;
+                    blend_row(
+                        &strip.bytes()[a..a + tile.width * 4],
+                        &mut working.as_mut()[b..b + tile.width * 4],
+                        |_| ratio,
+                    )?;
                 }
             }
         }
@@ -166,17 +163,14 @@ impl PH3ImageVaeCanvas {
             );
             for bc in 0..self.batch * self.channels {
                 for y in 0..tile.height {
-                    for x in 0..tile.overlap_left {
-                        let a = ((bc * tile.height + y) * tile.overlap_left + x) * 4;
-                        let b = ((bc * tile.height + y) * tile.width + x) * 4;
-                        let result = blend(
-                            read(left.bytes(), a),
-                            read(working.as_ref(), b),
-                            x,
-                            tile.overlap_left,
-                        )?;
-                        working.as_mut()[b..b + 4].copy_from_slice(&result.to_le_bytes());
-                    }
+                    let a = (bc * tile.height + y) * tile.overlap_left * 4;
+                    let b = (bc * tile.height + y) * tile.width * 4;
+                    let len = tile.overlap_left * 4;
+                    blend_row(
+                        &left.bytes()[a..a + len],
+                        &mut working.as_mut()[b..b + len],
+                        |x| x as f32 / tile.overlap_left as f32,
+                    )?;
                 }
             }
         }
@@ -268,17 +262,9 @@ impl PH3ImageVaeCanvas {
                 "unit RGB finalization requires exactly three channels"
             );
             let positions = self.plan.x.length * self.plan.y.length;
-            for b in 0..self.batch {
-                for c in 0..3 {
-                    for p in 0..positions {
-                        let offset = ((b * 3 + c) * positions + p) * 4;
-                        let raw = read(self.canvas.as_ref(), offset);
-                        let scaled = raw * [0.229_f32, 0.224, 0.225][c];
-                        let shifted = scaled + [0.485_f32, 0.456, 0.406][c];
-                        self.canvas.as_mut()[offset..offset + 4]
-                            .copy_from_slice(&shifted.clamp(0.0, 1.0).to_le_bytes());
-                    }
-                }
+            let planes = self.canvas.as_mut().chunks_exact_mut(positions * 4);
+            for (index, plane) in planes.enumerate() {
+                super::super::image_layout::finalize_rgb_plane(plane, index % 3);
             }
         }
         let tensor = f32_spec(&[
@@ -290,14 +276,25 @@ impl PH3ImageVaeCanvas {
         Ok((tensor, self.canvas.freeze()))
     }
 }
-fn blend(a: f32, b: f32, position: usize, extent: usize) -> Result<f32> {
-    let ratio = position as f32 / extent as f32;
-    let left = a * (1.0 - ratio);
-    let right = b * ratio;
-    let result = left + right;
-    ensure!(
-        result.is_finite(),
-        "VAE tile blend overflowed its F32 profile"
-    );
-    Ok(result)
+
+// Both slices contain one F32 overlap row. Only the uncommitted tile is
+// touched. If a blend overflows, the caller can still retry the original tile.
+fn blend_row(previous: &[u8], current: &mut [u8], ratio: impl Fn(usize) -> f32) -> Result<()> {
+    debug_assert_eq!(previous.len(), current.len());
+    let pairs = previous
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(current.as_chunks_mut::<4>().0);
+    let mut finite = true;
+    for (x, (a, b)) in pairs.enumerate() {
+        let t = ratio(x);
+        let left = f32::from_le_bytes(*a) * (1.0 - t);
+        let right = f32::from_le_bytes(*b) * t;
+        let result = left + right;
+        finite &= result.is_finite();
+        *b = result.to_le_bytes();
+    }
+    ensure!(finite, "VAE tile blend overflowed its F32 profile");
+    Ok(())
 }

@@ -314,7 +314,7 @@ impl<R: DeviceRuntime> QwenImage21Pipeline<R> {
             ));
         }
         self.validate_service_availability()?;
-        let owner = prepared.0.as_mut().ok_or_else(|| {
+        let owner = prepared.owner.as_mut().ok_or_else(|| {
             ImageBatchError::Rejected("image preparation belongs to another generator".into())
         })?;
         let payload = if owner.is::<GenerationPreparation<R>>() {

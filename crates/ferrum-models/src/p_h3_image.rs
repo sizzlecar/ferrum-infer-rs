@@ -87,6 +87,7 @@ pub use text_connector::{
 pub use text_connector_managed::{
     PH3ImageBf16HiddenState, PH3ImageConditioningPrecision, PH3ImageF32HiddenState,
     PH3ImageTextConnectorCheckpoint, PH3ImageTextConnectorManagedAdapter,
+    PH3ImageTextConnectorValidation,
 };
 pub use text_connector_projection::{
     PH3ImageTextConnectorCheckpointLayout, PH3ImageTextConnectorProjectionConfig,

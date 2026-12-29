@@ -409,6 +409,18 @@ fn region_identity_requires_the_same_backing_and_exact_normalized_range() {
     assert!(empty.same_region(&bytes.slice(5..5).unwrap()));
     assert!(!empty.same_region(&bytes.slice(4..4).unwrap()));
     assert!(!empty.same_region(&independent.slice(5..5).unwrap()));
+    assert_eq!(ManagedHostBytes::unique_backing_bytes([]), 0);
+    assert_eq!(ManagedHostBytes::unique_backing_bytes([&empty, &nested]), 8);
+    assert_eq!(
+        ManagedHostBytes::unique_backing_bytes([
+            &middle,
+            &independent,
+            &empty,
+            &independent.clone(),
+            &bytes,
+        ]),
+        16
+    );
     assert_eq!(parent.usage().unwrap().allocated_bytes(), 16);
     drop((bytes, independent, middle, nested));
     assert_eq!(parent.usage().unwrap().allocated_bytes(), 8);

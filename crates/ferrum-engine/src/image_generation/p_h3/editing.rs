@@ -27,7 +27,6 @@ pub(super) struct PreparedReferenceEdit<R: DeviceRuntime> {
     pub additional: Vec<PreparedReferenceEdit<R>>,
     pub pixels: PH3ImageEditPixelPlan,
     pub source_dimensions: (u32, u32),
-    pub ingress_backing_bytes: usize,
     pub encoded: ManagedHostBytes,
     pub encoder: CompiledReferenceEncoder<R>,
     pub noise: CompiledEditNoise<R>,
@@ -38,12 +37,6 @@ pub(super) struct PreparedReferenceEdit<R: DeviceRuntime> {
 impl<R: DeviceRuntime> PreparedReferenceEdit<R> {
     pub fn images(&self) -> impl Iterator<Item = &Self> {
         std::iter::once(self).chain(&self.additional)
-    }
-    pub fn ingress_bytes(&self) -> Result<usize> {
-        self.images().try_fold(0usize, |sum, image| {
-            sum.checked_add(image.ingress_backing_bytes)
-                .context("reference ingress backing overflows")
-        })
     }
 }
 
@@ -220,7 +213,6 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             additional: Vec::new(),
             pixels,
             source_dimensions: dimensions,
-            ingress_backing_bytes: image.backing_bytes(),
             encoded: image.clone(),
             encoder,
             noise,

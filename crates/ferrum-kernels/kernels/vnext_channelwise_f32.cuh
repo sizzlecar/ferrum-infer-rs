@@ -37,3 +37,20 @@ extern "C" __global__ void ferrum_vnext_channelwise_f32(
         }
     }
 }
+
+// Consecutive [gate | up] halves. Keep the original bias rounding before
+// SiLU and the separate final multiply, including for gradual underflow.
+extern "C" __global__ void ferrum_vnext_bias_silu_mul_f32(
+    const float* input, const float* bias, float* output,
+    uint64_t rows, uint64_t columns) {
+    for (uint64_t row = blockIdx.y; row < rows; row += gridDim.y) {
+        for (uint64_t col = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+             col < columns; col += uint64_t(gridDim.x) * blockDim.x) {
+            const uint64_t src = row * (2 * columns) + col;
+            const float gate = __fadd_rn(input[src], bias[col]);
+            const float up = __fadd_rn(input[src + columns], bias[col + columns]);
+            const float denominator = __fadd_rn(1.0f, expf(-gate));
+            output[row * columns + col] = __fmul_rn(__fdiv_rn(gate, denominator), up);
+        }
+    }
+}

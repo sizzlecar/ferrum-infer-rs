@@ -110,6 +110,7 @@ pub enum CudaTensorOperation {
     AdaptiveAvgPoolRowsF32,
     MultiplyF32,
     ChannelBiasAddF32,
+    BiasSiluMulF32,
     ChannelScaledResidualF32,
     ChannelScaledResidualSeparateF32,
     NanToNumF32,
@@ -162,7 +163,7 @@ impl CudaTensorOperation {
 
     // Legacy factories select the original leading operation subsets.
     // Append new capabilities so those callers never acquire a new dependency.
-    pub const ALL: [Self; 115] = [
+    pub const ALL: [Self; 116] = [
         Self::Silu,
         Self::SiluMul,
         Self::Tanh,
@@ -222,6 +223,7 @@ impl CudaTensorOperation {
         Self::AdaptiveAvgPoolRowsF32,
         Self::MultiplyF32,
         Self::ChannelBiasAddF32,
+        Self::BiasSiluMulF32,
         Self::ChannelScaledResidualF32,
         Self::ChannelScaledResidualSeparateF32,
         Self::NanToNumF32,
@@ -481,6 +483,9 @@ impl CudaTensorOperation {
             }
             Self::ChannelBiasAddF32 => {
                 channelwise_f32::descriptor(device, ferrum_runtime::F32ChannelwiseOp::BiasAdd)
+            }
+            Self::BiasSiluMulF32 => {
+                channelwise_f32::descriptor(device, ferrum_runtime::F32ChannelwiseOp::BiasSiluMul)
             }
             Self::ChannelScaledResidualF32 => channelwise_f32::descriptor(
                 device,
@@ -771,6 +776,11 @@ impl CudaTensorOperation {
                 descriptor,
                 kernels,
                 ferrum_runtime::F32ChannelwiseOp::BiasAdd,
+            ),
+            Self::BiasSiluMulF32 => channelwise_f32::provider(
+                descriptor,
+                kernels,
+                ferrum_runtime::F32ChannelwiseOp::BiasSiluMul,
             ),
             Self::ChannelScaledResidualF32 => channelwise_f32::provider(
                 descriptor,

@@ -12,6 +12,7 @@ type Trace = Vec<Vec<(u64, usize, Vec<u8>)>>;
 struct BoundaryState {
     reached: usize,
     released: usize,
+    single_step: bool,
     all: bool,
 }
 #[derive(Default)]
@@ -26,9 +27,9 @@ impl Boundary {
         s.reached += 1;
         let ordinal = s.reached;
         self.arrived.notify_one();
-        // These waits only expose the first two completed device fences to
-        // the client. No timer or artificial workload selects batch membership.
-        while ordinal <= 2 && s.released < ordinal && !s.all {
+        // Most tests need only the first two fences. A cancellation during
+        // a later handoff can step through the same real solver boundaries.
+        while (ordinal <= 2 || s.single_step) && s.released < ordinal && !s.all {
             s = self.changed.wait(s).unwrap();
         }
     }

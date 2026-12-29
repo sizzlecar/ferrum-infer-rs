@@ -738,6 +738,27 @@ impl ManagedHostBytes {
     pub fn backing_bytes(&self) -> usize {
         self.backing.charge.bytes
     }
+
+    /// Physical bytes retained by a set of views, saturating on overflow.
+    /// Disjoint slices still pin the same allocation. Equal contents in two
+    /// independently allocated buffers retain two separate charges.
+    pub fn unique_backing_bytes<'a>(views: impl IntoIterator<Item = &'a Self>) -> usize {
+        let mut views = views.into_iter();
+        let Some(first) = views.next() else {
+            return 0;
+        };
+        let mut bytes = first.backing_bytes();
+        let mut seen = std::collections::HashSet::new();
+        for view in views {
+            if !Arc::ptr_eq(&first.backing, &view.backing)
+                && seen.insert(Arc::as_ptr(&view.backing))
+            {
+                bytes = bytes.saturating_add(view.backing_bytes());
+            }
+        }
+        bytes
+    }
+
     pub fn class(&self) -> HostMemoryClass {
         self.backing.charge.class
     }

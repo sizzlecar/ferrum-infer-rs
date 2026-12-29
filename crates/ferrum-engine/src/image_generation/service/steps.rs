@@ -75,6 +75,16 @@ pub trait ImageDenoisingGenerator: Send {
             )),
         }
     }
+    /// A late FIFO offer may borrow metadata from this specific live owner.
+    fn prepare_late_image_request(
+        &mut self,
+        _owner: &ImageRequestInitialization,
+        request: ImageRequestRef<'_>,
+    ) -> Result<ImageBatchPreparation, ImageBatchError> {
+        self.prepare_image_request(request)
+    }
+    /// Release optional metadata when no further offer will be made.
+    fn close_late_preparation(&mut self, _owner: &mut ImageRequestInitialization) {}
     /// Nonblocking Host admission. `false` preserves the exact preparation.
     fn try_admit_request(
         &mut self,
@@ -293,7 +303,7 @@ impl<R: DeviceRuntime> ImageDenoisingGenerator for QwenImage21Pipeline<R> {
         resources: ImagePreparationResources,
     ) -> Result<bool, ImageBatchError> {
         let p = prepared
-            .0
+            .owner
             .as_mut()
             .and_then(|p| p.downcast_mut::<PreparedContinuousRequest<R>>())
             .ok_or_else(|| ImageBatchError::Rejected("foreign continuation preparation".into()))?;
@@ -422,10 +432,10 @@ pub struct ImageInitializationCohortRequest<'a> {
 /// Finite, sealed initialization is explicit generator behavior. The default
 /// denoising-generator method returns None and preserves its singleton path.
 /// Each cohort keeps its original Host phase and native/recovery owner.
-/// Only an explicit singleton extension can add one member after preparation.
+/// A live owner may opt into one FIFO extension per safe boundary.
 pub trait ImageInitializationCohortGenerator: Send {
     /// Zero selects the original singleton protocol for this preparation.
-    /// The worker additionally bounds this by its existing service lane limit.
+    /// The worker enforces every admitted member's limit and its lane limit.
     fn maximum_initialization_cohort_members(
         &mut self,
         prepared: &mut ImageBatchPreparation,
@@ -505,7 +515,20 @@ pub trait ImageInitializationCohortGenerator: Send {
     ) -> Result<ImageRequestInitialization, ImageBatchError>;
     /// Inspect only the original owner. Auto can offer one late FIFO candidate
     /// at this boundary, without waiting or replacing an original member.
+    /// After a successful append, a later boundary may get another offer
+    /// within the current limit. Return false when no reserved slot remains.
     fn accepts_late_member(&mut self, _initialization: &ImageRequestInitialization) -> bool {
+        false
+    }
+    /// Opt in only for a withdrawn member with no work started. True means
+    /// its identity and inputs have been removed from the owner and no device
+    /// or background work can still use them. The next snapshot omits this
+    /// member. False keeps membership and all retirement obligations intact.
+    fn try_retire_unstarted_member(
+        &mut self,
+        _initialization: &mut ImageRequestInitialization,
+        _request_id: Uuid,
+    ) -> bool {
         false
     }
     /// Validate the candidate's source, preparation and resources against
@@ -518,6 +541,21 @@ pub trait ImageInitializationCohortGenerator: Send {
         _input: &mut ImageInitializationCohortMember,
     ) -> Result<bool, ImageBatchError> {
         Ok(false)
+    }
+    /// The service can withdraw an offer while a producer is running. An
+    /// implementation with a separate preparation phase should check again
+    /// just before commit, after retiring the producer. A committed member
+    /// stays with the owner until its regular cancellation fence.
+    fn try_append_late_member_if_current(
+        &mut self,
+        initialization: &mut ImageRequestInitialization,
+        input: &mut ImageInitializationCohortMember,
+        withdrawn: &dyn Fn() -> bool,
+    ) -> Result<bool, ImageBatchError> {
+        if withdrawn() {
+            return Ok(false);
+        }
+        self.try_append_late_member(initialization, input)
     }
     /// At most one actual execution/maintenance/close wave per call. A false
     /// made_progress registers wake on the original external wait. Completions

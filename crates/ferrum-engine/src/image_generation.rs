@@ -229,9 +229,7 @@ impl ImageEditRequest {
         1 + self.references.len()
     }
     pub fn encoded_backing_bytes(&self) -> usize {
-        self.images().fold(0usize, |sum, image| {
-            sum.saturating_add(image.backing_bytes())
-        })
+        ManagedHostBytes::unique_backing_bytes(self.images())
     }
 }
 impl ImageGenerationRequest {

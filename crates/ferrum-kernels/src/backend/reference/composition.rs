@@ -184,6 +184,7 @@ pub fn reference_vnext_capabilities() -> Result<BTreeSet<CapabilityId>, VNextErr
         CapabilityId::new(ferrum_runtime::GROUPED_COLUMN_MEAN_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::ADAPTIVE_AVG_POOL_ROWS_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::CHANNEL_BIAS_ADD_F32_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::BIAS_SILU_MUL_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::CHANNEL_SCALED_RESIDUAL_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::CHANNEL_SCALED_RESIDUAL_SEPARATE_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::NAN_TO_NUM_F32_CAPABILITY_ID)?,
@@ -466,6 +467,7 @@ pub fn reference_vnext_operation_registry(
         Box::new(ferrum_runtime::grouped_column_mean_f32_contract().map_err(contract_error)?),
         Box::new(ferrum_runtime::adaptive_avg_pool_rows_f32_contract().map_err(contract_error)?),
         Box::new(ferrum_runtime::channel_bias_add_f32_contract().map_err(contract_error)?),
+        Box::new(ferrum_runtime::bias_silu_mul_f32_contract().map_err(contract_error)?),
         Box::new(ferrum_runtime::channel_scaled_residual_f32_contract().map_err(contract_error)?),
         Box::new(
             ferrum_runtime::channel_scaled_residual_separate_f32_contract()
@@ -624,6 +626,10 @@ pub fn reference_vnext_operation_registry(
         reference_vnext_channelwise_f32_provider(
             runtime,
             ferrum_runtime::F32ChannelwiseOp::BiasAdd,
+        )?,
+        reference_vnext_channelwise_f32_provider(
+            runtime,
+            ferrum_runtime::F32ChannelwiseOp::BiasSiluMul,
         )?,
         reference_vnext_channelwise_f32_provider(
             runtime,

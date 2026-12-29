@@ -2,6 +2,28 @@
 //! then decode and deliver one at a time, without retaining a batch of images.
 use super::*;
 
+/// A lent Host grant belongs to the completion FIFO until the decoder
+/// can make progress and the earlier responses have their grants back.
+/// A session can still block reacquisition after the decoder's Host wait
+/// has cleared. A pending initializer must not take its place in line.
+pub(super) fn needs_host_output<R: ServiceRequest, O>(
+    finishing: &VecDeque<Running<R, O>>,
+    shared: &Shared<R, O>,
+) -> bool {
+    let Some(host) = shared.host.as_ref() else {
+        return false;
+    };
+    finishing.iter().any(|lane| {
+        lane.state
+            .host_wait
+            .as_ref()
+            .is_some_and(|blocked| blocked.same_parent(host))
+            || lane.job.output.as_ref().is_some_and(|output| {
+                output.lease.is_none() && output.gate.host_output_bytes(host) > 0
+            })
+    })
+}
+
 pub(crate) fn retire_exits<R: ServiceRequest, O: Send + 'static>(
     worker: &mut dyn BatchWorker<Request = R, Output = O>,
     shared: &Shared<R, O>,
@@ -143,6 +165,37 @@ pub(crate) fn retire_exits<R: ServiceRequest, O: Send + 'static>(
     Ok(())
 }
 
+fn successor_sample<R: ServiceRequest, O: Send + 'static>(
+    worker: &mut dyn BatchWorker<Request = R, Output = O>,
+    shared: &Shared<R, O>,
+    finished: &Queued<R, O>,
+    pending: &VecDeque<Pending<R, O>>,
+    elapsed: Duration,
+) -> Option<FinishSample> {
+    if shared.config.batching != BatchPolicy::Auto
+        || elapsed.is_zero()
+        || !worker
+            .denoising_generator()
+            .is_some_and(|g| g.initialization_uses_auxiliary_model())
+    {
+        return None;
+    }
+    let sample = |next: &Queued<R, O>| {
+        (!next.cancelled.load(Ordering::Acquire)
+            && scheduler::compatible_queued(worker, finished, next))
+        .then(|| FinishSample {
+            successor: next.id(),
+            elapsed,
+        })
+    };
+    // No lookahead past an incompatible, cancelled or absent head. Keep
+    // neither the request nor a reservation while the successor is waiting.
+    match pending.front() {
+        Some(head) => sample(&head.job),
+        None => shared.lock().queue.front().and_then(sample),
+    }
+}
+
 /// `false` is temporary, observable completion backpressure. The original
 /// lane and fenced work guard remain owned, while authorized survivors can
 /// consume another real forward. No decoded canvas is buffered in this queue.
@@ -153,7 +206,8 @@ pub(crate) fn drain_finished<R: ServiceRequest, O: Send + 'static>(
     running: &mut [Running<R, O>],
     finishing: &mut VecDeque<Running<R, O>>,
     pending: &mut VecDeque<Pending<R, O>>,
-    initializing: bool,
+    cohort_active: bool,
+    last_finish: &mut Option<FinishSample>,
 ) -> Result<bool, BatchError> {
     if finishing.is_empty() {
         return Ok(true);
@@ -180,11 +234,12 @@ pub(crate) fn drain_finished<R: ServiceRequest, O: Send + 'static>(
             continue;
         }
         admission::waiting_head(shared, pending, Wait::Completing, request.job.id());
-        let finish_started = tracing::enabled!(
+        let measure_finish = tracing::enabled!(
             target: "ferrum_engine::image_generation::timing",
             tracing::Level::DEBUG
-        )
-        .then(std::time::Instant::now);
+        );
+        let finish_started =
+            (measure_finish || shared.config.batching == BatchPolicy::Auto).then(Instant::now);
         request.state.host_wait = None;
         let output = restore_output(
             worker,
@@ -193,8 +248,13 @@ pub(crate) fn drain_finished<R: ServiceRequest, O: Send + 'static>(
             &mut request.output_subscription,
         )
         .and_then(|admitted| {
-            if !admitted {
-                return Ok(None);
+            match admitted {
+                OutputAdmission::Ready => (),
+                OutputAdmission::GateWait => return Ok(None),
+                OutputAdmission::HostWait => {
+                    request.state.host_wait = shared.host.clone();
+                    return Ok(None);
+                }
             }
             worker.denoising_generator().unwrap().try_finish_request(
                 &mut request.state,
@@ -203,7 +263,10 @@ pub(crate) fn drain_finished<R: ServiceRequest, O: Send + 'static>(
                     .expect("completed lane retains its fenced work owner"),
             )
         });
-        let finish_us = finish_started.map(|started| started.elapsed().as_micros());
+        let finish = finish_started.map(|start| start.elapsed());
+        let finish_us = finish
+            .filter(|_| measure_finish)
+            .map(|cost| cost.as_micros());
         match output {
             Ok(Some(output)) => {
                 let r = finishing.pop_front().unwrap();
@@ -214,8 +277,12 @@ pub(crate) fn drain_finished<R: ServiceRequest, O: Send + 'static>(
                 // A cancelled receiver drops it and immediately refunds its
                 // actual charge through the existing Host subscription.
                 let request_id = r.job.trace.correlation.request_id;
+                let sample = finish
+                    .and_then(|elapsed| successor_sample(worker, shared, &r.job, pending, elapsed));
                 let delivery_started = finish_us.map(|_| std::time::Instant::now());
-                deliver(shared, r.job, output);
+                if deliver(shared, r.job, output) {
+                    *last_finish = sample;
+                }
                 if let Some(finish_us) = finish_us {
                     tracing::debug!(
                         target: "ferrum_engine::image_generation::timing",
@@ -245,12 +312,14 @@ pub(crate) fn drain_finished<R: ServiceRequest, O: Send + 'static>(
                     for successor in finishing.iter_mut().skip(1) {
                         refunded |= release_host_output(&mut successor.job, shared);
                     }
-                    for successor in pending.iter_mut() {
-                        if successor.state.is_some() {
-                            refunded |= successor.release_idle_output(shared);
-                        }
-                    }
-                    if refunded {
+                    // Retry after each grant. A later session should not have
+                    // to reacquire its response if an earlier refund suffices.
+                    if refunded
+                        || pending.iter_mut().any(|successor| {
+                            successor
+                                .release_for_decoder(shared, worker.denoising_generator().unwrap())
+                        })
+                    {
                         continue;
                     }
                 }
@@ -260,7 +329,22 @@ pub(crate) fn drain_finished<R: ServiceRequest, O: Send + 'static>(
                 stage: _,
                 diagnostic,
             }) => {
-                if initializing
+                // Only the next initializer can advance device work. A later
+                // peer may prepare metadata, but cannot release native pins.
+                // Even a bound initializer can be idle on the same Host
+                // when the decoder only needed part of the available grants.
+                let initializer_can_advance = pending
+                    .iter()
+                    .find_map(|p| {
+                        let owner = p.initialization.as_ref()?;
+                        Some(
+                            !matches!(p.handoff_output, initialization::HandoffOutput::Deferred(_))
+                                && !owner.waiting_on(shared.host.as_ref()),
+                        )
+                    })
+                    .unwrap_or(false);
+                if cohort_active
+                    || initializer_can_advance
                     || running
                         .iter()
                         .any(|r| !r.complete && !r.job.cancelled.load(Ordering::Acquire))
