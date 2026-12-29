@@ -141,7 +141,11 @@ async fn cancel_after_successive_appends(withdrawn: [bool; 4]) {
         service.try_submit(request(3)).unwrap(),
         service.try_submit(request(4)).unwrap(),
     ];
-    let expected = jobs.each_ref().map(|job| job.correlation().request_id);
+    let expected: Vec<_> = jobs
+        .iter()
+        .zip(withdrawn)
+        .map(|(job, cancelled)| (job.correlation().request_id, cancelled))
+        .collect();
     wake.wake();
     // A capacity notification can wake the same owner again without a
     // membership change. Compare the actual append boundaries, not polls.
@@ -163,7 +167,6 @@ async fn cancel_after_successive_appends(withdrawn: [bool; 4]) {
                         job.cancel();
                     }
                 }
-                control.finish();
             }
             wake.wake();
             if full {
@@ -173,6 +176,12 @@ async fn cancel_after_successive_appends(withdrawn: [bool; 4]) {
     })
     .await
     .expect("expected the owner to accept all three late arrivals");
+    // An in-flight poll may have sampled the members before cancellation.
+    // Keep the owner paused until it observes every withdrawal together.
+    control
+        .wait(|s| s.snapshots.last() == Some(&expected))
+        .await;
+    control.finish();
     for (index, job) in jobs.into_iter().enumerate() {
         let result = tokio::time::timeout(Duration::from_secs(15), job.wait())
             .await
@@ -187,13 +196,11 @@ async fn cancel_after_successive_appends(withdrawn: [bool; 4]) {
         }
     }
     finish(&service, &runtime).await;
-    let s = control.state.lock().unwrap();
     // The fixture publishes in reverse order. Verify the live snapshot by
     // original ID as well as each individual response after retirement.
-    assert_eq!(
-        s.snapshots.last().unwrap(),
-        &expected.into_iter().zip(withdrawn).collect::<Vec<_>>()
-    );
+    let last = control.state.lock().unwrap().snapshots.last().cloned();
+    assert_eq!(last.as_ref(), Some(&expected));
+    let s = control.state.lock().unwrap();
     assert!(!s.live);
     assert_eq!(s.groups.len(), 1);
     assert_eq!(s.drops, 1);
