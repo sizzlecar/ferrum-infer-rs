@@ -86,6 +86,155 @@ fn f16_projection_uses_supported_compute_type_for_decode_and_prefill_on_cuda() {
     w.assert_unchanged(&stream);
 }
 
+#[test]
+#[ignore = "exclusive CUDA ordered decode projection equivalence"]
+fn cuda_ordered_decode_rows_match_individual_f16() {
+    let ctx = CudaContext::new(0).unwrap();
+    let stream = ctx.new_stream().unwrap();
+    let blas = CudaBlas::new(stream.clone()).unwrap();
+    let ordered = super::ordered_rows::OrderedRows::for_test(&ctx).unwrap();
+    assert!(!ordered.supports(1));
+    assert!(!ordered.supports(9));
+    let guard = f16::from_f32(-117.0);
+    for (k, n) in [
+        (4096usize, 4096usize),
+        (4096, 1024),
+        (4096, 8192),
+        (4096, 24576),
+        (4096, 12352),
+        (12288, 4096),
+        (4096, 248320),
+    ] {
+        // A projection with smaller K must stay within its exact reservation.
+        let tile = Guarded::new(&stream, &vec![0x7fc01234u32; 8 * k], 0x7fc01234u32);
+        let tile_at = |address| super::ordered_rows::Tile {
+            address,
+            bytes: (8 * k * 4) as u64,
+        };
+        let mut weight = values(k * n, 11);
+        // Break the fixture's 41-column period so different output tiles
+        // exercise different partial sums.
+        for (column, row) in weight.chunks_exact_mut(k).enumerate() {
+            row[..column * 53 % k].reverse();
+        }
+        let w = Guarded::new(&stream, &weight, guard);
+        drop(weight);
+        for rows in 2usize..=8 {
+            assert!(ordered.supports(rows as u32));
+            // Plain values() has a 1/32 grid whose products sum exactly in F32.
+            // Vary the mantissas and exponents to exercise reduction rounding.
+            let mut input = values(rows * k, rows);
+            for (i, value) in input.iter_mut().enumerate() {
+                *value = f16::from_f32(value.to_f32() * ((i * 37 % 251 + 1) as f32 / 129.0));
+            }
+            let x = Guarded::new(&stream, &input, guard);
+            let y = Guarded::new(&stream, &vec![f16::NAN; rows * n], guard);
+            let mut expected = Vec::with_capacity(rows * n);
+            for row in input.chunks_exact(k) {
+                let one = Guarded::new(&stream, row, guard);
+                let out = Guarded::new(&stream, &vec![f16::NAN; n], guard);
+                launch_gemm_f16(
+                    &blas,
+                    one.pointer(&stream),
+                    w.pointer(&stream),
+                    out.pointer(&stream),
+                    1,
+                    n as i32,
+                    k as i32,
+                    "ordered decode single-row oracle",
+                )
+                .unwrap();
+                expected.extend(out.read(&stream));
+                one.assert_unchanged(&stream);
+            }
+            let tile_addr = ordered
+                .tiled(rows as u32)
+                .then(|| tile_at(tile.pointer(&stream)));
+            assert_eq!(tile_addr.is_some(), matches!(rows, 4 | 7 | 8));
+            if tile_addr.is_some() {
+                let mut short = tile_at(tile.pointer(&stream));
+                short.bytes -= 1;
+                for invalid in [
+                    None,
+                    Some(short),
+                    Some(tile_at(u64::MAX - 15)),
+                    Some(tile_at(x.pointer(&stream))),
+                    Some(tile_at(w.pointer(&stream))),
+                    Some(tile_at(y.pointer(&stream))),
+                    Some(tile_at(tile.pointer(&stream) + 2)),
+                ] {
+                    assert!(ordered
+                        .project(
+                            &stream,
+                            x.pointer(&stream),
+                            w.pointer(&stream),
+                            y.pointer(&stream),
+                            rows as i32,
+                            n as i32,
+                            k as i32,
+                            invalid
+                        )
+                        .is_err());
+                }
+            }
+            let project = |inputs: usize| {
+                ordered
+                    .project(
+                        &stream,
+                        x.pointer(&stream),
+                        w.pointer(&stream),
+                        y.pointer(&stream),
+                        rows as i32,
+                        n as i32,
+                        inputs as i32,
+                        tile_addr,
+                    )
+                    .unwrap()
+            };
+            assert!(!project(k - 1));
+            assert!(y
+                .read(&stream)
+                .iter()
+                .all(|v| v.to_bits() == f16::NAN.to_bits()));
+            assert!(project(k));
+            if tile_addr.is_some() {
+                let packed = tile.read(&stream);
+                // A four-row tile uses one team. The unused second half must
+                // retain the original sentinel, including after rejected calls.
+                let packed_rows = rows.next_multiple_of(4);
+                assert!(packed[packed_rows * k..]
+                    .iter()
+                    .all(|&v| v == 0x7fc01234u32));
+                for row in 0..packed_rows {
+                    for i in 0..k {
+                        let expected = if row < rows {
+                            input[row * k + i].to_f32()
+                        } else {
+                            0.
+                        };
+                        assert_eq!(
+                            packed[(row / 4) * 4 * k + i * 4 + row % 4],
+                            expected.to_bits()
+                        );
+                    }
+                }
+            }
+            let actual = y.read(&stream);
+            assert_eq!(actual.len(), expected.len());
+            for (i, (got, want)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    got.is_finite() && got.to_bits() == want.to_bits(),
+                    "{rows}x{k} -> {n} at [{},{}]: {got:?} vs {want:?}",
+                    i / n,
+                    i % n
+                );
+            }
+            x.assert_unchanged(&stream);
+        }
+        w.assert_unchanged(&stream);
+    }
+}
+
 fn activation(actual: f16, expected: f64) {
     // Preserve the existing F16 activation bound used by the native providers.
     let bound = expected.abs().max(1.0) * 0.001 + 1.0e-5;

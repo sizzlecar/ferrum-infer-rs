@@ -43,6 +43,7 @@ pub(super) fn descriptor(
     capability: &str,
     estimator: &str,
     precision: TokenPrecision,
+    ordered: bool,
 ) -> Result<OperationProviderDescriptor, CudaDeviceRuntimeError> {
     if precision == TokenPrecision::Bf16 {
         return transformer::provider_descriptor_with_formats(
@@ -67,6 +68,7 @@ pub(super) fn descriptor(
             ]),
         );
     }
+    let [ordered, rules, module] = transformer::ordered_rows::fingerprint_sources(ordered);
     descriptor_with_fingerprint(
         runtime,
         contract,
@@ -80,6 +82,9 @@ pub(super) fn descriptor(
             include_str!("native_blocks/linear.rs").as_bytes(),
             include_str!("native_blocks/hadamard.rs").as_bytes(),
             include_str!("native_blocks/weights.rs").as_bytes(),
+            ordered,
+            rules,
+            module,
             crate::ptx::EMBEDDING_LOOKUP.as_bytes(),
             crate::ptx::VNEXT_GGUF.as_bytes(),
             provider.as_bytes(),

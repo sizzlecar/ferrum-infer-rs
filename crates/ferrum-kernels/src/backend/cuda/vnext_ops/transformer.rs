@@ -69,9 +69,12 @@ pub(super) mod hyper_connection;
 mod mxfp8;
 mod mxfp8_lt;
 mod mxfp8_weights;
+pub(super) mod ordered_rows;
 pub(super) mod ple_inject;
 mod prefill_projection;
-use prefill_projection::{launch_partitioned_f16, prefill_projection_parts};
+#[cfg(test)]
+use prefill_projection::launch_partitioned_f16;
+use prefill_projection::ProjectionRows;
 pub(super) mod qsa_index;
 pub(super) mod routed_shared_bf16;
 mod visual_row_select_f16;
@@ -678,6 +681,7 @@ fn dense_swiglu_projection(
 
 pub(super) struct CudaDenseSwiGluProvider {
     participant_prefill: bool,
+    ordered_rows: ordered_rows::OrderedRows,
     descriptor: OperationProviderDescriptor,
     weight_mode: ProjectionWeightSupport,
     silu_mul: CudaFunction,
@@ -817,9 +821,11 @@ impl CudaDenseSwiGluProvider {
         .map_err(contract_error)?;
         let participant_prefill =
             mode == ProjectionWeightSupport::DenseF16 && runtime.participant_prefill_projections();
+        let ordered_rows = ordered_rows::OrderedRows::load(runtime, participant_prefill)?;
+        let [ordered, rules, module] = ordered_rows::fingerprint_sources(ordered_rows.enabled());
         let provider_fingerprint = implementation_fingerprint(&[
             if participant_prefill {
-                b"explicit-dense-f16-participant-prefill-v1"
+                b"explicit-dense-f16-participant-prefill-ordered-v2"
             } else if bf16 {
                 b"explicit-dense-bf16"
             } else if mode == ProjectionWeightSupport::DenseF16 {
@@ -828,6 +834,9 @@ impl CudaDenseSwiGluProvider {
                 b"legacy-declared-formats"
             },
             include_str!("transformer.rs").as_bytes(),
+            ordered,
+            rules,
+            module,
             include_bytes!("transformer/prefill_projection.rs"),
             include_str!("transformer/native_swiglu.rs").as_bytes(),
             include_str!("transformer/native_matrix.rs").as_bytes(),
@@ -922,12 +931,18 @@ impl CudaDenseSwiGluProvider {
             descriptor,
             weight_mode: mode,
             participant_prefill,
+            ordered_rows,
             silu_mul,
             native: super::native_blocks::CudaNativeBlockKernels::load(runtime.context())?,
             #[cfg(feature = "vllm-marlin")]
             marlin,
         })
     }
+}
+
+fn swiglu_tile_bytes(enabled: bool, hidden: u64, inner: u64) -> u64 {
+    // Both callers have already checked the larger activation extent.
+    ordered_rows::tile_bytes(enabled, &[(2 * inner, hidden), (hidden, inner)])
 }
 
 fn dense_swiglu_workspace_formula(
@@ -1049,7 +1064,18 @@ impl OperationResourceEstimator for CudaDenseSwiGluProvider {
             .filter(|_| !native_swiglu::uses_native(request.values()))
             .map(|(_, runtime)| runtime.workspace_bytes().map_err(invalid_plan))
             .transpose()?;
-        let formula = dense_swiglu_workspace_formula(bytes_per_token, marlin_workspace)?;
+        let tile_bytes = if self.ordered_rows.tiled(8) {
+            let hidden =
+                unsigned_attribute(request.attributes(), "hidden_size").map_err(invalid_plan)?;
+            swiglu_tile_bytes(true, hidden, intermediate_size)
+        } else {
+            0
+        };
+        let formula = if tile_bytes != 0 {
+            ProviderWorkspaceSizeFormula::affine(tile_bytes, 0, bytes_per_token)?
+        } else {
+            dense_swiglu_workspace_formula(bytes_per_token, marlin_workspace)?
+        };
         let scratch = ProviderWorkspaceRequirement::from_formula(
             formula,
             VALUE_ALIGNMENT_BYTES,
@@ -1162,6 +1188,7 @@ impl OperationProvider<CudaDeviceRuntime> for CudaDenseSwiGluProvider {
             &self.silu_mul,
             self.weight_mode.element_type(),
             self.participant_prefill,
+            &self.ordered_rows,
             invocation,
         )
         .map(EncodedDeviceOperation::compute)
@@ -3718,6 +3745,7 @@ fn encode_dense_swiglu(
     silu_mul: &CudaFunction,
     element_type: ElementType,
     participant_prefill: bool,
+    ordered_rows: &ordered_rows::OrderedRows,
     invocation: BatchedOperationInvocation<'_, CudaDeviceBuffer>,
 ) -> Result<CudaDeviceCommand, String> {
     ensure_invocation(
@@ -3780,6 +3808,13 @@ fn encode_dense_swiglu(
                 .ok_or_else(|| "dense SwiGLU activation scratch size overflows".to_owned())?,
         )
         .ok_or_else(|| "dense SwiGLU total scratch size overflows".to_owned())?;
+    let tiled = participant_prefill
+        && element_type == ElementType::F16
+        && tokens == invocation.participants().len() as u64
+        && ordered_rows.tiled(checked_u32(tokens, "ordered F16 rows")?);
+    let tile_bytes = swiglu_tile_bytes(tiled, hidden_size, intermediate_size);
+    let (tile_offset, required_scratch_bytes) =
+        ordered_rows::tile_layout(required_scratch_bytes, tile_bytes)?;
     let scratch = shared_scratch_region(&invocation, required_scratch_bytes)?;
     let regions = vec![
         shared_token_region(
@@ -3809,7 +3844,8 @@ fn encode_dense_swiglu(
     let hidden_size = checked_i32(hidden_size, "dense SwiGLU hidden size")?;
     let intermediate_size = checked_i32(intermediate_size, "dense SwiGLU intermediate size")?;
     let silu_mul = silu_mul.clone();
-    let parts = prefill_projection_parts(
+    let layout = ProjectionRows::new(
+        ordered_rows,
         participant_prefill && element_type == ElementType::F16,
         token_count,
         participant_count,
@@ -3818,22 +3854,33 @@ fn encode_dense_swiglu(
             .iter()
             .map(|r| r.immediate_token_range()),
     )?;
-    let form = if parts.is_empty() {
+    let form = if layout.parts.is_empty() {
         DeviceBatchingForm::Packed
     } else {
         DeviceBatchingForm::ParticipantLoop
     };
-    let dispatches = 1 + 2 * parts.len().max(1) as u64;
+    let packs = if layout.tiled() {
+        let inner = intermediate_size as u64;
+        let hidden = hidden_size as u64;
+        u64::from(ordered_rows::supports_shape(inner * 2, hidden))
+            + u64::from(ordered_rows::supports_shape(hidden, inner))
+    } else {
+        0
+    };
+    let dispatches = 1 + 2 * layout.parts.len().max(1) as u64 + packs;
     let mut key = CudaCommandReplayKeyBuilder::new(provider_fingerprint, "vnext_dense_swiglu")
+        .u64(tile_offset)
+        .u64(packs)
+        .boolean(layout.ordered.is_some())
         .i32(tokens)
         .i32(hidden_size)
         .i32(intermediate_size)
         .u64(gate_up_bytes)
         .u64(required_scratch_bytes);
-    if !parts.is_empty() {
-        key = key.u64(parts.len() as u64);
+    if !layout.parts.is_empty() {
+        key = key.u64(layout.parts.len() as u64);
     }
-    for &(row, count) in &parts {
+    for &(row, count) in &layout.parts {
         key = key.u64(row).i32(count);
     }
     let replay_key = key.finish();
@@ -3853,6 +3900,13 @@ fn encode_dense_swiglu(
                 ));
             }
             let gate_up_output = scratch.device_ptr();
+            let bound;
+            let layout = if layout.tiled() {
+                bound = layout.with_tile(scratch, tile_offset, tile_bytes)?;
+                &bound
+            } else {
+                &layout
+            };
             let activation = gate_up_output.checked_add(gate_up_bytes).ok_or_else(|| {
                 CudaDeviceRuntimeError::contract("vNext dense SwiGLU activation pointer overflows")
             })?;
@@ -3865,8 +3919,8 @@ fn encode_dense_swiglu(
                         blas, input, weight, output, tokens, columns, inner, operation,
                     )
                 } else {
-                    launch_partitioned_f16(
-                        &parts, blas, input, weight, output, tokens, columns, inner, operation,
+                    layout.launch(
+                        stream, blas, input, weight, output, tokens, columns, inner, operation,
                     )
                 }
             };

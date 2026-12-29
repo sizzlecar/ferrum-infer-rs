@@ -275,6 +275,7 @@ impl CausalAttentionSemantics {
 #[derive(Clone)]
 struct CausalAttentionFunctions {
     participant_prefill: bool,
+    ordered_rows: super::ordered_rows::OrderedRows,
     mxfp8: Option<super::mxfp8::RoundActivations>,
     weight_support: ProjectionWeightSupport,
     native: CudaNativeBlockKernels,
@@ -712,8 +713,8 @@ impl CudaCausalPagedAttentionProvider {
         let mut provider_sources = vec![
             source.as_bytes(),
             include_bytes!("causal_attention/indexed_qsa.rs"),
-            include_bytes!("../transformer.rs"),
             include_bytes!("prefill_projection.rs"),
+            include_bytes!("../transformer.rs"),
             weight_support_identity,
             packed_decode_mode.as_slice(),
             grouping_identity,
@@ -805,8 +806,12 @@ impl CudaCausalPagedAttentionProvider {
         }
         let participant_prefill = weight_support == ProjectionWeightSupport::DenseF16
             && runtime.participant_prefill_projections();
+        let ordered_rows = super::ordered_rows::OrderedRows::load(runtime, participant_prefill)?;
+        let [ordered, rules, module] =
+            super::ordered_rows::fingerprint_sources(ordered_rows.enabled());
         if participant_prefill {
-            provider_sources.push(b"dense-f16-participant-prefill-v1");
+            provider_sources.push(b"dense-f16-participant-prefill-ordered-v2");
+            provider_sources.extend([ordered, rules, module]);
         }
         let provider_fingerprint = implementation_fingerprint(&provider_sources);
         let mut estimator_sources: Vec<&[u8]> = vec![
@@ -836,6 +841,7 @@ impl CudaCausalPagedAttentionProvider {
         if decode_attention_grouping == CausalDecodeAttentionGrouping::FixedExecutionCapacity {
             estimator_sources.push(&execution_context_identity);
         }
+        estimator_sources.extend([ordered, rules]);
         let estimator_fingerprint = implementation_fingerprint(&estimator_sources);
         let mut provider_capabilities = BTreeSet::from([capability]);
         let mut accepted_weight_formats =
@@ -1072,6 +1078,7 @@ impl CudaCausalPagedAttentionProvider {
             })?;
         let functions = CausalAttentionFunctions {
             participant_prefill,
+            ordered_rows,
             qsa_prefill,
             mxfp8: (semantics.is_qsa())
                 .then(|| super::mxfp8::RoundActivations::load(runtime))
@@ -1338,6 +1345,9 @@ impl OperationResourceEstimator for CudaCausalPagedAttentionProvider {
         .map_err(invalid_plan)?;
         let (mx_fixed, mx_per_row) = projection.mxfp8_scratch().map_err(invalid_plan)?;
         let indexed_bytes = indexed_qsa::scratch_bytes(shape).map_err(invalid_plan)?;
+        // The invocation formula rounds the total up to SCRATCH_ALIGNMENT,
+        // so adding a whole aligned tile also covers padding before it.
+        let tile_reservation = shape.tile_bytes(self.functions.ordered_rows.tiled(8));
         let scratch = ProviderWorkspaceRequirement::from_formula(
             ProviderWorkspaceSizeFormula::affine(
                 projection
@@ -1347,6 +1357,7 @@ impl OperationResourceEstimator for CudaCausalPagedAttentionProvider {
                             .checked_add(pack_slop)
                             .and_then(|v| v.checked_add(mx_fixed))
                             .and_then(|v| v.checked_add(indexed_bytes))
+                            .and_then(|v| v.checked_add(tile_reservation))
                             .and_then(|bytes| {
                                 bytes.checked_add(
                                     q8act
@@ -2284,6 +2295,17 @@ where
 }
 
 impl CausalAttentionShape {
+    fn tile_bytes(&self, enabled: bool) -> u64 {
+        super::ordered_rows::tile_bytes(
+            enabled,
+            &[
+                (self.query_projection_features, self.hidden_size),
+                (self.kv_features, self.hidden_size),
+                (self.hidden_size, self.query_features),
+            ],
+        )
+    }
+
     fn qsa_decode_capacity(self) -> u64 {
         self.maximum_context_tokens.min(QSA_DECODE_256_MAX_TOKENS)
     }
@@ -3551,6 +3573,16 @@ fn encode_attention(
     }
     let input_packed = super::token_binding_is_packed(&invocation, ResolvedValueRole::Input, 0)?;
     let output_packed = super::token_binding_is_packed(&invocation, ResolvedValueRole::Output, 0)?;
+    let participant_count = u32::try_from(invocation.participants().len())
+        .map_err(|_| "CUDA causal attention participant count exceeds u32".to_owned())?;
+    let tile_bytes = shape.tile_bytes(
+        input_packed
+            && output_packed
+            && total_tokens == u64::from(participant_count)
+            && functions.ordered_rows.tiled(participant_count),
+    );
+    let (tile_offset, required_bytes) =
+        super::ordered_rows::tile_layout(required_bytes, tile_bytes)?;
 
     let mut compute_regions = Vec::new();
     let [q, k, v, o] = semantics.projection_ports();
@@ -3942,8 +3974,6 @@ fn encode_attention(
         )?;
     }
 
-    let participant_count = u32::try_from(invocation.participants().len())
-        .map_err(|_| "CUDA causal attention participant count exceeds u32".to_owned())?;
     let (binding_command, has_compiled_program_slot) =
         if let Some(program_binding) = program_binding {
             let mut regions = binding_regions.into_iter();
@@ -4285,25 +4315,40 @@ fn encode_attention(
         upstream_work.0,
         upstream_work.2,
     )?;
-    let dense_projections = [
-        &shared.query_weight,
-        &shared.key_weight,
-        &shared.value_weight,
-        &shared.output_weight,
+    let dense = [
+        (
+            &shared.query_weight,
+            shape.query_projection_features,
+            shape.hidden_size,
+        ),
+        (&shared.key_weight, shape.kv_features, shape.hidden_size),
+        (&shared.value_weight, shape.kv_features, shape.hidden_size),
+        (
+            &shared.output_weight,
+            shape.hidden_size,
+            shape.query_features,
+        ),
     ]
-    .iter()
-    .filter(|w| matches!(w, SharedProjectionWeight::F16 { .. }))
-    .count() as u64;
-    let row_parts = super::prefill_projection_parts(
+    .into_iter()
+    .filter(|(weight, _, _)| matches!(weight, SharedProjectionWeight::F16 { .. }));
+    let dense_projections = dense.clone().count() as u64;
+    let row_parts = super::ProjectionRows::new(
+        &functions.ordered_rows,
         functions.participant_prefill && packed_enabled && dense_projections > 0,
         total_tokens,
         participant_count,
         token_ranges.iter().map(|r| r.immediate_token_range()),
     )?;
+    let tile_prepares = dense
+        .filter(|(_, outputs, inputs)| {
+            row_parts.tiled() && super::ordered_rows::supports_shape(*outputs, *inputs)
+        })
+        .count() as u64;
     let compute_dispatch_count = compute_dispatch_count
-        .checked_add(dense_projections * row_parts.len().saturating_sub(1) as u64)
+        .checked_add(dense_projections * row_parts.parts.len().saturating_sub(1) as u64)
+        .and_then(|count| count.checked_add(tile_prepares))
         .ok_or("causal projection dispatch count overflow")?;
-    let split_prefill = !row_parts.is_empty();
+    let split_prefill = !row_parts.parts.is_empty();
     let q8_replay_bytes = q8act.as_ref().map(|plan| plan.replay_bytes()).transpose()?;
     // Keep the original single-row prepare/attention launches. Unlike a local
     // source-position slice, row zero of a packed offsets buffer stays put as
@@ -4475,7 +4520,15 @@ fn encode_attention(
                         .u64(launch.path.replay_id());
                 }
             }
-            for &(first, count) in &row_parts {
+            replay_key = replay_key.boolean(row_parts.ordered.is_some());
+            if row_parts.tiled() {
+                replay_key = replay_key
+                    .bytes(b"ordered_tile")
+                    .u64(tile_offset)
+                    .u64(tile_bytes)
+                    .u64(tile_prepares);
+            }
+            for &(first, count) in &row_parts.parts {
                 replay_key = replay_key.u64(first).i32(count);
             }
             replay_key.finish()
@@ -4499,8 +4552,12 @@ fn encode_attention(
     let enqueue_compute =
         move |stream: &CudaStream, blas: &CudaBlas, regions: &[CudaBufferRegion]| {
             if let Some(packed) = packed {
+                let tiled = row_parts
+                    .tiled()
+                    .then(|| row_parts.with_tile(&regions[shared.scratch], tile_offset, tile_bytes))
+                    .transpose()?;
                 enqueue_packed_attention(
-                    &row_parts,
+                    tiled.as_ref().unwrap_or(&row_parts),
                     stream,
                     blas,
                     &functions,
@@ -4963,7 +5020,7 @@ fn marlin_workspace_for_invocation<'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn enqueue_packed_attention(
-    row_parts: &[(u64, i32)],
+    row_parts: &super::ProjectionRows,
     stream: &CudaStream,
     blas: &CudaBlas,
     functions: &CausalAttentionFunctions,
@@ -5390,8 +5447,9 @@ fn enqueue_attention(
     } else {
         input
     };
+    let individual = super::ProjectionRows::default();
     launch_causal_qkv(
-        &[],
+        &individual,
         stream,
         blas,
         functions,
@@ -5463,7 +5521,7 @@ fn enqueue_attention(
         )?;
     }
     launch_causal_projection(
-        &[],
+        &individual,
         stream,
         blas,
         projection,
@@ -5557,7 +5615,7 @@ fn prepare_mxfp8(
 
 #[allow(clippy::too_many_arguments)]
 fn launch_causal_qkv(
-    row_parts: &[(u64, i32)],
+    row_parts: &super::ProjectionRows,
     stream: &CudaStream,
     blas: &CudaBlas,
     functions: &CausalAttentionFunctions,
@@ -5646,7 +5704,7 @@ fn launch_causal_qkv(
 
 #[allow(clippy::too_many_arguments)]
 fn launch_causal_projection(
-    row_parts: &[(u64, i32)],
+    row_parts: &super::ProjectionRows,
     stream: &CudaStream,
     blas: &CudaBlas,
     projection: CausalProjection,
@@ -5790,8 +5848,8 @@ fn launch_causal_projection(
                 .transpose()?
                 .unwrap_or(0),
         ),
-        SharedProjectionWeight::F16 { region } => super::launch_partitioned_f16(
-            row_parts,
+        SharedProjectionWeight::F16 { region } => row_parts.launch(
+            stream,
             blas,
             input,
             regions[region].device_ptr(),

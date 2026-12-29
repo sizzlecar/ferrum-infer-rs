@@ -1,5 +1,92 @@
-//! Per-participant projection rows for packed F16 prefill.
-use super::{checked_i32, launch_gemm_f16, CudaBlas, CudaDeviceRuntimeError};
+//! Projection layout for packed F16 input and decode waves.
+use super::ordered_rows::OrderedRows;
+use super::{checked_i32, launch_gemm_f16, CudaBlas, CudaDeviceRuntimeError, CudaStream};
+
+#[derive(Default, Clone)]
+pub(super) struct ProjectionRows {
+    pub(super) parts: Vec<(u64, i32)>,
+    pub(super) ordered: Option<OrderedRows>,
+    tile_required: bool,
+    tile: Option<super::ordered_rows::Tile>,
+}
+
+impl ProjectionRows {
+    pub(super) fn new(
+        kernels: &OrderedRows,
+        packed: bool,
+        tokens: u64,
+        participants: u32,
+        ranges: impl Iterator<Item = std::ops::Range<u64>>,
+    ) -> Result<Self, String> {
+        if packed && kernels.supports(participants) && tokens == u64::from(participants) {
+            // A single two-token prompt must keep its ordinary prefill GEMM.
+            if !ranges.eq((0..tokens).map(|row| row..row + 1)) {
+                return Err("invalid one-row participant layout".into());
+            }
+            return Ok(Self {
+                parts: Vec::new(),
+                ordered: Some(kernels.clone()),
+                tile_required: kernels.tiled(participants),
+                tile: None,
+            });
+        }
+        Ok(Self {
+            parts: prefill_projection_parts(packed, tokens, participants, ranges)?,
+            ordered: None,
+            ..Default::default()
+        })
+    }
+
+    pub(super) fn tiled(&self) -> bool {
+        self.tile_required
+    }
+
+    pub(super) fn with_tile(
+        &self,
+        region: &super::CudaBufferRegion,
+        offset: u64,
+        bytes: u64,
+    ) -> Result<Self, CudaDeviceRuntimeError> {
+        let mut layout = self.clone();
+        if self.tiled() && bytes != 0 {
+            layout.tile = Some(super::ordered_rows::tile_pointer(region, offset, bytes)?);
+        }
+        Ok(layout)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch(
+        &self,
+        stream: &CudaStream,
+        blas: &CudaBlas,
+        input: u64,
+        weight: u64,
+        output: u64,
+        rows: i32,
+        outputs: i32,
+        inputs: i32,
+        operation: &'static str,
+    ) -> Result<(), CudaDeviceRuntimeError> {
+        if let Some(kernels) = &self.ordered {
+            if kernels.project(
+                stream, input, weight, output, rows, outputs, inputs, self.tile,
+            )? {
+                return Ok(());
+            }
+        }
+        launch_partitioned_f16(
+            &self.parts,
+            blas,
+            input,
+            weight,
+            output,
+            rows,
+            outputs,
+            inputs,
+            operation,
+        )
+    }
+}
 
 // Keep the shared command, pointwise kernels and attention batch. Only
 // launch prefill projections at the same row counts as an isolated request.

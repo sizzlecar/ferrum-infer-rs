@@ -144,39 +144,37 @@ object. All three settings are optional and the defaults are unchanged.
 
 - `cohort_selection` defaults to `at_admission`. With Auto serving,
   `before_prefill_with_late_join` can reserve one extra sequence for a
-  singleton. `before_prefill_with_multi_join` keeps this singleton limit
+  singleton. `before_prefill_with_short_join` retains that singleton
+  behavior. A group of two or more can also admit one request from
+  the queue head after vision and before executor installation, provided
+  it needs fewer prefill waves than every original member.
+  `before_prefill_with_multi_join` keeps the singleton limit
   and lets a group of two or more reserve up to two extra sequences within
   the batch limit. In a multi-join group, shorter prompts wait for
   the longer ones to finish prefill before decoding together.
-  For dense F16 expansion on CUDA, both join policies split packed
-  projections by participant when any participant contributes more
-  than one row. This includes mixed prefill and decode waves. When each
-  participant contributes one row, the projections remain batched, even
-  on the last prefill chunk. The CUDA receipt identifies this policy as
-  `prompt_expansion_prefill_projections: per_participant_f16_v1`.
-  Changing the batch width can change floating-point reductions and the
-  expanded prompt. In CUDA F16 tests with 143-token prefill chunks,
-  both join policies changed a long input's expansion when it decoded
-  alongside a shorter input. With a single reserved seat, the long
-  input produced 325 tokens alone and 326 after the shorter input
-  joined, including EOS. The same pair matched standalone runs with
-  256-token chunks. This did not generalize to other prompts. With the
-  same chunk size and multi-join enabled, an edit asking for a plum glaze
-  produced 314 tokens alone and 321 with three peers. The expanded text
-  changed both when all four started together and when the fourth joined
-  after three waves. Batch width also affected the default `at_admission`
-  policy. With 256-token chunks, two long inputs each produced 326
-  tokens alone and 325 in a group with two shorter inputs. The images
-  differed from their standalone runs. For exact comparisons, run each input
-  independently with the same configuration and check both the expanded
-  prompt and decoded pixels.
-  BF16 expansion and the other cohort policies keep their existing
-  projection behavior.
+
+  For all three join policies with dense F16 expansion, CUDA splits multi-row prefill
+  projections by participant, including in mixed prefill and decode waves.
+  The receipt records `prompt_expansion_prefill_projections: per_participant_f16_v1`.
+  On SM120, supported projections with one row per participant use the
+  standalone accumulation order for groups of two through eight. This
+  includes the last-token projection when a prefill wave produces multiple
+  rows.
+  A supported projection can reserve an extra 128 or 384 KiB of temporary
+  storage even for a single request. Check admission again under tight
+  memory budgets.
+
+  Batch width can still change the expanded prompt on other shapes or
+  devices, and the default `at_admission` policy keeps its original
+  projection behavior. BF16 expansion also keeps its original path.
+  Compare each input against an independent run with the same configuration.
+  Check both the expanded prompt and the decoded pixels.
+
   After the first wave, each admitted arrival prefills separately.
   Existing members pause at their current positions until the new
   prompt finishes prefill. Any remaining original prompts finish prefill
   before the group resumes decoding together. This can delay the first
-  result. Both policies allow a request that ran its first wave alone
+  result. All three policies allow a request that ran its first wave alone
   and still has one reserved seat to pause early in decode for a peer.
   The limit is the smaller of one quarter of the prefill chunk and
   half the generation budget, rounded down. A 256-token chunk and a
@@ -184,7 +182,7 @@ object. All three settings are optional and the defaults are unchanged.
   with multiple members stops accepting arrivals when decoding begins.
   Groups that start together reserve context for the longest prompt and
   the full output budget. Longer arrivals stay queued. Planning may cost
-  more even when no request joins. Both options
+  more even when no request joins. All three join policies
   require adaptive pipeline residency, `weight_residency` set to `adaptive`,
   and `mtp` and `vision_reuse` set to `off`. A new request must fit the
   reserved context and pass host and device admission. The worker checks
@@ -216,8 +214,8 @@ the group's normal retirement rules. The remaining requests keep their
 order. After an early release the group stops accepting
 new members and retains its shared resources until normal retirement.
 
-Use the same workload and binary to compare each option separately. Turn
-off an experiment by restoring its previous setting.
+Use the same workload and binary to compare scheduling options separately.
+Restore each field to its previous setting to undo a scheduling change.
 
 #### Checking admission boundaries on CUDA
 

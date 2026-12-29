@@ -34,6 +34,9 @@ pub(super) fn descriptor_for(
     }
     .map_err(contract_error)?;
     let implementation = implementation_fingerprint(&[
+        // The indexed operation also binds a row map. Both operations share
+        // the same numerical profile and CUDA source.
+        contract.descriptor().id.as_str().as_bytes(),
         NUMERICAL_PROFILE.as_bytes(),
         numerical_fingerprint().as_bytes(),
         include_bytes!("head_fp8_roundtrip_bf16.rs"),
