@@ -31,6 +31,7 @@ pub(super) fn selected() -> Result<Vec<(Op, Box<dyn OperationContract>)>, VNextE
             Box::new(plain_residual_add_f32_contract()?),
         ),
         (Op::SiluMulF32, Box::new(silu_mul_f32_contract()?)),
+        (Op::BiasSiluMulF32, Box::new(bias_silu_mul_f32_contract()?)),
         (Op::ReshapeCopyF32, Box::new(reshape_copy_f32_contract()?)),
         (Op::GeluTanhF32, Box::new(gelu_tanh_f32_contract()?)),
         (Op::GeluErfF32, Box::new(gelu_erf_f32_contract()?)),

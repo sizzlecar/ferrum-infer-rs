@@ -60,8 +60,8 @@ impl Execution {
                 Box::new(structured_gqa_attention_f32_contract()?),
             ),
             (
-                CudaTensorOperation::SiluMulF32,
-                Box::new(silu_mul_f32_contract()?),
+                CudaTensorOperation::BiasSiluMulF32,
+                Box::new(bias_silu_mul_f32_contract()?),
             ),
             (
                 CudaTensorOperation::GroupedColumnSliceF32,

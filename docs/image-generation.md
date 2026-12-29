@@ -137,6 +137,107 @@ requests batch automatically within the configured capacity. The image sampler
 retains the model's eight-step schedule. [RTX 5090 measurements](performance-rtx5090-p-h3-20261111.md)
 describe the measured configuration and its limits.
 
+### Experimental P-H3 expansion scheduling
+
+For controlled experiments, set these fields in the enabled `prompt_expansion`
+object. All three settings are optional and the defaults are unchanged.
+
+- `cohort_selection` defaults to `at_admission`. With Auto serving,
+  `before_prefill_with_late_join` can reserve one extra sequence for a
+  singleton. `before_prefill_with_short_join` retains that singleton
+  behavior. A group of two or more can also admit one request from
+  the queue head after vision and before executor installation, provided
+  it needs fewer prefill waves than every original member.
+  `before_prefill_with_multi_join` keeps the singleton limit
+  and lets a group of two or more reserve up to two extra sequences within
+  the batch limit. In a multi-join group, shorter prompts wait for
+  the longer ones to finish prefill before decoding together.
+
+  For all three join policies with dense F16 expansion, CUDA splits multi-row prefill
+  projections by participant, including in mixed prefill and decode waves.
+  The receipt records `prompt_expansion_prefill_projections: per_participant_f16_v1`.
+  On SM120, supported projections with one row per participant use the
+  standalone accumulation order for groups of two through eight. This
+  includes the last-token projection when a prefill wave produces multiple
+  rows.
+  A supported projection can reserve an extra 128 or 384 KiB of temporary
+  storage even for a single request. Check admission again under tight
+  memory budgets.
+
+  Batch width can still change the expanded prompt on other shapes or
+  devices, and the default `at_admission` policy keeps its original
+  projection behavior. BF16 expansion also keeps its original path.
+  Compare each input against an independent run with the same configuration.
+  Check both the expanded prompt and the decoded pixels.
+
+  After the first wave, each admitted arrival prefills separately.
+  Existing members pause at their current positions until the new
+  prompt finishes prefill. Any remaining original prompts finish prefill
+  before the group resumes decoding together. This can delay the first
+  result. All three policies allow a request that ran its first wave alone
+  and still has one reserved seat to pause early in decode for a peer.
+  The limit is the smaller of one quarter of the prefill chunk and
+  half the generation budget, rounded down. A 256-token chunk and a
+  budget of at least 128 tokens allow up to 64 decode steps. A group
+  with multiple members stops accepting arrivals when decoding begins.
+  Groups that start together reserve context for the longest prompt and
+  the full output budget. Longer arrivals stay queued. Planning may cost
+  more even when no request joins. All three join policies
+  require adaptive pipeline residency, `weight_residency` set to `adaptive`,
+  and `mtp` and `vision_reuse` set to `off`. A new request must fit the
+  reserved context and pass host and device admission. The worker checks
+  the queue head between execution steps without adding a batching delay.
+  With plan caching enabled and a batch limit above one, compatible
+  candidates can reuse the first request's single-sequence admission plan.
+  A group with a reserved native seat can keep that plan for a late
+  arrival. Each request still needs its own inputs, execution state and
+  memory reservation. An incompatible request builds its own plan. The
+  metadata budget gives ordinary stage plans priority over this reuse.
+- `downstream_preparation` defaults to `after_retirement`. With
+  `after_member`, one completed member of an ordinary expansion group
+  can start CPU preparation while another member is still generating
+  tokens. GPU work waits for shared retirement. MTP, exact main vision
+  reuse and synchronous diagnostic callbacks keep the original path.
+- `retain_vision_plan` defaults to `false`. When enabled with plan caching,
+  the pipeline keeps one compiled expansion vision plan across requests.
+  Reuse requires matching visual assets, runtime, input dimensions and
+  execution settings. Each request keeps its own input images, outputs,
+  memory grants and execution sessions. Disabling the plan cache also
+  disables this option.
+
+During visual prompt expansion, P-H3 can release a cancelled request's
+output credit before the rest of the group finishes. This applies to an
+original member other than the first when P-H3 confirms that the member's
+visual work has not started. The worker checks once, including cancellations
+already present at group initialization. A refusal keeps the member under
+the group's normal retirement rules. The remaining requests keep their
+order. After an early release the group stops accepting
+new members and retains its shared resources until normal retirement.
+
+Use the same workload and binary to compare scheduling options separately.
+Restore each field to its previous setting to undo a scheduling change.
+
+#### Checking admission boundaries on CUDA
+
+The ignored Rust test `cuda_h3_edit_join_at_observed_wave` drives a real
+expansion cohort without HTTP. Provide `FERRUM_TEST_IMAGE_PRODUCT_CONFIG`
+with effective prompt capture enabled, `FERRUM_TEST_IMAGE_REQUESTS_JSON`
+with a bench-images edit dataset, `FERRUM_TEST_IMAGE_ARTIFACT_DIR` pointing
+to a new directory, and `FERRUM_TEST_IMAGE_COHORT_CASES` pointing to a JSON
+array of cases. Each case has zero-based `samples` in admission order.
+Include one independent single-sample case per input to compare effective
+prompt digests and token counts including EOS.
+
+For example, `{"samples":[0,1,2,3],"append_after":[1,2]}` starts two
+requests and tries the next two after one and two completed waves.
+An integer schedules just the last request. A later admission can wait
+behind the previous member's prefill before consuming its first token.
+Use `expect_queued: true` for a refused final probe. Adding
+`expect_decode_close: true` checks that the same group was open just
+before its first decode and refused the probe immediately afterward.
+The test verifies the accepted members and saves their results and
+trace. Check eventual delivery of a refused request separately via HTTP.
+
 ## CUDA
 
 The [Qwen-Image-2.1 base checkpoint](https://huggingface.co/Qwen/Qwen-Image-2.1)

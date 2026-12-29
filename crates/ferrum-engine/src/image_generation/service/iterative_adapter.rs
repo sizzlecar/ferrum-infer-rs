@@ -254,6 +254,20 @@ impl<T: BatchWorker> core::DenoisingGenerator for T {
             .expect("declared image step capability remains stable")
             .prepare_image_request(request.image_request_ref())
     }
+    fn prepare_late_request(
+        &mut self,
+        owner: &ImageRequestInitialization,
+        request: &Self::Request,
+    ) -> Result<ImageBatchPreparation, ImageBatchError> {
+        BatchWorker::denoising_generator(self)
+            .expect("declared image step capability remains stable")
+            .prepare_late_image_request(owner, request.image_request_ref())
+    }
+    fn close_late_preparation(&mut self, owner: &mut ImageRequestInitialization) {
+        BatchWorker::denoising_generator(self)
+            .expect("declared image step capability remains stable")
+            .close_late_preparation(owner)
+    }
     fn try_admit_request(
         &mut self,
         prepared: &mut ImageBatchPreparation,
@@ -541,15 +555,26 @@ impl<T: BatchWorker> core::InitializationCohortGenerator for T {
             .expect("declared image cohort capability remains stable")
             .accepts_late_member(initialization)
     }
+    fn try_retire_unstarted_member(
+        &mut self,
+        initialization: &mut ImageRequestInitialization,
+        request_id: uuid::Uuid,
+    ) -> bool {
+        BatchWorker::denoising_generator(self)
+            .and_then(|generator| generator.initialization_cohort_generator())
+            .expect("declared image cohort capability remains stable")
+            .try_retire_unstarted_member(initialization, request_id)
+    }
     fn try_append_late_member(
         &mut self,
         initialization: &mut ImageRequestInitialization,
         input: &mut ImageInitializationCohortMember,
+        withdrawn: &dyn Fn() -> bool,
     ) -> Result<bool, ImageBatchError> {
         BatchWorker::denoising_generator(self)
             .and_then(|generator| generator.initialization_cohort_generator())
             .expect("declared image cohort capability remains stable")
-            .try_append_late_member(initialization, input)
+            .try_append_late_member_if_current(initialization, input, withdrawn)
     }
     fn advance_initialization_cohort(
         &mut self,

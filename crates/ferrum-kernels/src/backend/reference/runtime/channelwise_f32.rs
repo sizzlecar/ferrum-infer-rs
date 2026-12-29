@@ -77,6 +77,13 @@ fn execute_regions<const N: usize>(
                     + column % g.column_count() as usize;
                 storage.read_f32(0, source)
             }
+            F32ChannelwiseOp::BiasSiluMul => {
+                let source = (i / columns) * g.source_columns() as usize + column;
+                let gate = storage.read_f32(0, source) + storage.read_f32(1, column);
+                let up =
+                    storage.read_f32(0, source + columns) + storage.read_f32(1, column + columns);
+                (gate / (1.0 + (-gate).exp())) * up
+            }
             F32ChannelwiseOp::BiasAdd => storage.read_f32(0, i) + storage.read_f32(1, column),
             F32ChannelwiseOp::GroupedColumnMean => {
                 let base = (i / columns) * g.source_columns() as usize;

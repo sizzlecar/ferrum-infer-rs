@@ -20,6 +20,7 @@ pub struct CudaDenseCausalProfile {
     module_memory_bytes: u64,
     opaque_memory_profile: String,
     visual_prompt: bool,
+    participant_prefill_projections: bool,
     decode_replay: Option<CudaCausalDecodeReplay>,
     bf16: bool,
 }
@@ -86,6 +87,7 @@ impl CudaDenseCausalProfile {
             module_memory_bytes,
             opaque_memory_profile,
             visual_prompt: false,
+            participant_prefill_projections: false,
             decode_replay: None,
             bf16: false,
         })
@@ -113,6 +115,18 @@ impl CudaDenseCausalProfile {
     }
     pub const fn is_visual_prompt_v1(&self) -> bool {
         self.visual_prompt
+    }
+    /// Preserve each participant's projection row count in a packed prefill.
+    /// Applies only to this runtime's dense F16 causal providers.
+    pub fn with_participant_prefill_projections(mut self) -> Result<Self, String> {
+        if self.bf16 {
+            return Err("participant prefill projections require dense F16".into());
+        }
+        self.participant_prefill_projections = true;
+        Ok(self)
+    }
+    pub const fn participant_prefill_projections(&self) -> bool {
+        self.participant_prefill_projections
     }
     pub fn with_decode_replay(
         mut self,
@@ -319,6 +333,24 @@ pub(crate) fn add_module_allowance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn participant_prefill_projections_are_explicit_and_local_to_one_profile() {
+        let base = CudaDenseCausalProfile::new(1 << 20, "test-f16").unwrap();
+        let choice = base
+            .clone()
+            .with_participant_prefill_projections()
+            .unwrap()
+            .with_visual_prompt_v1();
+        assert!(!base.participant_prefill_projections());
+        assert!(choice.participant_prefill_projections());
+        assert!(choice.is_visual_prompt_v1());
+        assert_eq!(base.decode_replay(), choice.decode_replay());
+        assert!(CudaDenseCausalProfile::new_bf16(1 << 20, "test-bf16")
+            .unwrap()
+            .with_participant_prefill_projections()
+            .is_err());
+    }
 
     #[test]
     fn bounded_causal_replay_requires_exact_admission_for_two_row_work() {

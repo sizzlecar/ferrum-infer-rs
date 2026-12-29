@@ -1,6 +1,6 @@
 //! One original static installation with independently owned token requests.
-//! Every admitted participant contributes to one original native token wave;
-//! independent admissions, histories and terminal proofs share its installation.
+//! Each native wave advances only its submitted cursors. Admissions, histories
+//! and terminal proofs stay with their original sequences.
 use super::*;
 use crate::image_generation::continuous_trace::{
     ImageContinuousTraceEvent, ImageContinuousTraceHandle, ImageTracePhase, ImageTracePhaseOutcome,
@@ -134,6 +134,11 @@ pub(super) struct ExpansionParticipant {
 }
 
 impl ExpansionParticipant {
+    fn needs_prefill(&self) -> bool {
+        matches!(&self.state, Some(ParticipantState::Tokens(cursor))
+            if cursor.frontier_tokens() < self.prepared.tokens.len())
+    }
+
     fn new(
         prepared: PreparedTextExpansion,
         diagnostic: Option<(super::DiagnosticContext, Instant)>,
@@ -189,10 +194,20 @@ pub(crate) struct NativeExpansionCohort {
 
 struct LateSeat {
     context: usize,
+    capacity: usize,
     owner: uuid::Uuid,
+    // Fixed at the first forward. Members admitted before it start together.
+    first_wave_width: Option<usize>,
 }
 
-// Experimental, explicitly reserved cohorts only. Close the window after
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::image_generation::p_h3) enum LateMemberWindow {
+    Open,
+    PendingAdmission,
+    Closed,
+}
+
+// A singleton with one reserved peer closes its window after
 // a quarter chunk of decode progress or half the generation budget.
 // The first cursor cannot retire while a new request catches up.
 fn within_late_window(consumed: usize, prompt: usize, chunk: usize, output: usize) -> bool {
@@ -263,6 +278,7 @@ impl NativeExpansionCohort {
             .into());
         }
         let late_context = prepared.validate_late_seat(&assets)?;
+        let capacity = prepared.engine.scheduler.max_running_requests;
         let timing = prepared.requests[0].device_timing;
         if prepared
             .requests
@@ -307,10 +323,15 @@ impl NativeExpansionCohort {
         );
         if let Some(context) = late_context {
             let owner = uuid::Uuid::new_v4();
-            cohort.late_seat = Some(LateSeat { context, owner });
-            cohort.set_head_owner(super::diagnostics::SharedOwner {
+            cohort.late_seat = Some(LateSeat {
+                context,
+                capacity,
+                owner,
+                first_wave_width: None,
+            });
+            cohort.set_shared_owner(super::diagnostics::SharedOwner {
                 id: owner,
-                participants: 1,
+                participants: cohort.participants.len(),
             });
         }
         Ok(cohort)
@@ -353,33 +374,96 @@ impl NativeExpansionCohort {
         }
     }
 
-    fn set_head_owner(&mut self, owner: super::diagnostics::SharedOwner) {
-        let observation = &mut self.participants[0].observation;
-        *observation = observation.take().map(|o| o.with_shared_owner(owner));
+    fn set_shared_owner(&mut self, owner: super::diagnostics::SharedOwner) {
+        for participant in &mut self.participants {
+            let observation = &mut participant.observation;
+            *observation = observation.take().map(|o| o.with_shared_owner(owner));
+        }
+    }
+
+    /// Borrow only finalized text. The executor retains the sequence,
+    /// history, diagnostics and shutdown proof through shared retirement.
+    pub(super) fn closed_prompt(&self, index: usize) -> Option<&str> {
+        if !matches!(self.state, Some(CohortState::Running)) || !self.retained_waves.is_empty() {
+            return None;
+        }
+        let member = self.participants.get(index)?;
+        match (&member.state, &member.result) {
+            (
+                Some(ParticipantState::Terminal),
+                Some(ExpansionParticipantResult::Expanded(text)),
+            ) if member.ended.is_some()
+                && member.completed.is_some()
+                && member.failure.is_none() =>
+            {
+                Some(text)
+            }
+            _ => None,
+        }
+    }
+
+    // The multi-join policy preserves the prefill and decode boundaries
+    // even when the first forward happened to have just one participant.
+    fn separates_prefill(&self) -> bool {
+        self.assets.cohort_selection
+            == PH3ImagePromptExpansionCohortSelection::BeforePrefillWithMultiJoin
     }
 
     pub(in crate::image_generation::p_h3) fn accepts_late_member(&self) -> bool {
-        let [head] = self.participants.as_slice() else {
-            return false;
+        self.late_member_window() == LateMemberWindow::Open
+    }
+
+    pub(in crate::image_generation::p_h3) fn late_member_window(&self) -> LateMemberWindow {
+        use LateMemberWindow::*;
+        let Some(seat) = &self.late_seat else {
+            return Closed;
         };
-        self.late_seat.is_some()
-            && matches!(self.state, Some(CohortState::Running))
-            && self.scope.is_some()
-            && self.retained_waves.is_empty()
-            && head.result.is_none()
-            && head.failure.is_none()
-            && head.completed.is_none()
-            && head.ended.is_none()
-            && match &head.state {
-                Some(ParticipantState::Admission(None)) => true,
-                Some(ParticipantState::Tokens(cursor)) => within_late_window(
-                    cursor.frontier_tokens(),
-                    head.prepared.tokens.len(),
-                    head.prepared.prefill_chunk_tokens,
-                    head.prepared.generation.max_new_tokens as usize,
-                ),
-                _ => false,
+        if self.participants.len() >= seat.capacity
+            || !matches!(self.state, Some(CohortState::Running))
+            || self.scope.is_none()
+            || !self.retained_waves.is_empty()
+        {
+            return Closed;
+        }
+        // Only a lone leader can pause decoding for its one reserved peer.
+        // A wider cohort must keep its batch shape once decoding begins.
+        let singleton =
+            seat.first_wave_width == Some(1) && self.participants.len() == 1 && seat.capacity == 2;
+        let mut window = Open;
+        for member in &self.participants {
+            if member.result.is_some()
+                || member.failure.is_some()
+                || member.completed.is_some()
+                || member.ended.is_some()
+            {
+                return Closed;
             }
+            match &member.state {
+                Some(ParticipantState::Admission(None)) => {}
+                // Maintenance retries return the same admission. Another
+                // member may still close the window permanently.
+                Some(ParticipantState::Admission(Some(_))) => window = PendingAdmission,
+                Some(ParticipantState::Tokens(cursor)) => {
+                    let frontier = cursor.frontier_tokens();
+                    let prompt = member.prepared.tokens.len();
+                    let eligible = if singleton {
+                        within_late_window(
+                            frontier,
+                            prompt,
+                            member.prepared.prefill_chunk_tokens,
+                            member.prepared.generation.max_new_tokens as usize,
+                        )
+                    } else {
+                        frontier <= prompt
+                    };
+                    if !eligible {
+                        return Closed;
+                    }
+                }
+                _ => return Closed,
+            }
+        }
+        window
     }
 
     pub(in crate::image_generation::p_h3) fn can_append_late_member(
@@ -388,7 +472,11 @@ impl NativeExpansionCohort {
     ) -> bool {
         self.accepts_late_member()
             && self.late_seat.as_ref().is_some_and(|seat| {
-                self.assets
+                self.participants.iter().skip(1).all(|p| {
+                    !matches!((&p.prepared.causal_inputs, &prepared.causal_inputs),
+                        (Some(a), Some(b)) if Arc::ptr_eq(a,b))
+                }) && self
+                    .assets
                     .late_member_fits(&self.participants[0].prepared, prepared, seat.context)
                     .unwrap_or(false)
             })
@@ -405,13 +493,13 @@ impl NativeExpansionCohort {
             ));
         }
         self.assets.validate_bound_inputs(&prepared)?;
-        // The original scope, executor, first cursor and all completed wave
+        // The original scope, executor, existing cursors and completed wave
         // observations stay untouched. Only the new request enters admission.
         let owner = super::diagnostics::SharedOwner {
-            id: self.late_seat.take().expect("validated late seat").owner,
-            participants: 2,
+            id: self.late_seat.as_ref().expect("validated late seat").owner,
+            participants: self.participants.len() + 1,
         };
-        self.set_head_owner(owner);
+        self.set_shared_owner(owner);
         self.participants.push(ExpansionParticipant::new(
             prepared,
             diagnostic.map(|d| (d, Instant::now())),
@@ -557,6 +645,39 @@ impl NativeExpansionCohort {
         }
     }
 
+    fn wave_members(&self) -> Vec<usize> {
+        let active = self
+            .participants
+            .iter()
+            .enumerate()
+            .filter_map(|(i, member)| {
+                matches!(member.state, Some(ParticipantState::Tokens(_))).then_some(i)
+            });
+        let width = self
+            .late_seat
+            .as_ref()
+            .and_then(|seat| seat.first_wave_width)
+            .unwrap_or(self.participants.len());
+        // A reserved singleton keeps its original scheduling until a peer
+        // actually joins after the first forward. Pause at the current
+        // frontier, even if the leader has already started decoding.
+        if !self.separates_prefill() && width == self.participants.len() {
+            return active.collect();
+        }
+        // Keep each late prefill independent. Within the initial group,
+        // a short prompt waits for the last prefill before decoding.
+        let (original, late) = self.participants.split_at(width);
+        if let Some(index) = late.iter().position(ExpansionParticipant::needs_prefill) {
+            return vec![width + index];
+        }
+        if original.iter().any(ExpansionParticipant::needs_prefill) {
+            return active
+                .filter(|&index| self.participants[index].needs_prefill())
+                .collect();
+        }
+        active.collect()
+    }
+
     fn advance_tokens(&mut self) {
         let Some(next_wave) = self.next_wave.checked_add(1) else {
             self.retire(Some(FerrumError::internal(
@@ -566,14 +687,10 @@ impl NativeExpansionCohort {
         };
         let wave_identity = self.next_wave;
         self.next_wave = next_wave;
-        let indices: Vec<_> = self
-            .participants
-            .iter()
-            .enumerate()
-            .filter_map(|(index, participant)| {
-                matches!(participant.state, Some(ParticipantState::Tokens(_))).then_some(index)
-            })
-            .collect();
+        if let Some(seat) = &mut self.late_seat {
+            seat.first_wave_width.get_or_insert(self.participants.len());
+        }
+        let indices = self.wave_members();
         let cursors = indices
             .iter()
             .map(|&index| match self.participants[index].state.take() {

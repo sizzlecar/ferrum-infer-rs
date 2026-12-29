@@ -1,8 +1,56 @@
 // Independent precise F32 operations; the BF16 kernels retain their old ABI.
 #pragma once
+
+// For D=64 the 256-lane tree adds zero at strides 128 and 64.
+// Keep its (0,32)..(31,63) pairs and the same 16,8,4,2,1 reduction.
+// Each warp owns an entire head, including any unrotated suffix.
+__device__ __forceinline__ void ferrum_unit_head_rms_partial_rope_64(
+    const float* input, const float* cosine, const float* sine, float* output,
+    uint64_t groups, uint64_t columns, uint32_t rotary, float epsilon) {
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t warps = blockDim.x >> 5;
+    for (uint64_t group = uint64_t(blockIdx.x) * warps + (threadIdx.x >> 5);
+         group < groups; group += uint64_t(gridDim.x) * warps) {
+        const uint64_t start = group * 64;
+        const float a = input[start + lane];
+        const float b = input[start + lane + 32];
+        float sum = __fadd_rn(__fmul_rn(a, a), __fmul_rn(b, b));
+        #pragma unroll
+        for (unsigned d = 16; d; d >>= 1) {
+            const float other = __shfl_down_sync(0xffffffff, sum, d);
+            if (lane < d) sum = __fadd_rn(sum, other);
+        }
+        float inverse = 0;
+        if (lane == 0) {
+            const float mean = __fdiv_rn(sum, 64.0f);
+            inverse = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean, epsilon)));
+        }
+        inverse = __shfl_sync(0xffffffff, inverse, 0);
+        const uint64_t row = (start / columns) * rotary;
+        #pragma unroll
+        for (uint32_t half = 0; half < 2; ++half) {
+            const uint32_t col = lane + 32 * half;
+            float value = __fmul_rn(half == 0 ? a : b, inverse);
+            if (col < rotary) {
+                const bool negate = col < rotary / 2;
+                const uint32_t other = negate ? col + rotary / 2 : col - rotary / 2;
+                const float partner = __fmul_rn(input[start + other], inverse);
+                value = __fadd_rn(__fmul_rn(value, cosine[row + col]),
+                                  __fmul_rn(negate ? -partner : partner, sine[row + col]));
+            }
+            output[start + col] = value;
+        }
+    }
+}
+
 extern "C" __global__ void ferrum_vnext_unit_head_rms_partial_rope_f32(
     const float* input,const float* cosine,const float* sine,float* output,
     uint64_t groups,uint64_t columns,uint32_t width,uint32_t rotary,float epsilon){
+    if (width == 64) {
+        ferrum_unit_head_rms_partial_rope_64(
+            input, cosine, sine, output, groups, columns, rotary, epsilon);
+        return;
+    }
     __shared__ float sums[256];__shared__ float inverse;
     const unsigned lane=threadIdx.x;
     for(uint64_t group=blockIdx.x;group<groups;group+=gridDim.x){

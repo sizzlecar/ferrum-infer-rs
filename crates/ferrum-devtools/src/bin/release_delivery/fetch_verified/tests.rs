@@ -177,6 +177,45 @@ async fn interrupted_body_is_retried_and_only_complete_verified_bytes_are_publis
 }
 
 #[tokio::test]
+async fn resumed_bundle_only_fetches_missing_verified_inputs_after_an_interruption() {
+    let root = tempfile::tempdir().unwrap();
+    let tools = b"prepared release tools";
+    let model = b"model fixture";
+    let tools_server = Server::new(vec![Reply::Complete(tools.to_vec())]).await;
+    let model_server = Server::new(vec![
+        Reply::Truncated(model[..3].to_vec()),
+        Reply::Complete(model.to_vec()),
+    ])
+    .await;
+    let input = |server: &Server, name: &str, bytes: &[u8]| {
+        let mut options = args(root.path(), &server.url, bytes);
+        options.output = root.path().join("output").join(name);
+        options.max_attempts = 1;
+        options
+    };
+    let first = fetch(input(&tools_server, "tools", tools)).await.unwrap();
+    let interrupted = input(&model_server, "model", model);
+    let missing = interrupted.output.clone();
+    assert!(fetch(interrupted).await.is_err());
+    assert!(!missing.exists());
+    assert_eq!(fs::read(&first.output).unwrap(), tools);
+
+    // A new staging directory can reuse only bytes that still match the pin.
+    let mut staged = input(&tools_server, "tools", tools);
+    staged.output = root.path().join("staged/tools");
+    let reused = fetch(staged).await.unwrap();
+    assert!(reused.cache_hit);
+    assert_eq!(reused.attempts, 0);
+    assert_eq!(reused.sha256, first.sha256);
+    assert_eq!(fs::read(&reused.output).unwrap(), tools);
+    let recovered = fetch(input(&model_server, "model", model)).await.unwrap();
+    assert!(!recovered.cache_hit);
+    assert_eq!(fs::read(&recovered.output).unwrap(), model);
+    assert_eq!(tools_server.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(model_server.requests.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn verified_cache_hit_is_offline_and_output_does_not_alias_cache() {
     let root = tempfile::tempdir().unwrap();
     let bytes = b"immutable source archive";

@@ -535,6 +535,7 @@ pub fn cuda_tensor_runtime_config(
         CapabilityId::new(ferrum_runtime::GROUPED_COLUMN_MEAN_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::ADAPTIVE_AVG_POOL_ROWS_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::CHANNEL_BIAS_ADD_F32_CAPABILITY_ID)?,
+        CapabilityId::new(ferrum_runtime::BIAS_SILU_MUL_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::CHANNEL_SCALED_RESIDUAL_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::CHANNEL_SCALED_RESIDUAL_SEPARATE_F32_CAPABILITY_ID)?,
         CapabilityId::new(ferrum_runtime::NAN_TO_NUM_F32_CAPABILITY_ID)?,
@@ -3237,7 +3238,7 @@ impl CudaTokenEmbeddingProvider {
         // it has no sequence state or partition-dependent accumulation. Its
         // completed output can accompany either KV state's retained prefix.
         let descriptor = native_io::descriptor(
-            runtime, &contract, provider, capability, estimator, precision,
+            runtime, &contract, provider, capability, estimator, precision, false,
         )?
         .with_checkpoint_capability(ProviderCheckpointCapability::CompletedBoundary(
             ProviderCheckpointContract::new(
@@ -3340,6 +3341,7 @@ impl OperationProvider<CudaDeviceRuntime> for CudaTokenEmbeddingProvider {
 
 pub struct CudaLastTokenDenseLinearProvider {
     bf16_gemv: transformer::bf16_gemv::Bf16Gemv,
+    ordered_rows: transformer::ordered_rows::OrderedRows,
     descriptor: OperationProviderDescriptor,
     native: native_blocks::CudaNativeBlockKernels,
     precision: TokenPrecision,
@@ -3381,10 +3383,21 @@ impl CudaLastTokenDenseLinearProvider {
             ),
         };
         let contract = contract.map_err(contract_error)?;
+        let ordered_rows = transformer::ordered_rows::OrderedRows::load(
+            runtime,
+            precision == TokenPrecision::F16 && runtime.participant_prefill_projections(),
+        )?;
         let descriptor = native_io::descriptor(
-            runtime, &contract, provider, capability, estimator, precision,
+            runtime,
+            &contract,
+            provider,
+            capability,
+            estimator,
+            precision,
+            ordered_rows.enabled(),
         )?;
         Ok(Self {
+            ordered_rows,
             bf16_gemv: transformer::bf16_gemv::Bf16Gemv::load(
                 runtime,
                 precision == TokenPrecision::Bf16,
@@ -3413,7 +3426,14 @@ impl OperationResourceEstimator for CudaLastTokenDenseLinearProvider {
         let scratch = if last_token_uses_dense_f16(self.precision, request.values()) {
             let hidden = unsigned_attribute(request.attributes(), "hidden_size")
                 .map_err(|reason| VNextError::InvalidExecutionPlan { reason })?;
-            Some(last_token_gather_workspace(hidden)?)
+            let tile_bytes = if self.ordered_rows.tiled(8) {
+                let outputs = unsigned_attribute(request.attributes(), "out_features")
+                    .map_err(|reason| VNextError::InvalidExecutionPlan { reason })?;
+                transformer::ordered_rows::tile_bytes(true, &[(outputs, hidden)])
+            } else {
+                0
+            };
+            Some(last_token_linear_workspace(hidden, tile_bytes)?)
         } else {
             native_blocks::hadamard::token_workspace(request.values())?
         };
@@ -3441,7 +3461,14 @@ impl OperationProvider<CudaDeviceRuntime> for CudaLastTokenDenseLinearProvider {
         }
         reusable_token_topology(
             &request,
-            b"ferrum.cuda.last-token-linear.reusable-topology.v3\0",
+            if self
+                .ordered_rows
+                .tiled(request.work_shape().participant_token_ranges().len() as u32)
+            {
+                b"ferrum.cuda.last-token-linear.reusable-topology.tiled.v1\0"
+            } else {
+                b"ferrum.cuda.last-token-linear.reusable-topology.v3\0"
+            },
         )
     }
 
@@ -3462,6 +3489,7 @@ impl OperationProvider<CudaDeviceRuntime> for CudaLastTokenDenseLinearProvider {
         } else {
             encode_last_token_dense_linear(
                 self.bf16_gemv.clone(),
+                self.ordered_rows.clone(),
                 self.descriptor.provider_implementation_fingerprint(),
                 self.precision,
                 invocation,
@@ -3909,7 +3937,15 @@ fn last_token_uses_dense_f16(precision: TokenPrecision, values: &[ResolvedValueB
             }))
 }
 
+#[cfg(test)]
 fn last_token_gather_workspace(hidden: u64) -> Result<ProviderWorkspaceRequirement, VNextError> {
+    last_token_linear_workspace(hidden, 0)
+}
+
+fn last_token_linear_workspace(
+    hidden: u64,
+    tile_bytes: u64,
+) -> Result<ProviderWorkspaceRequirement, VNextError> {
     let bytes = hidden
         .checked_mul(2)
         .filter(|bytes| *bytes > 0)
@@ -3917,7 +3953,13 @@ fn last_token_gather_workspace(hidden: u64) -> Result<ProviderWorkspaceRequireme
             reason: "CUDA last-token gather row extent is zero or overflowing".into(),
         })?;
     ProviderWorkspaceRequirement::from_formula(
-        ProviderWorkspaceSizeFormula::actual_sequences(bytes)?,
+        if tile_bytes != 0 {
+            // The invocation allocation rounds up to VALUE_ALIGNMENT_BYTES.
+            // The tile is a multiple of that alignment, so padding precedes it.
+            ProviderWorkspaceSizeFormula::affine(tile_bytes, bytes, 0)?
+        } else {
+            ProviderWorkspaceSizeFormula::actual_sequences(bytes)?
+        },
         VALUE_ALIGNMENT_BYTES,
         ProviderWorkspaceScope::Invocation,
         ProviderWorkspaceReusePolicy::OverwriteBeforeRead,
@@ -4025,8 +4067,8 @@ fn last_token_output_rows_are_contiguous(outputs: u64, rows: &[LastTokenF16Row])
             .all(|pair| pair[0].output_pointer.checked_add(bytes) == Some(pair[1].output_pointer))
 }
 
-/// Scratch is optional to the old routes. Alias here rejects only the gather
-/// optimization; the ordinary read/write contract was already checked above.
+/// Check the entire requested prefix, including any tile after the gather area.
+/// An alias only rules out coalescing; the scalar route needs no scratch.
 fn last_token_gather_scratch_is_disjoint(
     hidden: u64,
     outputs: u64,
@@ -4046,10 +4088,10 @@ fn last_token_gather_scratch_is_disjoint(
     let Some(required) = input_bytes.checked_mul(rows.len() as u64) else {
         return false;
     };
-    if scratch.pointer % VALUE_ALIGNMENT_BYTES != 0 {
+    if scratch.pointer % VALUE_ALIGNMENT_BYTES != 0 || scratch.bytes < required {
         return false;
     }
-    let Ok(write) = last_token_access_range(scratch, required) else {
+    let Ok(write) = last_token_access_range(scratch, scratch.bytes) else {
         return false;
     };
     let Ok(weight_read) = last_token_access_range(weight, weight_bytes) else {
@@ -4135,6 +4177,7 @@ fn packed_last_token_rows(
 
 fn encode_last_token_dense_linear(
     bf16_gemv: transformer::bf16_gemv::Bf16Gemv,
+    ordered_rows: transformer::ordered_rows::OrderedRows,
     provider_fingerprint: &str,
     precision: TokenPrecision,
     invocation: BatchedOperationInvocation<'_, CudaDeviceBuffer>,
@@ -4239,42 +4282,60 @@ fn encode_last_token_dense_linear(
         .ok_or("CUDA last-token gather row bytes overflow usize")?;
     let mut gather_sources = Vec::new();
     let mut gather_scratch = None;
-    if let Some(rows) = packed_rows {
+    let mut tile = None;
+    let participant_count = u32::try_from(invocation.participants().len())
+        .map_err(|_| "last-token dense-linear participant count exceeds u32".to_owned())?;
+    let tile_bytes = transformer::ordered_rows::tile_bytes(
+        ordered_rows.tiled(participant_count),
+        &[(out_features, hidden_size)],
+    );
+    let tiled = tile_bytes != 0;
+    let mut packed = false;
+    if let Some(rows) = packed_rows.filter(|_| !tiled) {
         // Keep every original region lease, including all output windows. Only
         // coalesce dispatches after proving they form a contiguous matrix.
         launches.truncate(1);
         launches[0].rows = rows;
+        packed = true;
     } else if last_token_output_rows_are_contiguous(out_features, &physical_rows) {
-        let required = row_bytes
+        let gather_bytes = row_bytes
             .checked_mul(physical_rows.len())
             .and_then(|bytes| u64::try_from(bytes).ok())
             .ok_or("CUDA last-token gather workspace extent overflows")?;
+        // Keep the same dedicated suffix even when a packed matrix skips the copies.
+        let (tile_offset, required) =
+            transformer::ordered_rows::tile_layout(gather_bytes, tile_bytes)?;
         let scratch = transformer::shared_scratch_region(&invocation, required)?;
-        if last_token_gather_scratch_is_disjoint(
-            hidden_size,
-            out_features,
-            weight_span,
-            LastTokenByteSpan {
-                pointer: scratch.device_ptr(),
-                bytes: scratch.length_bytes(),
-            },
-            &physical_rows,
-        ) {
-            gather_sources = launches.iter().map(|launch| launch.input_region).collect();
+        if scratch.length_bytes() >= required
+            && last_token_gather_scratch_is_disjoint(
+                hidden_size,
+                out_features,
+                weight_span,
+                LastTokenByteSpan {
+                    pointer: scratch.device_ptr(),
+                    bytes: required,
+                },
+                &physical_rows,
+            )
+        {
             let index = regions.len();
             regions.push(scratch);
-            gather_scratch = Some(index);
+            tile = tiled.then_some((index, tile_offset));
+            if packed_rows.is_some() {
+                packed = true;
+            } else {
+                gather_sources = launches.iter().map(|launch| launch.input_region).collect();
+                gather_scratch = Some(index);
+                launches[0].input_region = index;
+            }
             let rows = i32::try_from(launches.len())
                 .map_err(|_| "CUDA last-token gather rows exceed i32")?;
             launches.truncate(1);
-            launches[0].input_region = index;
             launches[0].rows = rows;
         }
     }
-    let participant_count = u32::try_from(invocation.participants().len())
-        .map_err(|_| "last-token dense-linear participant count exceeds u32".to_owned())?;
     let token_count = u64::from(participant_count);
-    let compute_dispatch_count = launches.len() as u64;
+    let compute_dispatch_count = launches.len() as u64 + u64::from(tile.is_some());
     let transfer_command_count = gather_sources.len() as u64;
     let hidden_size = i32::try_from(hidden_size)
         .map_err(|_| "last-token dense-linear hidden size exceeds i32".to_owned())?;
@@ -4282,11 +4343,14 @@ fn encode_last_token_dense_linear(
         .map_err(|_| "last-token dense-linear output width exceeds i32".to_owned())?;
     let replay_key = last_token_linear_replay_key(
         provider_fingerprint,
-        packed_rows.is_some(),
+        packed,
         hidden_size,
         out_features,
         &launches,
-        gather_scratch,
+        LastTokenScratch {
+            gather: gather_scratch,
+            tile,
+        },
         &gather_sources,
         row_bytes,
     );
@@ -4296,6 +4360,11 @@ fn encode_last_token_dense_linear(
         replay_key,
         move |stream, blas, regions| {
             let weight = regions[0].device_ptr();
+            let tile = tile
+                .map(|(index, offset)| {
+                    transformer::ordered_rows::tile_pointer(&regions[index], offset, tile_bytes)
+                })
+                .transpose()?;
             if let Some(index) = gather_scratch {
                 copy_last_token_rows_f16(
                     stream,
@@ -4322,6 +4391,21 @@ fn encode_last_token_dense_linear(
                     )?;
                     continue;
                 }
+                // Coalescing keeps the complete input/output leases alive.
+                // Use the same reduction as a standalone vocabulary row on
+                // supported packed and gathered matrices.
+                if ordered_rows.project(
+                    stream,
+                    regions[launch.input_region].device_ptr(),
+                    weight,
+                    regions[launch.output_region].device_ptr(),
+                    launch.rows,
+                    out_features,
+                    hidden_size,
+                    tile,
+                )? {
+                    continue;
+                }
                 transformer::launch_gemm_f16(
                     blas,
                     regions[launch.input_region].device_ptr(),
@@ -4338,7 +4422,7 @@ fn encode_last_token_dense_linear(
     )
     .and_then(|command| {
         command.with_work_attribution(
-            if packed_rows.is_some() || gather_scratch.is_some() {
+            if packed || gather_scratch.is_some() {
                 DeviceBatchingForm::Packed
             } else {
                 DeviceBatchingForm::ParticipantLoop
@@ -4352,6 +4436,17 @@ fn encode_last_token_dense_linear(
     .map_err(|error| error.to_string())
 }
 
+struct LastTokenScratch {
+    gather: Option<usize>,
+    tile: Option<(usize, u64)>,
+}
+
+impl From<Option<usize>> for LastTokenScratch {
+    fn from(gather: Option<usize>) -> Self {
+        Self { gather, tile: None }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn last_token_linear_replay_key(
     provider_fingerprint: &str,
@@ -4359,10 +4454,14 @@ fn last_token_linear_replay_key(
     hidden_size: i32,
     out_features: i32,
     launches: &[LastTokenDenseLinearLaunch],
-    gather_scratch: Option<usize>,
+    scratch: impl Into<LastTokenScratch>,
     gather_sources: &[usize],
     row_bytes: usize,
 ) -> super::vnext_replay::CudaCommandReplayKey {
+    let LastTokenScratch {
+        gather: gather_scratch,
+        tile,
+    } = scratch.into();
     let mut replay_key =
         CudaCommandReplayKeyBuilder::new(provider_fingerprint, "vnext_last_token_dense_linear")
             .boolean(packed)
@@ -4370,6 +4469,13 @@ fn last_token_linear_replay_key(
             .i32(hidden_size)
             .i32(out_features)
             .u64(launches.len() as u64);
+    if let Some((index, offset)) = tile {
+        replay_key = replay_key
+            .bytes(b"ordered-f32-input-tile.v1")
+            .u64(index as u64)
+            .u64(offset)
+            .u64(launches.len() as u64 + 1);
+    }
     if let Some(index) = gather_scratch {
         replay_key = replay_key
             .u64(index as u64)

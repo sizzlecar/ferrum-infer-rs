@@ -193,6 +193,52 @@ pub struct RuntimeComposition<R: DeviceRuntime> {
     pub(super) catalog: CapabilityCatalog,
 }
 
+/// One live admission's immutable planning evidence. No source, runtime,
+/// request inputs, execution lanes or grants are retained by this value.
+pub struct ProgramPreflight<R: DeviceRuntime> {
+    runtime: Weak<R>,
+    registry: Weak<OperationRuntimeRegistry<R>>,
+    materializers: Weak<WeightMaterializerRegistry>,
+    policy: ResolvedRuntimePolicy,
+    options: ProgramPlanCompileOptions,
+    inputs: Option<CausalInputSchema>,
+    plan: ProgramPlanCompilation,
+}
+
+impl<R: DeviceRuntime> ProgramPreflight<R> {
+    /// Public planning metadata for the caller's encoded-size limit. The
+    /// opaque provider evidence and weak authorities have no wire format.
+    pub fn sizing_metadata(&self) -> (&ProgramPlanCompileOptions, impl Serialize + '_) {
+        let executable = self.plan.executable();
+        (
+            &self.options,
+            (
+                executable.execution_plan(),
+                executable.capabilities(),
+                self.plan.value_tensors(),
+                &self.policy,
+                self.inputs.as_ref().map(|inputs| {
+                    (
+                        inputs.has_zero_default(),
+                        inputs
+                            .specs()
+                            .iter()
+                            .map(|spec| {
+                                (
+                                    &spec.value_id,
+                                    spec.element_type,
+                                    &spec.row_dimensions,
+                                    spec.storage == CausalTokenInputStorage::Exact,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                }),
+            ),
+        )
+    }
+}
+
 /// No Deserialize or public field construction: only successful static
 /// compilation produces this initialization input. It borrows the exact
 /// prepared source and runtime composition, including on the Auto path.
@@ -319,6 +365,57 @@ impl<R: DeviceRuntime> RuntimeComposition<R> {
         materializer_selection: WeightMaterializerSelection,
         causal_inputs: Option<&CausalInputSchema>,
     ) -> std::result::Result<CompiledProgram<'a, R>, ProgramCompilationError> {
+        self.compile_program(
+            prepared,
+            info,
+            engine_config,
+            config,
+            materializer_selection,
+            causal_inputs,
+            None,
+        )
+    }
+
+    /// Inspect a fresh source binding against a live peer's plan. The
+    /// borrowed view deliberately cannot be consumed for initialization.
+    /// Any failure clears the caller's slot, including failures after planning.
+    pub fn preflight_model<'a>(
+        &'a self,
+        prepared: PreparedExecutionInput<'a>,
+        info: ModelInfo,
+        engine_config: &EngineConfig,
+        config: ProgramExecutorConfig,
+        materializer_selection: WeightMaterializerSelection,
+        causal_inputs: Option<&CausalInputSchema>,
+        peer: &mut Option<Arc<ProgramPreflight<R>>>,
+    ) -> std::result::Result<
+        impl std::ops::Deref<Target = CompiledProgram<'a, R>>,
+        ProgramCompilationError,
+    > {
+        let mut candidate = peer.take();
+        let compiled = self.compile_program(
+            prepared,
+            info,
+            engine_config,
+            config,
+            materializer_selection,
+            causal_inputs,
+            Some(&mut candidate),
+        )?;
+        *peer = candidate;
+        Ok(Box::new(compiled))
+    }
+
+    fn compile_program<'a>(
+        &'a self,
+        prepared: PreparedExecutionInput<'a>,
+        info: ModelInfo,
+        engine_config: &EngineConfig,
+        config: ProgramExecutorConfig,
+        materializer_selection: WeightMaterializerSelection,
+        causal_inputs: Option<&CausalInputSchema>,
+        peer: Option<&mut Option<Arc<ProgramPreflight<R>>>>,
+    ) -> std::result::Result<CompiledProgram<'a, R>, ProgramCompilationError> {
         prepared.validate_info(&info)?;
         if self.runtime.descriptor() != self.catalog.device() {
             return Err(FerrumError::device(
@@ -397,15 +494,63 @@ impl<R: DeviceRuntime> RuntimeComposition<R> {
         }
         options.require_weight_materializer_selection(materializer_selection);
         let compile_phase = StartupPhaseTimer::start("plan_compile");
-        let compilation = ProgramPlanCompiler::compile_with_weight_materializers(
-            family,
-            &self.catalog,
-            &config.runtime_policy,
-            &self.registry.planning(),
-            &self.weight_materializers,
-            &options,
-        )
-        .map_err(ProgramCompilationError::from_plan)?;
+        let compile = || {
+            ProgramPlanCompiler::compile_with_weight_materializers(
+                family,
+                &self.catalog,
+                &config.runtime_policy,
+                &self.registry.planning(),
+                &self.weight_materializers,
+                &options,
+            )
+            .map_err(ProgramCompilationError::from_plan)
+        };
+        let compilation = if let Some(slot) = peer {
+            let runtime = Arc::downgrade(&self.runtime);
+            let registry = Arc::downgrade(&self.registry);
+            let materializers = Arc::downgrade(&self.weight_materializers);
+            match slot {
+                Some(p)
+                    if p.runtime.ptr_eq(&runtime)
+                        && p.registry.ptr_eq(&registry)
+                        && p.materializers.ptr_eq(&materializers)
+                        && p.plan.executable().capabilities() == &self.catalog
+                        && p.plan
+                            .executable()
+                            .execution_plan()
+                            .payload()
+                            .prepared_family_fingerprint()
+                            == family
+                                .fingerprint()
+                                .map_err(ProgramCompilationError::from_plan)?
+                        && p.policy == config.runtime_policy
+                        && p.options == options
+                        && p.inputs.as_ref() == causal_inputs =>
+                {
+                    p.plan.clone()
+                }
+                Some(_) => {
+                    // A different geometry cannot evict the live owner's plan.
+                    *slot = None;
+                    compile()?
+                }
+                None => {
+                    let plan = compile()?;
+                    *slot = Some(Arc::new(ProgramPreflight {
+                        runtime,
+                        registry,
+                        materializers,
+                        policy: config.runtime_policy.clone(),
+                        options,
+                        inputs: causal_inputs.cloned(),
+                        plan: plan.clone(),
+                    }));
+                    plan
+                }
+            }
+        } else {
+            compile()?
+        };
         if !language_io.history_inputs.is_empty()
             && compilation
                 .executable()

@@ -136,6 +136,18 @@ impl NativeTextExpansion {
         host: &HostMemoryAccount,
         resident: Option<&ferrum_execution::driver::SharedProgramWeights<R>>,
     ) -> Result<ExpansionHostRequirements> {
+        self.program_requirements_with_peer(composition, prepared, host, resident, None)
+    }
+
+    pub(in crate::image_generation::p_h3) fn program_requirements_with_peer<R: DeviceRuntime>(
+        &self,
+        composition: &RuntimeComposition<R>,
+        prepared: ExpansionPlanRef<'_>,
+        host: &HostMemoryAccount,
+        resident: Option<&ferrum_execution::driver::SharedProgramWeights<R>>,
+        peer: Option<&mut Option<Arc<ferrum_execution::driver::ProgramPreflight<R>>>>,
+    ) -> Result<ExpansionHostRequirements> {
+        let peer = peer.filter(|_| matches!(&prepared, ExpansionPlanRef::Single(_)));
         let (requests, engine) = match prepared {
             ExpansionPlanRef::Single(request) => (std::slice::from_ref(request), &request.engine),
             ExpansionPlanRef::Cohort(cohort) => (cohort.requests.as_slice(), &cohort.engine),
@@ -172,7 +184,25 @@ impl NativeTextExpansion {
             self.validate_preparation(request)?;
         }
         let source = self.selected_model(prepared)?.weight_source(host);
-        let compiled = self.compile_with_engine(composition, &source, prepared, engine)?;
+        let inspected;
+        let ordinary;
+        let compiled = if let Some(peer) = peer {
+            let (info, config, materializer) =
+                self.compilation_inputs(composition, prepared, engine)?;
+            inspected = composition.preflight_model(
+                source.execution_input()?,
+                info,
+                engine,
+                config,
+                materializer,
+                prepared.visual.as_ref().map(|visual| visual.schema()),
+                peer,
+            )?;
+            &*inspected
+        } else {
+            ordinary = self.compile_with_engine(composition, &source, prepared, engine)?;
+            &ordinary
+        };
         let plan = compiled.compilation().executable().execution_plan();
         let attachment = resident.map(|weights| {
             (

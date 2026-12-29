@@ -100,6 +100,16 @@ pub enum PH3ImagePromptExpansionWeightResidency {
     Adaptive,
 }
 
+/// Earliest safe point to prepare request-local image metadata on the CPU.
+/// The shared executor must still retire before any device handoff.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PH3ImagePromptExpansionDownstreamPreparation {
+    #[default]
+    AfterRetirement,
+    AfterMember,
+}
+
 /// When the automatic service selects compatible expansion requests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,12 +122,24 @@ pub enum PH3ImagePromptExpansionCohortSelection {
     /// Experimental. Auto serving with capacity for at least two requests may
     /// reserve one sequence for a compatible arrival after prefill starts.
     BeforePrefillWithLateJoin,
+    /// Preserve singleton admission. A staged group can also accept one
+    /// shorter FIFO prompt after vision, before installing the executor.
+    BeforePrefillWithShortJoin,
+    /// Keep singleton admission. A larger group can accept up to two more
+    /// requests until its first decode. Late prompts prefill separately.
+    BeforePrefillWithMultiJoin,
 }
 
 impl PH3ImagePromptExpansionCohortSelection {
-    /// Both prefill policies publish weights before the group starts.
+    /// Prefill policies publish weights before the group starts.
     pub const fn requires_adaptive_residency(self) -> bool {
-        matches!(self, Self::BeforePrefill | Self::BeforePrefillWithLateJoin)
+        matches!(
+            self,
+            Self::BeforePrefill
+                | Self::BeforePrefillWithLateJoin
+                | Self::BeforePrefillWithShortJoin
+                | Self::BeforePrefillWithMultiJoin
+        )
     }
 }
 
@@ -145,7 +167,9 @@ pub(crate) struct NativeTextExpansion {
     source_backing: PH3ImagePromptExpansionSourceBacking,
     source_conversion_policy: ferrum_quantization::Bf16F16ConversionPolicy,
     vision_reuse: PH3ImagePromptExpansionVisionReuse,
+    pub(super) retain_vision_plan: bool,
     pub(super) scheduling: PH3ImagePromptExpansionScheduling,
+    pub(super) downstream_preparation: PH3ImagePromptExpansionDownstreamPreparation,
     pub(super) weight_residency: PH3ImagePromptExpansionWeightResidency,
     pub(super) cohort_selection: PH3ImagePromptExpansionCohortSelection,
     mtp: PH3ImagePromptExpansionMtp,
@@ -172,6 +196,11 @@ pub(crate) struct PreparedTextExpansion {
 }
 
 impl PreparedTextExpansion {
+    pub(super) fn prefill_waves(&self) -> Option<usize> {
+        (!self.tokens.is_empty() && self.prefill_chunk_tokens != 0)
+            .then(|| self.tokens.len().div_ceil(self.prefill_chunk_tokens))
+    }
+
     /// Only request metadata can be used to plan an alternative group.
     /// Bound feature storage and its grant stay with the staged head.
     pub(super) fn candidate_metadata(&self) -> Result<Self> {
@@ -180,7 +209,12 @@ impl PreparedTextExpansion {
                 "candidate already has bound inputs",
             ));
         }
-        Ok(Self {
+        Ok(self.planning_metadata())
+    }
+
+    /// Geometry only. Never detach or replace the original binding.
+    fn planning_metadata(&self) -> Self {
+        Self {
             domain: self.domain.clone(),
             prompt: self.prompt.clone(),
             width: self.width,
@@ -193,7 +227,7 @@ impl PreparedTextExpansion {
             causal_inputs: None,
             vision_binding: None,
             device_timing: self.device_timing,
-        })
+        }
     }
 
     pub(in crate::image_generation::p_h3) fn record_vision_binding(
@@ -211,6 +245,19 @@ impl PreparedTextExpansion {
 }
 
 impl NativeTextExpansion {
+    pub(super) fn bound_visual_metadata(
+        &self,
+        prepared: &PreparedTextExpansion,
+    ) -> Result<PreparedTextExpansion> {
+        self.validate_bound_inputs(prepared)?;
+        if prepared.causal_inputs.is_none() {
+            return Err(FerrumError::request_validation(
+                "expected a bound visual prefix",
+            ));
+        }
+        Ok(prepared.planning_metadata())
+    }
+
     pub(super) fn selects_after_vision(&self) -> bool {
         (self.cohort_selection == PH3ImagePromptExpansionCohortSelection::AfterVision
             || self.cohort_selection.requires_adaptive_residency())
@@ -225,8 +272,25 @@ impl NativeTextExpansion {
     }
 
     pub(in crate::image_generation::p_h3) fn reserves_late_member(&self) -> bool {
-        self.cohort_selection == PH3ImagePromptExpansionCohortSelection::BeforePrefillWithLateJoin
-            && self.selects_before_prefill()
+        self.late_capacity(1) > 1
+    }
+
+    pub(super) fn accepts_short_join(&self) -> bool {
+        self.selects_before_prefill()
+            && self.cohort_selection
+                == PH3ImagePromptExpansionCohortSelection::BeforePrefillWithShortJoin
+    }
+
+    pub(in crate::image_generation::p_h3) fn late_capacity(&self, width: usize) -> usize {
+        use PH3ImagePromptExpansionCohortSelection::*;
+        if !self.selects_before_prefill() {
+            return width;
+        }
+        match self.cohort_selection {
+            BeforePrefillWithLateJoin | BeforePrefillWithShortJoin if width == 1 => 2,
+            BeforePrefillWithMultiJoin => width.saturating_add(width.min(2)),
+            _ => width,
+        }
     }
 
     pub(crate) fn configure_mtp(&mut self, policy: PH3ImagePromptExpansionMtp) -> Result<()> {
@@ -334,6 +398,7 @@ impl NativeTextExpansion {
             "source_backing": self.source_backing,
             "source_conversion_workers": self.source_conversion_policy.maximum_workers().get(),
             "vision_reuse": self.vision_reuse,
+            "retain_vision_plan": self.retain_vision_plan,
             "scheduling": self.scheduling,
             "weight_residency": self.weight_residency,
             "cohort_selection": self.cohort_selection,
@@ -436,7 +501,9 @@ impl NativeTextExpansion {
             source_backing: PH3ImagePromptExpansionSourceBacking::default(),
             source_conversion_policy: ferrum_quantization::Bf16F16ConversionPolicy::default(),
             vision_reuse: PH3ImagePromptExpansionVisionReuse::default(),
+            retain_vision_plan: false,
             scheduling: Default::default(),
+            downstream_preparation: Default::default(),
             weight_residency: Default::default(),
             cohort_selection: Default::default(),
             mtp: PH3ImagePromptExpansionMtp::default(),
@@ -554,6 +621,30 @@ impl NativeTextExpansion {
         prepared: &PreparedTextExpansion,
         engine: &EngineConfig,
     ) -> Result<CompiledProgram<'a, R>> {
+        let (info, config, materializer) =
+            self.compilation_inputs(composition, prepared, engine)?;
+        composition
+            .compile_model_with_optional_causal_inputs(
+                source.execution_input()?,
+                info,
+                engine,
+                config,
+                materializer,
+                prepared.visual.as_ref().map(|visual| visual.schema()),
+            )
+            .map_err(FerrumError::from)
+    }
+
+    fn compilation_inputs<R: DeviceRuntime>(
+        &self,
+        composition: &RuntimeComposition<R>,
+        prepared: &PreparedTextExpansion,
+        engine: &EngineConfig,
+    ) -> Result<(
+        ferrum_types::ModelInfo,
+        ProgramExecutorConfig,
+        WeightMaterializerSelection,
+    )> {
         self.validate_preparation(prepared)?;
         let info = self
             .selected_model(prepared)?
@@ -564,28 +655,7 @@ impl NativeTextExpansion {
         let materializer = WeightMaterializerSelection::exact(
             WeightMaterializerId::new(IDENTITY_WEIGHT_MATERIALIZER_ID).map_err(model_error)?,
         );
-        if let Some(visual) = &prepared.visual {
-            composition
-                .compile_model_with_causal_inputs(
-                    source.execution_input()?,
-                    info,
-                    engine,
-                    config,
-                    materializer,
-                    visual.schema(),
-                )
-                .map_err(FerrumError::from)
-        } else {
-            composition
-                .compile_model(
-                    source.execution_input()?,
-                    info,
-                    engine,
-                    config,
-                    materializer,
-                )
-                .map_err(FerrumError::from)
-        }
+        Ok((info, config, materializer))
     }
 
     /// The caller must supply the actual admitted phase account and retain its

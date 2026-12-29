@@ -7,11 +7,11 @@ pub(crate) struct PreparedExpansionCohort {
     late_seat: LateSeat,
 }
 
-// Sizing metadata alone must never authorize two identical native requests.
+// Placeholder inputs can size the executor but can never be submitted.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LateSeat {
     Closed,
-    Sizing,
+    Sizing { originals: usize },
     Reserved,
 }
 
@@ -20,80 +20,80 @@ impl PreparedExpansionCohort {
         self.requests.len()
     }
 
-    /// Explicit opt-in, before computing the aggregate Host, KV and device
-    /// peaks. The two copies only describe the maximum wave and histories.
-    pub(in crate::image_generation::p_h3) fn reserve_late_member(
+    /// The prefix describes real, independently owned requests. Only the
+    /// suffix repeats the first contract to size future histories and waves.
+    pub(in crate::image_generation::p_h3) fn reserve_late_members(
         &mut self,
+        originals: usize,
         max_context_tokens: usize,
     ) -> Result<()> {
-        let [first, second] = self.requests.as_slice() else {
-            return Err(FerrumError::request_validation(
-                "late admission requires two sizing requests",
-            ));
-        };
+        let invalid = || FerrumError::request_validation("invalid late admission sizing metadata");
         if self.late_seat != LateSeat::Closed
-            || first.causal_inputs.is_some()
-            || second.causal_inputs.is_some()
-            || first.vision_binding.is_some()
-            || second.vision_binding.is_some()
-            || !same_visual_head(first, second)?
-            || !self.has_two_seat_geometry(first)
-            || self
-                .engine
-                .runtime
-                .max_model_len
-                .is_none_or(|n| n > max_context_tokens)
+            || originals == 0
+            || originals >= self.len()
+            || !self.has_reserved_geometry(self.len())
         {
-            return Err(FerrumError::request_validation(
-                "invalid late admission sizing metadata",
-            ));
+            return Err(invalid());
         }
-        // Cap the optional prompt at two head-sized inputs, with the same
-        // generation allowance. The configured limit still applies. Larger
-        // arrivals keep their full original contract in the FIFO queue.
-        let head_context = self
+        let first = &self.requests[0];
+        for (index, request) in self.requests.iter().enumerate() {
+            if request.causal_inputs.is_some()
+                || request.vision_binding.is_some()
+                || (index >= originals && !same_visual_head(first, request)?)
+            {
+                return Err(invalid());
+            }
+        }
+        let context = self
             .engine
             .runtime
             .max_model_len
-            .expect("validated head context");
-        self.engine.runtime.max_model_len = Some(
-            head_context
-                .saturating_add(first.tokens.len())
-                .min(max_context_tokens),
-        );
-        self.late_seat = LateSeat::Sizing;
+            .filter(|&n| n <= max_context_tokens)
+            .ok_or_else(invalid)?;
+        // Keep the existing singleton allowance for longer edits. A real
+        // multi-member prefix already covers its longest prompt plus the
+        // full output limit. Widening every KV history for a hypothetical
+        // longer edit can evict the reservation for all compatible peers.
+        if originals == 1 {
+            self.engine.runtime.max_model_len = Some(
+                context
+                    .saturating_add(first.tokens.len())
+                    .min(max_context_tokens),
+            );
+        }
+        self.late_seat = LateSeat::Sizing { originals };
         Ok(())
     }
 
-    /// Transfer only the approved two-seat engine. No sizing tokens or
-    /// visual inputs can replace the actual bound head, even on failure.
-    pub(in crate::image_generation::p_h3) fn try_reserve_head(
+    /// Transfer only the approved engine geometry. A withdrawal or a failed
+    /// producer invalidates the reservation but leaves all survivors runnable.
+    pub(in crate::image_generation::p_h3) fn try_reserve_prefix(
         &mut self,
-        head: &mut Self,
+        prefix: &mut Self,
     ) -> Result<()> {
-        let ([first, second], [bound]) = (self.requests.as_slice(), head.requests.as_slice())
-        else {
-            return Err(FerrumError::request_validation(
-                "late admission requires one original head",
-            ));
-        };
-        if self.late_seat != LateSeat::Sizing
-            || head.late_seat != LateSeat::Closed
-            || !self.has_two_seat_geometry(first)
-            || first.causal_inputs.is_some()
-            || second.causal_inputs.is_some()
-            || !matches!((&bound.visual, &bound.causal_inputs),
+        let lost =
+            || FerrumError::request_validation("late admission lost its original visual prefix");
+        if self.late_seat
+            != (LateSeat::Sizing {
+                originals: prefix.len(),
+            })
+            || prefix.late_seat != LateSeat::Closed
+            || !self.has_reserved_geometry(self.len())
+            || prefix.len() >= self.len()
+        {
+            return Err(lost());
+        }
+        for (planned, bound) in self.requests.iter().zip(&prefix.requests) {
+            if !matches!((&bound.visual, &bound.causal_inputs),
                 (Some(plan), Some(inputs)) if inputs.schema() == plan.schema()
                     && inputs.maximum_tokens() == plan.tokens().maximum_tokens())
-            || !same_visual_head(first, second)?
-            || !same_visual_head(first, bound)?
-        {
-            return Err(FerrumError::request_validation(
-                "late admission lost its original visual head",
-            ));
+                || !same_visual_head(planned, bound)?
+            {
+                return Err(lost());
+            }
         }
-        std::mem::swap(&mut self.engine, &mut head.engine);
-        head.late_seat = LateSeat::Reserved;
+        std::mem::swap(&mut self.engine, &mut prefix.engine);
+        prefix.late_seat = LateSeat::Reserved;
         Ok(())
     }
 
@@ -102,10 +102,13 @@ impl PreparedExpansionCohort {
         self.late_seat == LateSeat::Reserved
     }
 
-    fn has_two_seat_geometry(&self, first: &PreparedTextExpansion) -> bool {
-        self.engine.scheduler.max_running_requests == 2
-            && self.engine.scheduler.max_waiting_requests == 2
-            && first.prefill_chunk_tokens.checked_mul(2)
+    fn has_reserved_geometry(&self, capacity: usize) -> bool {
+        let Some(first) = self.requests.first() else {
+            return false;
+        };
+        self.engine.scheduler.max_running_requests == capacity
+            && self.engine.scheduler.max_waiting_requests == capacity
+            && first.prefill_chunk_tokens.checked_mul(capacity)
                 == Some(self.engine.batching.max_num_batched_tokens)
             && self.engine.sampling.default_params.max_tokens
                 == first.generation.max_new_tokens as usize
@@ -114,25 +117,30 @@ impl PreparedExpansionCohort {
                 .engine
                 .runtime
                 .max_model_len
-                .is_some_and(|limit| fits_seat(first, first, limit))
+                .is_some_and(|limit| self.requests.iter().all(|r| fits_seat(first, r, limit)))
     }
 
     pub(in crate::image_generation::p_h3::expansion) fn validate_late_seat(
         &self,
         assets: &NativeTextExpansion,
     ) -> Result<Option<usize>> {
-        match (self.late_seat, self.requests.as_slice()) {
-            (LateSeat::Closed, _) => Ok(None),
-            (LateSeat::Reserved, [first])
-                if assets.reserves_late_member() && self.has_two_seat_geometry(first) =>
-            {
-                assets.validate_cohort_request(first)?;
-                Ok(self.engine.runtime.max_model_len)
-            }
-            _ => Err(FerrumError::request_validation(
-                "late admission requires a committed ordinary visual head",
-            )),
+        if self.late_seat == LateSeat::Closed {
+            return Ok(None);
         }
+        let capacity = self.engine.scheduler.max_running_requests;
+        if self.late_seat != LateSeat::Reserved
+            || capacity <= self.len()
+            || capacity > assets.late_capacity(self.len())
+            || !self.has_reserved_geometry(capacity)
+        {
+            return Err(FerrumError::request_validation(
+                "late admission requires a committed ordinary visual prefix",
+            ));
+        }
+        for request in &self.requests {
+            assets.validate_cohort_request(request)?;
+        }
+        Ok(self.engine.runtime.max_model_len)
     }
 
     /// Bind each original visual request after its producer has retired.

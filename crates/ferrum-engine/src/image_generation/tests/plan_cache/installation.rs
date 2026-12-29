@@ -125,6 +125,64 @@ fn weight_installation_candidate_rollback_releases_new_owner_and_preserves_old_h
 }
 
 #[test]
+fn weight_installation_defers_only_its_own_dynamic_pools() {
+    use super::super::residency::{input, numeric_pipeline, prepared};
+    use ferrum_models::qwen_image21::IMAGE_PROJECTION_OUTPUT_ID;
+
+    for install_only in [true, false] {
+        let (mut p, _dir) = numeric_pipeline();
+        let first = if install_only {
+            compile(&p, ImageStage::Denoiser)
+        } else {
+            prepared(&p, 1)
+        };
+        let memory = first.executable().execution_plan().payload().memory();
+        let minimum = memory.minimum_runnable_request_bytes();
+        assert!(minimum > 0);
+        let report = p.execution.capacity_with_prefix(&[&first], None).unwrap();
+        assert!(report.required_bytes >= memory.static_bytes() + minimum);
+        let mut receipts = Vec::new();
+        let active = p
+            .start_stage(first, 0, &mut receipts)
+            .unwrap_or_else(|e| panic!("cold shared owner: {e}"));
+        let status = active.session.dynamic_pool_status().unwrap();
+        let resident: u64 = status
+            .pools()
+            .iter()
+            .map(|pool| pool.resident_bytes())
+            .sum();
+        assert_eq!(resident, if install_only { 0 } else { minimum });
+        p.finish_stage(active, &mut receipts)
+            .unwrap_or_else(|e| panic!("retire first stage: {e}"));
+
+        // A different shape must attach the same weights and acquire its own
+        // dynamic backing on execution. The fixture projects each row's first eight values.
+        let consumer = prepared(&p, 2);
+        let uploaded = p.execution.runtime.snapshot().uploaded_bytes;
+        let active = p
+            .start_stage(consumer, 1, &mut receipts)
+            .unwrap_or_else(|e| panic!("attach consumer: {e}"));
+        assert!(active.receipt.weights_reused);
+        assert_eq!(p.execution.runtime.snapshot().uploaded_bytes, uploaded);
+        let (active, outputs) = active
+            .execute(1, vec![input(&p.execution.host, 2, 0)])
+            .unwrap_or_else(|e| panic!("execute consumer: {e}"));
+        let output = only_output(outputs, IMAGE_PROJECTION_OUTPUT_ID).unwrap();
+        let expected = (1..=8)
+            .chain(65..=72)
+            .flat_map(|v| half::bf16::from_f32(v as f32).to_bits().to_le_bytes())
+            .collect::<Vec<_>>();
+        assert_eq!(output.bytes().bytes(), expected.as_slice());
+        drop(output);
+        p.finish_stage(active, &mut receipts)
+            .unwrap_or_else(|e| panic!("retire consumer: {e}"));
+        p.shutdown().unwrap();
+        assert_eq!(p.execution.runtime.snapshot().live_allocations, 0);
+        assert_eq!(p.execution.host.usage().unwrap().committed_bytes(), 0);
+    }
+}
+
+#[test]
 fn weight_installation_refuses_forward_and_keeps_original_session_for_retirement() {
     let (mut p, _dir) = super::super::adapter::pipeline(2);
     let installation = compile(&p, ImageStage::Denoiser);

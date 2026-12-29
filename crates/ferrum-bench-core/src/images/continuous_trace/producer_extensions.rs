@@ -114,11 +114,76 @@ enum OwnerKey {
     Single(u64),
 }
 struct Owner {
-    sealed_participants: usize,
-    wave: u64,
+    // A producer may admit additional jobs between native calls. Completion
+    // removes rows from the next call, not jobs from this population.
+    extent: usize,
+    observed_jobs: usize,
+    sealed: bool,
+    current: Option<Wave>,
+}
+struct Wave {
+    ordinal: u64,
     participants: usize,
     native: NativeOutcome,
     inputs: BTreeSet<usize>,
+}
+impl Owner {
+    fn observe_job(&mut self, first: bool, line: u64) -> Result<(), ImageContinuousTraceError> {
+        if first {
+            if self.observed_jobs >= self.extent {
+                return Err(invalid(line, "expansion jobs exceed the owner extent"));
+            }
+            self.observed_jobs += 1;
+        }
+        Ok(())
+    }
+
+    fn wave(
+        &mut self,
+        row: &TokenWave,
+        extent: usize,
+        line: u64,
+    ) -> Result<bool, ImageContinuousTraceError> {
+        let new_wave = self
+            .current
+            .as_ref()
+            .is_none_or(|wave| row.wave > wave.ordinal);
+        if extent < self.extent
+            || (extent > self.extent && (!new_wave || self.sealed))
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|wave| row.wave < wave.ordinal)
+        {
+            return Err(invalid(
+                line,
+                "expansion wave changes owner extent outside admission or regresses wave identity",
+            ));
+        }
+        if new_wave {
+            self.extent = extent;
+            self.current = Some(Wave {
+                ordinal: row.wave,
+                participants: row.participants,
+                native: row.native_outcome,
+                inputs: BTreeSet::new(),
+            });
+        }
+        let wave = self
+            .current
+            .as_mut()
+            .expect("a native wave has been observed");
+        if wave.participants != row.participants
+            || wave.native != row.native_outcome
+            || !wave.inputs.insert(row.input_index)
+        {
+            return Err(invalid(
+                line,
+                "expansion wave repeats an input or disagrees on its native call",
+            ));
+        }
+        Ok(new_wave)
+    }
 }
 struct Request {
     owner: OwnerKey,
@@ -134,6 +199,25 @@ pub(super) struct TokenWaves {
     summary: ImageTraceExpansionTokenWaveSummary,
 }
 impl TokenWaves {
+    fn owner(
+        &mut self,
+        key: OwnerKey,
+        extent: usize,
+        limits: &ImageContinuousTraceReadLimits,
+        line: u64,
+    ) -> Result<&mut Owner, ImageContinuousTraceError> {
+        let full = self.owners.len() >= limits.maximum_requests;
+        match self.owners.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+            std::collections::btree_map::Entry::Vacant(_) if full => Err(capacity(line)),
+            std::collections::btree_map::Entry::Vacant(entry) => Ok(entry.insert(Owner {
+                extent,
+                observed_jobs: 0,
+                sealed: false,
+                current: None,
+            })),
+        }
+    }
     pub(super) fn event(
         &mut self,
         row: TokenWave,
@@ -161,7 +245,7 @@ impl TokenWaves {
                 "invalid expansion token wave extent/frontier",
             ));
         }
-        let (key, sealed) = if let Some(owner) = row.shared_owner {
+        let (key, extent) = if let Some(owner) = row.shared_owner {
             owner.validate(limits, line)?;
             (OwnerKey::Shared(owner.id), owner.participants)
         } else {
@@ -173,8 +257,8 @@ impl TokenWaves {
             }
             (OwnerKey::Single(row.job), 1)
         };
-        if row.participants > sealed {
-            return Err(invalid(line, "expansion wave exceeds its sealed owner"));
+        if row.participants > extent {
+            return Err(invalid(line, "expansion wave exceeds its owner"));
         }
         if let Some(request) = self.requests.get(&row.job) {
             if request.owner != key
@@ -193,46 +277,10 @@ impl TokenWaves {
         } else if self.requests.len() >= limits.maximum_requests {
             return Err(capacity(line));
         }
-        let new_wave = if let Some(owner) = self.owners.get_mut(&key) {
-            if owner.sealed_participants != sealed || row.wave < owner.wave {
-                return Err(invalid(
-                    line,
-                    "expansion wave changes owner extent or regresses wave identity",
-                ));
-            }
-            let new_wave = row.wave > owner.wave;
-            if new_wave {
-                owner.wave = row.wave;
-                owner.participants = row.participants;
-                owner.native = row.native_outcome;
-                owner.inputs.clear();
-            }
-            if owner.participants != row.participants
-                || owner.native != row.native_outcome
-                || !owner.inputs.insert(row.input_index)
-            {
-                return Err(invalid(
-                    line,
-                    "expansion wave repeats an input or disagrees on its native call",
-                ));
-            }
-            new_wave
-        } else {
-            if self.owners.len() >= limits.maximum_requests {
-                return Err(capacity(line));
-            }
-            self.owners.insert(
-                key,
-                Owner {
-                    sealed_participants: sealed,
-                    wave: row.wave,
-                    participants: row.participants,
-                    native: row.native_outcome,
-                    inputs: BTreeSet::from([row.input_index]),
-                },
-            );
-            true
-        };
+        let first = !self.requests.contains_key(&row.job);
+        let owner = self.owner(key, extent, limits, line)?;
+        let new_wave = owner.wave(&row, extent, line)?;
+        owner.observe_job(first, line)?;
         self.requests.insert(
             row.job,
             Request {
@@ -262,44 +310,37 @@ impl TokenWaves {
         Ok(())
     }
     pub(super) fn observation(
-        &self,
+        &mut self,
         observation: &ImageTracePromptExpansionObservation,
         limits: &ImageContinuousTraceReadLimits,
         line: u64,
     ) -> Result<(), ImageContinuousTraceError> {
-        if let Some(owner) = observation.shared_owner {
-            owner.validate(limits, line)?;
-            if self
-                .owners
-                .get(&OwnerKey::Shared(owner.id))
-                .is_some_and(|state| state.sealed_participants != owner.participants)
-            {
+        let key = observation
+            .shared_owner
+            .map_or(OwnerKey::Single(observation.job), |owner| {
+                OwnerKey::Shared(owner.id)
+            });
+        let request = self.requests.get(&observation.job);
+        if request
+            .is_some_and(|request| request.id != observation.request_id || request.owner != key)
+        {
+            return Err(invalid(
+                line,
+                "expansion summary changes the observed token request/owner",
+            ));
+        }
+        if let Some(shared) = observation.shared_owner {
+            shared.validate(limits, line)?;
+            let first = request.is_none();
+            let owner = self.owner(key, shared.participants, limits, line)?;
+            if owner.extent != shared.participants {
                 return Err(invalid(
                     line,
                     "expansion summary changes the sealed owner extent",
                 ));
             }
-        }
-        if let Some(request) = self.requests.get(&observation.job) {
-            let key = observation
-                .shared_owner
-                .map_or(OwnerKey::Single(observation.job), |owner| {
-                    OwnerKey::Shared(owner.id)
-                });
-            if request.id != observation.request_id || request.owner != key {
-                return Err(invalid(
-                    line,
-                    "expansion summary changes the observed token request/owner",
-                ));
-            }
-            if let Some(owner) = observation.shared_owner {
-                if self.owners[&key].sealed_participants != owner.participants {
-                    return Err(invalid(
-                        line,
-                        "expansion summary changes the sealed owner extent",
-                    ));
-                }
-            }
+            owner.observe_job(first, line)?;
+            owner.sealed = true;
         }
         Ok(())
     }

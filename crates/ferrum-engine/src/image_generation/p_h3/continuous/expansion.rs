@@ -7,6 +7,7 @@ use super::super::expansion::{
 use super::*;
 use crate::image_generation::p_h3::vision::reuse::DeferredMainVisionReuse;
 use crate::image_generation::p_h3::PH3ImagePromptExpansionWeightResidency;
+use crate::image_generation::plan_cache::PreflightSlot;
 use crate::image_generation::residency::{AuxiliaryPeak, ResidentProgram};
 use crate::image_generation::{
     service::{
@@ -32,11 +33,19 @@ use vision::{PreparedVisual, VisionInitialization};
 
 type InitResult<T> = std::result::Result<T, ImageBatchError>;
 
+enum PreflightSource<'a, R: DeviceRuntime> {
+    Candidates,
+    Late(Option<&'a PreflightSlot<R>>),
+}
+
 pub(super) enum PreparedInitialization<R: DeviceRuntime> {
     Raw(PreparedContinuousRequest<R>),
     Expansion(PreparedExpansion<R>),
 }
 pub(super) struct PreparedExpansion<R: DeviceRuntime> {
+    preflight: Option<Arc<PreflightSlot<R>>>,
+    #[cfg(test)]
+    reused_preflight: bool,
     staged: Option<Box<cohort::PreparedCohort<R>>>,
     correlation: Option<ferrum_types::ImageRequestCorrelation>,
     pipeline: Arc<()>,
@@ -71,6 +80,9 @@ pub(super) enum InitializationBoundary<'a, 'r, R: DeviceRuntime> {
         &'a [&'r mut ContinuousRequest<R>],
     ),
 }
+type MetadataTask<R> =
+    downstream::PreparationTask<(EffectiveRequest, PreparedContinuousRequest<R>)>;
+
 enum InitializationState<R: DeviceRuntime> {
     Vision(VisionInitialization<R>),
     Expansion(ProductExpansionPhase<R>),
@@ -79,7 +91,9 @@ enum InitializationState<R: DeviceRuntime> {
         main_vision: Option<Arc<DeferredMainVisionReuse>>,
     },
     PreparingDownstream {
-        task: downstream::PreparationTask<(EffectiveRequest, PreparedContinuousRequest<R>)>,
+        task: MetadataTask<R>,
+        // Only speculative work can fail due to the still-live shared grant.
+        retry_after_retirement: Option<Box<EffectiveRequest>>,
         main_vision: Option<Arc<DeferredMainVisionReuse>>,
     },
     Downstream {
@@ -237,6 +251,23 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         &mut self,
         input: ImageRequestRef<'_>,
     ) -> InitResult<ImageBatchPreparation> {
+        self.prepare_with_preflight(input, PreflightSource::Candidates)
+    }
+
+    pub(super) fn prepare_late_initialization(
+        &mut self,
+        input: ImageRequestRef<'_>,
+        owner: &ImageRequestInitialization,
+    ) -> InitResult<ImageBatchPreparation> {
+        let slot = self.late_preflight_slot(owner);
+        self.prepare_with_preflight(input, PreflightSource::Late(slot))
+    }
+
+    fn prepare_with_preflight(
+        &mut self,
+        input: ImageRequestRef<'_>,
+        source: PreflightSource<'_, R>,
+    ) -> InitResult<ImageBatchPreparation> {
         let assets = self.execution.sources.assets.clone();
         let Some(configured) = assets.expansion.as_ref() else {
             return self
@@ -248,6 +279,11 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             ImageRequestRef::Generate(request) => request,
             ImageRequestRef::Edit(request) => &request.generation,
         };
+        let late = matches!(source, PreflightSource::Late(_));
+        let mut preflight_timing = None;
+        #[cfg(test)]
+        let mut reused_preflight = false;
+        let mut retain_us = 0;
         let mut validate = || -> Result<_> {
             ensure!(!self.is_stopped(), "H3 image pipeline is stopped");
             super::super::request::validate_request_metadata(
@@ -293,12 +329,41 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                     (prepared, Some(visual))
                 }
             };
-            let causal = configured.assets.program_requirements(
+            // A sealed owner's slot is never advertised to normal preparation.
+            // A late candidate cannot start its own sharing chain on a miss.
+            let policy = self.execution.config.plan_cache;
+            let share = self.execution.config.maximum_batch_size > 1
+                && policy != crate::image_generation::ImagePlanCachePolicy::Disabled;
+            let mut peer = match source {
+                _ if !share => None,
+                PreflightSource::Late(slot) => slot.and_then(PreflightSlot::plan),
+                PreflightSource::Candidates => self
+                    .expansion_preflight
+                    .upgrade()
+                    .and_then(|slot| slot.plan()),
+            };
+            let borrowed = peer.is_some();
+            let started = tracing::enabled!(target: "ferrum.image.capacity", tracing::Level::DEBUG)
+                .then(std::time::Instant::now);
+            let causal = configured.assets.program_requirements_with_peer(
                 &composition,
                 ExpansionPlanRef::Single(&prepared),
                 &self.execution.host,
                 self.execution.resident_stages.auxiliary.ready(),
-            )?;
+                (share && (!late || borrowed)).then_some(&mut peer),
+            );
+            preflight_timing =
+                started.map(|start| (start.elapsed(), borrowed, causal.is_ok() && peer.is_some()));
+            let causal = causal?;
+            #[cfg(test)]
+            {
+                reused_preflight = borrowed && peer.is_some();
+            }
+            // A rejected suffix or later candidate must not keep the peer
+            // alive after its owner leaves individual preparation.
+            if borrowed {
+                peer = None;
+            }
             let visual_requirements = visual
                 .as_ref()
                 .map(|visual| visual.requirements(&self.execution.host))
@@ -310,10 +375,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 .unwrap_or(0);
             let requirements =
                 InitializationRequirements::new(causal, visual_requirements, decoded_rgba)?;
-            let ingress_backing_bytes = match input {
-                ImageRequestRef::Edit(request) => request.encoded_backing_bytes(),
-                ImageRequestRef::Generate(_) => 0,
-            };
+            let ingress_backing_bytes = input.encoded_backing_bytes();
             // Check the lower bound during metadata preparation. The actual
             // installation can change before the later reservation, which
             // checks the selected cold or attached budget in full.
@@ -328,16 +390,48 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
             peak.push((HostMemoryClass::InputPreprocess, ingress_backing_bytes));
             self.execution
                 .check_scope_capacity_with_retained_diagnostics(&peak)?;
-            Ok((prepared, requirements, visual, ingress_backing_bytes))
+            let peer = peer.and_then(|plan| {
+                let started = preflight_timing.map(|_| std::time::Instant::now());
+                let retained = self.execution.plan_cache.admit_preflight(policy, plan);
+                if let Some(start) = started {
+                    retain_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                }
+                retained
+            });
+            Ok((prepared, requirements, visual, ingress_backing_bytes, peer))
         };
-        let (prepared, requirements, visual, ingress_backing_bytes) =
-            validate().map_err(preparation_error)?;
+        let validated = validate();
+        if let Some((elapsed, borrowed, has_plan)) = preflight_timing {
+            let retained = validated
+                .as_ref()
+                .is_ok_and(|(_, _, _, _, peer)| peer.is_some());
+            let reused = borrowed && has_plan;
+            let outcome = match (validated.is_ok(), borrowed, has_plan, retained) {
+                (false, ..) => "error",
+                (_, true, true, _) => "reused",
+                (_, true, false, _) => "mismatch",
+                (_, _, _, true) => "retained",
+                (_, _, true, _) => "declined",
+                _ => "bypass",
+            };
+            tracing::debug!(target: "ferrum.image.capacity", outcome, reused, retained, late,
+                causal_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+                retain_us, "expansion admission plan");
+        }
+        let (prepared, requirements, visual, ingress_backing_bytes, preflight) =
+            validated.map_err(preparation_error)?;
         let job = self.execution.next_job;
         self.execution.next_job = job
             .checked_add(1)
             .ok_or_else(|| ImageBatchError::Rejected("H3 request identity exhausted".into()))?;
+        if let Some(plan) = &preflight {
+            self.expansion_preflight = Arc::downgrade(plan);
+        }
         Ok(ImageBatchPreparation::new(
             PreparedInitialization::<R>::Expansion(PreparedExpansion {
+                preflight,
+                #[cfg(test)]
+                reused_preflight,
                 staged: None,
                 correlation: None,
                 pipeline: self.execution.service_preparation_identity.clone(),
@@ -360,9 +454,10 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         prepared: &mut ImageBatchPreparation,
         output_credit: usize,
     ) -> InitResult<bool> {
+        let retained_input = prepared.retained_input_bytes();
         match prepared.get_mut::<PreparedInitialization<R>>()? {
             PreparedInitialization::Raw(prepared) => self
-                .try_admit_continuous_request(prepared, output_credit)
+                .try_admit_continuous_request(prepared, output_credit, retained_input)
                 .map_err(preparation_error),
             PreparedInitialization::Expansion(prepared) => {
                 if !Arc::ptr_eq(
@@ -376,6 +471,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                 if prepared.phase.is_some() {
                     return Ok(true);
                 }
+                drop(prepared.preflight.take());
                 let compatible = self.compatible_program(
                     &prepared.assets,
                     ExpansionPlanRef::Single(&prepared.prepared),
@@ -394,7 +490,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                         diagnostic: "prompt expansion is waiting for original active image owners to release capacity".into(),
                     });
                 }
-                self.reserve_expansion_host(prepared, output_credit)
+                self.reserve_expansion_host(prepared, output_credit, retained_input)
             }
         }
     }
@@ -403,27 +499,44 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         &self,
         prepared: &mut PreparedExpansion<R>,
         output_credit: usize,
+        retained_input: usize,
     ) -> InitResult<bool> {
         let claims = prepared
             .requirements
             .claims(self.execution.resident_stages.auxiliary.ready().is_some());
-        let mut peak = claims.to_vec();
-        peak.push((HostMemoryClass::Output, output_credit));
-        peak.push((
-            HostMemoryClass::InputPreprocess,
+        prepared.phase = self.try_reserve_expansion_phase(
+            &claims,
+            retained_input,
             prepared.ingress_backing_bytes,
-        ));
+            output_credit,
+        )?;
+        if prepared.phase.is_some() {
+            prepared.output_credit = output_credit;
+        }
+        Ok(prepared.phase.is_some())
+    }
+
+    // Only the new phase is reserved. Its own ingress and service owners
+    // cannot be released in response to temporary capacity pressure.
+    fn try_reserve_expansion_phase(
+        &self,
+        claims: &[(HostMemoryClass, usize)],
+        retained_input: usize,
+        ingress: usize,
+        output_credit: usize,
+    ) -> InitResult<Option<HostMemoryScope>> {
+        let mut peak = claims.to_vec();
+        peak.push((HostMemoryClass::InputPreprocess, retained_input));
+        peak.push((HostMemoryClass::InputPreprocess, ingress));
+        peak.push((HostMemoryClass::Output, output_credit));
         self.execution
             .check_scope_capacity_with_retained_diagnostics(&peak)
             .map_err(|e| preparation_error(e.into()))?;
-        let phase = match self.execution.host.reserve_scope(&claims) {
-            Ok(phase) => phase,
-            Err(error) if error.is_temporary_capacity() => return Ok(false),
-            Err(error) => return Err(preparation_error(error.into())),
-        };
-        prepared.output_credit = output_credit;
-        prepared.phase = Some(phase);
-        Ok(true)
+        match self.execution.host.reserve_scope(claims) {
+            Ok(phase) => Ok(Some(phase)),
+            Err(error) if error.is_temporary_capacity() => Ok(None),
+            Err(error) => Err(preparation_error(error.into())),
+        }
     }
 
     pub(super) fn admit_initialization_at_boundary(
@@ -446,6 +559,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         if requests.is_empty() || batch.suspended {
             return Err(waiting());
         }
+        let retained_input = prepared.retained_input_bytes();
         let PreparedInitialization::Expansion(expansion) =
             prepared.get_mut::<PreparedInitialization<R>>()?
         else {
@@ -453,7 +567,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         };
         // Reserve the real auxiliary phase before destroying a runnable native
         // installation. The old cohort keeps its independent progress floor.
-        if !self.reserve_expansion_host(expansion, output_credit)? {
+        if !self.reserve_expansion_host(expansion, output_credit, retained_input)? {
             return Ok(false);
         }
         let suspended = self
@@ -500,6 +614,21 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         pending.get::<Initialization<R>>().is_ok_and(|init| {
             Arc::ptr_eq(&init.pipeline, &self.execution.service_preparation_identity)
                 && matches!(init.state, InitializationState::Downstream { .. })
+        })
+    }
+
+    fn prepare_metadata_task(
+        &self,
+        permit: downstream::PreparationPermit,
+        effective: EffectiveRequest,
+        job: u64,
+    ) -> Result<MetadataTask<R>> {
+        let fork = self.metadata_preparation_fork();
+        permit.spawn(move || {
+            tracing::debug!(target: "ferrum.h3.metadata_preparation", job, "downstream metadata started");
+            let prepared = fork.prepare_continuous_image_request_with_job(effective.as_ref(), job);
+            tracing::debug!(target: "ferrum.h3.metadata_preparation", job, success = prepared.is_ok(), "downstream metadata finished");
+            Ok((effective, prepared?))
         })
     }
 
@@ -639,6 +768,7 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
         wake: &Waker,
         boundary: InitializationBoundary<'_, '_, R>,
     ) -> InitResult<ImageInitializationProgress> {
+        let retained_input = opaque.retained_input_bytes;
         let initialization = opaque.get_mut::<Initialization<R>>()?;
         if matches!(boundary, InitializationBoundary::MetadataOnly)
             && !initialization.state.can_advance_metadata()
@@ -768,19 +898,14 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                     else {
                         unreachable!()
                     };
-                    let fork = self.metadata_preparation_fork();
-                    let job = initialization.job;
-                    let task = permit
-                        .spawn(move || {
-                            let prepared = fork.prepare_continuous_image_request_with_job(
-                                effective.as_ref(),
-                                job,
-                            )?;
-                            Ok((effective, prepared))
-                        })
+                    let task = self
+                        .prepare_metadata_task(permit, effective, initialization.job)
                         .map_err(preparation_error)?;
-                    initialization.state =
-                        InitializationState::PreparingDownstream { task, main_vision };
+                    initialization.state = InitializationState::PreparingDownstream {
+                        task,
+                        main_vision,
+                        retry_after_retirement: None,
+                    };
                     // Only the device owner may advance the next installation.
                     // Never delay a live denoising wave to speculate on a join.
                     if matches!(boundary, InitializationBoundary::Idle) {
@@ -794,7 +919,11 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                     self.prepare_downstream_on_owner(initialization),
                 ))
             }
-            InitializationState::PreparingDownstream { task, main_vision } => {
+            InitializationState::PreparingDownstream {
+                task,
+                main_vision,
+                retry_after_retirement,
+            } => {
                 // Cancellation waits for this metadata-only owner to retire;
                 // no thread or source backing is detached from its request.
                 if cancelled {
@@ -838,6 +967,16 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                         Ok(downstream_progress(result))
                     }
                     std::task::Poll::Ready(Err(error)) => {
+                        if let Some(effective) = retry_after_retirement.take() {
+                            tracing::debug!(target: "ferrum.h3.metadata_preparation", job = initialization.job, %error, "retry metadata after retirement");
+                            initialization.state = InitializationState::PrepareDownstream {
+                                effective: *effective,
+                                main_vision: main_vision.take(),
+                            };
+                            return Ok(ImageInitializationProgress::Pending {
+                                made_progress: true,
+                            });
+                        }
                         initialization.state = InitializationState::Done;
                         Ok(ImageInitializationProgress::Rejected {
                             diagnostic: format!("expanded prompt cannot prepare image: {error:#}"),
@@ -850,9 +989,11 @@ impl<R: DeviceRuntime> PH3ImagePipeline<R> {
                     initialization.state = InitializationState::Done;
                     return Ok(ImageInitializationProgress::Cancelled);
                 }
-                let admitted = match self
-                    .try_admit_continuous_request(prepared, initialization.output_credit)
-                {
+                let admitted = match self.try_admit_continuous_request(
+                    prepared,
+                    initialization.output_credit,
+                    retained_input,
+                ) {
                     Ok(admitted) => admitted,
                     Err(error) => {
                         initialization.state = InitializationState::Done;

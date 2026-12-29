@@ -33,6 +33,203 @@ fn downstream_reference_preparation_preserves_backend_validation_without_an_acto
 }
 
 #[tokio::test]
+async fn closed_member_prepares_metadata_before_retirement_without_device_handoff() {
+    use crate::image_generation::p_h3::PH3ImagePromptExpansionDownstreamPreparation::AfterMember;
+    #[derive(Clone, Copy, PartialEq)]
+    enum CancelAt {
+        BeforeRetirement,
+        OnHandoff,
+        BeforeRetry,
+        Never,
+    }
+    for cancel in [
+        CancelAt::BeforeRetirement,
+        CancelAt::OnHandoff,
+        CancelAt::BeforeRetry,
+        CancelAt::Never,
+    ] {
+        let (mut pipeline, fixture) = pipeline_with_preparation(
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            AfterMember,
+        );
+        let host = pipeline.host_account().clone();
+        let requests = [
+            request(),
+            ImageGenerationRequest {
+                seed: 43,
+                ..request()
+            },
+        ];
+        let ids = [Uuid::new_v4(), Uuid::new_v4()];
+        // Vary actual prefill chunk sizes so the second member finishes first.
+        let members = requests
+            .iter()
+            .enumerate()
+            .map(|(index, request)| {
+                let mut preparation = pipeline
+                    .prepare_initialization(ImageRequestRef::Generate(request))
+                    .unwrap();
+                let mut engine = ferrum_types::EngineConfig::default();
+                engine.backend.device = ferrum_types::Device::CPU;
+                cohort_preparation::<CpuDeviceRuntime>(&mut preparation)
+                    .unwrap()
+                    .unwrap()
+                    .prepared = fixture
+                    .expansion
+                    .prepare_text(
+                        &request.prompt,
+                        request.width,
+                        request.height,
+                        2,
+                        [1, 8][index],
+                        engine,
+                    )
+                    .unwrap();
+                ImageInitializationCohortMember {
+                    request_id: ids[index],
+                    preparation,
+                    resources: Default::default(),
+                }
+            })
+            .collect();
+        let mut prepared = pipeline.prepare_initialization_cohort(members).unwrap();
+        assert!(pipeline
+            .try_admit_initialization_cohort_at_boundary(&mut prepared, None, &mut [])
+            .unwrap());
+        let inputs = views(&requests, &ids, &[false, false]);
+        let mut owner = pipeline
+            .begin_initialization_cohort(&mut prepared, &inputs)
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            std::future::poll_fn(|cx| {
+                let progress = pipeline
+                    .advance_initialization_cohort(&mut owner, &inputs, cx.waker())
+                    .unwrap();
+                assert!(!progress.finished && progress.completed.is_empty());
+                if let Some(id) = owner
+                    .get::<Cohort<CpuDeviceRuntime>>()
+                    .unwrap()
+                    .preparing_member()
+                {
+                    assert_eq!(id, ids[1]);
+                    return Poll::Ready(());
+                }
+                if progress.made_progress {
+                    cx.waker().wake_by_ref();
+                }
+                Poll::Pending
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(pipeline.initialization_cohort_blocks_denoising(&owner));
+        assert!(pipeline.runtime().resident_bytes() > 0);
+        let inputs = views(
+            &requests,
+            &ids,
+            &[false, cancel == CancelAt::BeforeRetirement],
+        );
+        let mut result = advance(&mut pipeline, &mut owner, &inputs).await;
+        assert_eq!(pipeline.runtime().resident_bytes(), 0);
+        assert_eq!(result.completed.len(), 2);
+        assert_eq!(result.completed[1].request_id, ids[1]);
+        match &mut result.completed[1].outcome {
+            ImageInitializationCohortOutcome::Cancelled => {
+                assert!(cancel == CancelAt::BeforeRetirement);
+            }
+            ImageInitializationCohortOutcome::Pending(init) => {
+                assert!(cancel != CancelAt::BeforeRetirement);
+                assert!(matches!(
+                    init.get::<Initialization<CpuDeviceRuntime>>()
+                        .unwrap()
+                        .state,
+                    InitializationState::PreparingDownstream {
+                        retry_after_retirement: Some(_),
+                        ..
+                    }
+                ));
+                // This CPU fixture cannot compile the downstream recipe. An
+                // early failure can retry once after retirement. Cancellation
+                // on either side of that transition must suppress the retry.
+                let mut retries = 0;
+                let terminal = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    std::future::poll_fn(|cx| {
+                        let retry = matches!(
+                            init.get::<Initialization<CpuDeviceRuntime>>()
+                                .unwrap()
+                                .state,
+                            InitializationState::PrepareDownstream { .. }
+                        );
+                        let cancelled = cancel == CancelAt::OnHandoff
+                            || (retry && cancel == CancelAt::BeforeRetry);
+                        let progress = pipeline
+                            .advance_initialization(
+                                init,
+                                ImageRequestRef::Generate(&requests[1]),
+                                cancelled,
+                                cx.waker(),
+                            )
+                            .unwrap();
+                        if cancelled {
+                            assert!(matches!(progress, ImageInitializationProgress::Cancelled));
+                        }
+                        if let ImageInitializationProgress::Pending { made_progress } = progress {
+                            if made_progress {
+                                if retry {
+                                    retries += 1;
+                                    assert_eq!(retries, 1);
+                                    assert!(matches!(
+                                        init.get::<Initialization<CpuDeviceRuntime>>()
+                                            .unwrap()
+                                            .state,
+                                        InitializationState::PreparingDownstream {
+                                            retry_after_retirement: None,
+                                            ..
+                                        }
+                                    ));
+                                }
+                                cx.waker().wake_by_ref();
+                            }
+                            Poll::Pending
+                        } else {
+                            Poll::Ready(progress)
+                        }
+                    }),
+                )
+                .await
+                .expect("metadata handoff did not wake the downstream waiter");
+                if cancel == CancelAt::Never {
+                    assert_eq!(retries, 1);
+                    assert!(matches!(
+                        terminal,
+                        ImageInitializationProgress::Rejected { .. }
+                    ));
+                } else {
+                    assert_eq!(retries, 0);
+                    assert!(matches!(terminal, ImageInitializationProgress::Cancelled));
+                }
+            }
+            _ => panic!("wrong outcome for the closed member"),
+        }
+        assert!(!pipeline.is_stopped());
+        assert_eq!(pipeline.runtime().resident_bytes(), 0);
+        assert_eq!(result.completed[0].request_id, ids[0]);
+        assert!(matches!(
+            result.completed[0].outcome,
+            ImageInitializationCohortOutcome::Pending(_)
+        ));
+        drop((result, owner, prepared));
+        pipeline.shutdown().unwrap();
+        drop(pipeline);
+        assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    }
+}
+
+#[tokio::test]
 async fn retired_cohort_defers_recipes_and_keeps_cancellation_request_local() {
     let (mut pipeline, _fixture) = pipeline();
     let host = pipeline.host_account().clone();

@@ -33,6 +33,8 @@ pub(super) enum Wait {
     OutputCredit,
     LaneLimit,
     FinalStep,
+    SoloTail,
+    OriginalCohort,
     SurvivorStep,
     Completing,
 }
@@ -62,6 +64,8 @@ impl Wait {
             Self::OutputCredit => "output_credit",
             Self::LaneLimit => "lane_limit",
             Self::FinalStep => "final_step_before_auxiliary",
+            Self::SoloTail => "solo_tail_before_exclusive_stage",
+            Self::OriginalCohort => "original_cohort_before_exclusive_stage",
             Self::SurvivorStep => "survivor_step_due",
             Self::Completing => "completion_pending",
         }

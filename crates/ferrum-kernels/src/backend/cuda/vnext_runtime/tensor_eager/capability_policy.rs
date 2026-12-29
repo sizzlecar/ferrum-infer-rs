@@ -84,6 +84,7 @@ pub(crate) fn validate(capabilities: &BTreeSet<CapabilityId>) -> Result<(), Stri
                 | ferrum_runtime::GROUPED_COLUMN_MEAN_F32_CAPABILITY_ID
                 | ferrum_runtime::ADAPTIVE_AVG_POOL_ROWS_F32_CAPABILITY_ID
                 | ferrum_runtime::CHANNEL_BIAS_ADD_F32_CAPABILITY_ID
+                | ferrum_runtime::BIAS_SILU_MUL_F32_CAPABILITY_ID
                 | ferrum_runtime::CHANNEL_SCALED_RESIDUAL_F32_CAPABILITY_ID
                 | ferrum_runtime::CHANNEL_SCALED_RESIDUAL_SEPARATE_F32_CAPABILITY_ID
                 | ferrum_runtime::NAN_TO_NUM_F32_CAPABILITY_ID

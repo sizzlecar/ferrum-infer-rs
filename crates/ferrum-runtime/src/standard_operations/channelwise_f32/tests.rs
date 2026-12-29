@@ -145,3 +145,37 @@ fn separate_residual_has_independent_identity_with_the_same_exact_shape_boundary
     )
     .is_err());
 }
+
+#[test]
+fn bias_silu_mul_requires_consecutive_equal_halves_and_full_bias() {
+    let x = spec(&[2, 6], ElementType::F32);
+    let b = spec(&[6], ElementType::F32);
+    let y = spec(&[2, 3], ElementType::F32);
+    let check =
+        |input: &ResolvedTensorSpec, bias: &ResolvedTensorSpec, output: &ResolvedTensorSpec| {
+            F32ChannelwiseGeometry::new(
+                F32ChannelwiseOp::BiasSiluMul,
+                &[input, bias],
+                output,
+                &BTreeMap::new(),
+            )
+        };
+    let g = check(&x, &b, &y).unwrap();
+    assert_eq!(
+        (g.input_elements(0), g.input_elements(1)),
+        (Some(12), Some(6))
+    );
+    assert_eq!((g.elements(), g.logical_arithmetic_operations()), (6, 42));
+    for shape in [&[3][..], &[1, 6], &[2, 3], &[12]] {
+        assert!(check(&x, &spec(shape, ElementType::F32), &y).is_err());
+    }
+    assert!(check(
+        &spec(&[2, 7], ElementType::F32),
+        &spec(&[7], ElementType::F32),
+        &y
+    )
+    .is_err());
+    assert!(check(&x, &b, &x).is_err());
+    assert!(check(&x, &b, &spec(&[3, 2], ElementType::F32)).is_err());
+    assert!(check(&x, &spec(&[6], ElementType::Bf16), &y).is_err());
+}

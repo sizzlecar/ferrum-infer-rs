@@ -42,7 +42,9 @@ pub struct CudaCudnnConfig {
     /// Trusted, immutable native dependency files, loaded in this order before
     /// cuDNN. Empty preserves the existing deployment-loader behavior. Explicit
     /// dependencies currently require the Linux GNU loader; no environment or
-    /// global symbol visibility is changed. Their memory belongs to this same
+    /// global symbol visibility is changed. Explicit dependencies stay mapped
+    /// for the process lifetime, including between successive runtimes. Restart
+    /// the process to switch deployments. Their memory belongs to this same
     /// declared opaque allowance, which is not a measured upper bound.
     pub dependency_libraries: Vec<PathBuf>,
     pub opaque_memory_bytes: u64,

@@ -84,6 +84,87 @@ fn wave(job: u64, index: usize, ordinal: u64, before: u64) -> Value {
         "before_consumed_tokens":before,"after_consumed_tokens":before+1,
         "outcome":"completed","native_outcome":"completed"})
 }
+fn member(job: u64, ordinal: u64, width: usize, active: usize, slot: usize, before: u64) -> Value {
+    let mut row = wave(job, slot, ordinal, before);
+    row["shared_owner"]["participants"] = json!(width);
+    row["participants"] = json!(active);
+    row
+}
+
+#[test]
+fn token_wave_tracks_late_members_without_shrinking_the_owner_on_completion() {
+    let mut summary = super::expansion::observation(false);
+    summary["job"] = json!(10);
+    summary["request_id"] = wave(10, 0, 0, 0)["request_id"].clone();
+    summary["shared_owner"] = json!({"id":OWNER,"participants":4});
+    let rows = [
+        member(10, 0, 2, 2, 0, 12),
+        member(11, 0, 2, 2, 1, 6),
+        member(10, 1, 3, 3, 0, 13),
+        member(11, 1, 3, 3, 1, 7),
+        member(12, 1, 3, 3, 2, 0),
+        member(10, 2, 4, 4, 0, 14),
+        member(11, 2, 4, 4, 1, 8),
+        member(12, 2, 4, 4, 2, 1),
+        member(13, 2, 4, 4, 3, 0),
+        member(13, 3, 4, 1, 0, 1),
+        summary,
+    ];
+    let report = analyze(&artifact(&rows, |_| {})).unwrap();
+    let waves = report.prompt_expansion_token_waves.unwrap();
+    assert_eq!(waves.observed_wave_groups, 4);
+    assert_eq!(waves.maximum_observed_participants, 4);
+    assert_eq!(report.facts.committed_waves, 0);
+    assert_eq!(report.timing.status, ImageStepEvidenceStatus::NotEvaluated);
+}
+
+#[test]
+fn token_wave_keeps_extent_within_the_boundary_and_owner_budget() {
+    let first = member(10, 0, 2, 2, 0, 12);
+    let second = member(11, 0, 2, 2, 1, 6);
+    for bad in [
+        member(11, 0, 3, 2, 1, 6),
+        member(10, 1, 1, 1, 0, 13),
+        member(10, 1, 3, 3, 0, 11),
+    ] {
+        assert!(analyze(&artifact(&[first.clone(), bad], |_| {})).is_err());
+    }
+    let overflow = member(12, 1, 2, 1, 0, 0);
+    assert!(analyze(&artifact(
+        &[first.clone(), second.clone(), overflow],
+        |_| {}
+    ))
+    .is_err());
+    // Growth may occur between waves, including multiple accepted requests
+    // before the next forward. The physical limit is still authoritative.
+    let input = [first, second, member(12, 1, 4, 1, 0, 0)];
+    assert!(analyze(&artifact(&input, |_| {})).is_ok());
+    let limits = ImageContinuousTraceReadLimits {
+        maximum_members: 3,
+        ..Default::default()
+    };
+    assert!(analyze_image_continuous_trace_bytes(&artifact(&input, |_| {}), &limits).is_err());
+}
+
+#[test]
+fn token_wave_summary_closes_growth_and_accounts_for_members_without_rows() {
+    let mut summary = super::expansion::observation(false);
+    summary["job"] = json!(10);
+    summary["request_id"] = wave(10, 0, 0, 8)["request_id"].clone();
+    summary["shared_owner"] = json!({"id":OWNER,"participants":2});
+    for initial in [vec![], vec![member(10, 0, 2, 1, 0, 0)]] {
+        let mut input = initial;
+        input.push(summary.clone());
+        input.push(member(11, 1, 2, 1, 0, 0));
+        assert!(analyze(&artifact(&input, |_| {})).is_ok());
+        for width in [2, 3] {
+            let mut excess = input.clone();
+            excess.push(member(12, 2, width, 1, 0, 0));
+            assert!(analyze(&artifact(&excess, |_| {})).is_err());
+        }
+    }
+}
+
 #[test]
 fn actual_token_wave_wire_is_typed_bounded_and_does_not_establish_step_timing() {
     let rows = [

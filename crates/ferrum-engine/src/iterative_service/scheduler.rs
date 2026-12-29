@@ -441,7 +441,7 @@ pub(crate) fn prepare_capacity_prefix_using<R: ServiceRequest, O: Send + 'static
     }
     let bind_feedback =
         |mut prepared: BatchPreparation, count: usize, hint: &capacity_hint::CapacitySearchHint| {
-            prepared.1 = context.map(|context| batch_efficiency::ExecutionContext {
+            prepared.context = context.map(|context| batch_efficiency::ExecutionContext {
                 context,
                 adapter: adapter.clone(),
                 capacity_upper: hint.upper(Some(context), &adapter, shared.config.max_num_seqs),
@@ -470,8 +470,10 @@ pub(crate) fn prepare_capacity_prefix_using<R: ServiceRequest, O: Send + 'static
             .collect::<Vec<_>>();
         let outcome = worker.prepare(&mut requests);
         let outcome = match outcome {
-            Ok(prepared) if progressive && prepared.2.is_some_and(|r| !r.fits()) => {
-                let report = prepared.2.unwrap();
+            Ok(prepared)
+                if progressive && prepared.resident_capacity.is_some_and(|r| !r.fits()) =>
+            {
+                let report = prepared.resident_capacity.unwrap();
                 hint.remember_residency(context, &adapter, candidate, report);
                 let resident_upper = hint.resident_upper(context, &adapter, capacity_upper);
                 if resident_upper == 0 || candidate == 1 {
@@ -619,7 +621,7 @@ pub(crate) fn worker_loop<R: ServiceRequest, O: Send + 'static>(
                 continue 'batches;
             }
             if let Some(Ok(Ok(Some(prepared)))) = &prepared_ahead {
-                if let Some(context) = &prepared.1 {
+                if let Some(context) = &prepared.context {
                     if let Some(chosen) = efficiency.reconsider_ready(
                         context.context,
                         &batch[0].adapter,
@@ -759,7 +761,7 @@ pub(crate) fn worker_loop<R: ServiceRequest, O: Send + 'static>(
                                     shared.resources.wait(observed);
                                 }
                                 Err(BatchError::Capacity { proof, .. }) if batch.len() > 1 => {
-                                    let context = prepared.1.as_ref().map(|e| e.context);
+                                    let context = prepared.context.as_ref().map(|e| e.context);
                                     capacity_hint.remember(
                                         context,
                                         &batch[0].adapter,
@@ -835,8 +837,8 @@ pub(crate) fn worker_loop<R: ServiceRequest, O: Send + 'static>(
                 ));
             }
             let outcome = prepared.and_then(|(mut prepared, _)| {
-                let feedback_context = prepared.1.take().map(|mut context| {
-                    context.exploration = prepared.2.is_some_and(|r| !r.fits())
+                let feedback_context = prepared.context.take().map(|mut context| {
+                    context.exploration = prepared.resident_capacity.is_some_and(|r| !r.fits())
                         && capacity_hint.resident_upper(Some(context.context), &context.adapter, context.capacity_upper) > 0
                         && efficiency.warm_start(Some(context.context), &context.adapter,
                             context.batch_size, context.capacity_upper) != Some(context.batch_size);

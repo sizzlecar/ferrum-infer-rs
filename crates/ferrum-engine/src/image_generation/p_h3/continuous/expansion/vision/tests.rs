@@ -482,6 +482,43 @@ fn active_visual_plan_shares_only_compilation_and_expires_with_its_last_request(
 }
 
 #[test]
+fn retained_visual_plan_outlives_only_inputs_and_is_replaced_or_released() {
+    let mut fixture = MergedExpansionFixture::new();
+    Arc::get_mut(&mut fixture.expansion)
+        .unwrap()
+        .retain_vision_plan = true;
+    let mut pipeline = pipeline();
+    let host = pipeline.host_account().clone();
+    let composition = pipeline.expansion_composition();
+    let prepare = |pipeline: &mut PH3ImagePipeline<_>, pixel| {
+        let request = single_image(&host, pixel);
+        let visual =
+            PreparedVisual::prepare(&fixture.expansion, &composition, pipeline, &request).unwrap();
+        Arc::downgrade(&visual.producer)
+    };
+    let first = prepare(&mut pipeline, [37, 91, 203, 255]);
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+    assert!(first.upgrade().is_some());
+    assert!(first.ptr_eq(&prepare(&mut pipeline, [217, 42, 13, 255])));
+    pipeline.execution.config.device_capacity_bytes -= 1;
+    let changed = prepare(&mut pipeline, [37, 91, 203, 255]);
+    assert!(first.upgrade().is_none());
+    assert!(changed.upgrade().is_some());
+    pipeline.execution.config.plan_cache = ImagePlanCachePolicy::Disabled;
+    let disabled = prepare(&mut pipeline, [37, 91, 203, 255]);
+    assert!(changed.upgrade().is_none());
+    assert!(disabled.upgrade().is_none());
+    pipeline.execution.config.plan_cache = Default::default();
+    let last = prepare(&mut pipeline, [37, 91, 203, 255]);
+    assert!(last.upgrade().is_some());
+    assert_eq!(pipeline.runtime().snapshot().submissions, 0);
+    assert_eq!(pipeline.runtime().snapshot().live_allocations, 0);
+    pipeline.shutdown().unwrap();
+    assert!(last.upgrade().is_none());
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
 fn active_visual_plan_respects_source_domain_capacity_policy_and_input_owner() {
     let fixture = MergedExpansionFixture::new();
     let mut other = pipeline();

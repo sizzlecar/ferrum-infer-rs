@@ -15,12 +15,6 @@ impl Templates {
             .ok_or_else(|| invalid("missing declared projection template"))
     }
 }
-pub(super) struct Composed {
-    pub schema: WeightSchema,
-    pub program: ModelProgram,
-    pub profile: NumericalExecutionProfile,
-    pub options: ProgramPlanCompileOptions,
-}
 fn strings(value: &serde_json::Value) -> Result<usize, VNextError> {
     match value {
         serde_json::Value::String(_) => Ok(1),
@@ -209,7 +203,7 @@ pub(super) fn admit(
 pub(super) fn build(
     c: &PH3ImageCurveStackConfig,
     limits: PH3ImageCurveStackLimits,
-) -> Result<Composed, VNextError> {
+) -> Result<StoredComposition, VNextError> {
     let templates = admit(c, limits)?;
     let mut components = Vec::new();
     let mut tensors = Vec::new();
@@ -291,7 +285,7 @@ pub(super) fn build(
     };
     profile.validate_program(&program)?;
     let options = ProgramPlanCompileOptions::new(specs)?;
-    Ok(Composed {
+    Ok(StoredComposition {
         schema,
         program,
         profile,

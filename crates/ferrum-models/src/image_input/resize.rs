@@ -375,32 +375,38 @@ fn pass(
     } else {
         axis.output
     };
+    // Axis::write proves that even the sum of the absolute weighted
+    // contributions plus the rounding bias fits in a signed 32-bit lane.
+    let pixels = source.as_chunks::<4>().0;
+    let target = output.as_mut().as_chunks_mut::<4>().0;
+    let stride = if horizontal { 1 } else { input_width };
     for y in 0..height {
         for x in 0..width {
             let position = if horizontal { x } else { y };
             let row = &table[position * axis.stride..(position + 1) * axis.stride];
             let start = u32::from_le_bytes(row[..4].try_into().unwrap()) as usize;
             let count = u32::from_le_bytes(row[4..8].try_into().unwrap()) as usize;
-            for channel in 0..4 {
-                let mut sum = UNIT / 2;
-                for tap in 0..count {
-                    let pixel = if horizontal {
-                        y * input_width + start + tap
-                    } else {
-                        (start + tap) * input_width + x
-                    };
-                    let mut value = source[pixel * 4 + channel];
-                    if premultiply && channel < 3 {
-                        value = ((u32::from(value) * u32::from(source[pixel * 4 + 3]) + 127) / 255)
-                            as u8;
+            let first = if horizontal {
+                y * input_width + start
+            } else {
+                start * input_width + x
+            };
+            let weights = &row[8..].as_chunks::<4>().0[..count];
+            let mut sums = [(UNIT / 2) as i32; 4];
+            for (tap, &bytes) in weights.iter().enumerate() {
+                let weight = i32::from_le_bytes(bytes);
+                let mut rgba = pixels[first + tap * stride].map(i32::from);
+                if premultiply {
+                    let alpha = rgba[3];
+                    for value in &mut rgba[..3] {
+                        *value = (*value * alpha + 127) / 255;
                     }
-                    let weight =
-                        i32::from_le_bytes(row[8 + tap * 4..12 + tap * 4].try_into().unwrap());
-                    sum += i64::from(value) * i64::from(weight);
                 }
-                output.as_mut()[(y * width + x) * 4 + channel] =
-                    (sum >> FRACTION_BITS).clamp(0, 255) as u8;
+                for channel in 0..4 {
+                    sums[channel] += rgba[channel] * weight;
+                }
             }
+            target[y * width + x] = sums.map(|sum| (sum >> FRACTION_BITS).clamp(0, 255) as u8);
         }
     }
 }

@@ -8,9 +8,9 @@ use ferrum_models::{
     p_h3_image::{
         PH3ImageDenoiserAdapter, PH3ImageDenoiserLimits, PH3ImageSamplingLimits,
         PH3ImageSamplingSchedule, PH3ImageTextConditioningConfig, PH3ImageTextConditioningFamily,
-        PH3ImageTextConditioningLimits, PH3ImageTextConnectorCheckpoint,
-        PH3ImageTextConnectorCheckpointLayout, PH3ImageTextConnectorConfig,
-        PH3ImageTextConnectorProjectionFamily, PH3ImageTextConnectorProjectionLimits,
+        PH3ImageTextConditioningLimits, PH3ImageTextConnectorCheckpointLayout,
+        PH3ImageTextConnectorConfig, PH3ImageTextConnectorProjectionFamily,
+        PH3ImageTextConnectorProjectionLimits, PH3ImageTextConnectorValidation,
         PH3ImageTextTokenizer, PH3ImageTextTokenizerLimits, PH3ImageTextWeightAdapter,
         PH3ImageTransformerConfig,
     },
@@ -114,6 +114,7 @@ pub struct PH3ImageAssets {
     pub(super) vision: Qwen3VLVisionArchitecture,
     pub(super) vision_weights: Qwen3VLVisionComfyWeightAdapter,
     pub(super) connector: PH3ImageTextConnectorConfig,
+    pub(super) connector_validation: PH3ImageTextConnectorValidation,
     pub(super) tokenizer: PH3ImageTextTokenizer,
     pub(super) denoiser: PH3ImageDenoiserAdapter,
     pub(super) vae: PH3ImageVaeAdapter,
@@ -216,9 +217,9 @@ impl PH3ImageAssets {
             Arc::clone(&sources.text_encoder),
             limits.text,
         )?;
-        PH3ImageTextConnectorCheckpoint::new_with_layout(
+        let connector_validation = PH3ImageTextConnectorValidation::new(
             &connector,
-            sources.text_encoder.archive(),
+            Arc::clone(&sources.text_encoder),
             limits.connector,
             PH3ImageTextConnectorCheckpointLayout::ComfyMergedTextEncoder,
         )?;
@@ -268,6 +269,7 @@ impl PH3ImageAssets {
             main_vision_profile:
                 ferrum_models::qwen3_vl_vision::comfy::Qwen3VLVisionComfyFamily::CUDA_PROFILE_ID,
             expansion: None,
+            connector_validation,
             sources, text, text_weights, vision, vision_weights, connector, tokenizer, denoiser, vae, schedule, _declarations: declarations, limits,
             receipt: ImageAssetReceipt {
                 metadata_sha256, required_weight_bytes,
@@ -389,6 +391,20 @@ impl PH3ImageAssets {
         Ok(self)
     }
 
+    /// Keep the last compiled expansion vision plan between requests. This
+    /// one slot is separate from the image stage cache and its byte budget.
+    /// Disabling the image plan cache also disables the slot.
+    pub fn with_retained_expansion_vision_plan(mut self, retain: bool) -> Result<Self> {
+        let expansion = self.expansion.as_mut().ok_or_else(|| {
+            anyhow::anyhow!("vision plan retention requires configured prompt expansion")
+        })?;
+        let assets = Arc::get_mut(&mut expansion.assets).ok_or_else(|| {
+            anyhow::anyhow!("configure vision plan retention before sharing expansion assets")
+        })?;
+        assets.retain_vision_plan = retain;
+        Ok(self)
+    }
+
     /// Select the Auto service policy before sharing prompt expansion assets.
     pub fn with_prompt_expansion_scheduling(
         mut self,
@@ -401,6 +417,21 @@ impl PH3ImageAssets {
             anyhow::anyhow!("configure scheduling before sharing expansion assets")
         })?;
         assets.scheduling = policy;
+        Ok(self)
+    }
+
+    /// Permit CPU metadata preparation while other sequences are active.
+    pub fn with_prompt_expansion_downstream_preparation(
+        mut self,
+        policy: super::PH3ImagePromptExpansionDownstreamPreparation,
+    ) -> Result<Self> {
+        let expansion = self
+            .expansion
+            .as_mut()
+            .context("downstream preparation requires prompt expansion")?;
+        let assets = Arc::get_mut(&mut expansion.assets)
+            .context("configure downstream preparation before sharing expansion assets")?;
+        assets.downstream_preparation = policy;
         Ok(self)
     }
 

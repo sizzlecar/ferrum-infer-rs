@@ -343,4 +343,5 @@ fn cuda_product_one_real_batch_preserves_outputs_and_retires_host() -> Result<()
 }
 
 mod continuous_service;
+mod expansion_boundary;
 mod h3_vae_roundtrip;

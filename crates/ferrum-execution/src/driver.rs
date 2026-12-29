@@ -89,8 +89,8 @@ use composition::StaticInstallation;
 pub use composition::{
     CausalAcceptedOutput, CausalCommittedWave, CausalComputedWave, CausalProgramSession,
     CausalTailTwoOutput, CausalVerifiedDraftOutput, CausalWaveFailure, CompiledCausalProgram,
-    CompiledProgram, ProgramCompilationError, ProgramSharedWeightsReceipt, RuntimeComposition,
-    SharedProgramWeights, SharedProgramWeightsCloseOutcome,
+    CompiledProgram, ProgramCompilationError, ProgramPreflight, ProgramSharedWeightsReceipt,
+    RuntimeComposition, SharedProgramWeights, SharedProgramWeightsCloseOutcome,
 };
 use resident_decode::{
     PreparedDispatch, PreparedDispatchResult, PreparedRetirement, ResidentCache, ResidentMetrics,

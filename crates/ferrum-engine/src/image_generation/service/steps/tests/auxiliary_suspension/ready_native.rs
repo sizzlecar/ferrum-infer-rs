@@ -124,6 +124,8 @@ fn ready_fifo_waiter_allows_original_native_blocker_to_retire_and_restore_real_f
         &mut batch,
         &mut running,
         &mut pending,
+        None,
+        &VecDeque::new(),
     )
     .unwrap();
     assert!(

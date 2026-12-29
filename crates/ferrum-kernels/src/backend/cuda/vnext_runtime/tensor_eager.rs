@@ -846,6 +846,13 @@ impl CudaDeviceRuntime {
         Ok(runtime)
     }
 
+    pub(crate) fn participant_prefill_projections(&self) -> bool {
+        self.tensor_eager
+            .as_ref()
+            .and_then(|state| state.causal_profile.as_ref())
+            .is_some_and(CudaDenseF16CausalProfile::participant_prefill_projections)
+    }
+
     pub fn tensor_execution_profile(&self) -> Option<CudaTensorExecutionProfile> {
         self.tensor_eager
             .as_ref()

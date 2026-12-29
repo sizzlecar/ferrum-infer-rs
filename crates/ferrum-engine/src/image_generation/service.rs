@@ -144,6 +144,13 @@ pub enum ImageRequestRef<'a> {
     Edit(&'a ImageEditRequest),
 }
 impl ImageRequestRef<'_> {
+    pub(super) fn encoded_backing_bytes(self) -> usize {
+        match self {
+            Self::Edit(request) => request.encoded_backing_bytes(),
+            Self::Generate(_) => 0,
+        }
+    }
+
     fn generation(&self) -> &ImageGenerationRequest {
         match self {
             Self::Generate(request) => request,
@@ -258,7 +265,7 @@ pub trait ImageGenerator: Send + 'static {
         prepared: ImageBatchPreparation,
         requests: Vec<ImageGenerationRequest>,
     ) -> Result<Vec<ImageGenerationOutput>, ImageBatchError> {
-        if prepared.0.is_some() {
+        if prepared.owner.is_some() {
             return Err(ImageBatchError::Rejected(
                 "generator did not consume its prepared plan".into(),
             ));
@@ -270,7 +277,7 @@ pub trait ImageGenerator: Send + 'static {
         prepared: ImageBatchPreparation,
         requests: Vec<ImageEditRequest>,
     ) -> Result<Vec<ImageGenerationOutput>, ImageBatchError> {
-        if prepared.0.is_some() {
+        if prepared.owner.is_some() {
             return Err(ImageBatchError::Rejected(
                 "generator did not consume its prepared edit plan".into(),
             ));

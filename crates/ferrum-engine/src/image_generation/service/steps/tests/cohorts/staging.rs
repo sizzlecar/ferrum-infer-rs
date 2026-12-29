@@ -8,6 +8,8 @@ mod selection;
 #[derive(Clone, Copy)]
 pub(super) enum Behavior {
     SelectQueued,
+    AwaitAdmission,
+    LimitToPair,
     Accept(usize),
     ReadyAfterRejection,
     IndependentWait {
@@ -137,6 +139,7 @@ impl Cohorted {
                 selection::fit_prefix(self.host_account(), staged.phase, additional.len())
             }
             Behavior::Accept(limit) => (limit.min(additional.len()), staged.phase),
+            Behavior::AwaitAdmission => (0, staged.phase),
             Behavior::OutputPressure { accept: false, .. } => (0, staged.phase),
             Behavior::Overclaim => (additional.len() + 1, staged.phase),
             _ => (additional.len(), staged.phase),
@@ -165,6 +168,46 @@ fn groups(control: &Control) -> Vec<Vec<u64>> {
         .iter()
         .map(|members| members.iter().map(|(_, seed)| *seed).collect())
         .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_member_limits_both_the_initial_prefix_and_later_offers() {
+    for after_cutoff in [false, true] {
+        let (service, boundary, _, runtime, control) = start_cohort_with_capacity(
+            Mode::Staging(Behavior::LimitToPair),
+            0,
+            ImageBatchPolicy::Auto,
+            Some(4),
+        );
+        let _release = Release(control.clone());
+        let _steps = ReleaseOnDrop(boundary.clone());
+        boundary.state.lock().unwrap().all = true;
+        control.state.lock().unwrap().hold_after_cutoff = true;
+        let first = service.try_submit(request(1)).unwrap();
+        control.wait(|s| s.staging.started == [1]).await;
+        let second = service.try_submit(request(2)).unwrap();
+        if after_cutoff {
+            control.metadata();
+            control.wait(|s| s.metadata_entered).await;
+        }
+        let third = service.try_submit(request(3)).unwrap();
+        if !after_cutoff {
+            control.metadata();
+            control.wait(|s| s.metadata_entered).await;
+        }
+        control.metadata();
+        control.wait(|s| s.wake.is_some()).await;
+        control.finish();
+        for (job, seed) in [(first, 1), (second, 2), (third, 3)] {
+            assert_eq!(job.wait().await.unwrap().receipt.seed, seed);
+        }
+        finish(&service, &runtime).await;
+        assert_eq!(groups(&control), [vec![1, 2], vec![3]]);
+        let state = control.state.lock().unwrap();
+        assert_eq!(state.staging.offered, [vec![2]]);
+        assert!(state.late_offers.is_empty());
+        assert_eq!(state.staging.prepared, [1, 2, 3]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -216,6 +259,64 @@ async fn producer_accepts_only_the_confirmed_prefix_and_preserves_declined_owner
         assert_eq!(control.state.lock().unwrap().staging.prepared, [1, 2, 3]);
         finish(&service, &runtime).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declined_suffix_cancels_while_staged_head_awaits_admission() {
+    let (service, boundary, _, runtime, control) = start_cohort_with_capacity(
+        Mode::Staging(Behavior::AwaitAdmission),
+        0,
+        ImageBatchPolicy::Auto,
+        Some(3),
+    );
+    let _release = Release(control.clone());
+    let _steps = ReleaseOnDrop(boundary.clone());
+    boundary.state.lock().unwrap().all = true;
+    let host = service.host_account().clone();
+    let gate = Arc::new(HostOutputGate {
+        host: host.clone(),
+        logical: 16,
+    });
+    let bytes = gate.host_output_bytes(&host);
+    let first = service
+        .try_submit_with_output(request(1), gate.clone())
+        .unwrap();
+    control.wait(|s| s.staging.started == [1]).await;
+    let second = service
+        .try_submit_with_output(request(2), gate.clone())
+        .unwrap();
+    let third = service.try_submit_with_output(request(3), gate).unwrap();
+    control.metadata();
+    control.wait(|s| s.admission_entered).await;
+    assert_eq!(control.state.lock().unwrap().staging.offered, [vec![2, 3]]);
+    assert_eq!(service.snapshot().preparing_requests, 3);
+
+    // The first grant is still pending. The third job is independent of
+    // both that grant and its live FIFO predecessor.
+    third.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(15), third.wait_with_output()).await;
+    let preparing = service.snapshot().preparing_requests;
+    let held = host
+        .usage()
+        .unwrap()
+        .class_committed_bytes(HostMemoryClass::Output);
+    assert!(groups(&control).is_empty());
+    control.finish();
+    first.inner.shared.resources.notify();
+    let error = result
+        .expect("withdrawal must not wait for admission")
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ImageServiceErrorKind::Cancelled);
+    assert_eq!(preparing, 2);
+    assert_eq!(held, bytes);
+    for (job, seed) in [(first, 1), (second, 2)] {
+        let (output, _lease) = job.wait_with_output().await.unwrap();
+        assert_eq!(output.receipt.seed, seed);
+    }
+    assert_eq!(groups(&control), [vec![1], vec![2]]);
+    assert_eq!(control.state.lock().unwrap().staging.prepared, [1, 2, 3]);
+    finish(&service, &runtime).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

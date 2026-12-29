@@ -138,19 +138,28 @@ fn host_admission_error(error: ferrum_runtime::HostMemoryError) -> BatchError {
 /// A single-use, generator-owned preparation. The default empty owner keeps
 /// existing generators usable; capacity-aware generators retain compiled plans.
 #[derive(Default)]
-pub struct BatchPreparation(
-    pub(crate) Option<Box<dyn Any + Send>>,
-    pub(crate) Option<batch_efficiency::ExecutionContext>,
-    pub(crate) Option<DeviceCapacityReport>,
-);
+pub struct BatchPreparation {
+    pub(crate) owner: Option<Box<dyn Any + Send>>,
+    context: Option<batch_efficiency::ExecutionContext>,
+    resident_capacity: Option<DeviceCapacityReport>,
+    retained_input: usize,
+}
 impl BatchPreparation {
     pub fn new<T: Any + Send>(prepared: T) -> Self {
-        Self(Some(Box::new(prepared)), None, None)
+        Self {
+            owner: Some(Box::new(prepared)),
+            ..Self::default()
+        }
+    }
+    /// Service InputPreprocess backing that cannot retire during this admission.
+    /// Include it only in the hard ceiling proof, never in a new reservation.
+    pub(crate) fn retained_input_bytes(&self) -> usize {
+        self.retained_input
     }
     /// Borrow the original typed preparation for nonblocking admission. A
     /// foreign or already consumed owner is rejected without replacing it.
     pub fn get_mut<T: Any + Send>(&mut self) -> Result<&mut T, BatchError> {
-        self.0
+        self.owner
             .as_mut()
             .and_then(|owner| owner.downcast_mut::<T>())
             .ok_or_else(|| {
@@ -160,11 +169,11 @@ impl BatchPreparation {
     /// Optional compiled demand for keeping the workload's weights resident.
     /// Exceeding this advisory boundary does not make staged execution unsafe.
     pub fn with_resident_capacity(mut self, report: DeviceCapacityReport) -> Self {
-        self.2 = Some(report);
+        self.resident_capacity = Some(report);
         self
     }
     pub fn into_inner<T: Any + Send>(self) -> Result<T, BatchError> {
-        self.0
+        self.owner
             .and_then(|owner| owner.downcast::<T>().ok())
             .map(|owner| *owner)
             .ok_or_else(|| {

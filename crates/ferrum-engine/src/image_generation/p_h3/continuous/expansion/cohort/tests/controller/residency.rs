@@ -11,6 +11,239 @@ fn adaptive_pipeline() -> (Pipeline, MergedExpansionFixture) {
 }
 
 #[test]
+fn single_admission_plan_is_scoped_to_its_original_candidate() {
+    use crate::image_generation::ImagePlanCachePolicy;
+    let (mut service, _fixture) = pipeline();
+    let bounded = |maximum_encoded_metadata_bytes| ImagePlanCachePolicy::MultiShape {
+        maximum_entries_per_stage: 4,
+        maximum_encoded_metadata_bytes,
+    };
+    service.execution.config.plan_cache = bounded(64 << 20);
+    let first = request();
+    let second = ImageGenerationRequest {
+        seed: 43,
+        ..request()
+    };
+    let before = Arc::strong_count(service.runtime());
+    let owner = service
+        .prepare_initialization(ImageRequestRef::Generate(&first))
+        .unwrap();
+    let weak = service.expansion_preflight.clone();
+    assert_eq!(weak.strong_count(), 1);
+    let bytes = service.execution.plan_cache.active_preflight_bytes();
+    assert!(bytes > 1);
+    assert_eq!(Arc::strong_count(service.runtime()), before);
+    let mut sibling = service
+        .prepare_initialization(ImageRequestRef::Generate(&second))
+        .unwrap();
+    let candidate = cohort_preparation::<CpuDeviceRuntime>(&mut sibling)
+        .unwrap()
+        .unwrap();
+    assert!(candidate.preflight.is_none());
+    assert!(candidate.reused_preflight);
+    let mut peer = weak.upgrade().unwrap().plan();
+    let requirements = candidate
+        .assets
+        .program_requirements_with_peer(
+            &service.expansion_composition(),
+            ExpansionPlanRef::Single(&candidate.prepared),
+            service.host_account(),
+            None,
+            Some(&mut peer),
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &weak.upgrade().unwrap().plan().unwrap(),
+        peer.as_ref().unwrap()
+    ));
+    assert_eq!(
+        requirements.claims(),
+        candidate.requirements.causal.claims()
+    );
+    drop((peer, requirements, owner));
+    // A declined sibling kept for a later prefix cannot extend this lifetime.
+    assert!(weak.upgrade().is_none());
+    assert_eq!(service.execution.plan_cache.active_preflight_bytes(), 0);
+    drop(sibling);
+    for (policy, retained) in [
+        (bounded(bytes - 1), false),
+        (bounded(bytes), true),
+        (ImagePlanCachePolicy::LastPerStage, true),
+        (ImagePlanCachePolicy::Disabled, false),
+    ] {
+        service.execution.config.plan_cache = policy;
+        let _owner = service
+            .prepare_initialization(ImageRequestRef::Generate(&first))
+            .unwrap();
+        assert_eq!(service.expansion_preflight.upgrade().is_some(), retained);
+    }
+    assert_eq!(service.runtime().peak_resident_bytes(), 0);
+}
+
+#[test]
+fn single_admission_plan_sealed_slot_only_serves_explicit_late_metadata() {
+    // CPU supports causal preflight. The visual CUDA tests exercise the
+    // reservation, actual owner lookup and native extension on both offers.
+    let (mut service, _fixture) = pipeline();
+    let request = request();
+    let input = ImageRequestRef::Generate(&request);
+    let mut original = service.prepare_initialization(input).unwrap();
+    let head = cohort_preparation::<CpuDeviceRuntime>(&mut original)
+        .unwrap()
+        .unwrap();
+    let slot = service.seal_preflight(head).unwrap();
+    let weak = Arc::downgrade(&slot);
+    drop(original);
+    assert!(service.expansion_preflight.upgrade().is_none());
+    let check = |mut prepared: ImageBatchPreparation, reused| {
+        let candidate = cohort_preparation::<CpuDeviceRuntime>(&mut prepared)
+            .unwrap()
+            .unwrap();
+        assert_eq!(candidate.reused_preflight, reused);
+        assert!(candidate.preflight.is_none());
+        prepared
+    };
+    let ordinary = check(service.prepare_initialization(input).unwrap(), false);
+    let fallback = check(
+        service
+            .prepare_with_preflight(input, PreflightSource::Late(None))
+            .unwrap(),
+        false,
+    );
+    let borrowed = check(
+        service
+            .prepare_with_preflight(input, PreflightSource::Late(Some(&slot)))
+            .unwrap(),
+        true,
+    );
+    drop(slot);
+    assert!(weak.upgrade().is_none());
+    drop((ordinary, fallback, borrowed));
+    assert_eq!(service.runtime().peak_resident_bytes(), 0);
+}
+
+#[test]
+fn single_admission_plan_yields_space_to_regular_stage_before_owner_retires() {
+    use crate::image_generation::ImagePlanCachePolicy;
+    let (mut service, _fixture) = pipeline();
+    let limit = 64 << 20;
+    service.execution.config.plan_cache = ImagePlanCachePolicy::MultiShape {
+        maximum_entries_per_stage: 1,
+        maximum_encoded_metadata_bytes: limit,
+    };
+    let first = request();
+    let owner = service
+        .prepare_initialization(ImageRequestRef::Generate(&first))
+        .unwrap();
+    let slot = service.expansion_preflight.upgrade().unwrap();
+    let weak = Arc::downgrade(&slot.plan().unwrap());
+    let cache = &service.execution.plan_cache;
+    let bytes = cache.active_preflight_bytes();
+    assert!(bytes > 0);
+    cache.reserve_stage_space_for_test(limit - bytes);
+    assert!(weak.upgrade().is_some());
+    cache.reserve_stage_space_for_test(limit - bytes + 1);
+    assert!(weak.upgrade().is_none());
+    assert!(slot.plan().is_none());
+    assert_eq!(cache.active_preflight_bytes(), 0);
+    drop(owner);
+    assert_eq!(service.runtime().peak_resident_bytes(), 0);
+}
+
+#[test]
+fn single_admission_plan_rechecks_context_runtime_and_source() {
+    let (service, fixture) = pipeline();
+    let (other, other_fixture) = pipeline();
+    let request = request();
+    let prepare = |max_new_tokens| {
+        let mut engine = ferrum_types::EngineConfig::default();
+        engine.backend.device = ferrum_types::Device::CPU;
+        fixture
+            .expansion
+            .prepare_text(
+                &request.prompt,
+                request.width,
+                request.height,
+                max_new_tokens,
+                2,
+                engine,
+            )
+            .unwrap()
+    };
+    let first = prepare(2);
+    let longer = prepare(3);
+    let check = |pipeline: &Pipeline, request: &PreparedTextExpansion, peer: &mut Option<_>| {
+        fixture.expansion.program_requirements_with_peer(
+            &pipeline.expansion_composition(),
+            ExpansionPlanRef::Single(request),
+            pipeline.host_account(),
+            None,
+            Some(peer),
+        )
+    };
+    let mut peer = None;
+    check(&service, &first, &mut peer).unwrap();
+    let original = peer.clone().unwrap();
+    check(&service, &longer, &mut peer).unwrap();
+    assert!(peer.is_none());
+    peer = Some(original.clone());
+    check(&other, &first, &mut peer).unwrap();
+    assert!(peer.is_none());
+    peer = Some(original);
+    assert!(other_fixture
+        .expansion
+        .program_requirements_with_peer(
+            &service.expansion_composition(),
+            ExpansionPlanRef::Single(&first),
+            service.host_account(),
+            None,
+            Some(&mut peer),
+        )
+        .is_err());
+}
+
+// The queue allocation and the request itself both live through admission.
+// Leave no room for even the first token of expansion input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expansion_cannot_wait_for_its_own_service_input() {
+    use crate::image_generation::service::{
+        ImageService, ImageServiceConfig, ImageServiceErrorKind,
+    };
+    use ferrum_types::ImageBatchPolicy;
+    let (pipeline, _fixture) = pipeline();
+    let host = pipeline.host_account().clone();
+    let limit = host.limits().class_bytes(HostMemoryClass::InputPreprocess);
+    let slot = host
+        .backing_bytes(ImageService::minimum_pending_request_bytes())
+        .unwrap();
+    let mut first = request();
+    first
+        .prompt
+        .reserve_exact(limit - 2 * slot - first.prompt.len());
+    let service = ImageService::new(
+        pipeline,
+        ImageServiceConfig {
+            batching: ImageBatchPolicy::Auto,
+            maximum_pending: 1,
+            maximum_pending_bytes: 2 * limit,
+            maximum_prompt_bytes: limit,
+            max_num_seqs: 1,
+            request_batch_max_wait_ms: 0,
+        },
+    )
+    .unwrap();
+    let job = service.try_submit(first).unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), job.wait()).await;
+    drop(service.shutdown().await.unwrap());
+    let error = result
+        .expect("self-held input cannot become available by waiting")
+        .err()
+        .expect("insufficient Host input");
+    assert_eq!(error.kind(), ImageServiceErrorKind::QueueFull, "{error}");
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+}
+
+#[test]
 fn optional_installation_defers_only_clean_start_failures() {
     use crate::image_generation::{ImageGenerationFailure as Failure, ImageStage};
     let defer =

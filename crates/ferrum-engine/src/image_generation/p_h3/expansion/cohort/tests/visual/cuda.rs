@@ -297,8 +297,8 @@ async fn cuda_visual_late_join_after_decode_cancels_either_live_sequence() {
         .unwrap();
     let (composition, runtime) = composition(false);
     let original_runtime = Arc::downgrade(&runtime);
-    // One prefill each. The shared wave consumes all of the late visual
-    // rows while the head decodes its second token after prefill.
+    // One prefill each. The leader holds its first decode frontier while
+    // the peer consumes its visual rows, then both decode together.
     let prepare = |case: VisualCase| {
         fixture.prepare_with_limit(
             VisualCase { chunk: 64, ..case },
@@ -318,7 +318,7 @@ async fn cuda_visual_late_join_after_decode_cancels_either_live_sequence() {
                 first.candidate_metadata().unwrap(),
             ],
         );
-        sizing.reserve_late_member(64).unwrap();
+        sizing.reserve_late_members(1, 64).unwrap();
         let mut head = cohort(&fixture, vec![first]);
         let (host, phase) = residency::reserve(&fixture, &composition, &head, None);
         bind(&mut head.requests[0], &phase.account(), OTHER);
@@ -337,7 +337,7 @@ async fn cuda_visual_late_join_after_decode_cancels_either_live_sequence() {
         let original_input = head.requests[0].retained_visual_input_bytes(&host).unwrap();
         grant.input = grant.input.checked_sub(2 * original_input).unwrap();
         let phase = host.exchange_scope(phase, &grant.claims()).unwrap();
-        sizing.try_reserve_head(&mut head).unwrap();
+        sizing.try_reserve_prefix(&mut head).unwrap();
         let mut owner = NativeExpansionCohort::initialize_prepared(
             fixture.assets.clone(),
             &composition,
@@ -361,7 +361,13 @@ async fn cuda_visual_late_join_after_decode_cancels_either_live_sequence() {
         assert!(at(&owner.participants[0], prompt + 1));
         assert_ne!(owner.participants[0].request, owner.participants[1].request);
         advance_until_observed(&mut owner, &[false, false], |c| {
-            at(&c.participants[0], prompt + 2) && at(&c.participants[1], late_prompt)
+            at(&c.participants[1], late_prompt)
+        })
+        .await;
+        assert!(at(&owner.participants[0], prompt + 1));
+        assert_eq!(owner.wave_members(), [0, 1]);
+        advance_until_observed(&mut owner, &[false, false], |c| {
+            at(&c.participants[0], prompt + 2) && at(&c.participants[1], late_prompt + 1)
         })
         .await;
         let lost = usize::from(cancelled[1]);
@@ -376,7 +382,7 @@ async fn cuda_visual_late_join_after_decode_cancels_either_live_sequence() {
         ));
         assert!(at(
             &owner.participants[survivor],
-            [prompt + 2, late_prompt][survivor]
+            [prompt + 2, late_prompt + 1][survivor]
         ));
         advance_until_observed(&mut owner, &cancelled, |c| {
             matches!(c.state, Some(CohortState::Retiring { .. }))

@@ -41,7 +41,11 @@ impl Selection {
         let mut canonical_paths = Vec::with_capacity(paths.len());
         let mut unique = BTreeSet::new();
         let mut digest = Sha256::new();
-        digest.update(b"cudnn-explicit-dependencies-rtld-now-local-soname-v1");
+        if paths.is_empty() {
+            digest.update(b"cudnn-explicit-dependencies-rtld-now-local-soname-v1");
+        } else {
+            digest.update(b"cudnn-explicit-dependencies-rtld-now-local-nodelete-soname-v2");
+        }
         digest.update((paths.len() as u64).to_le_bytes());
         let mut chunk = [0_u8; 64 * 1024];
         for path in paths {

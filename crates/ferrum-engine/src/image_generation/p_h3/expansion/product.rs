@@ -1,7 +1,7 @@
 //! Shared run/serve selection. MTP uses the same prepared requests, phase
 //! account and downstream handoff as ordinary prompt expansion.
 use super::cohort::{
-    ExpansionCohortProgress, ExpansionParticipantResult, NativeExpansionCohort,
+    ExpansionCohortProgress, ExpansionParticipantResult, LateMemberWindow, NativeExpansionCohort,
     PreparedExpansionCohort,
 };
 use super::mtp_cohort::{
@@ -78,8 +78,18 @@ impl<R: DeviceRuntime> ProductExpansionCohort<R> {
         )))
     }
 
-    pub(in crate::image_generation::p_h3) fn accepts_late_member(&self) -> bool {
-        matches!(self, Self::Ordinary(owner) if owner.accepts_late_member())
+    pub(in crate::image_generation::p_h3) fn closed_prompt(&self, index: usize) -> Option<&str> {
+        match self {
+            Self::Ordinary(owner) => owner.closed_prompt(index),
+            Self::Mtp(_) => None,
+        }
+    }
+
+    pub(in crate::image_generation::p_h3) fn late_member_window(&self) -> LateMemberWindow {
+        match self {
+            Self::Ordinary(owner) => owner.late_member_window(),
+            Self::Mtp(_) => LateMemberWindow::Closed,
+        }
     }
 
     pub(in crate::image_generation::p_h3) fn can_append_late_member(

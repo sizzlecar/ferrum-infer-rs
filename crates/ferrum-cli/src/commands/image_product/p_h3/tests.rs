@@ -698,6 +698,17 @@ fn prompt_expansion_vision_reuse_is_explicit_and_shared_configuration_preserves_
         panic!("enabled fixture")
     };
     assert_eq!(default_expansion.vision_reuse, Policy::Off);
+    assert!(!default_expansion.retain_vision_plan);
+    let mut retained = enabled_document();
+    retained["prompt_expansion"]["retain_vision_plan"] = json!(true);
+    let cfg = load(root.path(), &retained).unwrap();
+    let PH3ImagePromptExpansionConfig::Enabled(enabled) = &cfg.prompt_expansion else {
+        panic!("enabled fixture")
+    };
+    assert!(enabled.retain_vision_plan);
+    assert_eq!(enabled.vision_reuse, Policy::Off);
+    retained["prompt_expansion"]["retain_vision_plan"] = json!("true");
+    assert!(load(root.path(), &retained).is_err());
     assert_eq!(
         PH3ImagePromptExpansionEnabledConfig::default().vision_reuse,
         Policy::Off
@@ -798,6 +809,26 @@ fn prompt_expansion_scheduling_is_opt_in_and_rejects_invalid_modes() {
 }
 
 #[test]
+fn prompt_expansion_downstream_preparation_requires_explicit_opt_in() {
+    use ferrum_engine::image_generation::p_h3::PH3ImagePromptExpansionDownstreamPreparation::*;
+    let root = tempfile::tempdir().unwrap();
+    let policy = |wire: &Value| {
+        let PH3ImagePromptExpansionConfig::Enabled(config) =
+            load(root.path(), wire).unwrap().prompt_expansion
+        else {
+            panic!("enabled fixture")
+        };
+        config.downstream_preparation
+    };
+    let mut wire = enabled_document();
+    assert_eq!(policy(&wire), AfterRetirement);
+    wire["prompt_expansion"]["downstream_preparation"] = json!("after_member");
+    assert_eq!(policy(&wire), AfterMember);
+    wire["prompt_expansion"]["downstream_preparation"] = json!("unknown");
+    assert!(load(root.path(), &wire).is_err());
+}
+
+#[test]
 fn prompt_expansion_cohort_selection_preserves_admission_and_main_vision_defaults() {
     let root = tempfile::tempdir().unwrap();
     let selection = |wire: &Value| {
@@ -845,6 +876,14 @@ fn prompt_expansion_cohort_selection_before_prefill_requires_adaptive_residency(
     check_prefill_selection(
         "before_prefill_with_late_join",
         Selection::BeforePrefillWithLateJoin,
+    );
+    check_prefill_selection(
+        "before_prefill_with_short_join",
+        Selection::BeforePrefillWithShortJoin,
+    );
+    check_prefill_selection(
+        "before_prefill_with_multi_join",
+        Selection::BeforePrefillWithMultiJoin,
     );
 }
 

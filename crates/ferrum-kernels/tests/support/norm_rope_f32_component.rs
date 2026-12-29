@@ -22,8 +22,14 @@ pub fn run<R: DeviceRuntime>(
         &[4, 128]
     };
     for &width in widths {
+        // Ten heads span a full block and a partially populated final block.
+        let rows = if matches!(kind, Kind::UnitHeadRmsPartialRopeF32) && width == 64 {
+            5
+        } else {
+            2
+        };
         let c = Config {
-            rows: 2,
+            rows,
             inputs: width,
             outputs: 2 * width,
             kind,
@@ -48,7 +54,7 @@ pub fn run<R: DeviceRuntime>(
             let (x, parameter, sine, expected) = if matches!(kind, Kind::HeadRmsF32) {
                 rms_data(width as usize, trial)
             } else if matches!(kind, Kind::UnitHeadRmsPartialRopeF32) {
-                unit_partial_data(width as usize, trial)
+                unit_partial_data(rows as usize, width as usize, trial)
             } else {
                 rope_data(width as usize, trial)
             };
@@ -77,7 +83,7 @@ pub fn run<R: DeviceRuntime>(
                     inputs,
                 )
                 .unwrap();
-            assert_eq!(output[0].tensor().dimensions(), &[2, 2 * width]);
+            assert_eq!(output[0].tensor().dimensions(), &[rows, 2 * width]);
             assert_eq!(output[0].tensor().element_type(), ElementType::F32);
             let actual: Vec<u32> = output[0]
                 .bytes()
@@ -99,14 +105,18 @@ pub fn run<R: DeviceRuntime>(
         assert_eq!(account.usage().unwrap().committed_bytes(), 0);
     }
 }
-fn unit_partial_data(d: usize, trial: usize) -> (Vec<f32>, Vec<f32>, Option<Vec<f32>>, Vec<f32>) {
+fn unit_partial_data(
+    rows: usize,
+    d: usize,
+    trial: usize,
+) -> (Vec<f32>, Vec<f32>, Option<Vec<f32>>, Vec<f32>) {
     let rot = 3 * d / 4;
-    let mut x = vec![0.0_f32; 4 * d];
-    for head in 0..4 {
+    let mut x = vec![0.0_f32; 2 * rows * d];
+    for head in 0..2 * rows {
         for c in 0..d {
             // Fifteen of each sixteen entries have square 4: mean 3.75,
             // epsilon .25 gives an independently exact inverse of .5.
-            x[head * d + c] = if c % 16 == 0 {
+            x[head * d + c] = if c % 16 == head % 16 {
                 0.0
             } else if (c + head + trial) % 2 == 0 {
                 2.0
@@ -115,7 +125,7 @@ fn unit_partial_data(d: usize, trial: usize) -> (Vec<f32>, Vec<f32>, Option<Vec<
             };
         }
     }
-    let cosine: Vec<f32> = (0..2 * rot)
+    let cosine: Vec<f32> = (0..rows * rot)
         .map(|i| {
             if i / rot == 0 {
                 1.000244140625
@@ -124,7 +134,7 @@ fn unit_partial_data(d: usize, trial: usize) -> (Vec<f32>, Vec<f32>, Option<Vec<
             }
         })
         .collect();
-    let sine: Vec<f32> = (0..2 * rot)
+    let sine: Vec<f32> = (0..rows * rot)
         .map(|i| {
             if i % rot < rot / 2 {
                 0.0001220703125

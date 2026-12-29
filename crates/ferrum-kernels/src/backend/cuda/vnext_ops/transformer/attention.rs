@@ -110,6 +110,8 @@ pub(in crate::backend::cuda::vnext_ops) struct CudaGatedDeltaRecurrentAttentionP
 
 #[derive(Clone)]
 struct AttentionFunctions {
+    participant_prefill: bool,
+    ordered_rows: super::ordered_rows::OrderedRows,
     bf16_gemv: super::bf16_gemv::Bf16Gemv,
     mxfp8: Option<super::mxfp8::RoundActivations>,
     weight_support: ProjectionWeightSupport,
@@ -299,6 +301,7 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
         let mut provider_fingerprint_parts = vec![
             source.as_bytes(),
             include_bytes!("../transformer.rs"),
+            include_bytes!("prefill_projection.rs"),
             if weight_support == ProjectionWeightSupport::DenseF16 {
                 &b"explicit-dense-f16"[..]
             } else if weight_support == ProjectionWeightSupport::DenseBf16 {
@@ -385,12 +388,23 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
                     .as_bytes(),
             );
         }
+        let participant_prefill = weight_support == ProjectionWeightSupport::DenseF16
+            && runtime.participant_prefill_projections();
+        let ordered_rows = super::ordered_rows::OrderedRows::load(runtime, participant_prefill)?;
+        let [ordered, rules, module] =
+            super::ordered_rows::fingerprint_sources(ordered_rows.enabled());
+        if participant_prefill {
+            provider_fingerprint_parts.push(b"dense-f16-participant-prefill-ordered-v2");
+            provider_fingerprint_parts.extend([ordered, rules, module]);
+        }
         let provider_fingerprint = if matches!(precision, AttentionPrecision::Bf16GdnPrefill) {
             crate::native_ops::flashinfer_gdn::provider_source_fingerprint()
         } else {
             implementation_fingerprint(&provider_fingerprint_parts)
         };
         let estimator_fingerprint = implementation_fingerprint(&[
+            ordered,
+            rules,
             runtime
                 .q8_projection_weight_preparation()
                 .as_runtime_value()
@@ -568,6 +582,8 @@ impl CudaGatedDeltaRecurrentAttentionProvider {
             .map_err(|error| CudaDeviceRuntimeError::driver("attention residual module", error))?;
         let bf16 = precision.activation() == ElementType::Bf16;
         let functions = AttentionFunctions {
+            participant_prefill,
+            ordered_rows,
             bf16_gemv: super::bf16_gemv::Bf16Gemv::load(runtime, bf16)?,
             mxfp8: precision
                 .sigmoid_block()
@@ -774,6 +790,9 @@ impl OperationResourceEstimator for CudaGatedDeltaRecurrentAttentionProvider {
             self.projection_runtime,
         )
         .map_err(invalid_plan)?;
+        // The invocation formula rounds the total up to SCRATCH_ALIGNMENT,
+        // so adding a whole aligned tile also covers padding before it.
+        let tile_reservation = shape.tile_bytes(self.functions.ordered_rows.tiled(8));
         let scratch = ProviderWorkspaceRequirement::from_formula(
             ProviderWorkspaceSizeFormula::affine(
                 shape
@@ -781,6 +800,7 @@ impl OperationResourceEstimator for CudaGatedDeltaRecurrentAttentionProvider {
                     .and_then(|bytes| {
                         bytes
                             .checked_add(projection.workspace_reservation_bytes()?)
+                            .and_then(|bytes| bytes.checked_add(tile_reservation))
                             .and_then(|bytes| bytes.checked_add(pack_slop))
                             .and_then(|bytes| {
                                 bytes.checked_add(
@@ -1174,6 +1194,16 @@ struct AttentionShape {
 }
 
 impl AttentionShape {
+    fn tile_bytes(&self, enabled: bool) -> u64 {
+        super::ordered_rows::tile_bytes(
+            enabled,
+            &[
+                (self.qkvzba_features, self.hidden_size),
+                (self.hidden_size, self.value_features),
+            ],
+        )
+    }
+
     fn from_attributes(attributes: &BTreeMap<AttributeId, SemanticValue>) -> Result<Self, String> {
         let shape = Self {
             mxfp8: super::mxfp8::requested(attributes)?,
@@ -2152,6 +2182,16 @@ fn encode_attention(
     let input_packed = super::token_binding_is_packed(&invocation, ResolvedValueRole::Input, 0)?;
     let output_packed = super::token_binding_is_packed(&invocation, ResolvedValueRole::Output, 0)?;
     let use_packed = participant_count_usize > 1 && input_packed && output_packed;
+    let participant_count = u32::try_from(participant_count_usize)
+        .map_err(|_| "CUDA recurrent attention participant count exceeds u32".to_owned())?;
+    // Keep the tile beyond both the ordinary layout and any candidate state bindings.
+    let tile_bytes = shape.tile_bytes(
+        use_packed
+            && total_tokens == participant_count_u64
+            && functions.ordered_rows.tiled(participant_count),
+    );
+    let (tile_offset, required_bytes) =
+        super::ordered_rows::tile_layout(required_bytes, tile_bytes)?;
 
     let ports = precision.inputs();
     let mut compute_regions = Vec::new();
@@ -2522,8 +2562,6 @@ fn encode_attention(
         .map(|projections| projections.upstream_bindings(&invocation, segment_validations.as_mut()))
         .transpose()?
         .unwrap_or_default();
-    let participant_count = u32::try_from(invocation.participants().len())
-        .map_err(|_| "CUDA recurrent attention participant count exceeds u32".to_owned())?;
     let attributed_launches = if use_packed {
         1
     } else {
@@ -2738,12 +2776,62 @@ fn encode_attention(
                 .ok_or_else(|| "attention transfer count overflows".to_owned())
             })?;
 
+    let row_parts = super::ProjectionRows::new(
+        &functions.ordered_rows,
+        functions.participant_prefill
+            && use_packed
+            && (matches!(shared.qkvzba, SharedProjectionWeight::F16 { .. })
+                || matches!(shared.output, SharedProjectionWeight::F16 { .. })),
+        total_tokens,
+        participant_count,
+        invocation
+            .participant_token_ranges()
+            .iter()
+            .map(|r| r.immediate_token_range()),
+    )?;
+    let dense_projections = u64::from(matches!(shared.qkvzba, SharedProjectionWeight::F16 { .. }))
+        + u64::from(matches!(shared.output, SharedProjectionWeight::F16 { .. }));
+    let tile_prepares = if row_parts.tiled() {
+        [
+            (&shared.qkvzba, shape.qkvzba_features, shape.hidden_size),
+            (&shared.output, shape.hidden_size, shape.value_features),
+        ]
+        .into_iter()
+        .filter(|(weight, outputs, inputs)| {
+            matches!(weight, SharedProjectionWeight::F16 { .. })
+                && super::ordered_rows::supports_shape(*outputs, *inputs)
+        })
+        .count() as u64
+    } else {
+        0
+    };
+    let logical_compute_dispatches = logical_compute_dispatches
+        .checked_add(dense_projections * row_parts.parts.len().saturating_sub(1) as u64)
+        .and_then(|count| count.checked_add(tile_prepares))
+        .ok_or("GDN partition count overflow")?;
+    let split_prefill = !row_parts.parts.is_empty();
+    replay_key = replay_key.boolean(row_parts.ordered.is_some());
+    if row_parts.tiled() {
+        replay_key = replay_key
+            .bytes(b"ordered_tile")
+            .u64(tile_offset)
+            .u64(tile_bytes)
+            .u64(tile_prepares);
+    }
+    for &(first, count) in &row_parts.parts {
+        replay_key = replay_key.u64(first).i32(count);
+    }
     let enqueue = move |stream: &CudaStream,
                         blas: &CudaBlas,
                         regions: &[CudaBufferRegion],
                         host_storage: &[Box<[u8]>]| {
+        let tiled = row_parts
+            .tiled()
+            .then(|| row_parts.with_tile(&regions[shared.scratch], tile_offset, tile_bytes))
+            .transpose()?;
         for launch in &launches {
             enqueue_attention(
+                tiled.as_ref().unwrap_or(&row_parts),
                 stream,
                 blas,
                 &functions,
@@ -2786,7 +2874,7 @@ fn encode_attention(
     }
     .and_then(|command| {
         command.with_work_attribution(
-            if use_packed {
+            if use_packed && !split_prefill {
                 DeviceBatchingForm::Packed
             } else {
                 DeviceBatchingForm::ParticipantLoop
@@ -2966,6 +3054,7 @@ fn enqueue_state_bindings(
 
 #[allow(clippy::too_many_arguments)]
 fn enqueue_attention(
+    row_parts: &super::ProjectionRows,
     stream: &CudaStream,
     blas: &CudaBlas,
     functions: &AttentionFunctions,
@@ -3178,6 +3267,7 @@ fn enqueue_attention(
         )?;
     } else {
         launch_attention_projection(
+            row_parts,
             stream,
             blas,
             projection,
@@ -3408,6 +3498,7 @@ fn enqueue_attention(
             )?;
         }
         launch_attention_projection(
+            row_parts,
             stream,
             blas,
             projection,
@@ -3449,6 +3540,7 @@ fn enqueue_attention(
 
 #[allow(clippy::too_many_arguments)]
 fn launch_attention_projection(
+    row_parts: &super::ProjectionRows,
     stream: &CudaStream,
     blas: &CudaBlas,
     projection: AttentionProjection,
@@ -3566,7 +3658,8 @@ fn launch_attention_projection(
                 "MXFP8 GDN requires the group-scaled projection launcher",
             ))
         }
-        SharedProjectionWeight::F16 { region } => launch_gemm_f16(
+        SharedProjectionWeight::F16 { region } => row_parts.launch(
+            stream,
             blas,
             input,
             regions[region].device_ptr(),

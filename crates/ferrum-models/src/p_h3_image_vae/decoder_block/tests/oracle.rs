@@ -191,11 +191,8 @@ pub(super) fn capture(
     record("norm2", &normalized);
     let (raw_w1, w1) = project("ff.w1", &normalized);
     record("w1_linear", &raw_w1);
-    record("w1_biased", &w1);
     let gate = grouped_slice(&w1, 2 * m, 2 * m, 0, m);
     let up = grouped_slice(&w1, 2 * m, 2 * m, m, m);
-    record("gate", &gate);
-    record("up", &up);
     let activated = gate
         .iter()
         .zip(up)

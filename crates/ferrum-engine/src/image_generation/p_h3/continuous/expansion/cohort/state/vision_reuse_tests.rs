@@ -58,6 +58,7 @@ fn main_vision_cohort_defers_each_edit_and_retires_cancelled_metadata() {
     // Start with two successful retired prompts. Reference supports the
     // isolated vision producer but not the full downstream H3 recipe.
     let mut cohort = Cohort {
+        late_preflight: None,
         pipeline: pipeline.execution.service_preparation_identity.clone(),
         assets: fixture.expansion.clone(),
         members: views
@@ -91,6 +92,7 @@ fn main_vision_cohort_defers_each_edit_and_retires_cancelled_metadata() {
             })
             .collect(),
         unvalidated_outcomes: vec![],
+        early: None,
         retired_at: Some(Instant::now()),
         inputs: vec![],
         requirements: None,
@@ -276,6 +278,7 @@ fn cohort_weight_and_output_reuse_are_independent_and_survive_producer_cancellat
             })
             .collect::<Vec<_>>();
         let mut cohort = Cohort {
+            late_preflight: None,
             pipeline: pipeline.execution.service_preparation_identity.clone(),
             assets: fixture.expansion.clone(),
             members,
@@ -290,6 +293,7 @@ fn cohort_weight_and_output_reuse_are_independent_and_survive_producer_cancellat
             active_indices: vec![],
             outcomes: (0..2).map(|_| None).collect(),
             unvalidated_outcomes: vec![],
+            early: None,
             retired_at: None,
             inputs: vec![],
             requirements: None,

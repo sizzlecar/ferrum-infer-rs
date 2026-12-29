@@ -67,9 +67,12 @@ impl<R: DeviceRuntime> PreparedVisual<R> {
             static_policy: config.static_initialization,
             executor: config.executor,
         };
-        // Adjacent live pictures may share compilation. Each request keeps
-        // its own PNGs, Host grant and execution sessions.
+        // Only the compiled producer may outlive the last request. PNGs,
+        // outputs, Host grants and execution sessions remain request-local.
         let reuse = config.plan_cache != ImagePlanCachePolicy::Disabled;
+        if !reuse || !assets.retain_vision_plan {
+            pipeline.retained_visual = None;
+        }
         let producer = match active.upgrade().filter(|plan| {
             reuse && plan.matches_compilation(visual, composition.runtime(), dimensions, &options)
         }) {
@@ -84,6 +87,9 @@ impl<R: DeviceRuntime> PreparedVisual<R> {
                 )?);
                 if reuse {
                     *active = Arc::downgrade(&plan);
+                    if assets.retain_vision_plan {
+                        pipeline.retained_visual = Some(plan.clone());
+                    }
                 }
                 plan
             }

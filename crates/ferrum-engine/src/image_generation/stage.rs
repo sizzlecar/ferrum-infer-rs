@@ -1,4 +1,5 @@
 use super::*;
+use ferrum_execution::component::ColdPoolInitializationPolicy;
 use std::{fmt, time::Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -772,11 +773,18 @@ impl<R: DeviceRuntime> PreparedStage<R> {
                 )
                 .map(|session| (session, None)),
             StageWeightInitialization::Share(source) => component
-                .initialize_shared_weights(
+                .initialize_shared_weights_with_pool_policy(
                     pipeline.runtime.clone(),
                     pipeline.execution_host().clone(),
                     source,
                     config,
+                    // Installation cannot execute. Keep its admission proof,
+                    // but let each attached consumer acquire its own pools.
+                    if declaration.role == ImageStagePlanRole::WeightInstallation {
+                        ColdPoolInitializationPolicy::OnExecutionAdmission
+                    } else {
+                        ColdPoolInitializationPolicy::default()
+                    },
                 )
                 .map(|(session, weights)| (session, Some(weights))),
             StageWeightInitialization::Attach(weights) => component

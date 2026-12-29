@@ -335,8 +335,22 @@ fn graph_preserves_per_head_qkv_partial_rotation_full_isolation_and_residual_ord
     );
     assert_eq!(
         producer("activation").operation_id.as_str(),
-        SILU_MUL_F32_OPERATION_ID
+        BIAS_SILU_MUL_F32_OPERATION_ID
     );
+    assert_eq!(
+        producer("activation").inputs,
+        [
+            program::value("w1_linear").unwrap(),
+            weights::value("ff.w1.bias").unwrap()
+        ]
+    );
+    let width = c.architecture().intermediate_size().unwrap();
+    for (name, columns) in [("w1_linear", 2 * width), ("activation", width)] {
+        assert_eq!(
+            options.tensor_specs()[&program::value(name).unwrap()].dimensions[1],
+            columns
+        );
+    }
     let output = *nodes
         .iter()
         .find(|n| n.outputs.iter().any(|v| v.as_str() == Family::OUTPUT_ID))

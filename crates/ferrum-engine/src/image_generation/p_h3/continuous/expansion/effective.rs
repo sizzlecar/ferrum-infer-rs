@@ -65,6 +65,24 @@ mod tests {
         };
         let ingress = initialize::request_identity(ImageRequestRef::Edit(&original));
         let before = host.usage().unwrap().allocated_bytes();
+        assert_eq!(
+            ImageRequestRef::Edit(&original).encoded_backing_bytes(),
+            before
+        );
+        let mut multi = original.clone();
+        multi.references.push(
+            host.allocate_zeroed(HostMemoryClass::InputPreprocess, 4)
+                .unwrap()
+                .freeze(),
+        );
+        multi
+            .references
+            .push(multi.references[1].slice(1..3).unwrap());
+        assert_eq!(
+            ImageRequestRef::Edit(&multi).encoded_backing_bytes(),
+            host.usage().unwrap().allocated_bytes()
+        );
+        drop(multi);
         let effective = EffectiveRequest::from_expanded(
             ImageRequestRef::Edit(&original),
             "make the sky blue".into(),

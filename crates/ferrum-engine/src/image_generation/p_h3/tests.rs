@@ -82,6 +82,14 @@ fn prompt_expansion_cohort_selection_guards_asset_reconfiguration() -> anyhow::R
     let native = &late.expansion.as_ref().unwrap().assets;
     assert!(native.selects_before_prefill());
     assert!(native.reserves_late_member());
+    assert!(!native.accepts_short_join());
+    let short =
+        staged()?.with_prompt_expansion_cohort_selection(Selection::BeforePrefillWithShortJoin)?;
+    let native = &short.expansion.as_ref().unwrap().assets;
+    assert!(native.accepts_short_join());
+    assert_eq!(native.late_capacity(1), 2);
+    assert_eq!(native.late_capacity(2), 2);
+    assert_eq!(native.late_capacity(3), 3);
     assert!(late
         .with_prompt_expansion_weight_residency(Residency::Private)
         .is_err());

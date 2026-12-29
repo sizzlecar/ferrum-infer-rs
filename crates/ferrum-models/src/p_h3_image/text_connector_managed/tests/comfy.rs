@@ -139,6 +139,88 @@ fn checkpoint_layout_is_exact_and_default_projection_configuration_stays_canonic
     }
 }
 
+#[test]
+fn connector_validation_reuses_only_the_original_owner_and_exact_contract() {
+    let config = config();
+    let layout = Layout::ComfyMergedTextEncoder;
+    let fixture = archive(&comfy_parameters(), None);
+    let source = Arc::new(ComfyCanonicalWeightSource::new(fixture.archive).unwrap());
+    let weak = Arc::downgrade(&source);
+    let validation =
+        PH3ImageTextConnectorValidation::new(&config, Arc::clone(&source), limits(), layout)
+            .unwrap();
+    drop(source);
+    let source = weak
+        .upgrade()
+        .expect("validation retains the original source");
+    let direct = PH3ImageTextConnectorCheckpoint::new_with_layout(
+        &config,
+        source.archive(),
+        limits(),
+        layout,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let bound = validation
+            .checkpoint(&config, &source, limits(), layout)
+            .unwrap();
+        assert!(std::ptr::eq(bound.archive(), direct.archive()));
+        assert_eq!(
+            bound.projection_config().unwrap(),
+            direct.projection_config().unwrap()
+        );
+        assert_eq!(bound.input_mean, direct.input_mean);
+        assert_eq!(bound.input_std, direct.input_std);
+        assert_eq!(bound.output_mean, direct.output_mean);
+        assert_eq!(bound.output_std, direct.output_std);
+        assert_eq!(bound.sink, direct.sink);
+    }
+    let other = archive(&comfy_parameters(), None);
+    let other = Arc::new(ComfyCanonicalWeightSource::new(other.archive).unwrap());
+    assert!(validation
+        .checkpoint(&config, &other, limits(), layout)
+        .is_err());
+    let reordered = PH3ImageTextConnectorConfig::from_hf_json(
+        br#"{"_class_name":"PH3ImageTextConnector","hidden_state_indices":[1,2],"text_hidden_size":2,"out_channels":2}"#
+    ).unwrap();
+    assert!(validation
+        .checkpoint(&reordered, &source, limits(), layout)
+        .is_err());
+    assert!(validation
+        .checkpoint(&config, &source, limits(), Layout::DiffusersSeparate)
+        .is_err());
+    let mut smaller = limits();
+    smaller.max_projection_bytes -= 1;
+    assert!(validation
+        .checkpoint(&config, &source, smaller, layout)
+        .is_err());
+    drop(source);
+    drop(validation);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn connector_validation_rejects_nonfinite_projection_and_invalid_affine() {
+    for (name, value) in [
+        ("text_connector.proj.weight", f32::NAN),
+        ("text_connector.output_std", 0.0),
+    ] {
+        let mut parameters = comfy_parameters();
+        *parameters.get_mut(name).unwrap().1.last_mut().unwrap() = value;
+        let fixture = archive(&parameters, None);
+        let source = Arc::new(ComfyCanonicalWeightSource::new(fixture.archive).unwrap());
+        let layout = Layout::ComfyMergedTextEncoder;
+        assert!(PH3ImageTextConnectorCheckpoint::new_with_layout(
+            &config(),
+            source.archive(),
+            limits(),
+            layout
+        )
+        .is_err());
+        assert!(PH3ImageTextConnectorValidation::new(&config(), source, limits(), layout).is_err());
+    }
+}
+
 fn compile_projection(
     composition: &ReferenceVNextComposition,
     projection: &PH3ImageTextConnectorProjectionConfig,
@@ -377,6 +459,88 @@ fn merged_stored_projection_preserves_native_f32_taps_and_matches_full_two_reque
     drop((projected, result, bf16));
     assert_eq!(host.usage().unwrap().committed_bytes(), 0);
     assert_eq!(composition.runtime().snapshot().live_allocations, 0);
+}
+
+#[test]
+fn standardized_taps_match_flat_f32_and_bf16_oracles_before_host_admission() {
+    let config = PH3ImageTextConnectorConfig::from_hf_json(
+        br#"{"_class_name":"PH3ImageTextConnector","hidden_state_indices":[2,1],"text_hidden_size":3,"out_channels":2}"#
+    ).unwrap();
+    let mut parameters = comfy_parameters();
+    parameters.insert(
+        "text_connector.input_mean",
+        (vec![6], vec![1., -0.2, 0., 3., -4., 0.7]),
+    );
+    parameters.insert(
+        "text_connector.input_std",
+        (vec![6], vec![3., 1.2, 5., 0.11, 7., 0.5]),
+    );
+    parameters.insert("text_connector.proj.weight", (vec![2, 6], vec![0.; 12]));
+    let source = archive(&parameters, None);
+    let checkpoint = checkpoint(&config, &source);
+    let adapter = PH3ImageTextConnectorManagedAdapter::new(&config, 2, 3).unwrap();
+    let values: [[f32; 18]; 2] =
+        std::array::from_fn(|tap| std::array::from_fn(|i| (i as f32 - 9.25) * (tap as f32 + 0.17)));
+    let host = account(144);
+    let spec = f32_spec(2, 3, 3);
+    let native = values.map(|v| f32_bytes(&v));
+    let states = [
+        PH3ImageF32HiddenState::new(2, &spec, &native[0]),
+        PH3ImageF32HiddenState::new(1, &spec, &native[1]),
+    ];
+    let promoted = values.map(|v| bf16_bytes(&v));
+    let bf_spec = state_spec(2, 3, 3);
+    let bf_states = [
+        PH3ImageBf16HiddenState::new(2, &bf_spec, &promoted[0]),
+        PH3ImageBf16HiddenState::new(1, &bf_spec, &promoted[1]),
+    ];
+    for promote in [false, true] {
+        let actual = if promote {
+            adapter.managed_standardized_input(&host, &bf_states, &checkpoint)
+        } else {
+            adapter.managed_standardized_f32_input(&host, &states, &checkpoint)
+        }
+        .unwrap();
+        for (i, bytes) in actual.bytes().bytes().chunks_exact(4).enumerate() {
+            let (row, column) = (i / 6, i % 6);
+            let x = values[column / 3][row * 3 + column % 3];
+            let x = if promote {
+                bf16::from_f32(x).to_f32()
+            } else {
+                x
+            };
+            let expected = if row % 3 == 0 {
+                0.
+            } else {
+                (x - parameters["text_connector.input_mean"].1[column])
+                    / parameters["text_connector.input_std"].1[column]
+            };
+            assert_eq!(
+                bytes,
+                expected.to_le_bytes(),
+                "element {i}, promote={promote}"
+            );
+        }
+    }
+    assert_eq!(host.usage().unwrap().committed_bytes(), 0);
+
+    // The last finite input overflows after division, even though the Host
+    // account would also reject the allocation.
+    let mut last = values[1];
+    last[17] = f32::MAX;
+    let bad = f32_bytes(&last);
+    let error = adapter
+        .managed_standardized_f32_input(
+            &account(1),
+            &[states[0], PH3ImageF32HiddenState::new(1, &spec, &bad)],
+            &checkpoint,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "connector standardized input is not finite"
+    );
 }
 
 #[test]

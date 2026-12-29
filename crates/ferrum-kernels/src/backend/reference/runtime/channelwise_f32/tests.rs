@@ -21,12 +21,14 @@ fn launch(
             F32ChannelwiseOp::GroupedColumnSlice | F32ChannelwiseOp::GroupedColumnMean
         ) {
             12
+        } else if kind == F32ChannelwiseOp::BiasSiluMul {
+            8
         } else {
             4
         },
     ]);
     let y = spec(&[2, 4]);
-    let vector = spec(&[4]);
+    let vector = spec(&[x.dimensions()[1]]);
     let attrs = if kind == F32ChannelwiseOp::GroupedColumnSlice {
         [("group_width", 6), ("column_start", 2), ("column_count", 2)]
             .into_iter()
@@ -44,7 +46,7 @@ fn launch(
         F32ChannelwiseOp::ScaledResidual | F32ChannelwiseOp::ScaledResidualSeparate => {
             vec![&x, &x, &vector]
         }
-        F32ChannelwiseOp::BiasAdd => vec![&x, &vector],
+        F32ChannelwiseOp::BiasAdd | F32ChannelwiseOp::BiasSiluMul => vec![&x, &vector],
         _ => vec![&x],
     };
     let geometry = F32ChannelwiseGeometry::new(kind, &inputs, &y, &attrs).unwrap();
@@ -348,4 +350,24 @@ fn separate_residual_rounds_product_before_addition_including_overflow_and_under
     assert_ne!(outputs[1][1], outputs[0][1]);
     assert_eq!(outputs[1][3], 2);
     assert_eq!(runtime.snapshot().live_allocations, 0);
+}
+
+#[test]
+fn bias_silu_mul_reuses_each_half_of_bias_across_rows() {
+    let runtime = ReferenceDeviceRuntime::new(config()).unwrap();
+    let l = launch(&runtime, F32ChannelwiseOp::BiasSiluMul);
+    let output = l.output.clone();
+    submit(
+        &runtime,
+        ReferenceDeviceCommand::channelwise_f32_tensor(l).unwrap(),
+    );
+    let actual: Vec<_> = output
+        .read()
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    // The fixture increments each matrix element by one and starts the bias at 1.
+    let expected = [1., 3., 5., 7., 9., 11., 13., 15.]
+        .map(|gate: f32| gate / (1.0 + (-gate).exp()) * (gate + 8.0));
+    assert_eq!(actual, expected);
 }
