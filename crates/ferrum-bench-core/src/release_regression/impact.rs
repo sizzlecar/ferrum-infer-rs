@@ -379,6 +379,11 @@ fn classify(path: &str) -> Option<(Vec<ChangeArea>, &'static str)> {
             && matches!(
                 relative,
                 "src/package_platform/tests.rs"
+                    | "src/source_build/tests.rs"
+                    | "src/source_build/tests/cache.rs"
+                    | "src/source_build/tests/plan.rs"
+                    | "src/source_build/tests/receipt.rs"
+                    | "src/source_build/tests/toolchain.rs"
                     | "src/source_build/windows_tests.rs"
                     | "src/source_build/platform/msvc_probe_tests.rs"
             ))
@@ -414,7 +419,26 @@ fn classify(path: &str) -> Option<(Vec<ChangeArea>, &'static str)> {
         return Some((vec![Build],
             "reviewed host compiler, artifact cache, archive, ABI and provider-admission contracts; operator implementations and their locked source inputs remain separate contributors"));
     }
-    if component == "ferrum-native-ops-builder" && relative == "src/source_build.rs" {
+    // These implementation modules share the source builder's numerical scope.
+    // Unreviewed siblings retain the component-wide classification below.
+    if component == "ferrum-native-ops-builder"
+        && matches!(
+            relative,
+            "src/source_build.rs"
+                | "src/source_build/cache.rs"
+                | "src/source_build/commands.rs"
+                | "src/source_build/cuda_toolkit.rs"
+                | "src/source_build/dependencies.rs"
+                | "src/source_build/dependency_proof.rs"
+                | "src/source_build/depfile_io.rs"
+                | "src/source_build/host_toolchain.rs"
+                | "src/source_build/objects.rs"
+                | "src/source_build/plan.rs"
+                | "src/source_build/receipt.rs"
+                | "src/source_build/schema.rs"
+                | "src/source_build/toolchain.rs"
+        )
+    {
         return Some((vec![Build, Kernel],
             "source build policy includes device mathematics flags; actual artifact consumption can narrow release host reach, but path identity alone cannot discard numerical scope"));
     }
@@ -1124,6 +1148,8 @@ mod tests {
         }
         for device_policy in [
             "crates/ferrum-native-ops-builder/src/source_build.rs",
+            "crates/ferrum-native-ops-builder/src/source_build/commands.rs",
+            "crates/ferrum-native-ops-builder/src/source_build/cache.rs",
             "crates/ferrum-kernels/build.rs",
             "crates/ferrum-kernels/build_support/host.rs",
         ] {
@@ -1138,6 +1164,8 @@ mod tests {
         for fixture in [
             "crates/ferrum-native-ops/src/coff_tests.rs",
             "crates/ferrum-native-ops-builder/src/package_platform/tests.rs",
+            "crates/ferrum-native-ops-builder/src/source_build/tests.rs",
+            "crates/ferrum-native-ops-builder/src/source_build/tests/receipt.rs",
             "crates/ferrum-native-ops-builder/src/source_build/windows_tests.rs",
             "crates/ferrum-native-ops-builder/src/source_build/platform/msvc_probe_tests.rs",
         ] {
