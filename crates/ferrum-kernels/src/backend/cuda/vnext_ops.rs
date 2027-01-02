@@ -372,6 +372,7 @@ pub fn cuda_vnext_runtime_config(
     ];
     let fingerprint_parts = {
         let mut fingerprint_parts = fingerprint_parts;
+        fingerprint_parts.extend_from_slice(transformer::causal_attention_sources());
         fingerprint_parts.extend([
             include_bytes!("vnext_ops/transformer/upstream_swiglu.rs").as_slice(),
             include_bytes!("vnext_ops/transformer/upstream_swiglu/encode.rs").as_slice(),

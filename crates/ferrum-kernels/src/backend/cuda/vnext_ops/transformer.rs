@@ -117,7 +117,9 @@ mod test_support;
 use precision::{ResidualPrecision, RmsNormPrecision};
 
 pub(super) use attention::CudaGatedDeltaRecurrentAttentionProvider;
-pub(super) use causal_attention::CudaCausalPagedAttentionProvider;
+pub(super) use causal_attention::{
+    implementation_sources as causal_attention_sources, CudaCausalPagedAttentionProvider,
+};
 pub(super) use gpt_oss_attention::CudaGptOssCausalPagedAttentionProvider;
 #[cfg(feature = "vllm-moe-marlin")]
 pub(super) use gpt_oss_moe::CudaGptOssRoutedClampedSwiGluMoeProvider;
