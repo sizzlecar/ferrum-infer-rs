@@ -164,7 +164,7 @@ pub fn contract_groups() -> Vec<ContractGroup> {
         ("protocol-framing", ProtocolFraming, all.clone(), vec![tiny("tiny_stack_stream_chunk_contract"), integration("ferrum-cli", "download_jsonl", "cold_and_blob_cached_safetensors_download_preserves_jsonl_stdout"), integration("ferrum-cli", "download_jsonl", "cold_and_blob_cached_gguf_alias_download_preserves_jsonl_stdout"), server("engine_stop_contract::wire_stop_halts_the_engine_before_the_natural_terminal")]),
         ("reasoning-boundaries", ReasoningBoundaries, all.clone(), vec![lib("ferrum-types", "reasoning::tests::prompt_opened_thinking_keeps_closed_boundary_across_stream_prefixes"), lib("ferrum-types", "reasoning::gemma::tests::every_chunk_split_preserves_visible_and_reasoning_prefixes"), lib("ferrum-types", "reasoning::gemma::tests::incomplete_headers_and_closing_markers_never_become_content"), lib("ferrum-types", "harmony::tests::parses_analysis_then_final_response")]),
         ("user-stop", UserStop, all.clone(), vec![engine("stop_boundary_tests::stop_boundary_flushes_and_selects_the_earliest_match"), server("engine_stop_contract::wire_stop_halts_the_engine_before_the_natural_terminal")]),
-        ("natural-end", NaturalEnd, all.clone(), vec![engine("sequence_stop_reason_distinguishes_user_stop_from_natural_eos"), server("engine_stop_contract::natural_eos_cannot_impersonate_a_matched_wire_stop"), tiny("tiny_stack_eos_terminates")]),
+        ("natural-end", NaturalEnd, all.clone(), vec![engine("sequence_state::sequence_stop_reason_distinguishes_user_stop_from_natural_eos"), server("engine_stop_contract::natural_eos_cannot_impersonate_a_matched_wire_stop"), tiny("tiny_stack_eos_terminates")]),
         ("length-limit", LengthLimit, all.clone(), vec![tiny("tiny_stack_repetition_runaway_guard"), lib("ferrum-types", "harmony::tests::user_or_length_truncation_keeps_tool_calls_and_control_markers_fail_closed"), engine("stop_boundary_tests::stop_boundary_flushes_and_selects_the_earliest_match")]),
         // These production-engine fixtures choose between competing logits and
         // inspect the selected token as the next decode input, not just valid JSON.
@@ -177,8 +177,8 @@ pub fn contract_groups() -> Vec<ContractGroup> {
         // results for two calls to the same function; no model semantics are inferred.
         ("tool-continuation", ToolContinuation, http, vec![server("route_tool_request_reaches_engine_structured_boundary"), server("route_tool_request_prefers_model_chat_template")]),
         ("scheduling-progress", SchedulingProgress, all.clone(), vec![scheduler("deferred_head_does_not_block_an_eligible_smaller_request"), scheduler("release_epoch_wakes_and_admits_a_deferred_request"), scheduler("unchanged_evidence_suppresses_blind_retries")]),
-        ("cancellation", Cancellation, all.clone(), vec![scheduler("cancellation_returns_the_exact_waiting_request"), engine("plan_runtime_capacity_wait_wakes_and_cancels_when_stream_is_dropped"), engine("plan_runtime_capacity_wait_wakes_and_cancels_when_sync_future_is_aborted")]),
-        ("capacity-admission", CapacityAdmission, all.clone(), vec![scheduler("permanent_rejection_and_fault_leave_no_waiting_ownership"), kv("failed_allocate_rolls_back_partial_blocks"), kv("failed_extend_rolls_back_partial_blocks_and_handle_table"), engine("explicit_request_budget_accepts_exact_capacity_and_rejects_one_token_over"), lib("ferrum-cli", "commands::run::tests::no_context_shift_preserves_history_at_capacity_and_rejects_overflow")]),
+        ("cancellation", Cancellation, all.clone(), vec![scheduler("cancellation_returns_the_exact_waiting_request"), engine("maintenance::plan_runtime_capacity_wait_wakes_and_cancels_when_stream_is_dropped"), engine("maintenance::plan_runtime_capacity_wait_wakes_and_cancels_when_sync_future_is_aborted")]),
+        ("capacity-admission", CapacityAdmission, all.clone(), vec![scheduler("permanent_rejection_and_fault_leave_no_waiting_ownership"), kv("failed_allocate_rolls_back_partial_blocks"), kv("failed_extend_rolls_back_partial_blocks_and_handle_table"), engine("context_budget::explicit_request_budget_accepts_exact_capacity_and_rejects_one_token_over"), lib("ferrum-cli", "commands::run::tests::no_context_shift_preserves_history_at_capacity_and_rejects_overflow")]),
         // CPU tiny forward and real paged-manager rollback. The tiny engine's
         // allocation handles are mocks; this does not certify GPU cache arithmetic.
         ("kv-isolation", KvIsolation, all.clone(), vec![tiny("tiny_stack_concurrent_sessions_isolated")]),
@@ -186,7 +186,7 @@ pub fn contract_groups() -> Vec<ContractGroup> {
         // Supported preemption discards physical KV and replays the preserved
         // token history. Pair its scheduler transition with real CPU KV/logit
         // equivalence; this does not certify GPU swapping or persistence.
-        ("kv-resume", KvResume, all.clone(), vec![engine("token_capacity_tests::token_capacity_execution_pressure_preserves_root_width_across_recursive_split_and_yield"), engine("cpu_kv_recompute_matches_uninterrupted_logits_and_preserves_peer")]),
+        ("kv-resume", KvResume, all.clone(), vec![engine("token_capacity_tests::token_capacity_execution_pressure_preserves_root_width_across_recursive_split_and_yield"), engine("sequence_state::cpu_kv_recompute_matches_uninterrupted_logits_and_preserves_peer")]),
         // Real files and production adapters, with typed/stub execution input.
         // These cover sink lifecycle, identity/HTTP correlation and error
         // propagation; they are not real-model or accelerator profile evidence.
@@ -200,7 +200,7 @@ pub fn contract_groups() -> Vec<ContractGroup> {
             lib("ferrum-types", "process_memory::tests::process_memory_sampler_returns_valid_resident_bytes"),
             lib("ferrum-cli", "observability_product::tests::actual_run_observability_writes_prompt_token_ids"),
             lib("ferrum-cli", "observability_product::tests::actual_run_failure_observability_writes_diagnostics_bundle"),
-            engine("vnext_profile_preserves_the_complete_canonical_execution_identity"),
+            engine("profiling::vnext_profile_preserves_the_complete_canonical_execution_identity"),
             server("route_chat_profile_events_preserve_benchmark_correlation"),
             server("route_chat_sync_success_writes_product_profile_event"),
             server("route_chat_stream_success_writes_product_profile_event"),
