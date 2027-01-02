@@ -175,7 +175,7 @@ pub fn contract_groups() -> Vec<ContractGroup> {
         // Both routes preserve returned call IDs, arguments and tool results in
         // the next engine request. The template case includes out-of-order
         // results for two calls to the same function; no model semantics are inferred.
-        ("tool-continuation", ToolContinuation, http, vec![server("route_tool_request_reaches_engine_structured_boundary"), server("route_tool_request_prefers_model_chat_template")]),
+        ("tool-continuation", ToolContinuation, http, vec![server("history::route_tool_request_reaches_engine_structured_boundary"), server("history::route_tool_request_prefers_model_chat_template")]),
         ("scheduling-progress", SchedulingProgress, all.clone(), vec![scheduler("deferred_head_does_not_block_an_eligible_smaller_request"), scheduler("release_epoch_wakes_and_admits_a_deferred_request"), scheduler("unchanged_evidence_suppresses_blind_retries")]),
         ("cancellation", Cancellation, all.clone(), vec![scheduler("cancellation_returns_the_exact_waiting_request"), engine("maintenance::plan_runtime_capacity_wait_wakes_and_cancels_when_stream_is_dropped"), engine("maintenance::plan_runtime_capacity_wait_wakes_and_cancels_when_sync_future_is_aborted")]),
         ("capacity-admission", CapacityAdmission, all.clone(), vec![scheduler("permanent_rejection_and_fault_leave_no_waiting_ownership"), kv("failed_allocate_rolls_back_partial_blocks"), kv("failed_extend_rolls_back_partial_blocks_and_handle_table"), engine("context_budget::explicit_request_budget_accepts_exact_capacity_and_rejects_one_token_over"), lib("ferrum-cli", "commands::run::tests::no_context_shift_preserves_history_at_capacity_and_rejects_overflow")]),
@@ -201,10 +201,10 @@ pub fn contract_groups() -> Vec<ContractGroup> {
             lib("ferrum-cli", "observability_product::tests::actual_run_observability_writes_prompt_token_ids"),
             lib("ferrum-cli", "observability_product::tests::actual_run_failure_observability_writes_diagnostics_bundle"),
             engine("profiling::vnext_profile_preserves_the_complete_canonical_execution_identity"),
-            server("route_chat_profile_events_preserve_benchmark_correlation"),
-            server("route_chat_sync_success_writes_product_profile_event"),
-            server("route_chat_stream_success_writes_product_profile_event"),
-            server("route_chat_stream_generation_failure_writes_replay_diagnostics"),
+            server("diagnostics::route_chat_profile_events_preserve_benchmark_correlation"),
+            server("diagnostics::route_chat_sync_success_writes_product_profile_event"),
+            server("diagnostics::route_chat_stream_success_writes_product_profile_event"),
+            server("diagnostics::route_chat_stream_generation_failure_writes_replay_diagnostics"),
         ]),
         // Source transformations run on the host before either product entrypoint
         // uploads weights. These assertions cover decoded bytes, source recipes,
