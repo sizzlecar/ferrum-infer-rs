@@ -372,6 +372,7 @@ pub fn cuda_vnext_runtime_config(
     ];
     let fingerprint_parts = {
         let mut fingerprint_parts = fingerprint_parts;
+        fingerprint_parts.extend_from_slice(super::vnext_runtime::implementation_sources());
         fingerprint_parts.extend_from_slice(transformer::causal_attention_sources());
         fingerprint_parts.extend([
             include_bytes!("vnext_ops/transformer/upstream_swiglu.rs").as_slice(),
@@ -2467,22 +2468,25 @@ impl CudaVNextComposition {
         );
         let weight_materializers =
             WeightMaterializerRegistry::new(weight_materializers).map_err(contract_error)?;
+        let q6_head_fingerprint = q6_head::fingerprint();
+        let mut engine_sources: Vec<&[u8]> = vec![
+            include_str!("vnext_ops.rs").as_bytes(),
+            include_str!("vnext_runtime.rs").as_bytes(),
+            include_bytes!("vnext_runtime/blas.rs"),
+            q6_head_fingerprint.as_bytes(),
+            include_str!("vnext_runtime/binding_transfers.rs").as_bytes(),
+            include_str!("vnext_runtime/segment_oracle.rs").as_bytes(),
+            include_str!("vnext_runtime/segment_oracle/packet.rs").as_bytes(),
+            include_str!("vnext_runtime/segment_owners.rs").as_bytes(),
+            include_str!("../program_binding_rows.rs").as_bytes(),
+            include_str!("../program_binding_upload.rs").as_bytes(),
+            CUDA_ENGINE_PROVIDER_ID.as_bytes(),
+        ];
+        engine_sources.extend_from_slice(super::vnext_runtime::implementation_sources());
         let engine = EngineProviderDescriptor::new(
             ProviderId::new(CUDA_ENGINE_PROVIDER_ID).map_err(contract_error)?,
             ContractVersion::new(1, 0),
-            implementation_fingerprint(&[
-                include_str!("vnext_ops.rs").as_bytes(),
-                include_str!("vnext_runtime.rs").as_bytes(),
-                include_bytes!("vnext_runtime/blas.rs"),
-                q6_head::fingerprint().as_bytes(),
-                include_str!("vnext_runtime/binding_transfers.rs").as_bytes(),
-                include_str!("vnext_runtime/segment_oracle.rs").as_bytes(),
-                include_str!("vnext_runtime/segment_oracle/packet.rs").as_bytes(),
-                include_str!("vnext_runtime/segment_owners.rs").as_bytes(),
-                include_str!("../program_binding_rows.rs").as_bytes(),
-                include_str!("../program_binding_upload.rs").as_bytes(),
-                CUDA_ENGINE_PROVIDER_ID.as_bytes(),
-            ]),
+            implementation_fingerprint(&engine_sources),
             runtime.descriptor().id.clone(),
             runtime.descriptor().capabilities.clone(),
         )

@@ -53,7 +53,26 @@ const RECURRENT_ATTENTION_SOURCE: &str =
     include_str!("../src/backend/cuda/vnext_ops/transformer/attention.rs");
 const TRANSFORMER_SOURCE: &str = include_str!("../src/backend/cuda/vnext_ops/transformer.rs");
 const VNEXT_OPS_SOURCE: &str = include_str!("../src/backend/cuda/vnext_ops.rs");
-const RUNTIME_SOURCE: &str = include_str!("../src/backend/cuda/vnext_runtime.rs");
+const COMMAND_SOURCE: &str = include_str!("../src/backend/cuda/vnext_runtime/command.rs");
+const BINDING_PATCH_SOURCE: &str =
+    include_str!("../src/backend/cuda/vnext_runtime/binding_patch.rs");
+const BINDING_PROGRAM_SOURCE: &str =
+    include_str!("../src/backend/cuda/vnext_runtime/binding_program.rs");
+const SUBMISSION_SOURCE: &str = include_str!("../src/backend/cuda/vnext_runtime/submission.rs");
+const RUNTIME_SOURCES: &[&str] = &[
+    include_str!("../src/backend/cuda/vnext_runtime.rs"),
+    include_str!("../src/backend/cuda/vnext_runtime/attribution.rs"),
+    BINDING_PATCH_SOURCE,
+    BINDING_PROGRAM_SOURCE,
+    include_str!("../src/backend/cuda/vnext_runtime/buffer.rs"),
+    COMMAND_SOURCE,
+    include_str!("../src/backend/cuda/vnext_runtime/construction.rs"),
+    include_str!("../src/backend/cuda/vnext_runtime/readback.rs"),
+    include_str!("../src/backend/cuda/vnext_runtime/stream.rs"),
+    SUBMISSION_SOURCE,
+    include_str!("../src/backend/cuda/vnext_runtime/transfers.rs"),
+    include_str!("../src/backend/cuda/vnext_runtime/weight_transform.rs"),
+];
 const REPLAY_SOURCE: &str = include_str!("../src/backend/cuda/vnext_replay.rs");
 const LINEAR_ATTENTION_KERNEL_SOURCE: &str = include_str!("../kernels/linear_attention.cu");
 const GATED_DELTA_KERNEL_SOURCE: &str = include_str!("../kernels/gated_delta_rule.cu");
@@ -262,8 +281,8 @@ fn causal_pages_are_fence_dependencies_not_captured_regions() {
 
 #[test]
 fn executable_cache_has_no_fence_dependency_owner() {
-    assert!(RUNTIME_SOURCE.contains("pub(crate) struct CudaCommandExecutable"));
-    assert!(RUNTIME_SOURCE.contains("fence_dependencies: Vec<CudaBufferRegion>"));
+    assert!(COMMAND_SOURCE.contains("pub(crate) struct CudaCommandExecutable"));
+    assert!(COMMAND_SOURCE.contains("fence_dependencies: Vec<CudaBufferRegion>"));
     assert!(REPLAY_SOURCE.contains("_executables: Vec<Arc<CudaCommandExecutable>>"));
     assert!(!REPLAY_SOURCE.contains("fence_dependencies"));
 }
@@ -301,7 +320,7 @@ fn replay_identity_does_not_enable_full_profile_tool_correlation() {
     assert!(!REPLAY_SOURCE.contains("profile_identity.map_or_else("));
     assert!(!REPLAY_SOURCE.contains("retain_profile_identity: bool"));
     assert!(!REPLAY_SOURCE.contains("tool_correlation: bool"));
-    assert!(RUNTIME_SOURCE.contains(
+    assert!(SUBMISSION_SOURCE.contains(
         "if kernel_attribution {\n            vnext_tool_correlation::prepare();\n        }"
     ));
 }
@@ -352,8 +371,9 @@ fn dynamic_attention_addresses_use_one_hoistable_program_binding_boundary() {
     assert!(TRANSFORMER_SOURCE.contains("has_compiled_program_slot"));
     assert!(TRANSFORMER_SOURCE.contains("operation.with_program_binding(binding_command)"));
     assert!(TRANSFORMER_SOURCE.contains("operation.with_dynamic_binding(binding_command)"));
-    assert!(RUNTIME_SOURCE.contains("vnext_program_binding_prelude"));
-    assert!(RUNTIME_SOURCE.contains("coalesced_program_bindings"));
+    assert!(BINDING_PATCH_SOURCE.contains("vnext_program_binding_prelude"));
+    assert!(BINDING_PROGRAM_SOURCE.contains("vnext_program_binding_prelude"));
+    assert!(BINDING_PATCH_SOURCE.contains("coalesced_program_bindings"));
 }
 
 #[test]
@@ -361,15 +381,19 @@ fn typed_program_binding_patches_form_one_layout_owned_sparse_prelude() {
     assert!(CAUSAL_BINDINGS.contains("CudaDeviceCommand::program_binding_patch("));
     assert!(CAUSAL_PARTICIPANTS.contains("CudaDeviceCommand::program_binding_patch("));
     assert!(RECURRENT_ATTENTION_SOURCE.contains("CudaDeviceCommand::program_binding_patch("));
-    assert!(RUNTIME_SOURCE.contains("struct CudaProgramBindingPatch"));
-    assert!(RUNTIME_SOURCE
+    assert!(BINDING_PATCH_SOURCE.contains("struct CudaProgramBindingPatch"));
+    assert!(BINDING_PATCH_SOURCE
         .contains("\"CUDA typed program bindings do not cover one compiled layout exactly\""));
-    assert!(RUNTIME_SOURCE.contains("coalesce_program_binding_transfers("));
-    assert!(RUNTIME_SOURCE.contains("cuMemcpy2DAsync_v2("));
-    assert!(RUNTIME_SOURCE.contains("let transfer_command_count = u64::try_from(transfers.len())"));
-    assert!(RUNTIME_SOURCE.contains("executable: None"));
-    assert!(!RUNTIME_SOURCE.contains("let mut host_patch = vec![0_u8; patch_bytes]"));
-    assert!(!RUNTIME_SOURCE.contains("\"aggregate program binding upload\""));
+    assert!(BINDING_PATCH_SOURCE.contains("coalesce_program_binding_transfers("));
+    assert!(BINDING_PATCH_SOURCE.contains("cuMemcpy2DAsync_v2("));
+    assert!(BINDING_PROGRAM_SOURCE.contains("cuMemcpy2DAsync_v2("));
+    assert!(BINDING_PATCH_SOURCE
+        .contains("let transfer_command_count = u64::try_from(transfers.len())"));
+    assert!(BINDING_PATCH_SOURCE.contains("executable: None"));
+    for source in RUNTIME_SOURCES {
+        assert!(!source.contains("let mut host_patch = vec![0_u8; patch_bytes]"));
+        assert!(!source.contains("\"aggregate program binding upload\""));
+    }
     // Retained ownership may use legacy regions or an indexed command sidecar.
     // Its lifetime must be checked by execution tests, not a field-name match.
 }
