@@ -1,6 +1,8 @@
 //! Conservative component mapping for a complete PR or release diff.
 //! Declared backend modules and native build inputs narrow accelerator reach. Shared
 //! and unfamiliar paths retain component-wide scope; model identity is not inferred.
+mod test_modules;
+
 use super::types::{Backend, ChangeArea, Impact, PathImpact};
 use std::collections::BTreeSet;
 
@@ -335,17 +337,10 @@ fn classify(path: &str) -> Option<(Vec<ChangeArea>, &'static str)> {
             "crate build/dependency change: conservatively include all components",
         ));
     }
-    // continuous_engine.rs declares this exact module under cfg(test). A
-    // changed production parent/import still contributes its own full reach.
-    if component == "ferrum-engine"
-        && matches!(
-            relative,
-            "src/continuous_engine/tests.rs" | "src/continuous_engine/tests/auto_tools_json.rs"
-        )
-    {
+    if test_modules::is_reviewed_test_module(component, relative) {
         return Some((
             vec![Validation],
-            "engine unit-test module declared only under cfg(test)",
+            "reviewed unit tests and fixtures declared only under cfg(test)",
         ));
     }
     // Cargo's top-level tests/*.rs files are independent integration targets.
@@ -384,6 +379,11 @@ fn classify(path: &str) -> Option<(Vec<ChangeArea>, &'static str)> {
             && matches!(
                 relative,
                 "src/package_platform/tests.rs"
+                    | "src/source_build/tests.rs"
+                    | "src/source_build/tests/cache.rs"
+                    | "src/source_build/tests/plan.rs"
+                    | "src/source_build/tests/receipt.rs"
+                    | "src/source_build/tests/toolchain.rs"
                     | "src/source_build/windows_tests.rs"
                     | "src/source_build/platform/msvc_probe_tests.rs"
             ))
@@ -419,7 +419,26 @@ fn classify(path: &str) -> Option<(Vec<ChangeArea>, &'static str)> {
         return Some((vec![Build],
             "reviewed host compiler, artifact cache, archive, ABI and provider-admission contracts; operator implementations and their locked source inputs remain separate contributors"));
     }
-    if component == "ferrum-native-ops-builder" && relative == "src/source_build.rs" {
+    // These implementation modules share the source builder's numerical scope.
+    // Unreviewed siblings retain the component-wide classification below.
+    if component == "ferrum-native-ops-builder"
+        && matches!(
+            relative,
+            "src/source_build.rs"
+                | "src/source_build/cache.rs"
+                | "src/source_build/commands.rs"
+                | "src/source_build/cuda_toolkit.rs"
+                | "src/source_build/dependencies.rs"
+                | "src/source_build/dependency_proof.rs"
+                | "src/source_build/depfile_io.rs"
+                | "src/source_build/host_toolchain.rs"
+                | "src/source_build/objects.rs"
+                | "src/source_build/plan.rs"
+                | "src/source_build/receipt.rs"
+                | "src/source_build/schema.rs"
+                | "src/source_build/toolchain.rs"
+        )
+    {
         return Some((vec![Build, Kernel],
             "source build policy includes device mathematics flags; actual artifact consumption can narrow release host reach, but path identity alone cannot discard numerical scope"));
     }
@@ -470,18 +489,6 @@ fn classify(path: &str) -> Option<(Vec<ChangeArea>, &'static str)> {
             "independent staged-binary regression runner and its declared helper modules",
         ));
     }
-    if component == "ferrum-server"
-        && matches!(
-            relative,
-            "src/axum_server/tests/engine_stop_contract.rs"
-                | "src/axum_server/tests/engine_stop_contract/executor.rs"
-                | "src/axum_server/tests/engine_stop_contract/structured.rs"
-                | "src/axum_server/tests/engine_stop_contract/tools.rs"
-        )
-    {
-        return Some((vec![Validation],
-            "explicit production-engine protocol fixture modules reachable only through axum_server's cfg(test) tests module"));
-    }
     if component == "ferrum-cli" && relative == "src/source_resolver.rs" {
         return Some((vec![Download, Template, Scheduler, Kv, Observability],
             "source/metadata/template selection, actual source evidence and runtime presets include paged KV routing; retain loading, protocol and resource obligations without inferring changed operators"));
@@ -490,8 +497,29 @@ fn classify(path: &str) -> Option<(Vec<ChangeArea>, &'static str)> {
         return Some((vec![Download, Template, Termination],
             "explicit pinned semantic/tokenizer repository selection and sidecar completeness, including chat templates and generation stop-token metadata; no tensor decoding or device operators"));
     }
-    if component == "ferrum-server" && relative == "src/axum_server.rs" {
-        return Some((vec![Template, Termination, Structured, Tools, Scheduler],
+    if component == "ferrum-server"
+        && matches!(
+            relative,
+            "src/axum_server.rs"
+                | "src/axum_server/chat.rs"
+                | "src/axum_server/chat_request.rs"
+                | "src/axum_server/completions.rs"
+                | "src/axum_server/profile.rs"
+                | "src/axum_server/projection.rs"
+                | "src/axum_server/replay.rs"
+                | "src/axum_server/session.rs"
+                | "src/axum_server/status.rs"
+                | "src/axum_server/structured.rs"
+        )
+    {
+        let mut areas = vec![Template, Termination, Structured, Tools, Scheduler];
+        if matches!(
+            relative,
+            "src/axum_server/profile.rs" | "src/axum_server/replay.rs"
+        ) {
+            areas.push(Observability);
+        }
+        return Some((areas,
             "HTTP request/output adaptation, conversation history and admission/cancellation; message-history caches do not implement device KV save/restore"));
     }
     if component == "ferrum-models" && relative == "src/vnext/qwen3_moe/config.rs" {
@@ -1120,6 +1148,8 @@ mod tests {
         }
         for device_policy in [
             "crates/ferrum-native-ops-builder/src/source_build.rs",
+            "crates/ferrum-native-ops-builder/src/source_build/commands.rs",
+            "crates/ferrum-native-ops-builder/src/source_build/cache.rs",
             "crates/ferrum-kernels/build.rs",
             "crates/ferrum-kernels/build_support/host.rs",
         ] {
@@ -1134,6 +1164,8 @@ mod tests {
         for fixture in [
             "crates/ferrum-native-ops/src/coff_tests.rs",
             "crates/ferrum-native-ops-builder/src/package_platform/tests.rs",
+            "crates/ferrum-native-ops-builder/src/source_build/tests.rs",
+            "crates/ferrum-native-ops-builder/src/source_build/tests/receipt.rs",
             "crates/ferrum-native-ops-builder/src/source_build/windows_tests.rs",
             "crates/ferrum-native-ops-builder/src/source_build/platform/msvc_probe_tests.rs",
         ] {
@@ -1203,7 +1235,11 @@ mod tests {
     #[test]
     fn isolated_engine_tests_and_packaging_do_not_erase_parent_execution_changes() {
         let tests = "crates/ferrum-engine/src/continuous_engine/tests.rs";
-        assert_eq!(analyze_paths([tests]).areas, [ChangeArea::Validation]);
+        let sampling = "crates/ferrum-engine/src/continuous_engine/tests/schema_sampling.rs";
+        assert_eq!(
+            analyze_paths([tests, sampling]).areas,
+            [ChangeArea::Validation]
+        );
         assert_eq!(analyze_paths([".gitignore"]).areas, [ChangeArea::Build]);
         for parent in [
             "crates/ferrum-engine/src/continuous_engine.rs",
@@ -1597,9 +1633,13 @@ mod tests {
     }
 
     #[test]
-    fn reviewed_engine_protocol_fixtures_are_validation_while_unknown_helpers_remain_conservative()
-    {
+    fn reviewed_unit_tests_are_validation_while_unknown_helpers_remain_conservative() {
         for path in [
+            "crates/ferrum-execution/src/driver/tests.rs",
+            "crates/ferrum-scheduler/src/implementations/continuous/tests/decode_fairness.rs",
+            "crates/ferrum-models/src/vnext/qwen35/tests/derived_fp8/dense.rs",
+            "crates/ferrum-server/src/axum_server/tests.rs",
+            "crates/ferrum-server/src/axum_server/tests/history.rs",
             "crates/ferrum-server/src/axum_server/tests/engine_stop_contract.rs",
             "crates/ferrum-server/src/axum_server/tests/engine_stop_contract/executor.rs",
             "crates/ferrum-server/src/axum_server/tests/engine_stop_contract/structured.rs",
@@ -1768,7 +1808,19 @@ mod tests {
             analyze_paths(["crates/ferrum-cli/src/source_resolver/source_identity_tests.rs"]).areas,
             [ChangeArea::Validation]
         );
+        for path in [
+            "crates/ferrum-server/src/axum_server/profile.rs",
+            "crates/ferrum-server/src/axum_server/replay.rs",
+        ] {
+            assert!(analyze_paths([path])
+                .areas
+                .contains(&ChangeArea::Observability));
+        }
         let adapter = analyze_paths(["crates/ferrum-server/src/axum_server.rs"]);
+        assert_eq!(
+            analyze_paths(["crates/ferrum-server/src/axum_server/chat_request.rs"]).areas,
+            adapter.areas
+        );
         assert_eq!(
             adapter.areas,
             [

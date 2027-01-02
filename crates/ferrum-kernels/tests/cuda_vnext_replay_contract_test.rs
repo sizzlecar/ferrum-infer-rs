@@ -1,5 +1,50 @@
 const CAUSAL_ATTENTION_SOURCE: &str =
     include_str!("../src/backend/cuda/vnext_ops/transformer/causal_attention.rs");
+const CAUSAL_PROVIDER: &str =
+    include_str!("../src/backend/cuda/vnext_ops/transformer/causal_attention/provider.rs");
+const CAUSAL_ENCODING: &str =
+    include_str!("../src/backend/cuda/vnext_ops/transformer/causal_attention/encoding.rs");
+const CAUSAL_SHARED: &str =
+    include_str!("../src/backend/cuda/vnext_ops/transformer/causal_attention/encoding/shared.rs");
+const CAUSAL_PARTICIPANTS: &str = include_str!(
+    "../src/backend/cuda/vnext_ops/transformer/causal_attention/encoding/participants.rs"
+);
+const CAUSAL_REPLAY: &str =
+    include_str!("../src/backend/cuda/vnext_ops/transformer/causal_attention/encoding/replay.rs");
+const CAUSAL_BINDINGS: &str =
+    include_str!("../src/backend/cuda/vnext_ops/transformer/causal_attention/bindings.rs");
+const CAUSAL_TOPOLOGY: &str =
+    include_str!("../src/backend/cuda/vnext_ops/transformer/causal_attention/topology.rs");
+const CAUSAL_WORKSPACE: &str =
+    include_str!("../src/backend/cuda/vnext_ops/transformer/causal_attention/workspace.rs");
+const CAUSAL_LAUNCH: &str =
+    include_str!("../src/backend/cuda/vnext_ops/transformer/causal_attention/launch.rs");
+const CAUSAL_KERNELS: &str =
+    include_str!("../src/backend/cuda/vnext_ops/transformer/causal_attention/attention_kernels.rs");
+const CAUSAL_ENQUEUE: &str =
+    include_str!("../src/backend/cuda/vnext_ops/transformer/causal_attention/enqueue.rs");
+
+// A forbidden capture or replay dependency must not move into another encoding stage.
+const CAUSAL_IMPLEMENTATION: &[&str] = &[
+    CAUSAL_ATTENTION_SOURCE,
+    CAUSAL_KERNELS,
+    CAUSAL_BINDINGS,
+    CAUSAL_ENCODING,
+    include_str!("../src/backend/cuda/vnext_ops/transformer/causal_attention/encoding/dispatch.rs"),
+    CAUSAL_PARTICIPANTS,
+    CAUSAL_REPLAY,
+    CAUSAL_SHARED,
+    CAUSAL_ENQUEUE,
+    CAUSAL_LAUNCH,
+    include_str!("../src/backend/cuda/vnext_ops/transformer/causal_attention/projection.rs"),
+    include_str!(
+        "../src/backend/cuda/vnext_ops/transformer/causal_attention/projection_kernels.rs"
+    ),
+    CAUSAL_PROVIDER,
+    include_str!("../src/backend/cuda/vnext_ops/transformer/causal_attention/shape.rs"),
+    CAUSAL_TOPOLOGY,
+    CAUSAL_WORKSPACE,
+];
 const CAUSAL_ATTENTION_KERNEL_SOURCE: &str = concat!(
     include_str!("../kernels/vnext_causal_attention.cu"),
     include_str!("../kernels/vnext_causal_attention_impl.cuh"),
@@ -8,7 +53,26 @@ const RECURRENT_ATTENTION_SOURCE: &str =
     include_str!("../src/backend/cuda/vnext_ops/transformer/attention.rs");
 const TRANSFORMER_SOURCE: &str = include_str!("../src/backend/cuda/vnext_ops/transformer.rs");
 const VNEXT_OPS_SOURCE: &str = include_str!("../src/backend/cuda/vnext_ops.rs");
-const RUNTIME_SOURCE: &str = include_str!("../src/backend/cuda/vnext_runtime.rs");
+const COMMAND_SOURCE: &str = include_str!("../src/backend/cuda/vnext_runtime/command.rs");
+const BINDING_PATCH_SOURCE: &str =
+    include_str!("../src/backend/cuda/vnext_runtime/binding_patch.rs");
+const BINDING_PROGRAM_SOURCE: &str =
+    include_str!("../src/backend/cuda/vnext_runtime/binding_program.rs");
+const SUBMISSION_SOURCE: &str = include_str!("../src/backend/cuda/vnext_runtime/submission.rs");
+const RUNTIME_SOURCES: &[&str] = &[
+    include_str!("../src/backend/cuda/vnext_runtime.rs"),
+    include_str!("../src/backend/cuda/vnext_runtime/attribution.rs"),
+    BINDING_PATCH_SOURCE,
+    BINDING_PROGRAM_SOURCE,
+    include_str!("../src/backend/cuda/vnext_runtime/buffer.rs"),
+    COMMAND_SOURCE,
+    include_str!("../src/backend/cuda/vnext_runtime/construction.rs"),
+    include_str!("../src/backend/cuda/vnext_runtime/readback.rs"),
+    include_str!("../src/backend/cuda/vnext_runtime/stream.rs"),
+    SUBMISSION_SOURCE,
+    include_str!("../src/backend/cuda/vnext_runtime/transfers.rs"),
+    include_str!("../src/backend/cuda/vnext_runtime/weight_transform.rs"),
+];
 const REPLAY_SOURCE: &str = include_str!("../src/backend/cuda/vnext_replay.rs");
 const LINEAR_ATTENTION_KERNEL_SOURCE: &str = include_str!("../kernels/linear_attention.cu");
 const GATED_DELTA_KERNEL_SOURCE: &str = include_str!("../kernels/gated_delta_rule.cu");
@@ -206,19 +270,19 @@ fn causal_pages_are_fence_dependencies_not_captured_regions() {
     .concat();
     let captured = ["compute_regions", ".extend(pages.iter().cloned())"].concat();
 
-    assert!(CAUSAL_ATTENTION_SOURCE.contains(&retained));
-    assert!(!CAUSAL_ATTENTION_SOURCE.contains(&captured));
-    assert!(
-        CAUSAL_ATTENTION_SOURCE.contains("replayable_operation_with_blas_and_fence_dependencies")
-    );
-    assert!(CAUSAL_ATTENTION_SOURCE
+    assert!(CAUSAL_PARTICIPANTS.contains(&retained));
+    assert!(!CAUSAL_IMPLEMENTATION
+        .iter()
+        .any(|source| source.contains(&captured)));
+    assert!(CAUSAL_ENCODING.contains("replayable_operation_with_blas_and_fence_dependencies"));
+    assert!(CAUSAL_ENCODING
         .contains("None => CudaDeviceCommand::operation_with_blas_and_fence_dependencies"));
 }
 
 #[test]
 fn executable_cache_has_no_fence_dependency_owner() {
-    assert!(RUNTIME_SOURCE.contains("pub(crate) struct CudaCommandExecutable"));
-    assert!(RUNTIME_SOURCE.contains("fence_dependencies: Vec<CudaBufferRegion>"));
+    assert!(COMMAND_SOURCE.contains("pub(crate) struct CudaCommandExecutable"));
+    assert!(COMMAND_SOURCE.contains("fence_dependencies: Vec<CudaBufferRegion>"));
     assert!(REPLAY_SOURCE.contains("_executables: Vec<Arc<CudaCommandExecutable>>"));
     assert!(!REPLAY_SOURCE.contains("fence_dependencies"));
 }
@@ -256,28 +320,30 @@ fn replay_identity_does_not_enable_full_profile_tool_correlation() {
     assert!(!REPLAY_SOURCE.contains("profile_identity.map_or_else("));
     assert!(!REPLAY_SOURCE.contains("retain_profile_identity: bool"));
     assert!(!REPLAY_SOURCE.contains("tool_correlation: bool"));
-    assert!(RUNTIME_SOURCE.contains(
+    assert!(SUBMISSION_SOURCE.contains(
         "if kernel_attribution {\n            vnext_tool_correlation::prepare();\n        }"
     ));
 }
 
 #[test]
 fn causal_replay_identity_uses_a_partition_capacity_envelope() {
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("CausalAttentionReplayTopology"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("PartitionStable"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("ExactShapeEager"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains(
+    assert!(CAUSAL_TOPOLOGY.contains("CausalAttentionReplayTopology"));
+    assert!(CAUSAL_TOPOLOGY.contains("PartitionStable"));
+    assert!(CAUSAL_TOPOLOGY.contains("ExactShapeEager"));
+    assert!(CAUSAL_TOPOLOGY.contains(
         "CausalAttentionKernelPath::VllmAddressedFallback => shape.maximum_context_tokens"
     ));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("is_partition_stable"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("partition_stable &= topology.is_partition_stable();"));
-    assert!(
-        CAUSAL_ATTENTION_SOURCE.contains("return Ok(ReusableExecutionTopology::EagerBoundary);")
-    );
-    assert!(!CAUSAL_ATTENTION_SOURCE.contains(".map(ReusableExecutionTopology::Dynamic)"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains(".u64(replay_envelope.sequence_capacity_tokens)"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains(".i32(replay_envelope.table_capacity_entries)"));
-    assert!(!CAUSAL_ATTENTION_SOURCE.contains(".u64(launch.sequence_tokens)"));
+    assert!(CAUSAL_TOPOLOGY.contains("is_partition_stable"));
+    assert!(CAUSAL_TOPOLOGY.contains("partition_stable &= topology.is_partition_stable();"));
+    assert!(CAUSAL_TOPOLOGY.contains("return Ok(ReusableExecutionTopology::EagerBoundary);"));
+    assert!(!CAUSAL_IMPLEMENTATION
+        .iter()
+        .any(|source| source.contains(".map(ReusableExecutionTopology::Dynamic)")));
+    assert!(CAUSAL_REPLAY.contains(".u64(replay_envelope.sequence_capacity_tokens)"));
+    assert!(CAUSAL_REPLAY.contains(".i32(replay_envelope.table_capacity_entries)"));
+    assert!(!CAUSAL_IMPLEMENTATION
+        .iter()
+        .any(|source| source.contains(".u64(launch.sequence_tokens)")));
 }
 
 #[test]
@@ -300,28 +366,34 @@ fn token_replay_identity_uses_typed_coordinate_ownership() {
 
 #[test]
 fn dynamic_attention_addresses_use_one_hoistable_program_binding_boundary() {
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("attach_invocation_binding("));
+    assert!(CAUSAL_ENCODING.contains("attach_invocation_binding("));
     assert!(RECURRENT_ATTENTION_SOURCE.contains("attach_invocation_binding("));
     assert!(TRANSFORMER_SOURCE.contains("has_compiled_program_slot"));
     assert!(TRANSFORMER_SOURCE.contains("operation.with_program_binding(binding_command)"));
     assert!(TRANSFORMER_SOURCE.contains("operation.with_dynamic_binding(binding_command)"));
-    assert!(RUNTIME_SOURCE.contains("vnext_program_binding_prelude"));
-    assert!(RUNTIME_SOURCE.contains("coalesced_program_bindings"));
+    assert!(BINDING_PATCH_SOURCE.contains("vnext_program_binding_prelude"));
+    assert!(BINDING_PROGRAM_SOURCE.contains("vnext_program_binding_prelude"));
+    assert!(BINDING_PATCH_SOURCE.contains("coalesced_program_bindings"));
 }
 
 #[test]
 fn typed_program_binding_patches_form_one_layout_owned_sparse_prelude() {
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("CudaDeviceCommand::program_binding_patch("));
+    assert!(CAUSAL_BINDINGS.contains("CudaDeviceCommand::program_binding_patch("));
+    assert!(CAUSAL_PARTICIPANTS.contains("CudaDeviceCommand::program_binding_patch("));
     assert!(RECURRENT_ATTENTION_SOURCE.contains("CudaDeviceCommand::program_binding_patch("));
-    assert!(RUNTIME_SOURCE.contains("struct CudaProgramBindingPatch"));
-    assert!(RUNTIME_SOURCE
+    assert!(BINDING_PATCH_SOURCE.contains("struct CudaProgramBindingPatch"));
+    assert!(BINDING_PATCH_SOURCE
         .contains("\"CUDA typed program bindings do not cover one compiled layout exactly\""));
-    assert!(RUNTIME_SOURCE.contains("coalesce_program_binding_transfers("));
-    assert!(RUNTIME_SOURCE.contains("cuMemcpy2DAsync_v2("));
-    assert!(RUNTIME_SOURCE.contains("let transfer_command_count = u64::try_from(transfers.len())"));
-    assert!(RUNTIME_SOURCE.contains("executable: None"));
-    assert!(!RUNTIME_SOURCE.contains("let mut host_patch = vec![0_u8; patch_bytes]"));
-    assert!(!RUNTIME_SOURCE.contains("\"aggregate program binding upload\""));
+    assert!(BINDING_PATCH_SOURCE.contains("coalesce_program_binding_transfers("));
+    assert!(BINDING_PATCH_SOURCE.contains("cuMemcpy2DAsync_v2("));
+    assert!(BINDING_PROGRAM_SOURCE.contains("cuMemcpy2DAsync_v2("));
+    assert!(BINDING_PATCH_SOURCE
+        .contains("let transfer_command_count = u64::try_from(transfers.len())"));
+    assert!(BINDING_PATCH_SOURCE.contains("executable: None"));
+    for source in RUNTIME_SOURCES {
+        assert!(!source.contains("let mut host_patch = vec![0_u8; patch_bytes]"));
+        assert!(!source.contains("\"aggregate program binding upload\""));
+    }
     // Retained ownership may use legacy regions or an indexed command sidecar.
     // Its lifetime must be checked by execution tests, not a field-name match.
 }
@@ -329,18 +401,18 @@ fn typed_program_binding_patches_form_one_layout_owned_sparse_prelude() {
 #[test]
 fn direct_attention_bindings_do_not_rebuild_compute_commands() {
     assert!(RECURRENT_ATTENTION_SOURCE.contains("fn encode_reusable_execution_bindings("));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("fn encode_reusable_execution_bindings("));
+    assert!(CAUSAL_PROVIDER.contains("fn encode_reusable_execution_bindings("));
 
-    for source in [RECURRENT_ATTENTION_SOURCE, CAUSAL_ATTENTION_SOURCE] {
+    for source in [RECURRENT_ATTENTION_SOURCE, CAUSAL_BINDINGS] {
         // Typed precision and semantics can change the call's arguments. The
         // invariant here is that the binding encoder builds no compute commands.
         let binding_only = source
             .split("fn encode_reusable_attention_bindings(")
             .nth(1)
             .expect("CUDA attention provider must define a binding-only encoder")
-            .split("\nfn ")
-            .next()
-            .expect("binding-only encoder must have a bounded body");
+            .split_once("\n}")
+            .expect("binding-only encoder must have a bounded body")
+            .0;
         assert!(binding_only.contains(
             "EncodedReusableExecutionBindings::empty().with_program_binding(binding_command)"
         ));
@@ -397,7 +469,7 @@ fn recurrent_attention_packs_wave_projections_and_keeps_exact_qkvzba() {
 
 #[test]
 fn causal_attention_packs_shared_wave_projections_and_residual() {
-    let token_offset = CAUSAL_ATTENTION_SOURCE
+    let token_offset = CAUSAL_WORKSPACE
         .split("fn token_offset(")
         .nth(1)
         .expect("CUDA causal attention must define packed token offsets")
@@ -405,13 +477,13 @@ fn causal_attention_packs_shared_wave_projections_and_residual() {
         .next()
         .expect("packed token offset helper must have a bounded body");
 
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("struct PackedCausalAttentionLaunch"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("fn enqueue_packed_attention("));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("super::shared_token_region("));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("DeviceBatchingForm::Packed"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("fn physical_dispatch_count("));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("validate_packed_token_ranges("));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains(".boolean(packed_enabled)"));
+    assert!(CAUSAL_LAUNCH.contains("struct PackedCausalAttentionLaunch"));
+    assert!(CAUSAL_ENQUEUE.contains("fn enqueue_packed_attention("));
+    assert!(CAUSAL_SHARED.contains("transformer::shared_token_region("));
+    assert!(CAUSAL_ENCODING.contains("DeviceBatchingForm::Packed"));
+    assert!(CAUSAL_LAUNCH.contains("fn physical_dispatch_count("));
+    assert!(CAUSAL_PARTICIPANTS.contains("validate_packed_token_ranges("));
+    assert!(CAUSAL_REPLAY.contains(".boolean(packed_enabled)"));
     assert!(token_offset.contains("width"));
     assert!(token_offset.contains(".checked_mul(ElementType::F16.size_bytes())"));
     assert!(!token_offset.contains("aligned_bytes("));
@@ -421,13 +493,13 @@ fn causal_attention_packs_shared_wave_projections_and_residual() {
 
 #[test]
 fn causal_fallback_packs_prepare_and_attention_across_participants() {
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("struct PackedFallbackLaunch"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("fn packed_fallback_launch("));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("Some(packed_fallback)"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("packed_fallback.path.uses_vllm_layout()"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("participant_grid"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("packed_token_grid"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("binding_slot_bytes"));
+    assert!(CAUSAL_LAUNCH.contains("struct PackedFallbackLaunch"));
+    assert!(CAUSAL_LAUNCH.contains("fn packed_fallback_launch("));
+    assert!(CAUSAL_ENQUEUE.contains("Some(packed_fallback)"));
+    assert!(CAUSAL_ENQUEUE.contains("packed_fallback.path.uses_vllm_layout()"));
+    assert!(CAUSAL_ENQUEUE.contains("participant_grid"));
+    assert!(CAUSAL_ENQUEUE.contains("packed_token_grid"));
+    assert!(CAUSAL_ENQUEUE.contains("binding_slot_bytes"));
     assert!(CAUSAL_ATTENTION_KERNEL_SOURCE.contains("const int participant = blockIdx.z"));
     assert!(CAUSAL_ATTENTION_KERNEL_SOURCE.contains("vnext_participant_control("));
     assert!(CAUSAL_ATTENTION_KERNEL_SOURCE
@@ -438,10 +510,10 @@ fn causal_fallback_packs_prepare_and_attention_across_participants() {
     assert!(CAUSAL_ATTENTION_KERNEL_SOURCE
         .contains("(long long)packed_token * query_heads + query_head"));
     assert!(CAUSAL_ATTENTION_SOURCE.contains("GROUPED_ATTENTION_FUNCTION"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("grouped_fallback_block_threads"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("if packed.is_some()"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("packed.packed_token_grid"));
-    assert!(CAUSAL_ATTENTION_SOURCE.contains("shape.key_value_heads"));
+    assert!(CAUSAL_KERNELS.contains("grouped_fallback_block_threads"));
+    assert!(CAUSAL_KERNELS.contains("if packed.is_some()"));
+    assert!(CAUSAL_KERNELS.contains("packed.packed_token_grid"));
+    assert!(CAUSAL_KERNELS.contains("shape.key_value_heads"));
     assert!(CAUSAL_ATTENTION_KERNEL_SOURCE.contains("vnext_causal_attention_grouped_f16"));
     assert!(CAUSAL_ATTENTION_KERNEL_SOURCE.contains("vnext_packed_participant("));
     assert!(CAUSAL_ATTENTION_KERNEL_SOURCE.contains("const int packed_token = (int)blockIdx.x"));

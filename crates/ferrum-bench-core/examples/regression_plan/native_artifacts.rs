@@ -505,6 +505,8 @@ fn prove(before: &Snapshot, after: &Snapshot) -> Result<Value, String> {
 
 fn project(impact: &mut Impact) -> Vec<String> {
     let mut eligible = source_paths();
+    // Only the original entry point is covered by the historical proof.
+    // Extracted source-build modules keep Kernel scope independently.
     eligible.extend([NATIVE.to_string(), BUILDER.to_string()]);
     let mut paths = Vec::new();
     for entry in &mut impact.paths {
@@ -758,6 +760,14 @@ cargo build --release --locked -p ferrum-cli --bin ferrum --features cuda,vllm-m
             false
         );
         assert_eq!(impact, original);
+    }
+
+    #[test]
+    fn historical_proof_cannot_narrow_unexamined_compiler_commands() {
+        let commands = "crates/ferrum-native-ops-builder/src/source_build/commands.rs";
+        let mut impact = analyze_paths([BUILDER, commands]);
+        assert_eq!(project(&mut impact), [BUILDER]);
+        assert!(impact.areas.contains(&ChangeArea::Kernel));
     }
 
     #[test]
